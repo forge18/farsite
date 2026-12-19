@@ -11,9 +11,11 @@ pub mod ws_rpc;
 
 pub use js_eval::{
     DIAGNOSTICS_EVAL_JS, INLINE_SCRIPTS_JS, MEMORY_METRICS_EVAL_JS, ROUTE_HITS_EVAL_JS,
-    STORAGE_SNAPSHOT_JS, VITALS_EVAL_JS, build_browser_emulation_js, build_coverage_stop_js,
-    inspect_node_js, locate_node_js, parse_margin_cm, parse_margin_inches, parse_margin_pt,
-    sat_dec_atomic, select_option_js, set_checked_js, set_value_js, url_origin, w3c_key_value,
+    STORAGE_SNAPSHOT_JS, VITALS_EVAL_JS, arm_file_chooser_js, build_browser_emulation_js,
+    build_coverage_stop_js, check_toggle_js, html5_drag_js, inspect_node_js, locate_node_js,
+    parse_margin_cm, parse_margin_inches, parse_margin_pt, prepare_action_js, sat_dec_atomic,
+    select_option_js, select_options_js, set_checked_js, set_typed_value_js, set_value_js,
+    url_origin, w3c_key_value,
 };
 pub use snapshot::{
     FrameSnapshotPayload, IframeRect, collect_snapshot_expr, decode_frame_snapshot,
@@ -84,28 +86,20 @@ mod tests {
     fn frame_id_stride_and_snapshot_stitching_tag_cross_origin_untrusted() {
         assert_eq!(split_frame_node_id(42), (0, 42));
         assert_eq!(split_frame_node_id(2 * FRAME_ID_STRIDE + 17), (2, 17));
-        let main = FrameSnapshotPayload {
-            url: "https://app.example/".into(),
-            title: "App".into(),
-            viewport: (1280, 800),
-            nodes: vec![],
-            dirty_ids: vec![],
-            removed_refs: vec![],
-            iframe_rects: vec![IframeRect {
-                src: "https://cdn.other/embed".into(),
-                name: String::new(),
-                id: String::new(),
-                x: 40.0,
-                y: 80.0,
-                width: 300.0,
-                height: 200.0,
-            }],
-        };
+        let main = decode_frame_snapshot(
+            r#"{"url":"https://app.example/","title":"App","viewport":[1280,800],"nodes":[],"iframe_rects":[{"src":"https://cdn.other/embed","x":40,"y":80,"width":300,"height":200}]}"#,
+        ).unwrap();
         let child: FrameSnapshotPayload = decode_frame_snapshot(
             r#"{"url":"https://cdn.other/embed","title":"E","viewport":[300,200],"nodes":[{"id":1000001,"frame_id":1,"tag":"button","role":"button","text":"Pay","opacity":1.0,"offscreen":false,"untrusted_content":false}]}"#,
         )
         .unwrap();
-        let snap = stitch_page_snapshot(EngineKind::Chrome, main, vec![(1, 40.0, 80.0, child)], 3, None);
+        let snap = stitch_page_snapshot(
+            EngineKind::Chrome,
+            main,
+            vec![(1, 40.0, 80.0, child)],
+            3,
+            None,
+        );
         assert_eq!(snap.frames.len(), 2);
         assert!(snap.nodes[0].untrusted_content);
     }
