@@ -14,13 +14,14 @@ use crate::snapshot::{
 use crate::transport::{BidiConnection, BidiError};
 use farsite_net::{MockRule, RouteInterceptor};
 use farsite_proto::{
-    ActionDiagnostic, DiagnosticCode, DialogAction, EngineKind, HttpPolicy, PageSnapshot,
-    SnapshotRef,
+    ActionDiagnostic, DiagnosticCode, DialogAction, EmulateConfig, EngineKind, HttpPolicy,
+    PageSnapshot, SnapshotRef,
 };
 use farsite_runtime::FRAME_ID_STRIDE;
 use farsite_semantic::{SemanticGraph, SemanticOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -50,6 +51,7 @@ pub type FirefoxCheckpoint = farsite_runtime::BrowserCheckpoint;
 
 struct SharedBidiState {
     context_id: String,
+    child_contexts: Mutex<HashSet<String>>,
     in_flight: AtomicUsize,
     next_net_id: AtomicU64,
     network_history: Mutex<Vec<BidiNetworkEntry>>,
@@ -65,12 +67,15 @@ struct SharedBidiState {
     auth_origin: Mutex<String>,
 }
 
-/// Live Firefox tab isolated inside its own W3C BiDi `UserContext`.
+/// Live Firefox tab in a W3C BiDi `UserContext`, shared with its attached popups.
 pub struct FirefoxTab {
     pub id: u64,
     bidi: BidiConnection,
     user_context: String,
     context_id: String,
+    owns_context: bool,
+    init_script_ids: Vec<String>,
+    emulate_state: EmulateConfig,
     pub attached: bool,
     viewport: (u32, u32),
     generation: u64,
@@ -168,21 +173,9 @@ impl FirefoxTab {
             .await;
 
         let _ = install_preload_script(&bidi, &context_id).await;
-        for script in init_scripts {
-            let wrapped = format!("function() {{ {script} }}");
-            let _ = bidi
-                .send(
-                    "script.addPreloadScript",
-                    json!({
-                        "functionDeclaration": wrapped,
-                        "contexts": [&context_id]
-                    }),
-                )
-                .await;
-        }
-
         let shared = Arc::new(SharedBidiState {
             context_id: context_id.clone(),
+            child_contexts: Mutex::new(HashSet::new()),
             in_flight: AtomicUsize::new(0),
             next_net_id: AtomicU64::new(1),
             network_history: Mutex::new(Vec::new()),
@@ -200,65 +193,6 @@ impl FirefoxTab {
 
         let rx = bidi.subscribe();
         let watcher = spawn_bidi_watcher(bidi.clone(), Arc::clone(&shared), rx);
-        let _ = bidi
-            .send(
-                "session.subscribe",
-                json!({ "events": ["browsingContext.contextCreated"] }),
-            )
-            .await;
-
-        let needs_intercept = !shared.http_policy.lock().await.is_empty()
-            || !shared.interceptor.lock().await.is_empty()
-            || !shared.extra_headers.lock().await.is_empty();
-        if needs_intercept
-            && let Ok(res) = bidi
-                .send(
-                    "network.addIntercept",
-                    json!({
-                        "phases": ["beforeRequestSent"],
-                        "contexts": [context_id]
-                    }),
-                )
-                .await
-        {
-            *shared.intercept_id.lock().await =
-                res["intercept"].as_str().map(ToString::to_string);
-        }
-
-        if let Some(st) = initial_storage {
-            for cookie in &st.cookies {
-                let _ = bidi
-                    .send(
-                        "storage.setCookie",
-                        json!({
-                            "cookie": cookie,
-                            "partition": { "type": "storageKey", "userContext": user_context }
-                        }),
-                    )
-                    .await;
-            }
-            if !st.local_storage.is_empty() || !st.session_storage.is_empty() {
-                let ls = serde_json::to_string(&st.local_storage).unwrap_or_else(|_| "{}".into());
-                let ss =
-                    serde_json::to_string(&st.session_storage).unwrap_or_else(|_| "{}".into());
-                let init_fn = format!(
-                    "() => {{\
-                      try {{ const ls = {ls}; for (const [k,v] of Object.entries(ls)) localStorage.setItem(k,v); }} catch(_){{}}\
-                      try {{ const ss = {ss}; for (const [k,v] of Object.entries(ss)) sessionStorage.setItem(k,v); }} catch(_){{}}\
-                    }}"
-                );
-                let _ = bidi
-                    .send(
-                        "script.addPreloadScript",
-                        json!({
-                            "functionDeclaration": init_fn,
-                            "contexts": [context_id]
-                        }),
-                    )
-                    .await;
-            }
-        }
-
         let placeholder_snap = PageSnapshot {
             url: url.to_string(),
             title: String::new(),
@@ -279,6 +213,13 @@ impl FirefoxTab {
             bidi,
             user_context,
             context_id,
+            owns_context: true,
+            init_script_ids: Vec::new(),
+            emulate_state: EmulateConfig {
+                viewport: Some(viewport),
+                dpr: Some(1.0),
+                ..Default::default()
+            },
             attached: headed,
             viewport,
             generation: 1,
@@ -289,9 +230,84 @@ impl FirefoxTab {
             watcher,
         };
 
-        tab.navigate(url, Duration::from_secs(5), SemanticOptions::default())
-            .await?;
+        let result = async {
+            tab.subscribe_and_intercept().await?;
+            for script in init_scripts {
+                let id = tab
+                    .register_preload_script(&format!("function() {{ {script} }}"))
+                    .await?;
+                tab.init_script_ids.push(id);
+            }
+            let storage_script = if let Some(st) = initial_storage {
+                for cookie in &st.cookies {
+                    let _ = tab.set_cookie_raw(cookie).await;
+                }
+                tab.install_storage_preload(st).await?
+            } else {
+                None
+            };
+
+            let navigation = tab.navigate_document(url).await;
+            if let Some(script) = storage_script {
+                tab.bidi
+                    .send("script.removePreloadScript", json!({ "script": script }))
+                    .await?;
+            }
+            navigation?;
+            tab.finish_navigation(Duration::from_secs(5), SemanticOptions::default())
+                .await
+        }
+        .await;
+        if let Err(err) = result {
+            tab.close().await;
+            return Err(err);
+        }
         Ok(tab)
+    }
+
+    async fn subscribe_and_intercept(&self) -> Result<(), BidiError> {
+        self.bidi
+            .send(
+                "session.subscribe",
+                json!({ "events": [
+                    "browsingContext.contextCreated",
+                    "browsingContext.contextDestroyed",
+                    "network.beforeRequestSent",
+                    "network.responseCompleted",
+                    "network.fetchError"
+                ] }),
+            )
+            .await?;
+        if !self.shared.http_policy.lock().await.is_empty()
+            || !self.shared.interceptor.lock().await.is_empty()
+            || !self.shared.extra_headers.lock().await.is_empty()
+        {
+            self.ensure_intercept().await?;
+        }
+        Ok(())
+    }
+
+    async fn install_storage_preload(
+        &self,
+        st: &FirefoxStorageState,
+    ) -> Result<Option<String>, BidiError> {
+        if (st.local_storage.is_empty() && st.session_storage.is_empty())
+            || st.origin.is_empty()
+            || st.origin == "null"
+        {
+            return Ok(None);
+        }
+        let origin = json!(st.origin);
+        let ls = json!(st.local_storage);
+        let ss = json!(st.session_storage);
+        let init_fn = format!(
+            "() => {{ if (location.origin === {origin} && !globalThis.__farsiteStorageRestored) {{ \
+             globalThis.__farsiteStorageRestored = true; \
+             try {{ const ls = {ls}; for (const [k,v] of Object.entries(ls)) localStorage.setItem(k,v); }} catch(_){{}} \
+             try {{ const ss = {ss}; for (const [k,v] of Object.entries(ss)) sessionStorage.setItem(k,v); }} catch(_){{}} \
+             }} }}"
+        );
+        self.register_preload_script(&init_fn).await.map(Some)
     }
 
     pub fn context_id(&self) -> &str {
@@ -324,6 +340,11 @@ impl FirefoxTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), BidiError> {
+        self.navigate_document(url).await?;
+        self.finish_navigation(settle_timeout, options).await
+    }
+
+    async fn navigate_document(&self, url: &str) -> Result<(), BidiError> {
         if let Err(reason) = self.shared.http_policy.lock().await.check("GET", url) {
             return Err(BidiError::Protocol {
                 error: "policy_blocked".into(),
@@ -340,6 +361,14 @@ impl FirefoxTab {
                 }),
             )
             .await?;
+        Ok(())
+    }
+
+    async fn finish_navigation(
+        &mut self,
+        settle_timeout: Duration,
+        options: SemanticOptions,
+    ) -> Result<(), BidiError> {
         let _ = self.settle(settle_timeout).await;
         self.generation += 1;
         self.refresh_snapshot(options).await?;
@@ -459,6 +488,11 @@ impl FirefoxTab {
         }
         self.graph = graph;
         self.last_snapshot = snap;
+        self.shared
+            .child_contexts
+            .lock()
+            .await
+            .extend(children.iter().map(|child| child.context_id.clone()));
         self.child_frames = children;
         Ok(&self.last_snapshot)
     }
@@ -571,10 +605,9 @@ impl FirefoxTab {
         http_policy: HttpPolicy,
         mocks: Vec<MockRule>,
     ) -> Result<Self, BidiError> {
-        let _ = install_preload_script(&bidi, &context_id).await;
-        let _ = ensure_preload_in_context(&bidi, &context_id).await;
         let shared = Arc::new(SharedBidiState {
             context_id: context_id.clone(),
+            child_contexts: Mutex::new(HashSet::new()),
             in_flight: AtomicUsize::new(0),
             next_net_id: AtomicU64::new(1),
             network_history: Mutex::new(Vec::new()),
@@ -591,12 +624,6 @@ impl FirefoxTab {
         });
         let rx = bidi.subscribe();
         let watcher = spawn_bidi_watcher(bidi.clone(), Arc::clone(&shared), rx);
-        let _ = bidi
-            .send(
-                "session.subscribe",
-                json!({ "events": ["browsingContext.contextCreated"] }),
-            )
-            .await;
         let placeholder_snap = PageSnapshot {
             engine: EngineKind::Firefox,
             url: "about:blank".into(),
@@ -616,6 +643,12 @@ impl FirefoxTab {
             bidi,
             user_context,
             context_id,
+            owns_context: false,
+            init_script_ids: Vec::new(),
+            emulate_state: EmulateConfig {
+                viewport: Some(viewport),
+                ..Default::default()
+            },
             attached,
             viewport,
             generation: 1,
@@ -625,6 +658,12 @@ impl FirefoxTab {
             shared,
             watcher,
         };
+        if let Err(err) = tab.subscribe_and_intercept().await {
+            tab.close().await;
+            return Err(err);
+        }
+        let _ = install_preload_script(&tab.bidi, &tab.context_id).await;
+        let _ = ensure_preload_in_context(&tab.bidi, &tab.context_id).await;
         let _ = tab.settle(Duration::from_millis(1500)).await;
         let _ = tab.refresh_snapshot(SemanticOptions::default()).await;
         Ok(tab)
@@ -768,7 +807,7 @@ impl FirefoxTab {
                 Duration::from_secs(2),
             )
             .await;
-        if self.user_context != "default" {
+        if self.owns_context && !self.user_context.is_empty() && self.user_context != "default" {
             let _ = self
                 .bidi
                 .send_with_timeout(

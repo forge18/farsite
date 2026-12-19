@@ -51,6 +51,7 @@ async fn spawn_full_parity_bidi_server()
                 }
                 "browsingContext.create" => json!({ "context": format!("ctx-{uc_seq}") }),
                 "network.addIntercept" => json!({ "intercept": "int-1" }),
+                "script.addPreloadScript" => json!({ "script": format!("script-{id}") }),
                 "browsingContext.captureScreenshot" => json!({ "data": png_b64 }),
                 "browsingContext.print" => json!({ "data": pdf_b64 }),
                 "storage.getCookies" => json!({ "cookies": [{ "name": "sid", "value": { "type": "string", "value": "ff-99" } }] }),
