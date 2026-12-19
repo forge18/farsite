@@ -84,6 +84,17 @@ impl WebKitTab {
             .client
             .post(&self.session_id, "/cookie", json!({ "cookie": cookie }))
             .await?;
+        let stored = self
+            .get_cookies()
+            .await
+            .is_ok_and(|list| list.iter().any(|c| c["name"].as_str() == Some(name)));
+        if !stored {
+            let line = serde_json::to_string(&format!("{name}={value}; path=/"))
+                .unwrap_or_else(|_| "\"\"".into());
+            let _ = self
+                .execute_sync(&format!("document.cookie = {line}; return true;"))
+                .await;
+        }
         Ok(())
     }
 
@@ -91,13 +102,11 @@ impl WebKitTab {
         let (Some(name), Some(value)) = (c["name"].as_str(), c["value"].as_str()) else {
             return Ok(());
         };
+        let path = c["path"].as_str().unwrap_or("/");
         let mut obj = serde_json::Map::new();
         obj.insert("name".into(), json!(name));
         obj.insert("value".into(), json!(value));
-        obj.insert(
-            "path".into(),
-            json!(c["path"].as_str().unwrap_or("/")),
-        );
+        obj.insert("path".into(), json!(path));
         if let Some(dom) = c["domain"].as_str().filter(|d| !d.is_empty()) {
             obj.insert("domain".into(), json!(dom));
         } else if let Some(host) = url_host(&self.url) {
@@ -120,6 +129,22 @@ impl WebKitTab {
                 json!({ "cookie": Value::Object(obj) }),
             )
             .await?;
+        let stored = self
+            .get_cookies()
+            .await
+            .is_ok_and(|list| list.iter().any(|item| item["name"].as_str() == Some(name)));
+        if !stored {
+            let sec_flag = if c["secure"].as_bool() == Some(true) {
+                "; secure"
+            } else {
+                ""
+            };
+            let line = serde_json::to_string(&format!("{name}={value}; path={path}{sec_flag}"))
+                .unwrap_or_else(|_| "\"\"".into());
+            let _ = self
+                .execute_sync(&format!("document.cookie = {line}; return true;"))
+                .await;
+        }
         Ok(())
     }
 
