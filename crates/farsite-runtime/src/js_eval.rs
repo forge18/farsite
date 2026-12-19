@@ -140,6 +140,19 @@ pub fn locate_node_js(local_id: u64) -> String {
     format!("JSON.stringify(globalThis.__farsiteLocate({local_id}))")
 }
 
+/// Prepare a live pointer target. The evaluating adapter must await the returned promise.
+/// Offsets, when supplied, are relative to the element's bounding box in frame-local CSS pixels.
+pub fn prepare_action_js(local_id: u64, force: bool, offset: Option<(f32, f32)>) -> String {
+    let mut opts = serde_json::json!({ "force": force });
+    if let Some((x, y)) = offset {
+        opts["offsetX"] = serde_json::json!(x);
+        opts["offsetY"] = serde_json::json!(y);
+    }
+    format!(
+        "globalThis.__farsitePrepareAction({local_id}, {opts}).then(result => JSON.stringify(result))"
+    )
+}
+
 /// Build the `__farsiteSetValue(localId, text, clear)` expression.
 pub fn set_value_js(local_id: u64, text: &str, clear: bool) -> String {
     let enc = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
@@ -155,6 +168,34 @@ pub fn set_checked_js(local_id: u64, checked: bool) -> String {
 pub fn select_option_js(local_id: u64, value: &str) -> String {
     let enc = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
     format!("globalThis.__farsiteSelectOption({local_id}, {enc})")
+}
+
+/// Select by value or label, returning a JSON result with success or an error.
+pub fn select_options_js(local_id: u64, values: &[String]) -> String {
+    let enc = serde_json::json!(values);
+    format!("JSON.stringify(globalThis.__farsiteSelectOptions({local_id}, {enc}))")
+}
+
+/// Check or uncheck a live control and return its verified state as JSON.
+pub fn check_toggle_js(local_id: u64, checked: bool) -> String {
+    format!("JSON.stringify(globalThis.__farsiteCheckToggle({local_id}, {checked}))")
+}
+
+/// Set a typed input and return its normalized value as JSON.
+pub fn set_typed_value_js(local_id: u64, value: &str) -> String {
+    let enc = serde_json::json!(value);
+    format!("JSON.stringify(globalThis.__farsiteSetTypedValue({local_id}, {enc}))")
+}
+
+/// Dispatch HTML5 drag-and-drop events between two frame-local elements.
+pub fn html5_drag_js(src_local_id: u64, dst_local_id: u64) -> String {
+    format!("JSON.stringify(globalThis.__farsiteHtml5Drag({src_local_id}, {dst_local_id}))")
+}
+
+/// Arm the fallback chooser interceptor. The adapter uploads these paths to the captured input.
+pub fn arm_file_chooser_js(paths: &[String]) -> String {
+    let enc = serde_json::json!(paths);
+    format!("globalThis.__farsiteFileChooserTarget = null; globalThis.__farsiteArmedFiles = {enc};")
 }
 
 /// Build the `__farsiteInspectNode(localId, styles, html)` JSON expression.
@@ -256,4 +297,52 @@ pub fn url_origin(url: &str) -> String {
     let rest = &url[idx + 3..];
     let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     format!("{}://{}", url[..idx].to_ascii_lowercase(), rest[..host_end].to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_action_preserves_zero_offsets_and_force() {
+        let js = prepare_action_js(7, true, Some((0., 12.)));
+        assert!(js.starts_with("globalThis.__farsitePrepareAction(7, "));
+        assert!(js.ends_with(".then(result => JSON.stringify(result))"));
+        let opts = js
+            .split_once(", ")
+            .unwrap()
+            .1
+            .split_once(").then")
+            .unwrap()
+            .0;
+        let opts: serde_json::Value = serde_json::from_str(opts).unwrap();
+        assert_eq!(
+            opts,
+            serde_json::json!({"force": true, "offsetX": 0., "offsetY": 12.})
+        );
+        assert!(!prepare_action_js(7, false, None).contains("offsetX"));
+    }
+
+    #[test]
+    fn rich_input_builders_encode_arguments_as_json() {
+        assert_eq!(
+            select_options_js(3, &["a\"b".into(), "c\nd".into()]),
+            r#"JSON.stringify(globalThis.__farsiteSelectOptions(3, ["a\"b","c\nd"]))"#
+        );
+        assert_eq!(
+            check_toggle_js(4, false),
+            "JSON.stringify(globalThis.__farsiteCheckToggle(4, false))"
+        );
+        assert_eq!(
+            set_typed_value_js(5, "2026-12-19"),
+            r#"JSON.stringify(globalThis.__farsiteSetTypedValue(5, "2026-12-19"))"#
+        );
+        assert_eq!(
+            html5_drag_js(5, 6),
+            "JSON.stringify(globalThis.__farsiteHtml5Drag(5, 6))"
+        );
+        assert!(
+            arm_file_chooser_js(&[r"C:\files\a.txt".into()]).ends_with(r#"["C:\\files\\a.txt"];"#)
+        );
+    }
 }
