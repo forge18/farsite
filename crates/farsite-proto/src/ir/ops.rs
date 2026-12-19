@@ -308,6 +308,36 @@ pub enum MouseOp {
     Down { button: String },
     Up { button: String },
     Wheel { dx: i32, dy: i32 },
+    Click {
+        x: f32,
+        y: f32,
+        button: String,
+        click_count: u8,
+        modifiers: Vec<String>,
+    },
+    DoubleClick { x: f32, y: f32, button: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum TouchOp {
+    Tap { x: f32, y: f32 },
+    Pinch {
+        x: f32,
+        y: f32,
+        start_distance: f32,
+        end_distance: f32,
+        steps: u8,
+        angle_deg: f32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum FileChooserOp {
+    Set { paths: Vec<String> },
+    Clear,
+    Status,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

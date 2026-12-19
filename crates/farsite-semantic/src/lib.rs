@@ -25,4 +25,4 @@ pub use schema::{
     AriaSnapshotDiff, SchemaExtractionReport, diff_aria_snapshots, extract_with_schema,
     render_aria_snapshot_yaml,
 };
-pub use validate::validate_target_in_snapshot;
+pub use validate::{validate_action_target_in_snapshot, validate_target_in_snapshot};

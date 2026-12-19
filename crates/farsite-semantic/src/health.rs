@@ -330,6 +330,15 @@ mod tests {
             opacity: 1.0,
             offscreen: false,
             untrusted_content: false,
+            aria_level: None,
+            aria_controls: None,
+            aria_owns: None,
+            aria_activedescendant: None,
+            aria_describedby: None,
+            aria_errormessage: None,
+            is_modal_top_layer: false,
+            is_popover_open: false,
+            is_content_editable: false,
         }
     }
 
@@ -338,6 +347,8 @@ mod tests {
             url: url.into(),
             title: title.into(),
             generation: 1,
+            tab_id: 0,
+            doc_epoch: 0,
             engine: EngineKind::Chrome,
             viewport: (1280, 800),
             frames: Vec::new(),

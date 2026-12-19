@@ -53,7 +53,6 @@ pub struct A11yReport {
 /// Run zero-JS WCAG structural + semantic checks directly over a [`PageSnapshot`].
 pub fn audit_snapshot(snapshot: &PageSnapshot, wcag: WcagLevel) -> A11yReport {
     let mut violations = Vec::new();
-    let generation = snapshot.generation;
 
     if snapshot.title.trim().is_empty() {
         violations.push(A11yViolation {
@@ -97,7 +96,7 @@ pub fn audit_snapshot(snapshot: &PageSnapshot, wcag: WcagLevel) -> A11yReport {
                 rule: "duplicate-id".into(),
                 severity: A11ySeverity::Serious,
                 wcag: "4.1.1 A".into(),
-                target: Some(SnapshotRef::new(generation, node_ids[1])),
+                target: Some(snapshot.node_ref(node_ids[1])),
                 tag: None,
                 message: format!("duplicate id=\"{id_val}\" appears {} times", node_ids.len()),
             });
@@ -110,7 +109,7 @@ pub fn audit_snapshot(snapshot: &PageSnapshot, wcag: WcagLevel) -> A11yReport {
         if node.states.contains(&NodeState::Hidden) {
             continue;
         }
-        let sref = SnapshotRef::new(generation, node.id);
+        let sref = snapshot.node_ref(node.id);
 
         // Broken ARIA IDREFS
         for attr_name in ["aria-labelledby", "aria-describedby"] {

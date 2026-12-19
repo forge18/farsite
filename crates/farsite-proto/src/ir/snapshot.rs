@@ -28,6 +28,7 @@ pub struct FrameInfo {
 pub struct RawNode {
     pub id: u64,
     pub parent_id: Option<u64>,
+    #[serde(default)]
     pub frame_id: u64,
     pub tag: String,
     pub role: String,
@@ -50,6 +51,24 @@ pub struct RawNode {
     pub opacity: f32,
     pub offscreen: bool,
     pub untrusted_content: bool,
+    #[serde(default)]
+    pub aria_level: Option<u8>,
+    #[serde(default)]
+    pub aria_controls: Option<String>,
+    #[serde(default)]
+    pub aria_owns: Option<String>,
+    #[serde(default)]
+    pub aria_activedescendant: Option<String>,
+    #[serde(default)]
+    pub aria_describedby: Option<String>,
+    #[serde(default)]
+    pub aria_errormessage: Option<String>,
+    #[serde(default)]
+    pub is_modal_top_layer: bool,
+    #[serde(default)]
+    pub is_popover_open: bool,
+    #[serde(default)]
+    pub is_content_editable: bool,
 }
 
 impl RawNode {
@@ -76,6 +95,10 @@ pub struct PageSnapshot {
     pub url: String,
     pub title: String,
     pub generation: u64,
+    #[serde(default)]
+    pub tab_id: u64,
+    #[serde(default)]
+    pub doc_epoch: u64,
     pub engine: EngineKind,
     pub viewport: (u32, u32),
     #[serde(default)]
@@ -90,6 +113,19 @@ pub struct PageSnapshot {
     pub active_dialog: Option<String>,
 }
 
+impl PageSnapshot {
+    /// Produce a qualified reference when the snapshot carries document identity.
+    /// Both zero identity fields denote a legacy snapshot.
+    pub fn node_ref(&self, node_id: u64) -> SnapshotRef {
+        let mut target = SnapshotRef::new(self.generation, node_id);
+        if self.tab_id != 0 || self.doc_epoch != 0 {
+            target.tab_id = Some(self.tab_id);
+            target.doc_epoch = Some(self.doc_epoch);
+        }
+        target
+    }
+}
+
 /// *Prune4Web*-style task-scoped candidate query + Playwright semantic & Selenium spatial locators.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindQuery {
@@ -99,6 +135,8 @@ pub struct FindQuery {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<RegionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_id: Option<u64>,
     #[serde(default = "default_find_limit")]
     pub limit: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,6 +175,7 @@ impl Default for FindQuery {
             query: String::new(),
             role: None,
             region: None,
+            frame_id: None,
             limit: default_find_limit(),
             label: None,
             placeholder: None,

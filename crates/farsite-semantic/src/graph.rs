@@ -5,7 +5,7 @@
 use crate::health::classify_page_health;
 use farsite_proto::{
     NodeState, PageHealthReport, PageHealthStatus, PageSnapshot, RawNode, Rect, RegionId,
-    RegionKind, RegionMap, RegionSummary, SemanticNode, SnapshotRef, ZoomView,
+    RegionKind, RegionMap, RegionSummary, SemanticNode, ZoomView,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -22,6 +22,14 @@ const INTERACTIVE_ROLES: &[&str] = &[
     "tab",
     "option",
     "menuitem",
+    "switch",
+    "slider",
+    "spinbutton",
+    "treeitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "gridcell",
+    "summary",
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -29,8 +37,7 @@ pub struct SemanticOptions {
     /// *UCM* (Untrusted Content Masking): strip zero-opacity/offscreen hidden text
     /// and mask untrusted/UGC text until explicitly extracted.
     pub mask_untrusted: bool,
-    /// *WebOperator*: when a visible `aria-modal="true"` dialog is open, scope
-    /// interactive regions to the active modal dialog(s).
+    /// *WebOperator*: scope interactive regions to active modal dialogs and open popovers.
     pub scope_active_modal: bool,
     /// *WebOperator*: collapse large repeating-card equivalence groups (>12 controls)
     /// while annotating the repeating pattern in the region hint.
@@ -52,6 +59,8 @@ pub struct SemanticGraph {
     url: String,
     title: String,
     generation: u64,
+    tab_id: u64,
+    doc_epoch: u64,
     regions: Vec<RegionEntry>,
     region_by_id: HashMap<RegionId, usize>,
     page_health: PageHealthReport,
@@ -81,8 +90,7 @@ impl SemanticGraph {
             else {
                 continue;
             };
-            let is_active_modal =
-                kind == RegionKind::Dialog && node.attr("aria-modal") == Some("true");
+            let is_active_modal = kind == RegionKind::Dialog && is_active_overlay(node);
             if options.mask_untrusted && node.untrusted_content {
                 if label.is_some() {
                     label = Some(MASKED_PLACEHOLDER.to_string());
@@ -133,12 +141,24 @@ impl SemanticGraph {
             node_to_region.insert(root_id, 0);
         }
 
+        let active_modals: Vec<u64> = regions
+            .iter()
+            .filter(|r| r.is_active_modal)
+            .map(|r| r.raw_node_id)
+            .collect();
+
         // Assign every visible interactive element to its nearest enclosing region.
         for node in &snapshot.nodes {
             if is_hidden_in_snapshot(node.id, &node_by_id, options.mask_untrusted) {
                 continue;
             }
-            let is_editable = node.attr("contenteditable") == Some("true");
+            let is_editable = node.is_content_editable
+                || node.attr("contenteditable").is_some_and(|value| {
+                    value.is_empty()
+                        || value.eq_ignore_ascii_case("true")
+                        || value.eq_ignore_ascii_case("plaintext-only")
+                });
+            let is_summary = node.tag.eq_ignore_ascii_case("summary");
             let has_clickable_listener = node
                 .listeners
                 .iter()
@@ -154,10 +174,11 @@ impl SemanticGraph {
                     | "table"
                     | "dialog"
             );
-            if is_container_role
-                || (!INTERACTIVE_ROLES.contains(&node.role.as_str())
-                    && !has_clickable_listener
-                    && !is_editable)
+            if !is_editable
+                && !is_summary
+                && (is_container_role
+                    || (!INTERACTIVE_ROLES.contains(&node.role.as_str())
+                        && !has_clickable_listener))
             {
                 continue;
             }
@@ -168,8 +189,11 @@ impl SemanticGraph {
                 continue;
             }
 
-            let region_idx =
-                find_enclosing_region_raw(node.id, &node_by_id, &node_to_region).unwrap_or(0);
+            let region_idx = match find_enclosing_region_raw(node.id, &node_by_id, &node_to_region) {
+                Some(idx) => idx,
+                None if options.scope_active_modal && !active_modals.is_empty() => continue,
+                None => 0,
+            };
             let region_id = regions[region_idx].summary.id;
 
             let role_out = if is_editable && node.role == "generic" {
@@ -207,7 +231,7 @@ impl SemanticGraph {
             };
 
             regions[region_idx].nodes.push(SemanticNode {
-                r#ref: SnapshotRef::new(snapshot.generation, node.id),
+                r#ref: snapshot.node_ref(node.id),
                 role: role_out,
                 name,
                 value,
@@ -241,13 +265,7 @@ impl SemanticGraph {
             });
         }
 
-        // WebOperator modal auto-scoping: if an active aria-modal="true" dialog exists and scoping
-        // is enabled, focus regions on active modal dialogs (and regions nested inside them).
-        let active_modals: Vec<u64> = regions
-            .iter()
-            .filter(|r| r.is_active_modal)
-            .map(|r| r.raw_node_id)
-            .collect();
+        // WebOperator modal auto-scoping: focus on active overlays and their nested regions.
         if options.scope_active_modal && !active_modals.is_empty() {
             regions.retain(|r| {
                 r.is_active_modal
@@ -286,6 +304,8 @@ impl SemanticGraph {
             url: snapshot.url.clone(),
             title: snapshot.title.clone(),
             generation: snapshot.generation,
+            tab_id: snapshot.tab_id,
+            doc_epoch: snapshot.doc_epoch,
             regions,
             region_by_id,
             page_health,
@@ -305,6 +325,8 @@ impl SemanticGraph {
             url: self.url.clone(),
             title: self.title.clone(),
             generation: self.generation,
+            tab_id: self.tab_id,
+            doc_epoch: self.doc_epoch,
             regions: self.regions.iter().map(|r| r.summary.clone()).collect(),
             page_health: (self.page_health.status != PageHealthStatus::Ready)
                 .then(|| self.page_health.clone()),
@@ -434,6 +456,7 @@ fn classify_region_raw(
     let child_count = children_by_parent.get(&node.id).map_or(0, Vec::len);
 
     let kind = match (tag, role) {
+        _ if node.is_modal_top_layer || node.is_popover_open => RegionKind::Dialog,
         (_, Some("dialog" | "alertdialog")) | ("dialog", _) => RegionKind::Dialog,
         (_, Some("toolbar")) => RegionKind::Toolbar,
         (_, Some("tablist")) => RegionKind::Nav,
@@ -463,7 +486,7 @@ fn classify_region_raw(
         .map(|s| truncate_str(&s, 60));
 
     let hint = match kind {
-        RegionKind::Dialog if node.attr("aria-modal") == Some("true") => {
+        RegionKind::Dialog if is_active_overlay(node) => {
             Some("modal overlay".into())
         }
         RegionKind::Form => {
@@ -488,6 +511,10 @@ fn classify_region_raw(
     };
 
     Some((kind, label, hint))
+}
+
+fn is_active_overlay(node: &RawNode) -> bool {
+    node.is_modal_top_layer || node.is_popover_open || node.attr("aria-modal") == Some("true")
 }
 
 fn find_enclosing_region_raw(

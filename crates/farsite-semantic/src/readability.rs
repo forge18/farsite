@@ -223,6 +223,15 @@ fn static_html_snapshot(url: &str, html: &str) -> PageSnapshot {
                 opacity: 1.0,
                 offscreen: false,
                 untrusted_content: false,
+                aria_level: None,
+                aria_controls: None,
+                aria_owns: None,
+                aria_activedescendant: None,
+                aria_describedby: None,
+                aria_errormessage: None,
+                is_modal_top_layer: false,
+                is_popover_open: false,
+                is_content_editable: false,
             }
         })
         .collect();
@@ -230,6 +239,8 @@ fn static_html_snapshot(url: &str, html: &str) -> PageSnapshot {
         url: url.into(),
         title,
         generation: 1,
+        tab_id: 0,
+        doc_epoch: 0,
         engine: farsite_proto::EngineKind::Chrome,
         viewport: (0, 0),
         frames: Vec::new(),
