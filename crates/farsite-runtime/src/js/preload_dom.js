@@ -1,6 +1,7 @@
 (function () {
   if (globalThis.__farsitePreloadInstalled) return;
   globalThis.__farsitePreloadInstalled = true;
+  const OrigDate = globalThis.Date;
 
   // Stealth guard: keep navigator.webdriver false.
   try {
@@ -17,7 +18,7 @@
   const dirtyIds = new Set();
   const removedIds = new Set();
   let nextId = 1;
-  let lastMutationTs = Date.now();
+  let lastMutationTs = OrigDate.now();
   const consoleLogs = [];
   const jsErrors = [];
 
@@ -126,7 +127,7 @@
     if (!root || typeof MutationObserver !== "function") return;
     try {
       const mo = new MutationObserver((records) => {
-        lastMutationTs = Date.now();
+        lastMutationTs = OrigDate.now();
         for (const rec of records) {
           if (rec.target && rec.target.nodeType === 1) {
             dirtyIds.add(ensureId(rec.target));
@@ -524,7 +525,7 @@
   };
 
   globalThis.__farsiteLastMutationAgeMs = function () {
-    return Date.now() - lastMutationTs;
+    return OrigDate.now() - lastMutationTs;
   };
 
   globalThis.__farsiteLocate = function (localId) {
@@ -850,28 +851,77 @@
   };
 
   // Phase 10: Opt-in Virtual Clock (zero overhead until freeze/set/fastForward is called).
-  const OrigDate = globalThis.Date;
+  const origPerfNow = globalThis.performance && globalThis.performance.now ? globalThis.performance.now.bind(globalThis.performance) : () => OrigDate.now();
   const origSetTimeout = globalThis.setTimeout.bind(globalThis);
   const origClearTimeout = globalThis.clearTimeout.bind(globalThis);
   const origSetInterval = globalThis.setInterval.bind(globalThis);
-  const origClearInterval = globalThis.clearInterval.bind(globalThis);
   const origRAF = globalThis.requestAnimationFrame
     ? globalThis.requestAnimationFrame.bind(globalThis)
     : null;
   const origCancelRAF = globalThis.cancelAnimationFrame
     ? globalThis.cancelAnimationFrame.bind(globalThis)
     : null;
+  const origAbortTimeout = globalThis.AbortSignal && globalThis.AbortSignal.timeout;
   let clkActive = false;
   let clkNow = 0;
-  let clkNextId = 1;
+  let clkPerfNow = 0;
+  // Keep virtual handles distinct from native browser timer and rAF handles.
+  const FIRST_VIRTUAL_HANDLE = 0x100000000;
+  let clkNextId = FIRST_VIRTUAL_HANDLE;
   const clkTimers = new Map();
   const clkRafs = new Map();
-  let clkRafNextId = 1;
+  let clkRafNextId = FIRST_VIRTUAL_HANDLE;
+  const resumedTimers = new Map();
+  const resumedRafs = new Map();
+  let cancelledInBatch = null;
+
+  function moveClockTo(targetMs, targetPerf = Infinity) {
+    const delta = Math.max(0, targetMs - clkNow);
+    clkPerfNow += Math.min(delta, Math.max(0, targetPerf - clkPerfNow));
+    clkNow = targetMs;
+  }
+
+  function clearClockTimer(id) {
+    const key = Number(id);
+    if (clkTimers.delete(key)) return;
+    if (resumedTimers.has(key)) {
+      origClearTimeout(resumedTimers.get(key));
+      resumedTimers.delete(key);
+    } else if (key < FIRST_VIRTUAL_HANDLE) {
+      origClearTimeout(id);
+    }
+  }
+
+  function cancelClockRAF(id) {
+    const key = Number(id);
+    if (cancelledInBatch) cancelledInBatch.add(key);
+    if (clkRafs.delete(key)) return;
+    if (resumedRafs.has(key)) {
+      origCancelRAF(resumedRafs.get(key));
+      resumedRafs.delete(key);
+    } else if (key < FIRST_VIRTUAL_HANDLE) {
+      origCancelRAF(id);
+    }
+  }
+
+  function resumeTimer(id, t) {
+    const remaining = Math.max(0, t.due - clkNow);
+    const nativeId = origSetTimeout(() => {
+      if (t.interval !== null) {
+        resumedTimers.set(id, origSetInterval(t.fn, t.interval, ...t.args));
+      } else {
+        resumedTimers.delete(id);
+      }
+      if (typeof t.fn === "function") t.fn.apply(globalThis, t.args);
+    }, remaining);
+    resumedTimers.set(id, nativeId);
+  }
 
   function activateVirtualClock(initialMs) {
     if (clkActive) return;
     clkActive = true;
     clkNow = initialMs !== null && initialMs !== undefined ? Number(initialMs) : OrigDate.now();
+    clkPerfNow = origPerfNow();
     function VirtualDate(...args) {
       if (!(this instanceof VirtualDate)) {
         return new OrigDate(clkNow).toString();
@@ -879,43 +929,47 @@
       if (args.length === 0) return new OrigDate(clkNow);
       return new OrigDate(...args);
     }
+    Object.setPrototypeOf(VirtualDate, OrigDate);
     VirtualDate.prototype = OrigDate.prototype;
     VirtualDate.now = () => clkNow;
     VirtualDate.parse = OrigDate.parse.bind(OrigDate);
     VirtualDate.UTC = OrigDate.UTC.bind(OrigDate);
     globalThis.Date = VirtualDate;
+    if (globalThis.performance) globalThis.performance.now = () => clkPerfNow;
     globalThis.setTimeout = function (fn, delay, ...args) {
       const id = clkNextId++;
       const ms = Math.max(0, Number(delay) || 0);
       clkTimers.set(id, { fn, args, due: clkNow + ms, interval: null });
       return id;
     };
-    globalThis.clearTimeout = function (id) {
-      clkTimers.delete(Number(id));
-    };
+    globalThis.clearTimeout = clearClockTimer;
     globalThis.setInterval = function (fn, delay, ...args) {
       const id = clkNextId++;
       const ms = Math.max(10, Number(delay) || 10);
       clkTimers.set(id, { fn, args, due: clkNow + ms, interval: ms });
       return id;
     };
-    globalThis.clearInterval = globalThis.clearTimeout;
+    globalThis.clearInterval = clearClockTimer;
+    if (typeof origAbortTimeout === "function") {
+      globalThis.AbortSignal.timeout = function (ms) {
+        const controller = new AbortController();
+        globalThis.setTimeout(() => controller.abort(new DOMException("TimeoutError", "TimeoutError")), ms);
+        return controller.signal;
+      };
+    }
     if (origRAF) {
       globalThis.requestAnimationFrame = function (fn) {
         const id = clkRafNextId++;
         clkRafs.set(id, fn);
         return id;
       };
-      globalThis.cancelAnimationFrame = function (id) {
-        clkRafs.delete(Number(id));
-      };
+      globalThis.cancelAnimationFrame = cancelClockRAF;
     }
   }
 
-  function fireClkUpTo(targetMs) {
+  function fireClkUpTo(targetMs, targetPerf = Infinity) {
     let fired = 0;
-    let guard = 0;
-    while (guard++ < 1000) {
+    while (fired < 1000) {
       let pickId = null;
       let pickDue = Infinity;
       for (const [id, t] of clkTimers.entries()) {
@@ -927,7 +981,7 @@
       if (pickId === null) break;
       const t = clkTimers.get(pickId);
       if (!t) break;
-      if (pickDue > clkNow) clkNow = pickDue;
+      if (pickDue > clkNow) moveClockTo(pickDue, targetPerf);
       if (t.interval !== null) {
         t.due = pickDue + t.interval;
       } else {
@@ -940,32 +994,34 @@
         jsErrors.push(err && err.message ? `${err.name || "Error"}: ${err.message}` : String(err));
       }
     }
-    return fired;
+    return { fired, truncated: fired === 1000 };
   }
 
   globalThis.__farsiteClock = {
     freeze(tsMs) {
       activateVirtualClock(tsMs);
-      if (tsMs !== null && tsMs !== undefined) clkNow = Number(tsMs);
+      if (tsMs !== null && tsMs !== undefined) moveClockTo(Number(tsMs));
       return JSON.stringify({ frozen: true, now_ms: clkNow, pending_timers: clkTimers.size });
     },
     set(tsMs) {
       activateVirtualClock(tsMs);
-      clkNow = Number(tsMs);
-      const fired = fireClkUpTo(clkNow);
-      return JSON.stringify({ frozen: true, now_ms: clkNow, fired, pending_timers: clkTimers.size });
+      moveClockTo(Number(tsMs));
+      const result = fireClkUpTo(clkNow);
+      return JSON.stringify({ frozen: true, now_ms: clkNow, ...result, pending_timers: clkTimers.size });
     },
     fastForward(ms) {
       activateVirtualClock(null);
       const delta = Math.max(0, Number(ms) || 0);
       const target = clkNow + delta;
-      const fired = fireClkUpTo(target);
+      const targetPerf = clkPerfNow + delta;
+      const result = fireClkUpTo(target, targetPerf);
       clkNow = target;
+      clkPerfNow = Math.max(clkPerfNow, targetPerf);
       return JSON.stringify({
         frozen: true,
         now_ms: clkNow,
         advanced_ms: delta,
-        fired,
+        ...result,
         pending_timers: clkTimers.size,
       });
     },
@@ -988,16 +1044,16 @@
         if (nextDue === null || t.due < nextDue) nextDue = t.due;
       }
       if (nextDue === null) {
-        return JSON.stringify({ frozen: true, now_ms: clkNow, jumped_ms: 0, fired: 0, pending_timers: 0 });
+        return JSON.stringify({ frozen: true, now_ms: clkNow, jumped_ms: 0, fired: 0, truncated: false, pending_timers: 0 });
       }
       const jumped = Math.max(0, Math.round(nextDue - clkNow));
-      clkNow = nextDue;
-      const fired = fireClkUpTo(clkNow);
+      moveClockTo(Math.max(clkNow, nextDue));
+      const result = fireClkUpTo(clkNow);
       return JSON.stringify({
         frozen: true,
         now_ms: clkNow,
         jumped_ms: jumped,
-        fired,
+        ...result,
         pending_timers: clkTimers.size,
       });
     },
@@ -1008,19 +1064,27 @@
       const dt = 1000 / rate;
       let rafFired = 0;
       let timerFired = 0;
+      let truncated = false;
       for (let i = 0; i < count; i++) {
         clkNow += dt;
-        timerFired += fireClkUpTo(clkNow);
+        clkPerfNow += dt;
+        const result = fireClkUpTo(clkNow);
+        timerFired += result.fired;
+        truncated = truncated || result.truncated;
         const batch = Array.from(clkRafs.entries());
-        clkRafs.clear();
-        for (const [, fn] of batch) {
+        const batchCancellations = new Set();
+        const previousBatch = cancelledInBatch;
+        cancelledInBatch = batchCancellations;
+        for (const [id, fn] of batch) {
+          if (batchCancellations.has(id) || !clkRafs.delete(id)) continue;
           rafFired++;
           try {
-            if (typeof fn === "function") fn(clkNow);
+            if (typeof fn === "function") fn(clkPerfNow);
           } catch (err) {
             jsErrors.push(err && err.message ? `${err.name || "Error"}: ${err.message}` : String(err));
           }
         }
+        cancelledInBatch = previousBatch;
       }
       return JSON.stringify({
         frozen: true,
@@ -1029,6 +1093,7 @@
         now_ms: Math.round(clkNow),
         raf_fired: rafFired,
         timers_fired: timerFired,
+        truncated,
         pending_raf: clkRafs.size,
         pending_timers: clkTimers.size,
       });
@@ -1036,25 +1101,35 @@
     resume() {
       if (clkActive) {
         clkActive = false;
+        for (const [id, t] of clkTimers) resumeTimer(id, t);
         clkTimers.clear();
+        for (const [id, fn] of clkRafs) {
+          resumedRafs.set(id, origRAF((ts) => {
+            resumedRafs.delete(id);
+            fn(ts);
+          }));
+        }
         clkRafs.clear();
         globalThis.Date = OrigDate;
+        if (globalThis.performance) globalThis.performance.now = origPerfNow;
+        if (typeof origAbortTimeout === "function") globalThis.AbortSignal.timeout = origAbortTimeout;
+        // Keep the cancellation wrappers for migrated and expired virtual handles.
         globalThis.setTimeout = origSetTimeout;
-        globalThis.clearTimeout = origClearTimeout;
         globalThis.setInterval = origSetInterval;
-        globalThis.clearInterval = origClearInterval;
         if (origRAF) globalThis.requestAnimationFrame = origRAF;
-        if (origCancelRAF) globalThis.cancelAnimationFrame = origCancelRAF;
       }
       return JSON.stringify({ frozen: false, now_ms: OrigDate.now(), pending_timers: 0 });
     },
   };
+  if (globalThis.__farsiteInitialClock && globalThis.__farsiteInitialClock.frozen) {
+    activateVirtualClock(globalThis.__farsiteInitialClock.nowMs);
+  }
 
   // Bounded fetch + XMLHttpRequest response body capture (enables Firefox BiDi `net body <id>` parity).
   const netBodies = [];
   const MAX_NET_BODIES = 200;
   const MAX_NET_BODY_CHARS = 262144;
-  function recordNetBody(url, method, status, body) {
+  function recordNetBody(url, method, status, body, truncated = false) {
     try {
       const absUrl = new URL(String(url || ""), globalThis.location ? globalThis.location.href : undefined).href;
       const text = typeof body === "string" ? body.slice(0, MAX_NET_BODY_CHARS) : "";
@@ -1064,8 +1139,32 @@
         method: String(method || "GET").toUpperCase(),
         status: Number(status || 0),
         body: text,
+        truncated: truncated || (typeof body === "string" && body.length > MAX_NET_BODY_CHARS),
       });
     } catch (_) {}
+  }
+
+  async function readBoundedNetBody(clone) {
+    if (!clone.body) return { body: "", truncated: false };
+    const reader = clone.body.getReader();
+    const decoder = new TextDecoder();
+    let body = "";
+    let remaining = MAX_NET_BODY_CHARS;
+    try {
+      while (remaining > 0) {
+        const { done, value } = await reader.read();
+        if (done) return { body: body + decoder.decode(), truncated: false };
+        const chunk = value.subarray(0, remaining);
+        body += decoder.decode(chunk, { stream: true });
+        remaining -= chunk.byteLength;
+      }
+      return { body: body + decoder.decode(), truncated: true };
+    } finally {
+      // Cancel only the clone branch. Its cancellation may remain pending until the page
+      // finishes reading the original response, so do not await it.
+      if (remaining === 0) reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
   }
   // Unified request + response-stage interception, extra headers, and route hit counting.
   let requestRules = [];
@@ -1221,22 +1320,30 @@
         }
       }
 
-      const resp = await origFetch(input, nextInit);
+      let resp = await origFetch(input, nextInit);
       const finalUrl = resp.url || reqUrl;
       const rule = findMatchingRule(responseRules, finalUrl) || findMatchingRule(responseRules, reqUrl);
       if (rule) {
         jsRouteHits[rule.url_pattern] = (jsRouteHits[rule.url_pattern] || 0) + 1;
         try {
-          let bodyText = await resp.text();
-          if (typeof rule.replace_body === "string") {
-            bodyText = rule.replace_body;
-          }
+          let bodyText = typeof rule.replace_body === "string" ? rule.replace_body : null;
           if (typeof rule.patch_json === "string") {
-            try {
-              const origObj = JSON.parse(bodyText || "{}");
-              const patchObj = JSON.parse(rule.patch_json);
-              bodyText = JSON.stringify(jsonMergePatch(origObj, patchObj));
-            } catch (_) {}
+            const mime = (resp.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+            const streaming = mime === "text/event-stream" || mime === "application/octet-stream" ||
+              mime.startsWith("video/") || mime.startsWith("audio/") ||
+              Number(resp.headers.get("content-length")) > MAX_NET_BODY_CHARS;
+            let patchSource = bodyText;
+            if (patchSource === null && !streaming) {
+              const captured = await readBoundedNetBody(resp.clone());
+              if (!captured.truncated) patchSource = captured.body;
+            }
+            if (patchSource !== null) {
+              try {
+                const origObj = JSON.parse(patchSource || "{}");
+                const patchObj = JSON.parse(rule.patch_json);
+                bodyText = JSON.stringify(jsonMergePatch(origObj, patchObj));
+              } catch (_) {}
+            }
           }
           const hdrs = new Headers(resp.headers);
           if (Array.isArray(rule.set_headers)) {
@@ -1245,20 +1352,18 @@
             }
           }
           const outStatus = rule.status && rule.status !== 200 ? rule.status : resp.status;
-          const rHdrs = [];
-          hdrs.forEach((v, k) => rHdrs.push([k, v]));
-          recordNetBody(finalUrl, reqMethod, outStatus, bodyText);
-          pushNetLog({ id: logId, method: reqMethod, url: finalUrl, status: outStatus, mime_type: hdrs.get("content-type"), request_headers: reqHdrPairs, request_body: reqBody, response_headers: rHdrs, failed: outStatus >= 400, body: bodyText });
-          return new Response(bodyText, { status: outStatus, statusText: resp.statusText, headers: hdrs });
+          const modified = new Response(bodyText === null ? resp.body : bodyText, { status: outStatus, statusText: resp.statusText, headers: hdrs });
+          if (bodyText !== null && resp.body) resp.body.cancel().catch(() => {});
+          resp = modified;
         } catch (_) {}
       }
       try {
         const clone = resp.clone();
         const rHdrs = [];
         resp.headers.forEach((v, k) => rHdrs.push([k, v]));
-        clone.text().then((txt) => {
-          recordNetBody(finalUrl, reqMethod, resp.status, txt);
-          pushNetLog({ id: logId, method: reqMethod, url: finalUrl, status: resp.status, mime_type: resp.headers.get("content-type"), request_headers: reqHdrPairs, request_body: reqBody, response_headers: rHdrs, failed: resp.status >= 400, body: txt });
+        readBoundedNetBody(clone).then(({ body, truncated }) => {
+          recordNetBody(finalUrl, reqMethod, resp.status, body, truncated);
+          pushNetLog({ id: logId, method: reqMethod, url: finalUrl, status: resp.status, mime_type: resp.headers.get("content-type"), request_headers: reqHdrPairs, request_body: reqBody, response_headers: rHdrs, failed: resp.status >= 400, body, truncated });
         }).catch(() => {});
       } catch (_) {}
       return resp;
@@ -1296,13 +1401,13 @@
     for (let i = netBodies.length - 1; i >= 0; i--) {
       const e = netBodies[i];
       if (e.url === targetUrl && (!targetMethod || e.method === targetMethod)) {
-        return JSON.stringify({ found: true, body: e.body });
+        return JSON.stringify({ found: true, body: e.body, truncated: e.truncated });
       }
     }
     for (let i = netBodies.length - 1; i >= 0; i--) {
       const e = netBodies[i];
       if (e.url === targetUrl) {
-        return JSON.stringify({ found: true, body: e.body });
+        return JSON.stringify({ found: true, body: e.body, truncated: e.truncated });
       }
     }
     return JSON.stringify({ found: false, body: "" });
