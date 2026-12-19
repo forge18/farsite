@@ -250,21 +250,29 @@ impl WebKitTab {
                 .or_else(|| val.get("ELEMENT"))
                 .and_then(|v| v.as_str())
         {
-            let _ = self
+            let click_res = self
                 .client
                 .post(&self.session_id, &format!("/element/{elem_id}/click"), json!({}))
-                .await?;
+                .await;
+            let not_interactable = matches!(
+                &click_res,
+                Err(WebKitError::Protocol { error, .. })
+                    if error.contains("not interactable") || error.contains("intercepted")
+            );
+            if !not_interactable {
+                click_res?;
+            }
             // On macOS background sessions, safaridriver's NSEvent click can return 200 OK while
-            // macOS silently drops the event without dispatching `click`. Verify whether the
-            // native click actually fired (or opened an alert / started navigation); if not,
-            // dispatch DOM `el.click()` so links, forms, dialogs, and JS handlers still work.
+            // macOS silently drops the event without dispatching `click`; on Linux WebKitGTK,
+            // inline image-wrapping anchors can return `element not interactable`. Verify whether
+            // the native click fired; if not, dispatch DOM `el.click()`.
             let fired = self
                 .execute_sync(
                     "if (globalThis.__farsiteWkClickCleanup) { try { globalThis.__farsiteWkClickCleanup(); } catch (_) {} } \
                      return Boolean(globalThis.__farsiteWkClicked);",
                 )
                 .await;
-            if matches!(fired, Ok(serde_json::Value::Bool(false))) {
+            if not_interactable || matches!(fired, Ok(serde_json::Value::Bool(false))) {
                 let _ = self
                     .execute_sync(&format!(
                         "const el = globalThis.__farsiteNodeById ? globalThis.__farsiteNodeById({nid}) : null; \

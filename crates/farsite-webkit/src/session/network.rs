@@ -76,12 +76,48 @@ impl WebKitTab {
     }
 
     pub async fn set_cookie(&self, name: &str, value: &str) -> Result<(), WebKitError> {
+        let mut cookie = json!({ "name": name, "value": value, "path": "/" });
+        if let Some(host) = url_host(&self.url) {
+            cookie["domain"] = json!(host);
+        }
+        let _ = self
+            .client
+            .post(&self.session_id, "/cookie", json!({ "cookie": cookie }))
+            .await?;
+        Ok(())
+    }
+
+    async fn set_cookie_raw(&self, c: &Value) -> Result<(), WebKitError> {
+        let (Some(name), Some(value)) = (c["name"].as_str(), c["value"].as_str()) else {
+            return Ok(());
+        };
+        let mut obj = serde_json::Map::new();
+        obj.insert("name".into(), json!(name));
+        obj.insert("value".into(), json!(value));
+        obj.insert(
+            "path".into(),
+            json!(c["path"].as_str().unwrap_or("/")),
+        );
+        if let Some(dom) = c["domain"].as_str().filter(|d| !d.is_empty()) {
+            obj.insert("domain".into(), json!(dom));
+        } else if let Some(host) = url_host(&self.url) {
+            obj.insert("domain".into(), json!(host));
+        }
+        if let Some(s) = c["secure"].as_bool() {
+            obj.insert("secure".into(), json!(s));
+        }
+        if let Some(h) = c["httpOnly"].as_bool() {
+            obj.insert("httpOnly".into(), json!(h));
+        }
+        if let Some(exp) = c["expiry"].as_u64() {
+            obj.insert("expiry".into(), json!(exp));
+        }
         let _ = self
             .client
             .post(
                 &self.session_id,
                 "/cookie",
-                json!({ "cookie": { "name": name, "value": value, "path": "/" } }),
+                json!({ "cookie": Value::Object(obj) }),
             )
             .await?;
         Ok(())
@@ -131,9 +167,7 @@ impl WebKitTab {
 
     pub(super) async fn apply_storage_state(&mut self, st: &WebKitStorageState) {
         for c in &st.cookies {
-            if let (Some(n), Some(v)) = (c["name"].as_str(), c["value"].as_str()) {
-                let _ = self.set_cookie(n, v).await;
-            }
+            let _ = self.set_cookie_raw(c).await;
         }
         for (k, v) in &st.local_storage {
             let kj = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into());
@@ -411,5 +445,16 @@ impl WebKitTab {
         let js = farsite_runtime::build_coverage_stop_js("webkit");
         let raw = self.eval(&js).await?;
         Ok(serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "engine": "webkit" })))
+    }
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split("://").nth(1)?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
     }
 }
