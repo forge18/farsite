@@ -3,8 +3,6 @@
 //! *WebOperator* modal auto-scoping + repeating-card collapsing.
 
 use crate::health::classify_page_health;
-use farsite_dom::{DomNodeId, SimDocument};
-use farsite_layout::to_page_snapshot;
 use farsite_proto::{
     NodeState, PageHealthReport, PageHealthStatus, PageSnapshot, RawNode, Rect, RegionId,
     RegionKind, RegionMap, RegionSummary, SemanticNode, SnapshotRef, ZoomView,
@@ -42,14 +40,13 @@ pub struct SemanticOptions {
 #[derive(Debug, Clone)]
 pub struct RegionEntry {
     pub summary: RegionSummary,
-    pub node_id: DomNodeId,
     pub raw_node_id: u64,
     pub nodes: Vec<SemanticNode>,
     pub untrusted: bool,
     pub is_active_modal: bool,
 }
 
-/// Compact semantic index built from [`PageSnapshot`] (works identically across Native, Chrome CDP, and Firefox BiDi).
+/// Compact semantic index built from [`PageSnapshot`] (works identically across Chrome CDP, Firefox BiDi, and WebKit WebDriver).
 #[derive(Debug, Clone)]
 pub struct SemanticGraph {
     url: String,
@@ -61,19 +58,6 @@ pub struct SemanticGraph {
 }
 
 impl SemanticGraph {
-    /// Build a semantic graph from a native [`SimDocument`] via [`PageSnapshot`].
-    pub fn build(doc: &SimDocument) -> Self {
-        let snapshot = to_page_snapshot(doc);
-        Self::from_snapshot(&snapshot, SemanticOptions::default())
-    }
-
-    /// Build a semantic graph from a native [`SimDocument`] with explicit perception/security options.
-    pub fn build_with_options(doc: &SimDocument, options: SemanticOptions) -> Self {
-        let snapshot = to_page_snapshot(doc);
-        Self::from_snapshot(&snapshot, options)
-    }
-
-    /// Build a semantic graph directly from an engine-agnostic [`PageSnapshot`].
     pub fn from_snapshot(snapshot: &PageSnapshot, options: SemanticOptions) -> Self {
         let mut node_by_id: HashMap<u64, &RawNode> = HashMap::with_capacity(snapshot.nodes.len());
         let mut children_by_parent: HashMap<u64, Vec<u64>> = HashMap::new();
@@ -116,7 +100,6 @@ impl SemanticGraph {
                     interactive_count: 0,
                     hint,
                 },
-                node_id: DomNodeId::from_u64(node.id),
                 raw_node_id: node.id,
                 nodes: Vec::new(),
                 untrusted: node.untrusted_content,
@@ -142,7 +125,6 @@ impl SemanticGraph {
                     interactive_count: 0,
                     hint: None,
                 },
-                node_id: DomNodeId::from_u64(root_id),
                 raw_node_id: root_id,
                 nodes: Vec::new(),
                 untrusted: false,
@@ -339,9 +321,9 @@ impl SemanticGraph {
         })
     }
 
-    pub fn region_node_id(&self, region_id: RegionId) -> Option<DomNodeId> {
+    pub fn region_node_id(&self, region_id: RegionId) -> Option<u64> {
         let idx = *self.region_by_id.get(&region_id)?;
-        Some(self.regions[idx].node_id)
+        Some(self.regions[idx].raw_node_id)
     }
 
     pub fn region_entry(&self, region_id: RegionId) -> Option<&RegionEntry> {

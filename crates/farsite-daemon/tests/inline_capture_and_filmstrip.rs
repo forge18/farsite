@@ -89,7 +89,7 @@ fn sandbox_state(sandbox: &TestSandbox) -> DaemonState {
 }
 
 #[tokio::test]
-async fn native_open_shot_and_query_shot_return_inline_base64() {
+async fn chrome_open_shot_and_query_shot_return_inline_base64() {
     let sandbox = TestSandbox::new("cap-shot");
     let url = format!("{}/", start_animated_server().await);
     let mut state = sandbox_state(&sandbox);
@@ -104,7 +104,7 @@ async fn native_open_shot_and_query_shot_return_inline_base64() {
     else {
         panic!("expected Json response with inline capture");
     };
-    assert_eq!(value["capture"]["engine"], "native");
+    assert_eq!(value["capture"]["engine"], "chrome");
     assert_eq!(value["capture"]["filmstrip"], false);
     assert!(value["capture"]["data_uri"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
     assert!(value["text"].as_str().unwrap().contains("Animated Canvas"));
@@ -116,12 +116,12 @@ async fn native_open_shot_and_query_shot_return_inline_base64() {
         panic!("expected Json query response");
     };
     assert!(qv["map"].is_object());
-    assert_eq!(qv["shot"]["engine"], "native");
+    assert_eq!(qv["shot"]["engine"], "chrome");
     assert!(qv["shot"]["data_uri"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
 }
 
 #[tokio::test]
-async fn native_act_inline_filmstrip_captures_pre_action_and_animated_ticks() {
+async fn chrome_act_inline_filmstrip_captures_pre_action_and_animated_ticks() {
     let sandbox = TestSandbox::new("cap-filmstrip");
     let url = format!("{}/", start_animated_server().await);
     let mut state = sandbox_state(&sandbox);
@@ -135,7 +135,7 @@ async fn native_act_inline_filmstrip_captures_pre_action_and_animated_ticks() {
         panic!("expected find response");
     };
     let btn_ref = fv["hits"][0]["ref"].as_str().unwrap().parse().unwrap();
-    let strip_path = sandbox.file("native-anim.jpg");
+    let strip_path = sandbox.file("chrome-anim.jpg");
 
     let opts = RequestOptions {
         capture: Some(InlineCaptureOptions {
@@ -154,7 +154,7 @@ async fn native_act_inline_filmstrip_captures_pre_action_and_animated_ticks() {
     else {
         panic!("expected Json act response with filmstrip");
     };
-    assert_eq!(av["capture"]["engine"], "native");
+    assert_eq!(av["capture"]["engine"], "chrome");
     assert_eq!(av["capture"]["filmstrip"], true);
     assert!(av["capture"]["frame_count"].as_u64().unwrap() >= 4);
     assert!(av["capture"]["width"].as_u64().unwrap() > 320);
@@ -162,7 +162,7 @@ async fn native_act_inline_filmstrip_captures_pre_action_and_animated_ticks() {
 }
 
 #[tokio::test]
-async fn native_standalone_delayed_filmstrip_captures_bounded_frames() {
+async fn chrome_standalone_delayed_filmstrip_captures_bounded_frames() {
     let sandbox = TestSandbox::new("cap-delayed");
     let url = format!("{}/", start_animated_server().await);
     let mut state = sandbox_state(&sandbox);

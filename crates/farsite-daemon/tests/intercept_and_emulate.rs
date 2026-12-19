@@ -13,8 +13,8 @@ use farsite_proto::{
 use farsite_testkit::{TestSandbox, parse_http_header, start_html_server, start_http_server};
 
 #[tokio::test]
-async fn native_dynamic_intercept_abort_fulfill_and_continue_headers() {
-    let sandbox = TestSandbox::new("p12-intercept-native");
+async fn chrome_dynamic_intercept_abort_fulfill_and_continue_headers() {
+    let sandbox = TestSandbox::new("p12-intercept-chrome");
     let mut daemon = isolated_daemon(&sandbox);
     let opts = RequestOptions::default();
 
@@ -85,8 +85,8 @@ async fn native_dynamic_intercept_abort_fulfill_and_continue_headers() {
 }
 
 #[tokio::test]
-async fn native_contrast_forced_colors_partitioned_cookies_and_multi_upload() {
-    let sandbox = TestSandbox::new("p12-emulate-upload-native");
+async fn chrome_contrast_forced_colors_partitioned_cookies_and_multi_upload() {
+    let sandbox = TestSandbox::new("p12-emulate-upload-chrome");
     let mut daemon = isolated_daemon(&sandbox);
     let opts = RequestOptions::default();
     let base = start_html_server(r#"<!doctype html><html><body><input id="files" type="file" multiple /></body></html>"#).await;
@@ -144,7 +144,7 @@ async fn native_contrast_forced_colors_partitioned_cookies_and_multi_upload() {
     else {
         panic!("expected Json from Cookies::List");
     };
-    assert_eq!(value["partitioned_cookies"][0]["partitionKey"], "https://top.example");
+    assert!(value["cookies"].as_array().unwrap().iter().any(|c| c["partitionKey"]["topLevelSite"] == "https://top.example"), "partitioned cookie: {value}");
 
     let IpcResponse::Json { value } = daemon
         .handle_request(req(
@@ -158,7 +158,8 @@ async fn native_contrast_forced_colors_partitioned_cookies_and_multi_upload() {
     let tref: SnapshotRef = value["hits"][0]["ref"].as_str().unwrap().parse().unwrap();
     let f1 = sandbox.file("a.txt").display().to_string();
     let f2 = sandbox.file("b.txt").display().to_string();
-    let expected = format!("{f1},{f2}");
+    std::fs::write(&f1, "first").unwrap();
+    std::fs::write(&f2, "second").unwrap();
 
     let act = daemon
         .handle_request(req(
@@ -168,8 +169,8 @@ async fn native_contrast_forced_colors_partitioned_cookies_and_multi_upload() {
         .await;
     assert!(matches!(act, IpcResponse::Diff { .. }));
     assert_eq!(
-        eval_text(&mut daemon, &opts, "document.getElementById('files').getAttribute('data-farsite-files')").await,
-        expected
+        eval_text(&mut daemon, &opts, "Array.from(document.getElementById('files').files, f => f.name).join(',')").await,
+        "a.txt,b.txt"
     );
 }
 

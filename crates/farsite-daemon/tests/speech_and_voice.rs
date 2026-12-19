@@ -65,8 +65,8 @@ fn req(session: &str, opts: RequestOptions, command: IpcCommand) -> IpcRequest {
 }
 
 #[tokio::test]
-async fn speech_mimic_works_on_native_with_wav_synthesis() {
-    let sandbox = TestSandbox::new("speech-native");
+async fn speech_mimic_works_on_chrome_with_wav_synthesis() {
+    let sandbox = TestSandbox::new("speech-chrome");
     let base = spawn_voice_page().await;
     let mut state = DaemonState::new(DaemonConfig {
         runtime_dir: Some(sandbox.runtime_dir()),
@@ -76,10 +76,10 @@ async fn speech_mimic_works_on_native_with_wav_synthesis() {
     let wav_path = sandbox.file("speech.wav");
     let wav_str = wav_path.display().to_string();
 
-    // 1. Native engine: click mic button -> `speech` delivers transcript + generates PCM WAV!
+    // 1. Chrome: click mic button -> `speech` delivers transcript + generates PCM WAV!
     let open = state
         .handle_request(req(
-            "voice-native",
+            "voice-chrome",
             RequestOptions::default(),
             IpcCommand::Open {
                 url: format!("{base}/"),
@@ -91,7 +91,7 @@ async fn speech_mimic_works_on_native_with_wav_synthesis() {
 
     let IpcResponse::Json { value: found } = state
         .handle_request(req(
-            "voice-native",
+            "voice-chrome",
             RequestOptions::default(),
             IpcCommand::Find(FindQuery {
                 query: "start voice".into(),
@@ -111,7 +111,7 @@ async fn speech_mimic_works_on_native_with_wav_synthesis() {
 
     let _ = state
         .handle_request(req(
-            "voice-native",
+            "voice-chrome",
             RequestOptions::default(),
             IpcCommand::Act {
                 target: mic_ref,
@@ -123,7 +123,7 @@ async fn speech_mimic_works_on_native_with_wav_synthesis() {
 
     let IpcResponse::Diff { diff, .. } = state
         .handle_request(req(
-            "voice-native",
+            "voice-chrome",
             RequestOptions::default(),
             IpcCommand::Speech {
                 transcript: "flights to tokyo".into(),
@@ -141,7 +141,7 @@ async fn speech_mimic_works_on_native_with_wav_synthesis() {
 
     let IpcResponse::Text { content: heard } = state
         .handle_request(req(
-            "voice-native",
+            "voice-chrome",
             RequestOptions::default(),
             IpcCommand::Eval {
                 expression: "document.getElementById('q').value + '|' + document.getElementById('status').textContent".into(),

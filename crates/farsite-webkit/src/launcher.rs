@@ -105,6 +105,11 @@ impl WebKitProcess {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let child = cmd
             .spawn()
             .map_err(|e| WebKitError::Launch(format!("spawn {}: {e}", driver.display())))?;
@@ -144,6 +149,13 @@ impl WebKitProcess {
 
 impl Drop for WebKitProcess {
     fn drop(&mut self) {
+        let pid = self.child.id();
+        #[cfg(unix)]
+        let _ = Command::new("kill").args(["-TERM", &format!("-{pid}")])
+            .stdout(Stdio::null()).stderr(Stdio::null()).status();
+        #[cfg(windows)]
+        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null()).stderr(Stdio::null()).status();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

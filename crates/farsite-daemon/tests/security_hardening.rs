@@ -143,7 +143,7 @@ async fn vault_uses_random_nonces_owner_perms_and_redacts_dry_run() {
 
     // Positive: `--dry-run` on `ActionOp::Type` and `VaultOp::Fill` never echoes plaintext secrets.
     let snap = PageSnapshot {
-        engine: EngineKind::Native,
+        engine: EngineKind::Chrome,
         url: "https://app.test".into(),
         title: "Login".into(),
         generation: 1,

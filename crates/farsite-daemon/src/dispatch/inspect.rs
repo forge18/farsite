@@ -5,17 +5,16 @@ use crate::assertions::{evaluate_assert_with_extras, evaluate_get_prop, evaluate
 use crate::crawl::enrich_links_report;
 use crate::engine_tab::EngineTab;
 use crate::page_audit::{
-    append_pixel_contrast_violations, diff_memory, extract_snapshot_region, read_page_response,
-    run_find_with_adaptive, run_security_audit,
+    append_pixel_contrast_violations, diff_memory, read_page_response, run_find_with_adaptive,
+    run_security_audit,
 };
 use crate::session_state::Session;
-use farsite_paint::PaintBackend;
 use farsite_proto::{
     CoverageOp, DiagnosticCode, EngineKind, FrameOp, GetProp, IpcCommand, IpcRequest, IpcResponse,
 };
 use farsite_semantic::{
-    ExtractedContent, SemanticOptions, audit_snapshot, diff_a11y_reports,
-    extract_links_from_snapshot, extract_region, extract_with_schema,
+    SemanticOptions, audit_snapshot, diff_a11y_reports, extract_links_from_snapshot,
+    extract_region, extract_with_schema,
 };
 use serde_json::{Value, json};
 
@@ -24,7 +23,6 @@ pub(super) async fn dispatch_inspect_cmd(
     engine: EngineKind,
     req: &IpcRequest,
     sem_opts: SemanticOptions,
-    paint_backend: PaintBackend,
 ) -> Option<IpcResponse> {
     match &req.command {
         IpcCommand::Map => {
@@ -145,9 +143,8 @@ pub(super) async fn dispatch_inspect_cmd(
                         value: json!({ "frame_id": 0, "is_main": true }),
                     }
                 } else {
-                    let exists = EngineTab::from_session(session, engine).is_ok_and(|t| {
-                        t.snapshot().frames.iter().any(|f| f.frame_id == *frame_id)
-                    });
+                    let exists = EngineTab::from_session(session, engine)
+                        .is_ok_and(|t| t.snapshot().frames.iter().any(|f| f.frame_id == *frame_id));
                     if exists {
                         session.active_frame = Some(*frame_id);
                         IpcResponse::Json {
@@ -192,7 +189,8 @@ pub(super) async fn dispatch_inspect_cmd(
             };
             let snap = tab.snapshot();
             Some(
-                match evaluate_get_prop(prop, *target, &snap, tab.graph(), extra_html, extra_styles) {
+                match evaluate_get_prop(prop, *target, &snap, tab.graph(), extra_html, extra_styles)
+                {
                     Ok(value) => IpcResponse::Json { value },
                     Err(d) => IpcResponse::Error { diagnostic: d },
                 },
@@ -209,12 +207,11 @@ pub(super) async fn dispatch_inspect_cmd(
             })
         }
         IpcCommand::Vitals => {
-            let net = session.net.clone();
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            Some(match tab.vitals(&net).await {
+            Some(match tab.vitals().await {
                 Ok(value) => IpcResponse::Json { value },
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
@@ -242,18 +239,17 @@ pub(super) async fn dispatch_inspect_cmd(
             };
             let net = session.net.clone();
             Some(IpcResponse::Json {
-                value: enrich_links_report(&net, &url, links, *check_broken, *include_sitemap).await,
+                value: enrich_links_report(&net, &url, links, *check_broken, *include_sitemap)
+                    .await,
             })
         }
         IpcCommand::AuditSecurity => {
-            let net = session.net.clone();
-            let p_cookies = session.partitioned_cookies.clone();
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
             let snap = tab.snapshot();
-            let (exchanges, cookies) = tab.security_inputs(&net, &p_cookies).await;
+            let (exchanges, cookies) = tab.security_inputs().await;
             Some(IpcResponse::Json {
                 value: run_security_audit(&snap.url, &snap, &exchanges, &cookies),
             })
@@ -262,14 +258,12 @@ pub(super) async fn dispatch_inspect_cmd(
             set_baseline,
             diff_baseline,
         } => {
-            let est_mem = session.estimated_mem_bytes();
-            let native_tabs = session.tabs.len() as u64;
             let cur = {
                 let mut tab = match EngineTab::from_session(session, engine) {
                     Ok(t) => t,
                     Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
                 };
-                match tab.memory_snapshot(est_mem, native_tabs).await {
+                match tab.memory_snapshot().await {
                     Ok(m) => m,
                     Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
                 }
@@ -294,13 +288,12 @@ pub(super) async fn dispatch_inspect_cmd(
             })
         }
         IpcCommand::Assert { op } => {
-            let net = session.net.clone();
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            let vitals = tab.vitals(&net).await.ok();
-            let hits = tab.route_hits(&net, None).await;
+            let vitals = tab.vitals().await.ok();
+            let hits = tab.route_hits(None).await;
             let snap = tab.snapshot();
             Some(
                 match evaluate_assert_with_extras(op, &snap, tab.graph(), vitals.as_ref(), &hits) {
@@ -318,7 +311,7 @@ pub(super) async fn dispatch_inspect_cmd(
                 let snap = tab.snapshot();
                 let mut rep = audit_snapshot(&snap, opts.wcag);
                 if opts.check_pixels
-                    && let Ok(frame) = tab.capture_frame(paint_backend, false, None).await
+                    && let Ok(frame) = tab.capture_frame(false, None).await
                 {
                     append_pixel_contrast_violations(&mut rep, &snap, &frame, opts.wcag);
                 }
@@ -368,18 +361,7 @@ pub(super) async fn dispatch_inspect_cmd(
                     },
                 );
             }
-            Some(match tab {
-                EngineTab::Native(t) => {
-                    match extract_region(&t.doc.borrow(), &t.graph, *region, *format) {
-                        Ok(ExtractedContent::Markdown(content)) => IpcResponse::Text { content },
-                        Ok(ExtractedContent::Json(value)) => IpcResponse::Json { value },
-                        Err(e) => IpcResponse::Error {
-                            diagnostic: diag(DiagnosticCode::Detached, e.to_string()),
-                        },
-                    }
-                }
-                _ => extract_snapshot_region(&snap, tab.graph(), *region, *format),
-            })
+            Some(extract_region(&snap, tab.graph(), *region, *format))
         }
         IpcCommand::DomInspect {
             target,
@@ -401,22 +383,22 @@ pub(super) async fn dispatch_inspect_cmd(
         IpcCommand::Perf => {
             let sid = session.id.clone();
             let est_mem = session.estimated_mem_bytes();
-            let net = session.net.clone();
+
             let tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
             Some(IpcResponse::Json {
-                value: tab.perf_metrics(&sid, est_mem, &net),
+                value: tab.perf_metrics(&sid, est_mem),
             })
         }
         IpcCommand::Diag => {
             let net = session.net.clone();
             match EngineTab::from_session(session, engine) {
                 Ok(mut tab) => Some(IpcResponse::Json {
-                    value: tab.diagnostics(&net).await,
+                    value: tab.diagnostics().await,
                 }),
-                Err(_) if matches!(engine, EngineKind::Native | EngineKind::Auto) => {
+                Err(_) => {
                     let failed: Vec<Value> = net
                         .failed_requests()
                         .into_iter()
@@ -430,7 +412,6 @@ pub(super) async fn dispatch_inspect_cmd(
                         }),
                     })
                 }
-                Err(d) => Some(IpcResponse::Error { diagnostic: d }),
             }
         }
         IpcCommand::Scene { target, limit } => {
@@ -441,68 +422,20 @@ pub(super) async fn dispatch_inspect_cmd(
             let local_id = target
                 .map(|t| farsite_runtime::split_frame_node_id(t.node_id).1)
                 .unwrap_or(0);
-            let out = match tab {
-                EngineTab::Native(_) => {
-                    let custom = tab
-                        .eval_js(
-                            "(typeof globalThis.__farsiteScene === 'function') ? JSON.stringify(globalThis.__farsiteScene()) : ''",
-                            None,
-                            std::time::Duration::from_millis(500),
-                        )
-                        .await
-                        .ok()
-                        .and_then(|raw| (!raw.is_empty()).then(|| serde_json::from_str::<Value>(&raw).ok()).flatten());
-                    if let Some(custom_val) = custom {
-                        let nodes = if custom_val.is_array() {
-                            custom_val
-                        } else if let Some(arr) = custom_val.get("nodes").or_else(|| custom_val.get("entities")) {
-                            arr.clone()
-                        } else {
-                            json!([custom_val])
-                        };
-                        let count = nodes.as_array().map_or(0, Vec::len);
-                        Ok(json!({ "adapter": "custom", "count": count, "nodes": nodes, "engine": "native" }))
-                    } else {
-                        let snap = tab.snapshot();
-                        let nodes: Vec<Value> = snap
-                            .nodes
-                            .iter()
-                            .filter(|n| {
-                                matches!(
-                                    n.tag.as_str(),
-                                    "svg" | "rect" | "circle" | "ellipse" | "path" | "polygon" | "line" | "text" | "canvas"
-                                )
-                            })
-                            .take(*limit)
-                            .map(|n| {
-                                json!({
-                                    "id": n.id,
-                                    "name": n.name.as_deref().filter(|s| !s.is_empty()).unwrap_or(&n.tag),
-                                    "kind": n.tag,
-                                    "rect": n.rect,
-                                    "interactive": !n.listeners.is_empty(),
-                                    "data": null,
-                                })
-                            })
-                            .collect();
-                        let adapter = if nodes.is_empty() { "none" } else { "svg" };
-                        Ok(json!({ "adapter": adapter, "count": nodes.len(), "nodes": nodes, "engine": "native" }))
-                    }
-                }
-                _ => {
-                    let eng_name = tab.engine_name();
-                    let expr = format!(
-                        "globalThis.__farsiteInspectScene ? globalThis.__farsiteInspectScene({local_id}, {limit}) : JSON.stringify({{adapter:'none',count:0,nodes:[]}})"
-                    );
-                    tab.eval_js(&expr, None, std::time::Duration::from_millis(2000))
-                        .await
-                        .map(|raw| {
-                            let mut v: Value = serde_json::from_str(&raw)
-                                .unwrap_or_else(|_| json!({ "adapter": "none", "count": 0, "nodes": [] }));
-                            v["engine"] = json!(eng_name);
-                            v
-                        })
-                }
+            let out = {
+                let eng_name = tab.engine_name();
+                let expr = format!(
+                    "globalThis.__farsiteInspectScene ? globalThis.__farsiteInspectScene({local_id}, {limit}) : JSON.stringify({{adapter:'none',count:0,nodes:[]}})"
+                );
+                tab.eval_js(&expr, None, std::time::Duration::from_millis(2000))
+                    .await
+                    .map(|raw| {
+                        let mut v: Value = serde_json::from_str(&raw).unwrap_or_else(
+                            |_| json!({ "adapter": "none", "count": 0, "nodes": [] }),
+                        );
+                        v["engine"] = json!(eng_name);
+                        v
+                    })
             };
             Some(match out {
                 Ok(value) => IpcResponse::Json { value },

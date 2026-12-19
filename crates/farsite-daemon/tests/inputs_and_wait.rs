@@ -20,7 +20,7 @@ const INPUTS_HTML: &str = r#"<!doctype html>
     <input id="agree" type="checkbox" aria-label="Accept Terms" />
     <input id="first-input" type="text" placeholder="First Field" value="" />
     <input id="second-input" type="text" placeholder="Second Field" value="" />
-    <button id="drag-src">Card Alpha</button>
+    <button id="drag-src" draggable="true">Card Alpha</button>
     <button id="drag-dst">Done Column</button>
     <button id="trigger-err">Break Async</button>
     <div id="status">idle</div>
@@ -41,7 +41,9 @@ const INPUTS_HTML: &str = r#"<!doctype html>
       e.preventDefault();
       addBtn('Copy Link');
     });
-    document.getElementById('drag-dst').addEventListener('drop', () => addBtn('Card Alpha In Done'));
+    document.getElementById('drag-src').addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', 'Card Alpha'));
+    document.getElementById('drag-dst').addEventListener('dragover', e => e.preventDefault());
+    document.getElementById('drag-dst').addEventListener('drop', e => { e.preventDefault(); addBtn('Card Alpha In Done'); });
     document.getElementById('trigger-err').addEventListener('click', () => {
       fetch('/fail-api');
       setTimeout(() => { throw new Error('checkout failed'); }, 5);
@@ -84,7 +86,7 @@ async fn start_inputs_server() -> String {
 }
 
 #[tokio::test]
-async fn native_hover_dblclick_rightclick_check_and_drag_to() {
+async fn chrome_hover_dblclick_rightclick_check_and_drag_to() {
     let sb = TestSandbox::new("phase9_pointer_inputs");
     let base = start_inputs_server().await;
     let mut daemon = isolated_daemon(&sb);
@@ -137,7 +139,7 @@ async fn native_hover_dblclick_rightclick_check_and_drag_to() {
 }
 
 #[tokio::test]
-async fn native_focus_tab_and_blur_track_focused_node() {
+async fn chrome_focus_tab_and_blur_track_focused_node() {
     let sb = TestSandbox::new("phase9_focus_inputs");
     let base = start_inputs_server().await;
     let mut daemon = isolated_daemon(&sb);
@@ -175,7 +177,7 @@ async fn native_focus_tab_and_blur_track_focused_node() {
 }
 
 #[tokio::test]
-async fn native_wait_any_races_and_diagnoses_timeout() {
+async fn chrome_wait_any_races_and_diagnoses_timeout() {
     let sb = TestSandbox::new("phase9_wait");
     let base = start_inputs_server().await;
     let mut daemon = isolated_daemon(&sb);

@@ -3,7 +3,7 @@
 
 use farsite_daemon::{DaemonConfig, DaemonState};
 use farsite_net::corpus_server::CorpusServer;
-use farsite_proto::{FindQuery, IpcCommand, IpcRequest, IpcResponse, RequestOptions};
+use farsite_proto::{EngineKind, FindQuery, IpcCommand, IpcRequest, IpcResponse, RequestOptions};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -74,6 +74,7 @@ async fn main() {
             .handle_request(IpcRequest {
                 options: RequestOptions {
                     session: Some(sid.clone()),
+                    engine: EngineKind::Chrome,
                     ..Default::default()
                 },
                 command: IpcCommand::Open {
@@ -96,6 +97,7 @@ async fn main() {
                 .handle_request(IpcRequest {
                     options: RequestOptions {
                         session: Some(sid.clone()),
+                    engine: EngineKind::Chrome,
                         ..Default::default()
                     },
                     command: IpcCommand::Find(FindQuery {
@@ -117,6 +119,7 @@ async fn main() {
             .handle_request(IpcRequest {
                 options: RequestOptions {
                     session: Some(sid.clone()),
+                    engine: EngineKind::Chrome,
                     ..Default::default()
                 },
                 command: IpcCommand::Perf,

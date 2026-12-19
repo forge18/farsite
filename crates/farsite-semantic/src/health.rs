@@ -1,6 +1,6 @@
 //! Deterministic, zero-LLM-cost page-health and obstacle classifier.
 //!
-//! Runs directly on the engine-agnostic [`PageSnapshot`] IR so Native, Chrome,
+//! Runs directly on the engine-agnostic [`PageSnapshot`] IR so Chrome,
 //! Firefox, and WebKit all emit identical classifications.
 
 use farsite_proto::{NodeState, PageHealthReport, PageHealthStatus, PageSnapshot, RawNode};
@@ -338,7 +338,7 @@ mod tests {
             url: url.into(),
             title: title.into(),
             generation: 1,
-            engine: EngineKind::Native,
+            engine: EngineKind::Chrome,
             viewport: (1280, 800),
             frames: Vec::new(),
             nodes,

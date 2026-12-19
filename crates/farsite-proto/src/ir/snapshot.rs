@@ -70,7 +70,7 @@ impl RawNode {
     }
 }
 
-/// Unified cross-engine snapshot emitted by Native, Chrome CDP, and Firefox BiDi backends.
+/// Unified cross-engine snapshot emitted by Chrome CDP, Firefox BiDi, and WebKit WebDriver backends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageSnapshot {
     pub url: String,

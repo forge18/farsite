@@ -83,7 +83,7 @@ fn req(session: &str, opts: RequestOptions, command: IpcCommand) -> IpcRequest {
 }
 
 #[tokio::test]
-async fn native_canvas_2d_renders_pixels_and_composites_screenshot() {
+async fn chrome_canvas_2d_renders_pixels_and_composites_screenshot() {
     let sandbox = TestSandbox::new("canvas-2d");
     let base = spawn_canvas_server().await;
     let mut state = DaemonState::new(DaemonConfig {
@@ -92,7 +92,7 @@ async fn native_canvas_2d_renders_pixels_and_composites_screenshot() {
         ..DaemonConfig::default()
     });
 
-    // 1. Native Canvas 2D: renders shapes in QuickJS, getImageData + toDataURL + composited screenshot!
+    // 1. Chrome Canvas 2D: renders shapes, getImageData + toDataURL + composited screenshot!
     let open = state
         .handle_request(req(
             "c2d",
@@ -119,7 +119,7 @@ async fn native_canvas_2d_renders_pixels_and_composites_screenshot() {
     };
     assert_eq!(px, "255,0,0|0,0,255|data:image/png;base64,");
 
-    // Verify native `shot` composites the red/blue Canvas 2D pixels onto the screenshot!
+    // Verify Chrome `shot` composites the red/blue Canvas 2D pixels onto the screenshot!
     let shot_file = sandbox.file("c2d.png");
     let _ = state
         .handle_request(req(
@@ -144,7 +144,7 @@ async fn native_canvas_2d_renders_pixels_and_composites_screenshot() {
 
 #[cfg(feature = "live-chrome")]
 #[tokio::test]
-async fn auto_engine_escalates_webgl_to_live_chrome() {
+async fn chrome_supports_webgl() {
     assert!(
         find_chrome_binary().is_some(),
         "live-chrome enabled but no Chrome binary found"
@@ -161,7 +161,7 @@ async fn auto_engine_escalates_webgl_to_live_chrome() {
         .handle_request(req(
             "gl-auto",
             RequestOptions {
-                engine: EngineKind::Auto,
+                engine: EngineKind::Chrome,
                 ..Default::default()
             },
             IpcCommand::Open {
@@ -194,7 +194,7 @@ async fn auto_engine_escalates_webgl_to_live_chrome() {
     };
     assert!(
         gl_out.starts_with("webgl:WebGL"),
-        "expected real WebGL context in escalated Chrome, got: {gl_out}"
+        "expected real WebGL context in Chrome, got: {gl_out}"
     );
     state.shutdown().await;
 }

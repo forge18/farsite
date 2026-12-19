@@ -27,11 +27,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub socket: Option<PathBuf>,
 
-    /// Browser execution engine (`native`, `chrome`, `firefox`, or `auto`)
-    #[arg(long, global = true, value_enum, default_value_t = CliEngineKind::Native)]
+    /// Browser execution engine (`chrome`, `firefox`, or `webkit`)
+    #[arg(long, global = true, value_enum, default_value_t = CliEngineKind::Chrome)]
     pub engine: CliEngineKind,
 
-    /// Emulation profile for `--engine native` (`chrome`, `firefox`, `webkit`)
+    /// Browser emulation profile (`chrome`, `firefox`, `webkit`)
     #[arg(long, global = true, value_enum)]
     pub profile: Option<CliBrowserProfile>,
 
@@ -175,23 +175,20 @@ pub struct Cli {
     pub command: Commands,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
 pub enum CliEngineKind {
-    Native,
+    #[default]
     Chrome,
     Firefox,
     Webkit,
-    Auto,
 }
 
 impl From<CliEngineKind> for EngineKind {
     fn from(value: CliEngineKind) -> Self {
         match value {
-            CliEngineKind::Native => Self::Native,
             CliEngineKind::Chrome => Self::Chrome,
             CliEngineKind::Firefox => Self::Firefox,
             CliEngineKind::Webkit => Self::Webkit,
-            CliEngineKind::Auto => Self::Auto,
         }
     }
 }
@@ -569,7 +566,7 @@ pub enum Commands {
     },
     /// Bidirectional visual/spatial probe: micro-crop candidate refs, reverse hit-test `--at x,y`, or query `--box x,y,w,h`
     Probe(Box<ProbeArgs>),
-    /// Export page to PDF across Native, Chrome, Firefox, and WebKit
+    /// Export page to PDF across Chrome, Firefox, and WebKit
     Pdf(Box<PdfArgs>),
     /// Export captured session network history as HAR 1.2 JSON
     /// Export captured network history as a HAR 1.2 archive (optional `--scrub-pii`)

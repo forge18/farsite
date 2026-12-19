@@ -1,154 +1,76 @@
-//! Consolidated `farsite-semantic` core tests: causal diffs, loop detection, ref validation, extraction, and token budgets.
-
-use farsite_dom::SimDocument;
-use farsite_proto::{DiagnosticCode, ExtractFormat, RegionKind};
-use farsite_semantic::{
-    ExtractedContent, LoopDetector, SemanticGraph, compute_causal_diff, extract_page_hints,
-    extract_region, inspect_dom_node, validate_action_target,
-};
-use serde::Deserialize;
-use std::path::PathBuf;
-
-#[derive(Deserialize)]
-struct Manifest {
-    pages: Vec<PageEntry>,
-}
-
-#[derive(Deserialize)]
-struct PageEntry {
-    file: String,
-}
-
-fn corpus_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join("fixtures/corpus")
-}
-
-fn load_corpus(file: &str) -> SimDocument {
-    let html = std::fs::read_to_string(corpus_dir().join(file)).unwrap();
-    SimDocument::from_html(&html, format!("http://localhost/{file}"), 1280, 720)
-}
+//! Snapshot contracts for causal diffs, fail-closed refs, extraction and token budgets.
+mod common;
+use common::{node, snapshot};
+use farsite_proto::{DiagnosticCode, ExtractFormat, IpcResponse, NodeState, RegionKind, SnapshotRef};
+use farsite_semantic::{SemanticGraph, SemanticOptions, compute_diff_from_snapshot, extract_region, validate_target_in_snapshot};
 
 #[test]
 fn causal_diff_captures_dialogs_and_inline_errors() {
-    let html = r#"<!doctype html><html><body><main>
-        <button id="open">Open</button><span id="err" role="alert"></span>
-        <div id="dlg" role="dialog" aria-modal="true" aria-label="Confirm" class="hidden">
-            <button id="yes">Confirm</button>
-        </div></main></body></html>"#;
-    let mut doc = SimDocument::from_html(html, "http://localhost/diff", 1024, 768);
-    let before = SemanticGraph::build(&doc);
-    let prev_url = doc.url().to_string();
-    doc.clear_dirty();
-
-    let (dlg, err) = (doc.get_element_by_id("dlg").unwrap(), doc.get_element_by_id("err").unwrap());
-    {
-        let mut m = doc.mutate();
-        m.clear_attribute(dlg, "class");
-        m.set_element_text_content(err, "Field is required");
-    }
-    doc.resolve();
-    let diff = compute_causal_diff(&doc, &before, &SemanticGraph::build(&doc), &prev_url);
+    let before = snapshot(vec![node(1, None, "main", "main", ""), node(2, Some(1), "button", "button", "Open")]);
+    let graph = SemanticGraph::from_snapshot(&before, SemanticOptions::default());
+    let mut after = before.clone();
+    after.generation = 2;
+    let mut dialog = node(3, None, "div", "dialog", "Confirm");
+    dialog.attrs.push(("aria-modal".into(), "true".into()));
+    dialog.attrs.push(("role".into(), "dialog".into()));
+    dialog.attrs.push(("aria-label".into(), "Confirm".into()));
+    let mut alert = node(5, Some(1), "span", "alert", "Field is required");
+    alert.attrs.push(("role".into(), "alert".into()));
+    after.nodes.extend([dialog, node(4, Some(3), "button", "button", "Confirm"), alert]);
+    after.dirty_ids = vec![3, 4, 5];
+    let new_graph = SemanticGraph::from_snapshot(&after, SemanticOptions::default());
+    let diff = compute_diff_from_snapshot(&after, &graph, &new_graph, &before.url);
     assert!(!diff.no_effect && diff.from_gen == 1 && diff.to_gen == 2);
     assert_eq!(diff.dialogs_opened[0].label.as_deref(), Some("Confirm"));
-    assert_eq!(diff.errors_appeared, vec!["Field is required".to_string()]);
+    assert_eq!(diff.errors_appeared, vec!["Field is required"]);
     assert!(diff.added.iter().any(|n| n.name.as_deref() == Some("Confirm")));
-}
-
-#[test]
-fn dead_click_and_loop_detector_suggest_clickable_ancestor() {
-    let mut doc = load_corpus("12-div-soup-buttons.html");
-    let (parent, inner) = (doc.get_element_by_id("parent-clickable").unwrap(), doc.get_element_by_id("inner-label").unwrap());
-    doc.register_listener(parent, "click");
-    doc.clear_dirty();
-
-    let g1 = SemanticGraph::build(&doc);
-    let no_diff = compute_causal_diff(&doc, &g1, &g1, doc.url());
-    assert!(no_diff.no_effect);
-
-    let mut detector = LoopDetector::default();
-    let (inner_ref, parent_ref) = (doc.snapshot_ref(inner), doc.snapshot_ref(parent));
-    let d1 = detector.record_and_diagnose(&doc, "click", inner, inner_ref, &no_diff).unwrap();
-    assert_eq!((d1.code, d1.suggested_ref), (DiagnosticCode::NoListener, Some(parent_ref)));
-    let d2 = detector.record_and_diagnose(&doc, "click", inner, inner_ref, &no_diff).unwrap();
-    assert_eq!((d2.code, d2.suggested_ref), (DiagnosticCode::LoopDetected, Some(parent_ref)));
+    assert!(compute_diff_from_snapshot(&before, &graph, &graph, &before.url).no_effect);
 }
 
 #[test]
 fn snapshot_refs_fail_closed_on_stale_and_detached_nodes() {
-    let mut doc = load_corpus("02-login-form.html");
-    let email = doc.get_element_by_id("email").unwrap();
-    let old_ref = doc.snapshot_ref(email);
-    assert!(validate_action_target(&doc, old_ref).is_ok());
-
-    doc.mutate().set_attribute(email, "value", "user@example.com");
-    assert_eq!(validate_action_target(&doc, old_ref).unwrap_err().code, DiagnosticCode::StaleRef);
-
-    let raw_id = email.as_u64();
-    doc.mutate().remove_node(email);
-    let detached_ref = farsite_proto::SnapshotRef::new(doc.generation(), raw_id);
-    assert_eq!(validate_action_target(&doc, detached_ref).unwrap_err().code, DiagnosticCode::Detached);
+    let mut snap = snapshot(vec![node(1, None, "input", "textbox", "Email")]);
+    let old = SnapshotRef::new(1, 1);
+    assert!(validate_target_in_snapshot(&snap, old).is_ok());
+    snap.generation = 2;
+    assert_eq!(validate_target_in_snapshot(&snap, old).unwrap_err().code, DiagnosticCode::StaleRef);
+    snap.nodes.clear();
+    assert_eq!(validate_target_in_snapshot(&snap, SnapshotRef::new(2, 1)).unwrap_err().code, DiagnosticCode::Detached);
 }
 
 #[test]
 fn snapshot_refs_fail_closed_on_disabled_and_occluded_targets() {
-    let val_doc = load_corpus("03-validation-errors.html");
-    let submit = val_doc.get_element_by_id("submit-btn").unwrap();
-    assert_eq!(validate_action_target(&val_doc, val_doc.snapshot_ref(submit)).unwrap_err().code, DiagnosticCode::Disabled);
-
-    let cookie_doc = load_corpus("04-cookie-overlay.html");
-    let dl = cookie_doc.get_element_by_id("download-btn").unwrap();
-    let accept = cookie_doc.get_element_by_id("accept-cookies").unwrap();
-    let occ = validate_action_target(&cookie_doc, cookie_doc.snapshot_ref(dl)).unwrap_err();
+    let mut disabled = node(1, None, "button", "button", "Submit");
+    disabled.states.push(NodeState::Disabled);
+    let mut blocked = node(2, None, "button", "button", "Download");
+    blocked.occluded_by = Some(SnapshotRef::new(1, 3));
+    let mut overlay = node(3, None, "div", "dialog", "Cookies");
+    overlay.attrs.push(("role".into(), "dialog".into()));
+    let snap = snapshot(vec![disabled, blocked, overlay, node(4, Some(3), "button", "button", "Accept cookies")]);
+    assert_eq!(validate_target_in_snapshot(&snap, SnapshotRef::new(1, 1)).unwrap_err().code, DiagnosticCode::Disabled);
+    let occ = validate_target_in_snapshot(&snap, SnapshotRef::new(1, 2)).unwrap_err();
     assert_eq!(occ.code, DiagnosticCode::Occluded);
-    assert!(occ.blocking_ref.is_some() && occ.suggested_ref == Some(cookie_doc.snapshot_ref(accept)));
+    assert_eq!(occ.blocking_ref, Some(SnapshotRef::new(1, 3)));
+    assert_eq!(occ.suggested_ref, Some(SnapshotRef::new(1, 4)));
 }
 
 #[test]
 fn extracts_structured_table_and_markdown_article() {
-    let table_doc = load_corpus("06-data-table.html");
-    let tg = SemanticGraph::build(&table_doc);
-    let tid = tg.regions().iter().find(|r| r.summary.kind == RegionKind::Table).unwrap().summary.id;
-    let ExtractedContent::Json(val) = extract_region(&table_doc, &tg, tid, ExtractFormat::Table).unwrap() else {
-        panic!("expected JSON table");
-    };
-    assert_eq!((val["headers"].as_array().unwrap().len(), val["rows"].as_array().unwrap().len()), (5, 4));
-    assert_eq!(val["rows"][0][1], "Acme Corp");
-
-    let art_doc = load_corpus("01-static-article.html");
-    let ag = SemanticGraph::build(&art_doc);
-    let mid = ag.regions().iter().find(|r| r.summary.kind == RegionKind::Main).unwrap().summary.id;
-    let ExtractedContent::Markdown(md) = extract_region(&art_doc, &ag, mid, ExtractFormat::Md).unwrap() else {
-        panic!("expected Markdown");
-    };
-    assert!(md.contains("# Agent-First Browsing") && md.contains("farsite open https://example.com"));
-}
-
-#[test]
-fn extracts_json_ld_form_tools_and_dom_node_inspection() {
-    let doc = load_corpus("23-structured-metadata.html");
-    let hints = extract_page_hints(&doc);
-    assert_eq!((hints.json_ld.len(), hints.json_ld[0]["name"].as_str()), (1, Some("FlightSearch")));
-    assert_eq!((hints.form_tools[0].toolname.as_str(), hints.form_tools[0].fields.len()), ("search_flights", 2));
-
-    let orig = doc.get_element_by_id("orig").unwrap();
-    let insp = inspect_dom_node(&doc, doc.snapshot_ref(orig), true, true, true).unwrap();
-    assert_eq!((insp.tag.as_str(), insp.role.as_str()), ("input", "textbox"));
-    assert!(insp.html.unwrap().contains("name=\"origin\"") && !insp.styles.unwrap().is_empty());
-}
-
-#[test]
-fn semantic_map_and_zoom_stay_within_token_budgets_across_all_25_corpus_pages() {
-    let manifest: Manifest = serde_json::from_str(&std::fs::read_to_string(corpus_dir().join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(manifest.pages.len(), 25);
-    for page in &manifest.pages {
-        let doc = load_corpus(&page.file);
-        let graph = SemanticGraph::build(&doc);
-        let map = graph.region_map();
-        assert!(!map.regions.is_empty(), "empty region map on {}", page.file);
-        assert!(map.format_compact().len().div_ceil(4) < 500, "map budget exceeded on {}", page.file);
-        for region in &map.regions {
-            let zoom = graph.zoom(region.id).expect("zoom region");
-            assert!(zoom.format_compact().len().div_ceil(4) < 1000, "zoom budget exceeded on {}", page.file);
-        }
-    }
+    let snap = snapshot(vec![
+        node(1, None, "table", "table", ""),
+        node(2, Some(1), "tr", "row", ""),
+        node(3, Some(2), "th", "columnheader", "Company"),
+        node(4, Some(1), "tr", "row", ""),
+        node(5, Some(4), "td", "cell", "Acme Corp"),
+        node(6, None, "main", "main", "Agent-First Browsing"),
+        node(7, Some(6), "h1", "heading", "Agent-First Browsing"),
+    ]);
+    let graph = SemanticGraph::from_snapshot(&snap, SemanticOptions::default());
+    let table = graph.regions().iter().find(|r| r.summary.kind == RegionKind::Table).unwrap().summary.id;
+    let IpcResponse::Json { value } = extract_region(&snap, &graph, table, ExtractFormat::Table) else { panic!("expected table") };
+    assert_eq!(value["headers"][0], "Company");
+    assert_eq!(value["rows"][0][0], "Acme Corp");
+    let main = graph.regions().iter().find(|r| r.summary.kind == RegionKind::Main).unwrap().summary.id;
+    let IpcResponse::Text { content } = extract_region(&snap, &graph, main, ExtractFormat::Md) else { panic!("expected text") };
+    assert!(content.contains("Agent-First Browsing"));
 }

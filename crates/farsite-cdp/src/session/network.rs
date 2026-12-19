@@ -108,10 +108,12 @@ impl ChromeTab {
     }
 
     pub async fn get_cookies(&self) -> Result<Vec<Value>, CdpError> {
-        let res = self
-            .cdp
-            .send(Some(&self.session_id), "Network.getCookies", json!({}))
-            .await?;
+        let params = if self.browser_context_id.is_empty() {
+            json!({})
+        } else {
+            json!({ "browserContextId": self.browser_context_id })
+        };
+        let res = self.cdp.send(None, "Storage.getCookies", params).await?;
         Ok(res["cookies"].as_array().cloned().unwrap_or_default())
     }
 
@@ -462,14 +464,14 @@ impl ChromeTab {
                 .await;
         }
         if let Some(rate) = cfg.cpu_throttle {
-            let _ = self
+            self
                 .cdp
                 .send(
                     Some(&self.session_id),
                     "Emulation.setCPUThrottlingRate",
                     json!({ "rate": rate.max(1.0) }),
                 )
-                .await;
+                .await?;
         }
         if let Some(ref ua) = cfg.user_agent {
             self.cdp
@@ -726,8 +728,9 @@ impl ChromeTab {
                 width,
                 height,
             } => {
+                self.cdp.send(None, "Browser.setWindowBounds",
+                    json!({ "windowId": window_id, "bounds": { "windowState": "normal" } })).await?;
                 let mut bounds = serde_json::Map::new();
-                bounds.insert("windowState".into(), json!("normal"));
                 if let Some(left) = x {
                     bounds.insert("left".into(), json!(left));
                 }
@@ -742,8 +745,7 @@ impl ChromeTab {
                     bounds.insert("height".into(), json!(h));
                     self.viewport.1 = *h;
                 }
-                let _ = self
-                    .cdp
+                self.cdp
                     .send(
                         None,
                         "Browser.setWindowBounds",
@@ -986,13 +988,7 @@ impl ChromeTab {
     }
 
     pub async fn export_storage_state(&self) -> Result<ChromeStorageState, CdpError> {
-        let cookies = self
-            .cdp
-            .send(Some(&self.session_id), "Network.getCookies", json!({}))
-            .await
-            .ok()
-            .and_then(|v| v["cookies"].as_array().cloned())
-            .unwrap_or_default();
+        let cookies = self.get_cookies().await.unwrap_or_default();
 
         let storage_json = self
             .cdp

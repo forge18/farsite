@@ -1,7 +1,7 @@
 //! Screenshot optimization pipeline: optional element crop, aspect-preserving downscale,
 //! compact WebP/JPEG/PNG encoding, and base64 data-URI delivery for agent contexts.
 
-use crate::offscreen::{ActiveBackend, PaintError, RenderedFrame};
+use crate::offscreen::{PaintError, RenderedFrame};
 use base64::Engine as _;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
@@ -122,12 +122,11 @@ pub fn decode_image_to_frame(bytes: &[u8]) -> Result<RenderedFrame, PaintError> 
         width,
         height,
         rgba: rgba.into_raw(),
-        backend: ActiveBackend::Cpu,
     })
 }
 
 /// Pure-Rust PDF 1.4 encoder wrapping a rendered frame as an embedded JPEG XObject image.
-/// Gives the native engine real `%PDF-1.4` export parity with zero external PDF dependencies.
+/// Encodes a captured RGBA frame as a PDF using pure Rust.
 pub fn encode_frame_as_pdf(frame: &RenderedFrame) -> Result<Vec<u8>, PaintError> {
     encode_frame_as_pdf_with_options(frame, None, false, 0.0)
 }

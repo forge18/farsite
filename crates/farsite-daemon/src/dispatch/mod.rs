@@ -1,6 +1,6 @@
 //! Single unified cross-engine command dispatcher sitting directly above the [`EngineTab`] seam.
-//! Every engine-agnostic command runs ONCE here for Native, Chrome, Firefox, and WebKit —
-//! ending four-way bridge copy-paste structurally.
+//! Every engine-agnostic command runs ONCE here for Chrome, Firefox, and WebKit —
+//! ending three-way bridge copy-paste structurally.
 
 mod capture;
 mod inspect;
@@ -9,14 +9,13 @@ mod net;
 mod storage;
 
 use crate::session_state::Session;
-use farsite_paint::PaintBackend;
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, EngineKind, IpcCommand, IpcRequest, IpcResponse,
 };
 use farsite_semantic::SemanticOptions;
 use std::time::Duration;
 
-/// Dispatch every engine-agnostic command once across Native, Chrome, Firefox, and WebKit.
+/// Dispatch every engine-agnostic command once across Chrome, Firefox, and WebKit.
 /// Returns `Some(IpcResponse)` if handled here, or `None` ONLY for true host/tab lifecycle
 /// commands (`Open`, `Tab`, `Tabs`, `Checkpoint`, `Fork`, `Rewind`, `StorageStateLoad`).
 #[allow(clippy::too_many_arguments)]
@@ -25,20 +24,15 @@ pub async fn try_dispatch_unified(
     engine: EngineKind,
     req: &IpcRequest,
     sem_opts: SemanticOptions,
-    paint_backend: PaintBackend,
     settle_timeout: Duration,
     max_tabs: usize,
     default_viewport: (u32, u32),
 ) -> Option<IpcResponse> {
     match &req.command {
-        IpcCommand::Net { op } => {
-            Some(Box::pin(net::dispatch_net(session, engine, req, op)).await)
-        }
-        IpcCommand::Shot(opts) => {
-            Some(capture::dispatch_shot(session, engine, opts, paint_backend).await)
-        }
+        IpcCommand::Net { op } => Some(Box::pin(net::dispatch_net(session, engine, req, op)).await),
+        IpcCommand::Shot(opts) => Some(capture::dispatch_shot(session, engine, opts).await),
         IpcCommand::Query { include } => {
-            Some(capture::dispatch_query(session, engine, include, sem_opts, paint_backend).await)
+            Some(capture::dispatch_query(session, engine, include, sem_opts).await)
         }
         IpcCommand::Wait(spec) => {
             Some(interact::dispatch_wait(session, engine, spec, sem_opts).await)
@@ -46,9 +40,7 @@ pub async fn try_dispatch_unified(
         IpcCommand::Clipboard { op } => {
             Some(storage::dispatch_clipboard(session, engine, op, settle_timeout, sem_opts).await)
         }
-        IpcCommand::Download { op } => {
-            Some(net::dispatch_download(session, engine, op).await)
-        }
+        IpcCommand::Download { op } => Some(net::dispatch_download(session, engine, op).await),
         IpcCommand::Storage { scope, op } => {
             Some(storage::dispatch_storage(session, engine, *scope, op).await)
         }
@@ -56,7 +48,7 @@ pub async fn try_dispatch_unified(
             Some(storage::dispatch_storage_state_save(session, engine, path).await)
         }
         IpcCommand::Pdf(_) | IpcCommand::DiffShot { .. } | IpcCommand::Probe(_) => {
-            capture::dispatch_capture_cmd(session, engine, req, paint_backend).await
+            capture::dispatch_capture_cmd(session, engine, req).await
         }
         IpcCommand::Har { .. }
         | IpcCommand::ScanJs { .. }
@@ -85,7 +77,7 @@ pub async fn try_dispatch_unified(
         | IpcCommand::Diag
         | IpcCommand::Scene { .. }
         | IpcCommand::Coverage { .. } => {
-            inspect::dispatch_inspect_cmd(session, engine, req, sem_opts, paint_backend).await
+            inspect::dispatch_inspect_cmd(session, engine, req, sem_opts).await
         }
         IpcCommand::Window { .. }
         | IpcCommand::Mouse { .. }
@@ -125,7 +117,6 @@ pub async fn try_dispatch_unified(
                 engine,
                 req,
                 sem_opts,
-                paint_backend,
                 settle_timeout,
                 max_tabs,
                 default_viewport,
@@ -141,7 +132,6 @@ pub(super) fn engine_label(engine: EngineKind) -> &'static str {
         EngineKind::Chrome => "chrome",
         EngineKind::Firefox => "firefox",
         EngineKind::Webkit => "webkit",
-        EngineKind::Native | EngineKind::Auto => "native",
     }
 }
 

@@ -9,9 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+scraper.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-farsite-dom.workspace = true
-farsite-layout.workspace = true
 farsite-proto.workspace = true
 thiserror.workspace = true

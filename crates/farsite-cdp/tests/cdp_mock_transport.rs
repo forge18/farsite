@@ -2,7 +2,7 @@
 
 use base64::Engine as _;
 use farsite_cdp::CdpConnection;
-use farsite_paint::{ActiveBackend, RenderedFrame, encode_png};
+use farsite_paint::{RenderedFrame, encode_png};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -21,7 +21,6 @@ async fn spawn_mock_cdp_server() -> (String, Arc<Mutex<Vec<(String, Option<Strin
         width: 4,
         height: 4,
         rgba: vec![120u8; 4 * 4 * 4],
-        backend: ActiveBackend::Cpu,
     };
     let png_b64 = base64::engine::general_purpose::STANDARD.encode(encode_png(&frame).unwrap());
 

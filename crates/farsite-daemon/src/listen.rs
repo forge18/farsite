@@ -307,7 +307,7 @@ pub fn finalize_listen_payload(
     };
 
     // If `--out` or `--transcribe` was requested on a page that only used `speechSynthesis`
-    // (e.g. native engine with no real audio card), synthesize a clean 16 kHz PCM WAV fallback.
+    // (e.g. headless browser without audio capture), synthesize a clean 16 kHz PCM WAV fallback.
     let joined_direct = transcript_parts.join(" ");
     if wav_bytes.is_none()
         && !joined_direct.is_empty()

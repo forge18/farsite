@@ -1,7 +1,7 @@
 //! Change-triggered timestamped filmstrip contact-sheet composer (`farsite shot --filmstrip`).
 
 use crate::annotate::{draw_text, fill_rect};
-use crate::offscreen::{ActiveBackend, PaintError, RenderedFrame};
+use crate::offscreen::{PaintError, RenderedFrame};
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
 
@@ -68,7 +68,6 @@ pub fn compose_filmstrip(
         width: canvas_w,
         height: canvas_h,
         rgba: vec![24u8; (canvas_w as usize) * (canvas_h as usize) * 4],
-        backend: ActiveBackend::Cpu,
     };
     // Set opaque dark background alpha
     for px in canvas.rgba.as_chunks_mut::<4>().0 {
@@ -187,7 +186,6 @@ pub fn compose_probe_strip(
         width: canvas_w,
         height: canvas_h,
         rgba: vec![24u8; (canvas_w as usize) * (canvas_h as usize) * 4],
-        backend: ActiveBackend::Cpu,
     };
     for px in canvas.rgba.as_chunks_mut::<4>().0 {
         px[3] = 255;
@@ -239,7 +237,6 @@ mod tests {
             width: 100,
             height: 80,
             rgba: vec![200u8; 100 * 80 * 4],
-            backend: ActiveBackend::Cpu,
         };
         assert!(compose_probe_strip(&frame, &[], 8).is_err());
         let strip = compose_probe_strip(

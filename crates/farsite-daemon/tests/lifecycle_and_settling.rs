@@ -1,9 +1,7 @@
 //! Consolidated daemon lifecycle, settling heuristics, concurrent session TTL reaping,
-//! QuickJS interrupt deadlines, NetClient ring-buffer cap, and background reaper tests.
+//! NetClient ring-buffer cap, and background reaper tests.
 
 use farsite_daemon::{DaemonConfig, DaemonServer, DaemonState};
-use farsite_dom::SimDocument;
-use farsite_js::{JsEngine, QuickJsEngine};
 use farsite_net::corpus_server::CorpusServer;
 use farsite_net::{MockRule, NetClient};
 use farsite_proto::{
@@ -11,8 +9,6 @@ use farsite_proto::{
     StorageScope,
 };
 use farsite_testkit::{TestSandbox, corpus_root};
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::time::Duration;
 
 fn req(session: &str, command: IpcCommand) -> IpcRequest {
@@ -23,23 +19,6 @@ fn req(session: &str, command: IpcCommand) -> IpcRequest {
         },
         command,
     }
-}
-
-#[test]
-fn quickjs_interrupts_infinite_loop_within_deadline() {
-    let doc = Rc::new(RefCell::new(SimDocument::from_html(
-        "<!doctype html><html><body></body></html>",
-        "https://example.test/",
-        800,
-        600,
-    )));
-    let net = NetClient::new().unwrap();
-    let mut js = QuickJsEngine::new(doc, net).unwrap();
-    js.set_eval_timeout(Duration::from_millis(120));
-
-    let err = js.eval("while (true) {}").unwrap_err();
-    assert!(!err.to_string().is_empty(), "infinite loop must fail with interrupt error");
-    assert_eq!(js.eval("2 + 2").unwrap(), "4");
 }
 
 #[tokio::test]
@@ -93,7 +72,7 @@ async fn concurrent_isolated_sessions_respect_ram_cap_and_ttl_expiry() {
     let mut state = DaemonState::new(DaemonConfig {
         session_ttl: Duration::from_secs(60),
         max_sessions: 16,
-        max_session_mem_bytes: 16 * 1024 * 1024,
+        max_session_mem_bytes: 64 * 1024 * 1024,
         runtime_dir: Some(sb.runtime_dir()),
         ..DaemonConfig::default()
     });
@@ -106,7 +85,7 @@ async fn concurrent_isolated_sessions_respect_ram_cap_and_ttl_expiry() {
         ));
         assert!(matches!(
             state.handle_request(req(&sid, IpcCommand::Storage { scope: StorageScope::Local, op: StorageOp::Set { key: "who".into(), value: sid.clone() } })).await,
-            IpcResponse::Text { .. }
+            IpcResponse::Json { .. }
         ));
     }
     assert_eq!(state.session_count(), 10);
@@ -120,9 +99,9 @@ async fn concurrent_isolated_sessions_respect_ram_cap_and_ttl_expiry() {
     let IpcResponse::Json { value: perf_val } = state.handle_request(req("agent-0", IpcCommand::Perf)).await else {
         panic!("expected JSON perf");
     };
-    assert!(perf_val["estimated_mem_bytes"].as_u64().unwrap() < 16 * 1024 * 1024);
+    assert!(perf_val["estimated_mem_bytes"].as_u64().unwrap() < 64 * 1024 * 1024);
 
-    let reaped = state.reap_expired_at(std::time::Instant::now() + Duration::from_secs(120));
+    let reaped = state.reap_expired_at(std::time::Instant::now() + Duration::from_secs(120)).await;
     assert_eq!((reaped, state.session_count()), (10, 0));
 }
 
@@ -162,16 +141,16 @@ async fn settling_waits_for_async_fetch_and_reports_timeout_when_stuck() {
         .handle_request(req("slow", IpcCommand::Open { url: format!("{}/01-static-article.html", server.base_url()), headed: false }))
         .await
     else { panic!("expected Map"); };
-    let _ = short_state.handle_request(req("slow", IpcCommand::Eval { expression: "setTimeout(() => {}, 5000)".into() })).await;
+    let _ = short_state.handle_request(req("slow", IpcCommand::Eval { expression: "setInterval(() => document.body.dataset.tick = String(Date.now()), 10)".into() })).await;
     let nav_region = m2.regions.iter().find(|r| r.interactive_count > 0).unwrap().id;
     let IpcResponse::Zoom(z2) = short_state.handle_request(req("slow", IpcCommand::Zoom { region: nav_region })).await else {
         panic!("expected Zoom");
     };
-    let IpcResponse::Diff { diagnostic, .. } = short_state
+    let IpcResponse::Error { diagnostic } = short_state
         .handle_request(req("slow", IpcCommand::Act { target: z2.nodes[0].r#ref, action: ActionOp::Hover, adaptive_key: None }))
         .await
-    else { panic!("expected Diff with settle diagnostic"); };
-    assert_eq!(diagnostic.unwrap().code, DiagnosticCode::SettleTimeout);
+    else { panic!("expected settle diagnostic"); };
+    assert_eq!(diagnostic.code, DiagnosticCode::SettleTimeout);
 }
 
 #[tokio::test]

@@ -8,7 +8,6 @@ use crate::js_shims::{
     build_tag_inject_js, clock_js_expression, sw_js_expression, ws_js_expression,
 };
 use crate::page_audit::{heal_adaptive_target, record_adaptive_target};
-use crate::profiles::ResolvedProfile;
 use crate::session_state::Session;
 use crate::speech::{build_speech_emit_js, synthesize_speech_wav};
 use crate::trace::{export_recipe_to_path, record_step_from_graph, replay_recipe_from_path};
@@ -16,7 +15,6 @@ use crate::wait::{WaitProbe, build_wait_timeout_diagnostic, evaluate_wait, js_ev
 use crate::widgets::{
     clear_blocking_overlays, execute_collect, execute_fill, execute_pick, execute_set_date,
 };
-use farsite_paint::PaintBackend;
 use farsite_proto::{
     DiagnosticCode, EngineKind, InitScriptOp, IpcCommand, IpcRequest, IpcResponse, SnapshotRef,
     WaitSpec,
@@ -32,7 +30,6 @@ pub(super) async fn dispatch_interact_cmd(
     engine: EngineKind,
     req: &IpcRequest,
     sem_opts: SemanticOptions,
-    paint_backend: PaintBackend,
     settle_timeout: Duration,
     max_tabs: usize,
     default_viewport: (u32, u32),
@@ -65,18 +62,15 @@ pub(super) async fn dispatch_interact_cmd(
             };
             let res = if let Some(t) = target {
                 let (_, local_id) = farsite_runtime::split_frame_node_id(t.node_id);
-                match tab {
-                    EngineTab::Native(_) => tab.scroll_page(*dx, *dy).await,
-                    _ => {
-                        let expr = format!(
-                            "globalThis.__farsiteScrollContainer ? globalThis.__farsiteScrollContainer({local_id}, {dx}, {dy}) : JSON.stringify({{ok:false,error:'scroll helper unavailable'}})"
-                        );
-                        tab.eval_js(&expr, None, Duration::from_millis(500))
-                            .await
-                            .map(|raw| {
-                                serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "raw": raw }))
-                            })
-                    }
+                {
+                    let expr = format!(
+                        "globalThis.__farsiteScrollContainer ? globalThis.__farsiteScrollContainer({local_id}, {dx}, {dy}) : JSON.stringify({{ok:false,error:'scroll helper unavailable'}})"
+                    );
+                    tab.eval_js(&expr, None, Duration::from_millis(500))
+                        .await
+                        .map(|raw| {
+                            serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "raw": raw }))
+                        })
                 }
             } else {
                 tab.scroll_page(*dx, *dy).await
@@ -140,11 +134,6 @@ pub(super) async fn dispatch_interact_cmd(
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
             let res = tab.eval_js(&js, None, settle_timeout).await;
-            if let EngineTab::Native(_) = tab
-                && res.is_ok()
-            {
-                let _ = tab.eval_js(&text, None, settle_timeout).await;
-            }
             Some(match res {
                 Ok(_) => IpcResponse::Json {
                     value: json!({ "injected": "script", "bytes": text.len() }),
@@ -193,7 +182,6 @@ pub(super) async fn dispatch_interact_cmd(
                 let start = Instant::now();
                 let deadline = start + Duration::from_millis((*timeout_ms).max(1));
                 loop {
-                    tab.drain_tick();
                     if let Ok(raw) = tab.eval_js(&expr, None, Duration::from_millis(250)).await
                         && raw.trim() != "null"
                         && let Ok(val) = serde_json::from_str::<Value>(&raw)
@@ -226,8 +214,7 @@ pub(super) async fn dispatch_interact_cmd(
                 Ok(raw) => {
                     tab.refresh_snapshot(sem_opts).await;
                     IpcResponse::Json {
-                        value: serde_json::from_str(&raw)
-                            .unwrap_or_else(|_| json!({ "raw": raw })),
+                        value: serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "raw": raw })),
                     }
                 }
                 Err(d) => IpcResponse::Error { diagnostic: d },
@@ -284,51 +271,34 @@ pub(super) async fn dispatch_interact_cmd(
                 IpcCommand::Forward => 1,
                 _ => 0,
             };
-            let net = session.net.clone();
-            let init_scripts = session.init_scripts.clone();
+
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
             Some(
-                match tab
-                    .navigate_history(delta, &net, &init_scripts, settle_timeout, sem_opts)
-                    .await
-                {
+                match tab.navigate_history(delta, settle_timeout, sem_opts).await {
                     Ok(map) => IpcResponse::Map(map),
                     Err(d) => IpcResponse::Error { diagnostic: d },
                 },
             )
         }
-        IpcCommand::SetContent { html } => {
-            let fallback = ResolvedProfile::from_options(
-                req.options.profile,
-                req.options.device.as_deref(),
-                default_viewport,
-            );
-            Some(
-                match EngineTab::set_content_in_session(
-                    session,
-                    engine,
-                    html,
-                    fallback,
-                    settle_timeout,
-                    sem_opts,
-                )
-                .await
-                {
-                    Ok(map) => IpcResponse::Map(map),
-                    Err(d) => IpcResponse::Error { diagnostic: d },
-                },
-            )
-        }
+        IpcCommand::SetContent { html } => Some(
+            match EngineTab::set_content_in_session(session, engine, html, sem_opts).await {
+                Ok(map) => IpcResponse::Map(map),
+                Err(d) => IpcResponse::Error { diagnostic: d },
+            },
+        ),
         IpcCommand::Eval { expression } => {
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
             Some(
-                match tab.eval_js(expression, req.options.frame, settle_timeout).await {
+                match tab
+                    .eval_js(expression, req.options.frame, settle_timeout)
+                    .await
+                {
                     Ok(content) => {
                         tab.refresh_snapshot(sem_opts).await;
                         IpcResponse::Text { content }
@@ -365,17 +335,11 @@ pub(super) async fn dispatch_interact_cmd(
             }
         }),
         IpcCommand::Emulate(cfg) => {
-            if matches!(engine, EngineKind::Native | EngineKind::Auto)
-                && let Some(off) = cfg.offline
-            {
-                session.net.set_offline(off);
-            }
-            let net = session.net.clone();
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            Some(match tab.emulate(cfg, &net, sem_opts).await {
+            Some(match tab.emulate(cfg, sem_opts).await {
                 Ok(value) => IpcResponse::Json { value },
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
@@ -411,7 +375,8 @@ pub(super) async fn dispatch_interact_cmd(
                     Ok(t) => t,
                     Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
                 };
-                tab.press_page_key(key, mode, settle_timeout, sem_opts).await
+                tab.press_page_key(key, mode, settle_timeout, sem_opts)
+                    .await
             };
             Some(match res {
                 Ok((diff, diagnostic)) => {
@@ -451,7 +416,6 @@ pub(super) async fn dispatch_interact_cmd(
                 action,
                 adaptive_key.as_deref(),
                 sem_opts,
-                paint_backend,
                 settle_timeout,
                 max_tabs,
                 default_viewport,
@@ -472,8 +436,7 @@ pub(super) async fn dispatch_interact_cmd(
                     Ok(t) => t,
                     Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
                 };
-                execute_fill(&mut tab, *form, fields, settle_timeout, sem_opts, paint_backend)
-                    .await
+                execute_fill(&mut tab, *form, fields, settle_timeout, sem_opts).await
             };
             Some(match res {
                 Ok(diff) => {
@@ -488,8 +451,7 @@ pub(super) async fn dispatch_interact_cmd(
                     Ok(t) => t,
                     Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
                 };
-                execute_pick(&mut tab, *target, value, settle_timeout, sem_opts, paint_backend)
-                    .await
+                execute_pick(&mut tab, *target, value, settle_timeout, sem_opts).await
             };
             Some(match res {
                 Ok(diff) => {
@@ -504,15 +466,7 @@ pub(super) async fn dispatch_interact_cmd(
                     Ok(t) => t,
                     Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
                 };
-                execute_set_date(
-                    &mut tab,
-                    *target,
-                    iso_date,
-                    settle_timeout,
-                    sem_opts,
-                    paint_backend,
-                )
-                .await
+                execute_set_date(&mut tab, *target, iso_date, settle_timeout, sem_opts).await
             };
             Some(match res {
                 Ok(diff) => {
@@ -527,16 +481,7 @@ pub(super) async fn dispatch_interact_cmd(
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
             Some(
-                match execute_collect(
-                    &mut tab,
-                    *list,
-                    *limit,
-                    settle_timeout,
-                    sem_opts,
-                    paint_backend,
-                )
-                .await
-                {
+                match execute_collect(&mut tab, *list, *limit, settle_timeout, sem_opts).await {
                     Ok((items, pages)) => IpcResponse::Json {
                         value: json!({
                             "region": list,
@@ -569,9 +514,7 @@ pub(super) async fn dispatch_interact_cmd(
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
             Some(
-                match replay_recipe_from_path(&mut tab, &norm, settle_timeout, sem_opts, paint_backend)
-                    .await
-                {
+                match replay_recipe_from_path(&mut tab, &norm, settle_timeout, sem_opts).await {
                     Ok(report) => IpcResponse::Json {
                         value: serde_json::to_value(report).unwrap_or_default(),
                     },
@@ -592,7 +535,6 @@ async fn dispatch_act(
     action: &farsite_proto::ActionOp,
     adaptive_key: Option<&str>,
     sem_opts: SemanticOptions,
-    paint_backend: PaintBackend,
     settle_timeout: Duration,
     max_tabs: usize,
     default_viewport: (u32, u32),
@@ -603,7 +545,7 @@ async fn dispatch_act(
             Err(d) => return IpcResponse::Error { diagnostic: d },
         };
         if req.options.clear_overlays {
-            clear_blocking_overlays(&mut tab, settle_timeout, sem_opts, paint_backend).await;
+            clear_blocking_overlays(&mut tab, settle_timeout, sem_opts).await;
         }
         let needs_pre_snap =
             adaptive_key.is_some() || req.options.dry_run || req.options.confirm_writes;
@@ -634,10 +576,7 @@ async fn dispatch_act(
             }
         }
         let rec = record_step_from_graph(&tab.url(), tab.graph(), target, action);
-        match tab
-            .act(target, action, settle_timeout, sem_opts, paint_backend)
-            .await
-        {
+        match tab.act(target, action, settle_timeout, sem_opts).await {
             Ok(out) => (rec, out),
             Err(d) => return IpcResponse::Error { diagnostic: d },
         }
@@ -648,19 +587,19 @@ async fn dispatch_act(
         session.trace.push(step);
     }
     if !out.popups.is_empty()
-        && let Some(new_id) = EngineTab::open_popup_targets(
-            session,
-            out.popups,
-            max_tabs,
-            default_viewport,
-            settle_timeout,
-            sem_opts,
-        )
-        .await
+        && let Some(new_id) =
+            EngineTab::open_popup_targets(session, out.popups, max_tabs, default_viewport).await
     {
         out.diff.popup_opened = Some(new_id);
     }
-    attach_expectations(session, engine, &req.options.expect, out.diff, out.diagnostic).await
+    attach_expectations(
+        session,
+        engine,
+        &req.options.expect,
+        out.diff,
+        out.diagnostic,
+    )
+    .await
 }
 
 async fn attach_expectations(
@@ -673,10 +612,10 @@ async fn attach_expectations(
     if exprs.is_empty() {
         return IpcResponse::Diff { diff, diagnostic };
     }
-    let net = session.net.clone();
+
     if let Ok(mut tab) = EngineTab::from_session(session, engine) {
         let snap = tab.snapshot();
-        let net_events = tab.network_events(&net).await;
+        let net_events = tab.network_events().await;
         let outcomes = evaluate_expectations(exprs, &snap, tab.graph(), &net_events);
         let failed: Vec<String> = outcomes
             .iter()
@@ -700,7 +639,6 @@ pub(super) async fn dispatch_wait(
     spec: &WaitSpec,
     sem_opts: SemanticOptions,
 ) -> IpcResponse {
-    let net = session.net.clone();
     let mut tab = match EngineTab::from_session(session, engine) {
         Ok(t) => t,
         Err(d) => return IpcResponse::Error { diagnostic: d },
@@ -708,7 +646,6 @@ pub(super) async fn dispatch_wait(
     let start = Instant::now();
     let deadline = start + Duration::from_millis(spec.timeout_ms.max(1));
     loop {
-        tab.drain_tick();
         tab.refresh_snapshot(sem_opts).await;
         let fn_truthy = match spec.fn_expr.as_deref() {
             Some(expr) => Some(
@@ -719,13 +656,13 @@ pub(super) async fn dispatch_wait(
             ),
             None => None,
         };
-        let net_events = tab.network_events(&net).await;
+        let net_events = tab.network_events().await;
         let snap = tab.snapshot();
         let probe = WaitProbe {
             snapshot: &snap,
             graph: tab.graph(),
             fn_result_truthy: fn_truthy,
-            in_flight_requests: tab.in_flight_count(&net),
+            in_flight_requests: tab.in_flight_count(),
             network_events: &net_events,
         };
         let eval = evaluate_wait(spec, &probe);
@@ -742,7 +679,7 @@ pub(super) async fn dispatch_wait(
             };
         }
         if Instant::now() >= deadline {
-            let diag_json = tab.diagnostics(&net).await;
+            let diag_json = tab.diagnostics().await;
             let js_errors: Vec<String> = diag_json["js_errors"]
                 .as_array()
                 .map(|a| {
@@ -751,7 +688,7 @@ pub(super) async fn dispatch_wait(
                         .collect()
                 })
                 .unwrap_or_default();
-            let last_failed = tab.last_failed_request(&net).await;
+            let last_failed = tab.last_failed_request().await;
             let last_dialog = tab.last_dialog_message().await;
             let timeout_diag = build_wait_timeout_diagnostic(
                 spec,

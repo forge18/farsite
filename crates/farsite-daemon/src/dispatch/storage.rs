@@ -28,7 +28,10 @@ pub(super) async fn dispatch_storage_state_save(
     if let Some(parent) = norm.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    match std::fs::write(&norm, serde_json::to_string_pretty(&state).unwrap_or_default()) {
+    match std::fs::write(
+        &norm,
+        serde_json::to_string_pretty(&state).unwrap_or_default(),
+    ) {
         Ok(()) => IpcResponse::Json {
             value: json!({
                 "path": farsite_proto::format_display_path(&norm),
@@ -51,37 +54,13 @@ pub(super) async fn dispatch_storage(
     scope: StorageScope,
     op: &StorageOp,
 ) -> IpcResponse {
-    // Allow Native session-scoped cookie/storage mutations even before `open`.
-    let has_tab = match engine {
-        EngineKind::Chrome => session.active_chrome_tab.is_some(),
-        EngineKind::Firefox => session.active_firefox_tab.is_some(),
-        EngineKind::Webkit => session.active_webkit_tab.is_some(),
-        EngineKind::Native | EngineKind::Auto => session.active_tab.is_some(),
-    };
-    if !has_tab && matches!(engine, EngineKind::Native | EngineKind::Auto) {
-        return crate::engine_tab::native_storage_op(
-            scope,
-            op,
-            None,
-            &mut session.partitioned_cookies,
-            &mut session.local_storage,
-            &mut session.session_storage,
-        );
-    }
-    let mut cookies = std::mem::take(&mut session.partitioned_cookies);
-    let mut local = std::mem::take(&mut session.local_storage);
-    let mut sess = std::mem::take(&mut session.session_storage);
-    let res = match EngineTab::from_session(session, engine) {
+    match EngineTab::from_session(session, engine) {
         Ok(mut tab) => tab
-            .storage_op(scope, op, &mut cookies, &mut local, &mut sess)
+            .storage_op(scope, op)
             .await
             .unwrap_or_else(|d| IpcResponse::Error { diagnostic: d }),
         Err(d) => IpcResponse::Error { diagnostic: d },
-    };
-    session.partitioned_cookies = cookies;
-    session.local_storage = local;
-    session.session_storage = sess;
-    res
+    }
 }
 
 pub(super) async fn dispatch_clipboard(

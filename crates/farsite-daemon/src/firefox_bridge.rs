@@ -273,7 +273,6 @@ pub async fn handle_firefox_request(
                             &mut crate::engine_tab::EngineTab::Firefox(&mut tab),
                             settle_timeout,
                             sem_opts,
-                            farsite_paint::PaintBackend::Cpu,
                         )
                         .await;
                     }

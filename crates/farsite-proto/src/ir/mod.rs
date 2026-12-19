@@ -17,11 +17,9 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum EngineKind {
     #[default]
-    Native,
     Chrome,
     Firefox,
     Webkit,
-    Auto,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

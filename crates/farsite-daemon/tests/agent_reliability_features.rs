@@ -37,6 +37,7 @@ async fn spawn_reliability_server() -> String {
             </script>
             </body></html>"#,
         ),
+        "/favicon.ico" => RouteResponse::text("204 No Content", ""),
         "/api/save" => RouteResponse::json("200 OK", r#"{"ok":true}"#),
         "/soft404" => RouteResponse::html(
             "200 OK",

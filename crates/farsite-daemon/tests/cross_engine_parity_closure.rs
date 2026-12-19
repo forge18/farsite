@@ -1,5 +1,5 @@
 //! Final cross-engine parity closure tests:
-//! - Native pure-Rust PDF export, virtual WebAuthn passkeys, cookie CRUD, and all 10 `query` slices
+//! - Chrome PDF export, virtual WebAuthn passkeys, cookie CRUD, and all 10 `query` slices
 //! - Live Chrome `attach`/`detach`, `net body`, cookie CRUD, all `query` slices, and `tab new` script/header inheritance
 
 mod common;
@@ -16,7 +16,7 @@ use farsite_testkit::parse_http_header;
 use farsite_testkit::{TestSandbox, start_http_server};
 
 #[tokio::test]
-async fn native_pdf_webauthn_cookie_crud_and_full_query_slices() {
+async fn chrome_pdf_webauthn_cookie_crud_and_full_query_slices() {
     let sb = TestSandbox::new("parity-native-closure");
     let mut daemon = isolated_daemon(&sb);
     let opts = RequestOptions::default();
@@ -25,8 +25,8 @@ async fn native_pdf_webauthn_cookie_crud_and_full_query_slices() {
         _ => (
             "text/html; charset=utf-8",
             r#"<!doctype html><html><head><title>Parity</title></head><body>
-            <main><h1>Parity Native</h1><button id="b">Go</button></main>
-            <script>fetch('/api/ping'); console.log('native-ready');</script>
+            <main><h1>Parity Chrome</h1><button id="b">Go</button></main>
+            <script>fetch('/api/ping'); console.log('chrome-ready');</script>
             </body></html>"#
                 .to_string(),
         ),
@@ -38,8 +38,8 @@ async fn native_pdf_webauthn_cookie_crud_and_full_query_slices() {
         .await;
     assert!(matches!(open, IpcResponse::Map(_)));
 
-    // 1. Pure-Rust native PDF export produces valid %PDF-1.4 bytes.
-    let pdf_path = sb.file("native-out.pdf");
+    // 1. Chrome PDF export produces valid %PDF-1.4 bytes.
+    let pdf_path = sb.file("chrome-out.pdf");
     let IpcResponse::Json { value: pdf_meta } = daemon
         .handle_request(req(
             IpcCommand::Pdf(farsite_proto::PdfOptions::from_path(pdf_path.display().to_string())),
@@ -47,14 +47,14 @@ async fn native_pdf_webauthn_cookie_crud_and_full_query_slices() {
         ))
         .await
     else {
-        panic!("expected native Pdf Json");
+        panic!("expected Chrome Pdf Json");
     };
-    assert_eq!(pdf_meta["engine"], "native");
-    let pdf_bytes = std::fs::read(&pdf_path).expect("read native PDF");
+    assert_eq!(pdf_meta["engine"], "chrome");
+    let pdf_bytes = std::fs::read(&pdf_path).expect("read Chrome PDF");
     assert!(pdf_bytes.starts_with(b"%PDF-1.4"), "invalid PDF header");
     assert!(pdf_bytes.ends_with(b"%%EOF\n"), "missing PDF EOF marker");
 
-    // 2. Native virtual WebAuthn passkeys (enable -> add -> list -> navigator.credentials.get -> clear).
+    // 2. Chrome virtual WebAuthn passkeys (enable -> add -> list -> navigator.credentials.get -> clear).
     let IpcResponse::Json { value: en } = daemon
         .handle_request(req(
             IpcCommand::WebAuthn {
@@ -66,7 +66,7 @@ async fn native_pdf_webauthn_cookie_crud_and_full_query_slices() {
     else {
         panic!("expected WebAuthn enable");
     };
-    assert_eq!((&en["enabled"], &en["engine"]), (&serde_json::json!(true), &serde_json::json!("native")));
+    assert_eq!((&en["enabled"], &en["engine"]), (&serde_json::json!(true), &serde_json::json!("chrome")));
 
     let _ = daemon
         .handle_request(req(
@@ -120,7 +120,7 @@ async fn native_pdf_webauthn_cookie_crud_and_full_query_slices() {
         panic!("expected Query Json");
     };
     for key in ["map", "net", "console", "storage", "perf", "api", "frames", "shot"] {
-        assert!(q.get(key).is_some(), "missing slice '{key}' in native query: {q}");
+        assert!(q.get(key).is_some(), "missing slice '{key}' in Chrome query: {q}");
     }
 }
 
@@ -266,7 +266,7 @@ async fn live_chrome_attach_detach_net_body_cookies_query_and_tab_inheritance() 
 }
 
 #[tokio::test]
-async fn native_full_page_grant_frame_and_tab_init_script_parity() {
+async fn chrome_full_page_grant_frame_and_tab_init_script_parity() {
     let sb = TestSandbox::new("parity-native-gaps");
     let mut daemon = isolated_daemon(&sb);
     let base = start_http_server(|path, _| match path {
@@ -305,7 +305,7 @@ async fn native_full_page_grant_frame_and_tab_init_script_parity() {
     .await;
     assert_eq!(eval_text(&mut daemon, &RequestOptions::default(), "globalThis.__p").await, "granted");
 
-    // 2. Native `Shot { full_page: true }` renders taller than the 720px viewport.
+    // 2. Chrome `Shot { full_page: true }` renders taller than the 720px viewport.
     let IpcResponse::Json { value: vp_shot } = daemon
         .handle_request(req(IpcCommand::Shot(ShotOptions::default()), RequestOptions::default()))
         .await
@@ -326,7 +326,7 @@ async fn native_full_page_grant_frame_and_tab_init_script_parity() {
         "full_page height ({fp_shot}) should exceed viewport height ({vp_shot})"
     );
 
-    // 3. Native `--frame > 0` returns explicit Detached diagnostic instead of silently running in frame 0.
+    // 3. Chrome `--frame > 0` returns explicit Detached diagnostic instead of silently running in frame 0.
     let frame_opts = RequestOptions { frame: Some(1), ..RequestOptions::default() };
     let bad_eval = daemon
         .handle_request(req(IpcCommand::Eval { expression: "1+1".into() }, frame_opts.clone()))
@@ -340,7 +340,7 @@ async fn native_full_page_grant_frame_and_tab_init_script_parity() {
         .await;
     assert!(matches!(bad_find, IpcResponse::Error { diagnostic } if diagnostic.code == DiagnosticCode::Detached));
 
-    // 4. Native `TabOp::New` executes session `init_scripts`.
+    // 4. Chrome `TabOp::New` executes session `init_scripts`.
     let _ = daemon
         .handle_request(req(IpcCommand::Tab { op: TabOp::New { url: format!("{base}/tab2") } }, RequestOptions::default()))
         .await;

@@ -696,6 +696,7 @@ impl FirefoxTab {
             )
             .await?;
         let _ = ensure_preload_in_context(&self.bidi, &self.context_id).await;
+        self.generation += 1;
         self.refresh_snapshot(sem_opts).await?;
         Ok(())
     }

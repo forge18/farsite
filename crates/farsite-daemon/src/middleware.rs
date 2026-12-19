@@ -1,4 +1,4 @@
-//! Daemon middleware for inline capture/listen, 4-engine trace recording (`EngineTab`),
+//! Daemon middleware for inline capture/listen, cross-engine trace recording (`EngineTab`),
 //! and frame-origin-aware Vault secret resolution.
 
 use crate::capture::{FilmstripSchedule, encode_inline_capture};
@@ -11,7 +11,7 @@ use crate::vault::{
     vault_generate_totp_for_origin, vault_list, vault_resolve_secret_for_origin,
     vault_set_totp_with_origin, vault_set_with_origin,
 };
-use farsite_paint::{PaintBackend, RenderedFrame};
+use farsite_paint::{RenderedFrame};
 use farsite_proto::{
     ActionDiagnostic, ActionOp, DiagnosticCode, EngineKind, InlineCaptureOptions, IpcCommand,
     IpcRequest, IpcResponse, ListenOptions, PageSnapshot, SnapshotRef, TraceOp, VaultOp,
@@ -31,16 +31,14 @@ fn diag_err(code: DiagnosticCode, message: impl Into<String>) -> ActionDiagnosti
 pub async fn capture_active_frame(
     session: &mut Session,
     preferred_engine: EngineKind,
-    paint_backend: PaintBackend,
 ) -> Option<RenderedFrame> {
     let mut tab = EngineTab::from_active_session(session, preferred_engine)?;
-    tab.capture_inline_frame(paint_backend).await.ok()
+    tab.capture_inline_frame().await.ok()
 }
 
 pub async fn run_inline_capture(
     session: &mut Session,
     preferred_engine: EngineKind,
-    paint_backend: PaintBackend,
     pre_frame: Option<RenderedFrame>,
     cap: &InlineCaptureOptions,
 ) -> Result<serde_json::Value, String> {
@@ -69,7 +67,7 @@ pub async fn run_inline_capture(
                 }
             }
             prev_offset = offset;
-            let frame = tab.capture_inline_frame(paint_backend).await?;
+            let frame = tab.capture_inline_frame().await?;
             let ts = if has_pre {
                 started.elapsed().as_millis().max(1) as u64
             } else {
@@ -79,7 +77,7 @@ pub async fn run_inline_capture(
         }
         captured
     } else {
-        vec![(0, tab.capture_inline_frame(paint_backend).await?)]
+        vec![(0, tab.capture_inline_frame().await?)]
     };
 
     encode_inline_capture(active_engine, frames, cap)
@@ -113,7 +111,6 @@ pub async fn collect_active_listen(
     while remaining > 0 {
         let step = remaining.min(50);
         tokio::time::sleep(Duration::from_millis(step)).await;
-        tab.drain_tick();
         remaining -= step;
     }
     let raw = tab
@@ -202,15 +199,14 @@ pub async fn stop_trace_session(
             .then(|| format!("{} {} -> {}", e.method, e.final_url, e.status))
     });
     let mut js_errors = Vec::new();
-    let net = session.net.clone();
+
     for engine in [
-        EngineKind::Native,
         EngineKind::Chrome,
         EngineKind::Firefox,
         EngineKind::Webkit,
     ] {
         if let Ok(mut tab) = EngineTab::from_session(session, engine) {
-            let diag = tab.diagnostics(&net).await;
+            let diag = tab.diagnostics().await;
             if let Some(arr) = diag["js_errors"].as_array() {
                 for e in arr {
                     if let Some(msg) = e.as_str() {
@@ -218,8 +214,8 @@ pub async fn stop_trace_session(
                     }
                 }
             }
-            if engine != EngineKind::Native {
-                for entry in tab.network_history_json(&net, true).await {
+            {
+                for entry in tab.network_history_json(true).await {
                     let m = entry["method"].as_str().unwrap_or("GET");
                     let u = entry["url"].as_str().unwrap_or("");
                     let st = entry["status"].as_u64().unwrap_or(0);

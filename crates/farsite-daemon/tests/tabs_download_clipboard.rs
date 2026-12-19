@@ -88,7 +88,7 @@ async fn start_workbench_server() -> String {
 }
 
 #[tokio::test]
-async fn native_tabs_and_auto_popup_capture() {
+async fn chrome_tabs_and_auto_popup_capture() {
     let sb = TestSandbox::new("phase9_tabs");
     let base = start_workbench_server().await;
     let mut daemon = isolated_daemon(&sb);
@@ -134,7 +134,7 @@ async fn native_tabs_and_auto_popup_capture() {
 }
 
 #[tokio::test]
-async fn native_content_aware_download_and_policy_enforcement() {
+async fn chrome_content_aware_download_and_policy_enforcement() {
     let sb = TestSandbox::new("phase9_downloads");
     let base = start_workbench_server().await;
     let mut daemon = isolated_daemon(&sb);
@@ -186,7 +186,7 @@ async fn native_content_aware_download_and_policy_enforcement() {
 }
 
 #[tokio::test]
-async fn native_virtual_clipboard_is_session_isolated() {
+async fn chrome_virtual_clipboard_is_session_isolated() {
     let sb = TestSandbox::new("phase9_clipboard");
     let base = start_workbench_server().await;
     let mut daemon = isolated_daemon(&sb);

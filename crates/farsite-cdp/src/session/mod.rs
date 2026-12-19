@@ -900,6 +900,7 @@ impl ChromeTab {
             ))
             .await?;
         let _ = ensure_preload_installed(&self.cdp, &self.session_id).await;
+        self.generation += 1;
         self.refresh_snapshot(sem_opts).await?;
         Ok(())
     }

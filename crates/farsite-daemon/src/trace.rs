@@ -2,7 +2,6 @@
 
 use crate::engine_tab::EngineTab;
 use farsite_cache::{RecipeMatch, RouteCache, normalize_route, resolve_target_fingerprint};
-use farsite_paint::PaintBackend;
 use farsite_proto::{
     ActionDiagnostic, ActionOp, DiagnosticCode, Recipe, RecipeStep, RegionSummary, SemanticNode,
     SnapshotRef, TargetFingerprint,
@@ -18,7 +17,7 @@ pub struct RecordedStep {
     pub step: RecipeStep,
 }
 
-/// Engine-agnostic PII-free [`RecipeStep`] recorder shared across all four engines.
+/// Engine-agnostic PII-free [`RecipeStep`] recorder shared across all three engines.
 pub fn record_step_from_graph(
     url: &str,
     graph: &SemanticGraph,
@@ -199,7 +198,6 @@ pub async fn replay_recipe_from_path(
     path: &Path,
     settle_timeout: Duration,
     sem_opts: SemanticOptions,
-    paint_backend: PaintBackend,
 ) -> Result<ReplayReport, ActionDiagnostic> {
     let recipe = load_recipe_from_path(path)?;
 
@@ -234,7 +232,7 @@ pub async fn replay_recipe_from_path(
         };
 
         if let Err(d) = tab
-            .act(matched_ref, &op, settle_timeout, sem_opts, paint_backend)
+            .act(matched_ref, &op, settle_timeout, sem_opts)
             .await
         {
             return Ok(ReplayReport {

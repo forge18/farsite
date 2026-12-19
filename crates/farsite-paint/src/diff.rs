@@ -2,7 +2,7 @@
 //! dirty-region bounding box clustering, and `@g:e` semantic ref correlation.
 
 use crate::annotate::draw_rect_outline;
-use crate::offscreen::{ActiveBackend, PaintError, RenderedFrame};
+use crate::offscreen::{PaintError, RenderedFrame};
 use farsite_proto::{DiffShotReport, Rect, SnapshotRef};
 
 /// Compare `baseline` and `current` using perceptual YIQ distance (ignoring subpixel noise
@@ -57,7 +57,6 @@ pub fn diff_frames(
         width: w,
         height: h,
         rgba: diff_rgba,
-        backend: ActiveBackend::Cpu,
     };
     for box_rect in &diff_boxes {
         draw_rect_outline(&mut diff_frame, *box_rect, 2, [234, 179, 8, 255]);

@@ -318,7 +318,6 @@ pub async fn handle_chrome_request(
                             &mut crate::engine_tab::EngineTab::Chrome(&mut tab),
                             settle_timeout,
                             sem_opts,
-                            farsite_paint::PaintBackend::Cpu,
                         )
                         .await;
                     }

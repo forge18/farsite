@@ -1,5 +1,5 @@
 //! Integration tests for modern web gap closures:
-//! - Native `<a href>` default link navigation + `preventDefault()` + history `back`/`forward`
+//! - Chrome `<a href>` default link navigation + `preventDefault()` + history `back`/`forward`
 //! - `scene` introspection (SVG / custom `window.__farsiteScene()`)
 //! - `clock step`, `scroll --ref`, `storage indexeddb|cache`, and `targets`/`attach-target` routing
 
@@ -78,7 +78,7 @@ async fn find_ref(
 }
 
 #[tokio::test]
-async fn native_link_navigation_respects_prevent_default_and_history() {
+async fn chrome_link_navigation_respects_prevent_default_and_history() {
     let sb = TestSandbox::new("web-gaps-links");
     let mut daemon = isolated_daemon(&sb);
     let opts = RequestOptions::default();
@@ -173,7 +173,7 @@ async fn scene_clock_step_storage_and_targets_commands_dispatch() {
         panic!("expected Map");
     };
 
-    // Scene inspects custom hook on native engine too.
+    // Scene inspects custom hook on Chrome.
     let IpcResponse::Json { value: scene } = daemon
         .handle_request(req(
             IpcCommand::Scene {
@@ -209,12 +209,10 @@ async fn scene_clock_step_storage_and_targets_commands_dispatch() {
         ));
     }
 
-    // Targets returns a clear diagnostic when no CDP endpoint is active.
-    let IpcResponse::Error { diagnostic } = daemon
-        .handle_request(req(IpcCommand::Targets, opts.clone()))
-        .await
-    else {
-        panic!("expected Targets Error when no CDP endpoint is active");
-    };
-    assert!(diagnostic.message.contains("--connect"));
+    // The default browser exposes real CDP targets while running.
+    let IpcResponse::Json { value } = daemon.handle_request(req(IpcCommand::Targets, opts.clone())).await
+        else { panic!("expected Chrome targets"); };
+    assert!(value["targets"].as_array().is_some_and(|targets| !targets.is_empty()));
+    daemon.shutdown().await;
+
 }

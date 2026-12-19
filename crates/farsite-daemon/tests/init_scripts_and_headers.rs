@@ -9,8 +9,8 @@ use farsite_proto::{InitScriptOp, IpcCommand, IpcResponse, NetOp, RequestOptions
 use farsite_testkit::{TestSandbox, parse_http_header, start_html_server, start_http_server};
 
 #[tokio::test]
-async fn native_init_script_runs_before_page_scripts() {
-    let sandbox = TestSandbox::new("p12-init-script-native");
+async fn chrome_init_script_runs_before_page_scripts() {
+    let sandbox = TestSandbox::new("p12-init-script-chrome");
     let mut daemon = isolated_daemon(&sandbox);
     let opts = RequestOptions::default();
     let base = start_html_server(
@@ -57,8 +57,8 @@ async fn native_init_script_runs_before_page_scripts() {
 }
 
 #[tokio::test]
-async fn native_extra_headers_sent_and_auto_redacted() {
-    let sandbox = TestSandbox::new("p12-headers-native");
+async fn chrome_extra_headers_sent_and_auto_redacted() {
+    let sandbox = TestSandbox::new("p12-headers-chrome");
     let mut daemon = isolated_daemon(&sandbox);
     let opts = RequestOptions::default();
 

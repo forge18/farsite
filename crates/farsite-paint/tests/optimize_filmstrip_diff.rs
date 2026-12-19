@@ -1,5 +1,5 @@
 use farsite_paint::{
-    ActiveBackend, RenderedFrame, compose_filmstrip, decode_image_to_frame, diff_frames,
+    RenderedFrame, compose_filmstrip, decode_image_to_frame, diff_frames,
     frames_differ_significantly, optimize_frame,
 };
 use farsite_proto::{Rect, ShotFormat, SnapshotRef};
@@ -13,7 +13,6 @@ fn make_frame(width: u32, height: u32, fill: [u8; 4]) -> RenderedFrame {
         width,
         height,
         rgba,
-        backend: ActiveBackend::Cpu,
     }
 }
 
@@ -130,4 +129,17 @@ fn diff_shot_computes_perceptual_diff_boxes_and_affected_refs() {
     assert_eq!(report.diff_boxes.len(), 1);
     assert_eq!(report.affected_refs, vec![btn_ref]);
     assert!(diff_img.has_visual_variance());
+}
+
+
+#[test]
+fn encodes_pure_rgba_frames_as_pdf() {
+    let frame = make_frame(120, 80, [255, 0, 0, 255]);
+    let pdf = farsite_paint::encode_frame_as_pdf(&frame).unwrap();
+    let landscape = farsite_paint::encode_frame_as_pdf_with_options(&frame, Some("A4"), true, 12.0).unwrap();
+    for bytes in [pdf, landscape] {
+        assert!(bytes.starts_with(b"%PDF-1.4"));
+        assert!(bytes.ends_with(b"%%EOF\n"));
+        assert!(bytes.windows(5).any(|w| w == b"/Page"));
+    }
 }

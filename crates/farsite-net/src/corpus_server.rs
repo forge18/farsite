@@ -65,6 +65,9 @@ impl Drop for CorpusServer {
 }
 
 fn serve_path(root: &Path, path: &str) -> (&'static str, &'static str, Vec<u8>) {
+    if path == "/favicon.ico" {
+        return ("204 No Content", "image/x-icon", Vec::new());
+    }
     if path == "/api/fail-500" {
         return (
             "500 Internal Server Error",
