@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Registration Validation</title>
+  <style>
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1a1a1a; background: #fff; line-height: 1.5; }
+header, nav, main, aside, footer, section { box-sizing: border-box; }
+.container { max-width: 960px; margin: 0 auto; padding: 16px; }
+.btn { display: inline-block; padding: 8px 14px; border: 1px solid #333; background: #f5f5f5; cursor: pointer; border-radius: 4px; }
+.btn-primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.btn-danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+.error { color: #b91c1c; font-size: 0.9em; }
+.card { border: 1px solid #ddd; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+.hidden { display: none; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+</style>
+  
+</head>
+<body>
+<main class="container">
+  <h1>Create Account</h1>
+  <form id="reg-form" novalidate>
+    <div>
+      <label for="username">Username</label>
+      <input id="username" name="username" aria-invalid="true" aria-describedby="username-err" value="a" />
+      <span id="username-err" class="error" role="alert">Username must be at least 3 characters.</span>
+    </div>
+    <div>
+      <label for="age">Age</label>
+      <input id="age" name="age" type="number" aria-invalid="true" aria-describedby="age-err" value="12" />
+      <span id="age-err" class="error" role="alert">Must be 18 or older.</span>
+    </div>
+    <button id="submit-btn" type="submit" disabled>Create Account</button>
+  </form>
+</main>
+<script>const u = document.getElementById('username'), a = document.getElementById('age'), b = document.getElementById('submit-btn');
+function check(){ b.disabled = !(u.value.length >= 3 && Number(a.value) >= 18); }
+u.addEventListener('input', check); a.addEventListener('input', check);</script>
+</body>
+</html>

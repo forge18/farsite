@@ -1,0 +1,17 @@
+[package]
+name = "farsite-semantic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+farsite-dom.workspace = true
+farsite-layout.workspace = true
+farsite-proto.workspace = true
+thiserror.workspace = true

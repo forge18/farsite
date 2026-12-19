@@ -1,0 +1,155 @@
+{
+  "count": 25,
+  "pages": [
+    {
+      "id": "01",
+      "file": "01-static-article.html",
+      "category": "static",
+      "title": "Farsite Architecture Overview"
+    },
+    {
+      "id": "02",
+      "file": "02-login-form.html",
+      "category": "forms",
+      "title": "Sign In"
+    },
+    {
+      "id": "03",
+      "file": "03-validation-errors.html",
+      "category": "forms",
+      "title": "Registration Validation"
+    },
+    {
+      "id": "04",
+      "file": "04-cookie-overlay.html",
+      "category": "overlays",
+      "title": "Cookie Consent Overlay"
+    },
+    {
+      "id": "05",
+      "file": "05-promo-modal.html",
+      "category": "overlays",
+      "title": "Promo Modal"
+    },
+    {
+      "id": "06",
+      "file": "06-data-table.html",
+      "category": "tables",
+      "title": "Invoice Table"
+    },
+    {
+      "id": "07",
+      "file": "07-paginated-list.html",
+      "category": "lists",
+      "title": "Paginated Products"
+    },
+    {
+      "id": "08",
+      "file": "08-infinite-scroll.html",
+      "category": "lists",
+      "title": "Infinite Feed"
+    },
+    {
+      "id": "09",
+      "file": "09-virtualized-list.html",
+      "category": "lists",
+      "title": "Virtualized Directory"
+    },
+    {
+      "id": "10",
+      "file": "10-async-combobox.html",
+      "category": "widgets",
+      "title": "City Autocomplete"
+    },
+    {
+      "id": "11",
+      "file": "11-date-picker.html",
+      "category": "widgets",
+      "title": "Booking Dates"
+    },
+    {
+      "id": "12",
+      "file": "12-div-soup-buttons.html",
+      "category": "messy-dom",
+      "title": "Clickable Div Soup"
+    },
+    {
+      "id": "13",
+      "file": "13-icon-only-toolbar.html",
+      "category": "messy-dom",
+      "title": "Icon Toolbar"
+    },
+    {
+      "id": "14",
+      "file": "14-multi-step-wizard.html",
+      "category": "spa",
+      "title": "Onboarding Wizard"
+    },
+    {
+      "id": "15",
+      "file": "15-spa-tabs-routing.html",
+      "category": "spa",
+      "title": "SPA Tabs & Routing"
+    },
+    {
+      "id": "16",
+      "file": "16-search-filters.html",
+      "category": "search",
+      "title": "Search & Facets"
+    },
+    {
+      "id": "17",
+      "file": "17-dashboard-metrics.html",
+      "category": "dashboard",
+      "title": "Ops Dashboard"
+    },
+    {
+      "id": "18",
+      "file": "18-nested-scroll-panes.html",
+      "category": "layout",
+      "title": "Nested Scroll Panes"
+    },
+    {
+      "id": "19",
+      "file": "19-sticky-header-occlusion.html",
+      "category": "occlusion",
+      "title": "Sticky Header Occlusion"
+    },
+    {
+      "id": "20",
+      "file": "20-file-upload-form.html",
+      "category": "forms",
+      "title": "Document Upload"
+    },
+    {
+      "id": "21",
+      "file": "21-rich-text-editor.html",
+      "category": "widgets",
+      "title": "Rich Text Composer"
+    },
+    {
+      "id": "22",
+      "file": "22-destructive-actions.html",
+      "category": "guardrails",
+      "title": "Danger Zone"
+    },
+    {
+      "id": "23",
+      "file": "23-structured-metadata.html",
+      "category": "semantics",
+      "title": "Structured Hints & JSON-LD"
+    },
+    {
+      "id": "24",
+      "file": "24-console-network-errors.html",
+      "category": "diagnostics",
+      "title": "Diagnostics Stress Page"
+    },
+    {
+      "id": "25",
+      "file": "25-shadow-and-iframe.html",
+      "category": "boundaries",
+      "title": "Shadow DOM & Iframe"
+    }
+  ]
+}

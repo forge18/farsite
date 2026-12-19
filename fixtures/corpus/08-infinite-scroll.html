@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Infinite Feed</title>
+  <style>
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1a1a1a; background: #fff; line-height: 1.5; }
+header, nav, main, aside, footer, section { box-sizing: border-box; }
+.container { max-width: 960px; margin: 0 auto; padding: 16px; }
+.btn { display: inline-block; padding: 8px 14px; border: 1px solid #333; background: #f5f5f5; cursor: pointer; border-radius: 4px; }
+.btn-primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.btn-danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+.error { color: #b91c1c; font-size: 0.9em; }
+.card { border: 1px solid #ddd; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+.hidden { display: none; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+</style>
+  
+</head>
+<body>
+<main class="container">
+  <h1>Activity Feed</h1>
+  <div id="feed" style="max-height:300px;overflow-y:auto;border:1px solid #ccc;padding:8px;"></div>
+  <button id="load-more" class="btn" style="margin-top:8px;">Load More</button>
+</main>
+<script>let count = 0;
+function appendBatch(n){
+  const f = document.getElementById('feed');
+  for (let i=0;i<n;i++){ count++; const d=document.createElement('div'); d.className='card'; d.textContent='Event #' + count; f.appendChild(d); }
+}
+document.getElementById('load-more').addEventListener('click', () => appendBatch(5));
+appendBatch(5);</script>
+</body>
+</html>

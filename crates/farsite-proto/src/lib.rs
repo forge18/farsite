@@ -1,0 +1,918 @@
+//! Shared wire schemas, snapshot reference types, PageSnapshot IR, and IPC envelopes for farsite.
+
+pub mod ir;
+pub mod paths;
+
+pub use ir::{
+    A11yOptions, ApiAction, AssertOp, BrowserProfile, ClipboardOp, ClockOp, CoverageOp,
+    DialogAction, DiffShotReport, DownloadOp, EmulateConfig, EngineKind, ExpectationOutcome,
+    FilmstripStart, FindHit, FindQuery, FocusedSummary, FrameInfo, FrameOp, GetProp, HttpPolicy,
+    InitScriptOp, InlineCaptureOptions, InterceptAction, InterceptStage, IsState, ListenOptions,
+    MouseOp, PageHealthReport, PageHealthStatus, PageSnapshot, PdfOptions, ProbeOp, RawNode,
+    ReadFormat, ShotFormat, ShotOptions, SwOp, TabOp, TraceOp, VaultOp, WaitElementState, WaitSpec,
+    WcagLevel, WebAuthnOp, WindowOp, WsOp,
+};
+pub use paths::{farsite_cache_dir, format_display_path, normalize_os_path, user_home_dir};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+use std::str::FromStr;
+use thiserror::Error;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ProtoError {
+    #[error("invalid snapshot ref '{0}': expected '@g<gen>:e<id>'")]
+    InvalidSnapshotRef(String),
+    #[error("invalid region id '{0}': expected 'r<id>'")]
+    InvalidRegionId(String),
+}
+
+/// Snapshot-qualified element reference (`@g<generation>:e<node_id>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SnapshotRef {
+    pub generation: u64,
+    pub node_id: u64,
+}
+
+impl SnapshotRef {
+    pub const fn new(generation: u64, node_id: u64) -> Self {
+        Self {
+            generation,
+            node_id,
+        }
+    }
+
+    pub const fn is_fresh(&self, current_generation: u64) -> bool {
+        self.generation == current_generation
+    }
+}
+
+impl fmt::Display for SnapshotRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "@g{}:e{}", self.generation, self.node_id)
+    }
+}
+
+impl FromStr for SnapshotRef {
+    type Err = ProtoError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let rest = s
+            .strip_prefix("@g")
+            .ok_or_else(|| ProtoError::InvalidSnapshotRef(s.to_string()))?;
+        let (gen_str, id_str) = rest
+            .split_once(":e")
+            .ok_or_else(|| ProtoError::InvalidSnapshotRef(s.to_string()))?;
+        let generation = gen_str
+            .parse::<u64>()
+            .map_err(|_| ProtoError::InvalidSnapshotRef(s.to_string()))?;
+        let node_id = id_str
+            .parse::<u64>()
+            .map_err(|_| ProtoError::InvalidSnapshotRef(s.to_string()))?;
+        Ok(Self {
+            generation,
+            node_id,
+        })
+    }
+}
+
+impl Serialize for SnapshotRef {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for SnapshotRef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Compact region identifier (`r<id>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RegionId(pub u64);
+
+impl fmt::Display for RegionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "r{}", self.0)
+    }
+}
+
+impl FromStr for RegionId {
+    type Err = ProtoError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let id = s
+            .strip_prefix('r')
+            .ok_or_else(|| ProtoError::InvalidRegionId(s.to_string()))?
+            .parse::<u64>()
+            .map_err(|_| ProtoError::InvalidRegionId(s.to_string()))?;
+        Ok(Self(id))
+    }
+}
+
+impl Serialize for RegionId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for RegionId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionKind {
+    Nav,
+    Main,
+    Form,
+    Dialog,
+    Table,
+    List,
+    Aside,
+    Header,
+    Footer,
+    Toolbar,
+    Section,
+}
+
+impl fmt::Display for RegionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Nav => "nav",
+            Self::Main => "main",
+            Self::Form => "form",
+            Self::Dialog => "dialog",
+            Self::Table => "table",
+            Self::List => "list",
+            Self::Aside => "aside",
+            Self::Header => "header",
+            Self::Footer => "footer",
+            Self::Toolbar => "toolbar",
+            Self::Section => "section",
+        };
+        f.write_str(s)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegionSummary {
+    pub id: RegionId,
+    pub kind: RegionKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub interactive_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegionMap {
+    pub url: String,
+    pub title: String,
+    pub generation: u64,
+    pub regions: Vec<RegionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_health: Option<PageHealthReport>,
+}
+
+impl RegionMap {
+    pub fn format_compact(&self) -> String {
+        let mut out = format!("{} — {} [g{}]", self.title, self.url, self.generation);
+        if let Some(health) = &self.page_health
+            && health.status != PageHealthStatus::Ready
+        {
+            out.push_str(&format!(" [health={}", health.status));
+            if health.handoff_recommended {
+                out.push_str(" handoff=human");
+            }
+            out.push(']');
+        }
+        out.push('\n');
+        for r in &self.regions {
+            out.push_str(&format!("  {} {}", r.id, r.kind));
+            if let Some(label) = &r.label {
+                out.push_str(&format!(" \"{}\"", label));
+            }
+            out.push_str(&format!(" ({} interactive)", r.interactive_count));
+            if let Some(hint) = &r.hint {
+                out.push_str(&format!(" — {}", hint));
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeState {
+    Disabled,
+    Checked,
+    Expanded,
+    Selected,
+    Invalid,
+    Required,
+    Readonly,
+    Focused,
+    Hidden,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SemanticNode {
+    pub r#ref: SnapshotRef,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<NodeState>,
+    pub rect: Rect,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occluded_by: Option<SnapshotRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listeners: Vec<String>,
+    pub region_id: RegionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZoomView {
+    pub generation: u64,
+    pub region: RegionSummary,
+    pub nodes: Vec<SemanticNode>,
+}
+
+impl ZoomView {
+    pub fn format_compact(&self) -> String {
+        let mut out = format!("{} {} [g{}]\n", self.region.id, self.region.kind, self.generation);
+        for n in &self.nodes {
+            out.push_str(&format!("  {} {}", n.r#ref, n.role));
+            if let Some(name) = &n.name {
+                out.push_str(&format!(" \"{}\"", name));
+            }
+            if let Some(val) = &n.value {
+                out.push_str(&format!(" val=\"{}\"", val));
+            }
+            if let Some(occ) = &n.occluded_by {
+                out.push_str(&format!(" [occluded_by={}]", occ));
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SemanticDiff {
+    pub from_gen: u64,
+    pub to_gen: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url_changed: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<SemanticNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<SnapshotRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updated: Vec<SemanticNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialogs_opened: Vec<RegionSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors_appeared: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused: Option<FocusedSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup_opened: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expectations: Vec<ExpectationOutcome>,
+    pub no_effect: bool,
+}
+
+impl SemanticDiff {
+    pub fn format_compact(&self) -> String {
+        if self.no_effect
+            && self.focused.is_none()
+            && self.popup_opened.is_none()
+            && self.expectations.is_empty()
+        {
+            return format!("g{} -> g{}: NO_EFFECT\n", self.from_gen, self.to_gen);
+        }
+        let mut out = if self.no_effect && self.focused.is_none() && self.popup_opened.is_none() {
+            format!("g{} -> g{}: NO_EFFECT\n", self.from_gen, self.to_gen)
+        } else {
+            format!("g{} -> g{}\n", self.from_gen, self.to_gen)
+        };
+        if let Some(url) = &self.url_changed {
+            out.push_str(&format!("  url: {}\n", url));
+        }
+        if let Some(tid) = self.popup_opened {
+            out.push_str(&format!("  +popup tab:{tid}\n"));
+        }
+        if let Some(f) = &self.focused {
+            out.push_str(&format!(
+                "  focus: {} {} \"{}\"\n",
+                f.r#ref,
+                f.role,
+                f.name.as_deref().unwrap_or("")
+            ));
+        }
+        for d in &self.dialogs_opened {
+            out.push_str(&format!("  +dialog {} {}\n", d.id, d.label.as_deref().unwrap_or("")));
+        }
+        for err in &self.errors_appeared {
+            out.push_str(&format!("  !error {}\n", err));
+        }
+        for n in &self.added {
+            out.push_str(&format!(
+                "  +{} {} \"{}\"\n",
+                n.r#ref,
+                n.role,
+                n.name.as_deref().unwrap_or("")
+            ));
+        }
+        for n in &self.updated {
+            out.push_str(&format!(
+                "  ~{} {} \"{}\"\n",
+                n.r#ref,
+                n.role,
+                n.name.as_deref().unwrap_or("")
+            ));
+        }
+        for r in &self.removed {
+            out.push_str(&format!("  -{}\n", r));
+        }
+        for exp in &self.expectations {
+            let status = if exp.passed { "PASS" } else { "FAIL" };
+            out.push_str(&format!("  expect {status} {}: {}\n", exp.expr, exp.detail));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DiagnosticCode {
+    Occluded,
+    Disabled,
+    Detached,
+    StaleRef,
+    NoListener,
+    LoopDetected,
+    BlockedByGuardrail,
+    SettleTimeout,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionDiagnostic {
+    pub code: DiagnosticCode,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<SnapshotRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocking_ref: Option<SnapshotRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_ref: Option<SnapshotRef>,
+}
+
+/// Strictly structural, PII-free target fingerprint for cached recipes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetFingerprint {
+    pub region_kind: RegionKind,
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipeStep {
+    pub target: TargetFingerprint,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub param_slot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_url_pattern: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recipe {
+    pub version: u32,
+    pub origin: String,
+    pub route_template: String,
+    pub steps: Vec<RecipeStep>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractFormat {
+    Md,
+    Json,
+    Table,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ActionOp {
+    Click,
+    ClickAt { x: f32, y: f32 },
+    DoubleClick,
+    RightClick,
+    Hover,
+    Focus,
+    Blur,
+    Check,
+    Uncheck,
+    Drag { from_x: f32, from_y: f32, to_x: f32, to_y: f32, steps: u8 },
+    DragTo { target: SnapshotRef },
+    Tap,
+    Swipe { dx: i32, dy: i32, steps: u8 },
+    Type { text: String, clear: bool },
+    Press { key: String },
+    KeyDown { key: String },
+    KeyUp { key: String },
+    Select { value: String },
+    Scroll { dx: i32, dy: i32 },
+    Upload { path: String },
+    UploadFiles { paths: Vec<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageScope {
+    Cookies,
+    Local,
+    Session,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum StorageOp {
+    List,
+    Get { key: String },
+    Set { key: String, value: String },
+    SetPartitioned {
+        key: String,
+        value: String,
+        partition_key: String,
+    },
+    Delete { key: String },
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum NetOp {
+    List,
+    Inspect { request_id: u64 },
+    Body { request_id: u64 },
+    Mock { url_pattern: String, status: u16, body: String },
+    RouteList,
+    Unroute {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url_pattern: Option<String>,
+    },
+    Curl { request_id: u64, include_auth: bool },
+    ReplayHar {
+        path: String,
+        #[serde(default)]
+        ignore_params: Vec<String>,
+        #[serde(default)]
+        scrub_pii: bool,
+        #[serde(default)]
+        strict: bool,
+    },
+    HeadersList,
+    HeadersSet { headers: Vec<(String, String)> },
+    HeadersClear,
+    Intercept {
+        url_pattern: String,
+        #[serde(default)]
+        action: InterceptAction,
+        #[serde(default)]
+        stage: InterceptStage,
+        #[serde(default = "default_intercept_status")]
+        status: u16,
+        #[serde(default)]
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        patch_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace_body: Option<String>,
+        #[serde(default)]
+        set_headers: Vec<(String, String)>,
+        #[serde(default)]
+        delay_ms: u64,
+    },
+    RouteHits {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url_pattern: Option<String>,
+    },
+}
+
+fn default_intercept_status() -> u16 {
+    200
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum EnvOp {
+    List,
+    Get { key: String },
+    Set { key: String, value: String },
+    Clear,
+    Load { path: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestOptions {
+    pub session: Option<String>,
+    #[serde(default)]
+    pub engine: EngineKind,
+    #[serde(default)]
+    pub profile: Option<BrowserProfile>,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub landscape: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub confirm_writes: bool,
+    #[serde(default)]
+    pub clear_overlays: bool,
+    #[serde(default)]
+    pub mask_untrusted: bool,
+    #[serde(default)]
+    pub http_policy: HttpPolicy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fake_audio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<InlineCaptureOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<ListenOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_bypass: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_auth: Option<String>,
+    #[serde(default)]
+    pub ignore_https_errors: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expect: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcCommand {
+    Open { url: String, headed: bool },
+    Back,
+    Forward,
+    Reload,
+    Tabs,
+    Tab { op: TabOp },
+    Attach { tab: u64 },
+    Detach { tab: u64 },
+    Map,
+    Zoom { region: RegionId },
+    Find(FindQuery),
+    FindSelector {
+        selector: String,
+        #[serde(default)]
+        xpath: bool,
+        #[serde(default = "default_selector_limit")]
+        limit: usize,
+        #[serde(default = "default_true_flag")]
+        pierce_shadow: bool,
+    },
+    Frames,
+    Frame { op: FrameOp },
+    Get {
+        prop: GetProp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<SnapshotRef>,
+    },
+    Is {
+        state: IsState,
+        target: SnapshotRef,
+    },
+    Mouse { op: MouseOp },
+    ScrollPage { dx: i32, dy: i32 },
+    ScrollIntoView { target: SnapshotRef },
+    TypeFocused { text: String },
+    SetContent { html: String },
+    AddStyleTag {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    AddScriptTag {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    Highlight { target: SnapshotRef },
+    Coverage { op: CoverageOp },
+    Vault { op: VaultOp },
+    InitScript { op: InitScriptOp },
+    Batch { commands: Vec<IpcCommand> },
+    Query { include: Vec<String> },
+    Act {
+        target: SnapshotRef,
+        action: ActionOp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adaptive_key: Option<String>,
+    },
+    Press { key: String },
+    KeyDown { key: String },
+    KeyUp { key: String },
+    Wait(WaitSpec),
+    Download { op: DownloadOp },
+    Clipboard { op: ClipboardOp },
+    Fill { form: RegionId, fields: Vec<(String, String)> },
+    Pick { target: SnapshotRef, value: String },
+    SetDate { target: SnapshotRef, iso_date: String },
+    Extract {
+        region: RegionId,
+        format: ExtractFormat,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<String>,
+    },
+    Collect { list: RegionId, limit: Option<usize> },
+    Net { op: NetOp },
+    ScanJs {
+        endpoints: bool,
+        routes: bool,
+        graphql: bool,
+    },
+    ApiList,
+    ApiCall {
+        id: u64,
+        data: Option<String>,
+        #[serde(default)]
+        assertions: Vec<String>,
+    },
+    Req {
+        method: String,
+        url: String,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        data: Option<String>,
+        #[serde(default)]
+        assertions: Vec<String>,
+    },
+    Env { op: EnvOp },
+    DomInspect {
+        target: SnapshotRef,
+        styles: bool,
+        html: bool,
+        listeners: bool,
+    },
+    Eval { expression: String },
+    Storage { scope: StorageScope, op: StorageOp },
+    StorageStateSave { path: String },
+    StorageStateLoad { path: String },
+    Emulate(EmulateConfig),
+    Dialog {
+        action: DialogAction,
+        prompt: Option<String>,
+    },
+    Speech {
+        transcript: String,
+        interim: bool,
+        confidence: f32,
+        lang: Option<String>,
+        wav_out: Option<String>,
+    },
+    Listen(ListenOptions),
+    Perf,
+    Vitals,
+    Read {
+        #[serde(default)]
+        format: ReadFormat,
+    },
+    Links {
+        #[serde(default)]
+        same_origin: bool,
+        #[serde(default)]
+        check_broken: bool,
+        #[serde(default)]
+        include_sitemap: bool,
+    },
+    AuditSecurity,
+    Memory {
+        #[serde(default)]
+        set_baseline: bool,
+        #[serde(default)]
+        diff_baseline: bool,
+    },
+    Crawl {
+        url: String,
+        #[serde(default = "default_crawl_max_pages")]
+        max_pages: usize,
+        #[serde(default = "default_crawl_max_depth")]
+        max_depth: usize,
+        #[serde(default = "default_true_flag")]
+        same_origin: bool,
+        #[serde(default = "default_true_flag")]
+        respect_robots: bool,
+        #[serde(default)]
+        format: ReadFormat,
+    },
+    Window {
+        op: WindowOp,
+    },
+    Diag,
+    Probe(ProbeOp),
+    Shot(ShotOptions),
+    DiffShot {
+        baseline: String,
+        threshold: f32,
+        out: Option<String>,
+        base64: bool,
+    },
+    Pdf(PdfOptions),
+    Har {
+        path: String,
+        #[serde(default)]
+        scrub_pii: bool,
+    },
+    Clock { op: ClockOp },
+    Ws { op: WsOp },
+    Sw { op: SwOp },
+    A11y(A11yOptions),
+    WebAuthn { op: WebAuthnOp },
+    Assert { op: AssertOp },
+    Trace { op: TraceOp },
+    Install { browser: EngineKind },
+    InstallList,
+    Checkpoint { name: String },
+    Fork { name: String },
+    Rewind { name: String },
+    ExportRecipe { path: String },
+    Replay { path: String },
+    SessionList,
+    SessionClose { name: Option<String> },
+    SessionCloseAll,
+    SessionDetach { name: Option<String> },
+    DaemonStatus,
+    DaemonStop,
+}
+
+fn default_selector_limit() -> usize {
+    10
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_crawl_max_pages() -> usize {
+    20
+}
+
+fn default_crawl_max_depth() -> usize {
+    2
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IpcRequest {
+    pub options: RequestOptions,
+    pub command: IpcCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum IpcResponse {
+    Map(RegionMap),
+    Zoom(ZoomView),
+    Diff {
+        diff: SemanticDiff,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diagnostic: Option<ActionDiagnostic>,
+    },
+    Text { content: String },
+    Json { value: serde_json::Value },
+    Error { diagnostic: ActionDiagnostic },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_ref_roundtrip() {
+        let r = SnapshotRef::new(4, 12);
+        assert_eq!(r.to_string(), "@g4:e12");
+        assert_eq!("@g4:e12".parse::<SnapshotRef>().unwrap(), r);
+        assert!(r.is_fresh(4));
+        assert!(!r.is_fresh(5));
+
+        let json = serde_json::to_string(&r).unwrap();
+        assert_eq!(json, "\"@g4:e12\"");
+        let back: SnapshotRef = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, r);
+    }
+
+    #[test]
+    fn snapshot_ref_rejects_malformed() {
+        for bad in ["e12", "@g4", "@g:e12", "@g4:e", "g4:e12", "@g-1:e2"] {
+            assert!(bad.parse::<SnapshotRef>().is_err(), "expected err for {bad}");
+        }
+    }
+
+    #[test]
+    fn region_id_roundtrip() {
+        let id = RegionId(3);
+        assert_eq!(id.to_string(), "r3");
+        assert_eq!("r3".parse::<RegionId>().unwrap(), id);
+        assert!("x3".parse::<RegionId>().is_err());
+    }
+
+    #[test]
+    fn ipc_request_and_response_roundtrip() {
+        let req = IpcRequest {
+            options: RequestOptions {
+                session: Some("work".into()),
+                dry_run: true,
+                confirm_writes: true,
+                clear_overlays: false,
+                ..RequestOptions::default()
+            },
+            command: IpcCommand::Act {
+                target: SnapshotRef::new(2, 9),
+                action: ActionOp::Click,
+                adaptive_key: None,
+            },
+        };
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: IpcRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, req);
+
+        let resp = IpcResponse::Map(RegionMap {
+            url: "https://example.com".into(),
+            title: "Example".into(),
+            generation: 1,
+            regions: vec![RegionSummary {
+                id: RegionId(1),
+                kind: RegionKind::Form,
+                label: Some("Sign In".into()),
+                interactive_count: 3,
+                hint: None,
+            }],
+            page_health: None,
+        });
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        let resp_back: IpcResponse = serde_json::from_str(&resp_json).unwrap();
+        assert_eq!(resp_back, resp);
+    }
+
+    #[test]
+    fn recipe_roundtrip() {
+        let recipe = Recipe {
+            version: 1,
+            origin: "https://example.com".into(),
+            route_template: "/items/:id".into(),
+            steps: vec![RecipeStep {
+                target: TargetFingerprint {
+                    region_kind: RegionKind::Form,
+                    role: "button".into(),
+                    name: Some("Submit".into()),
+                },
+                action: "click".into(),
+                param_slot: None,
+                expected_url_pattern: Some("/items/:id/done".into()),
+            }],
+        };
+        let encoded = serde_json::to_string(&recipe).unwrap();
+        let decoded: Recipe = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, recipe);
+    }
+}

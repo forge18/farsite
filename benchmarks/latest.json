@@ -1,0 +1,10 @@
+{
+  "sites_tested": 100,
+  "tasks_succeeded": 100,
+  "success_rate_pct": 100.0,
+  "avg_turns_per_task": 2.0,
+  "avg_tokens_per_task": 137.76,
+  "peak_mb_per_session": 0.25604724884033203,
+  "p50_ms": 4,
+  "p95_ms": 5
+}

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Invoice Table</title>
+  <style>
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1a1a1a; background: #fff; line-height: 1.5; }
+header, nav, main, aside, footer, section { box-sizing: border-box; }
+.container { max-width: 960px; margin: 0 auto; padding: 16px; }
+.btn { display: inline-block; padding: 8px 14px; border: 1px solid #333; background: #f5f5f5; cursor: pointer; border-radius: 4px; }
+.btn-primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.btn-danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+.error { color: #b91c1c; font-size: 0.9em; }
+.card { border: 1px solid #ddd; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+.hidden { display: none; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+</style>
+  
+</head>
+<body>
+<main class="container">
+  <h1>Invoices</h1>
+  <table aria-label="Invoices">
+    <thead><tr><th>ID</th><th>Customer</th><th>Amount</th><th>Status</th><th>Action</th></tr></thead>
+    <tbody>
+      <tr><td>INV-1001</td><td>Acme Corp</td><td>$1,200.00</td><td>Paid</td><td><button class="btn">View</button></td></tr>
+      <tr><td>INV-1002</td><td>Globex</td><td>$850.00</td><td>Pending</td><td><button class="btn">Remind</button></td></tr>
+      <tr><td>INV-1003</td><td>Initech</td><td>$4,500.00</td><td>Overdue</td><td><button class="btn btn-danger">Escalate</button></td></tr>
+      <tr><td>INV-1004</td><td>Umbrella</td><td>$320.00</td><td>Paid</td><td><button class="btn">View</button></td></tr>
+    </tbody>
+  </table>
+</main>
+
+</body>
+</html>

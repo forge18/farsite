@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cookie Consent Overlay</title>
+  <style>
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1a1a1a; background: #fff; line-height: 1.5; }
+header, nav, main, aside, footer, section { box-sizing: border-box; }
+.container { max-width: 960px; margin: 0 auto; padding: 16px; }
+.btn { display: inline-block; padding: 8px 14px; border: 1px solid #333; background: #f5f5f5; cursor: pointer; border-radius: 4px; }
+.btn-primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.btn-danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+.error { color: #b91c1c; font-size: 0.9em; }
+.card { border: 1px solid #ddd; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+.hidden { display: none; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+</style>
+  
+</head>
+<body>
+<main class="container">
+  <h1>Quarterly Report</h1>
+  <button id="download-btn" class="btn btn-primary">Download PDF</button>
+</main>
+<div id="cookie-banner" role="dialog" aria-modal="true" aria-label="Cookie Preferences"
+     style="position:fixed;inset:0;background:rgba(0,0,0,0.6);display:flex;align-items:center;justify-content:center;z-index:100;">
+  <div style="background:#fff;padding:24px;border-radius:8px;max-width:420px;">
+    <h2>We use cookies</h2>
+    <p>Accept essential cookies to continue.</p>
+    <button id="accept-cookies" class="btn btn-primary">Accept All</button>
+    <button id="reject-cookies" class="btn">Reject Non-Essential</button>
+  </div>
+</div>
+<script>for (const id of ['accept-cookies','reject-cookies']) {
+  document.getElementById(id).addEventListener('click', () => document.getElementById('cookie-banner').remove());
+}</script>
+</body>
+</html>

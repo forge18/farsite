@@ -1,0 +1,620 @@
+//! Translation from parsed [`Cli`] arguments into wire [`IpcRequest`] envelopes.
+
+mod interact;
+mod net_assert;
+
+use crate::CliError;
+use crate::batch::{norm_path, parse_batch_input};
+use crate::commands::*;
+use farsite_proto::{
+    A11yOptions, ClipboardOp, CoverageOp, DownloadOp, EnvOp, FrameOp, GetProp, HttpPolicy,
+    InitScriptOp, InlineCaptureOptions, IpcCommand, IpcRequest, IsState, ListenOptions, MouseOp,
+    PdfOptions, RequestOptions, ShotOptions, SwOp, TabOp, TraceOp, WaitSpec, WindowOp,
+    normalize_os_path,
+};
+
+impl Cli {
+    pub fn to_ipc_request(&self) -> Result<IpcRequest, CliError> {
+        let http_policy = HttpPolicy {
+            allow_origins: self.allow_origins.clone(),
+            block_origins: self.block_origins.clone(),
+            read_only_http: self.read_only_http,
+            gate_mutations: false,
+        };
+        let is_shot_cmd = matches!(self.command, Commands::Shot { .. });
+        let is_listen_cmd = matches!(self.command, Commands::Listen { .. });
+        let capture = if !is_shot_cmd && (self.shot || self.filmstrip) {
+            Some(InlineCaptureOptions {
+                shot: self.shot,
+                filmstrip: self.filmstrip,
+                start: self.shot_start,
+                duration_ms: self.shot_duration,
+                interval_ms: self.shot_interval,
+                out: self.shot_out.as_deref().map(norm_path),
+                annotate: false,
+                max_width: Some(1024),
+            })
+        } else {
+            None
+        };
+        let listen = if !is_listen_cmd && self.listen {
+            Some(ListenOptions {
+                duration_ms: self.listen_duration,
+                out: self.listen_out.as_deref().map(norm_path),
+                base64: self.listen_out.is_none(),
+                transcribe: self.transcribe,
+                transcribe_cmd: self.transcribe_cmd.clone(),
+            })
+        } else {
+            None
+        };
+        let open_state = match &self.command {
+            Commands::Open { state, .. } => state.as_deref(),
+            _ => None,
+        };
+        let options = RequestOptions {
+            session: self.session.clone(),
+            engine: self.engine.into(),
+            profile: self.profile.map(Into::into),
+            device: self.device.clone(),
+            landscape: self.landscape,
+            dry_run: self.dry_run,
+            confirm_writes: self.confirm_writes,
+            clear_overlays: self.clear_overlays,
+            mask_untrusted: self.mask_untrusted,
+            http_policy,
+            extensions: self.extensions.iter().map(|p| norm_path(p)).collect(),
+            fake_audio: self.fake_audio.as_deref().map(norm_path),
+            capture,
+            listen,
+            proxy: self.proxy.clone(),
+            proxy_bypass: self.proxy_bypass.clone(),
+            http_auth: self.http_auth.clone(),
+            ignore_https_errors: self.ignore_https_errors,
+            state_path: open_state
+                .or(self.state_path.as_deref())
+                .map(norm_path),
+            grant_permissions: self.grant_permissions.clone(),
+            connect: self.connect.clone(),
+            profile_dir: self.profile_dir.as_deref().map(norm_path),
+            frame: self.frame,
+            expect: self.expect.clone(),
+        };
+
+        let command = match &self.command {
+            Commands::Open { url, headed, .. } => IpcCommand::Open {
+                url: url.clone(),
+                headed: *headed,
+            },
+            Commands::Back => IpcCommand::Back,
+            Commands::Forward => IpcCommand::Forward,
+            Commands::Reload => IpcCommand::Reload,
+            Commands::Tabs => IpcCommand::Tabs,
+            Commands::Tab { op } => IpcCommand::Tab {
+                op: match op {
+                    TabSubcommand::List => TabOp::List,
+                    TabSubcommand::New { url } => TabOp::New { url: url.clone() },
+                    TabSubcommand::Switch { tab } => TabOp::Switch { tab: *tab },
+                    TabSubcommand::Close { tab } => TabOp::Close { tab: *tab },
+                },
+            },
+            Commands::Attach { tab } => IpcCommand::Attach { tab: *tab },
+            Commands::Detach { tab } => IpcCommand::Detach { tab: *tab },
+            Commands::Map => IpcCommand::Map,
+            Commands::Zoom { region } => IpcCommand::Zoom { region: *region },
+            Commands::Find(args) => interact::convert_find(args),
+            Commands::Frames => IpcCommand::Frames,
+            Commands::Frame { op } => IpcCommand::Frame {
+                op: match op {
+                    FrameSubcommand::Switch { frame_id } => FrameOp::Switch { frame_id: *frame_id },
+                    FrameSubcommand::Main => FrameOp::Main,
+                    FrameSubcommand::Current => FrameOp::Current,
+                },
+            },
+            Commands::Get { op } => match op {
+                GetSubcommand::Text { target } => IpcCommand::Get { prop: GetProp::Text, target: Some(*target) },
+                GetSubcommand::Html { target } => IpcCommand::Get { prop: GetProp::Html, target: Some(*target) },
+                GetSubcommand::Value { target } => IpcCommand::Get { prop: GetProp::Value, target: Some(*target) },
+                GetSubcommand::Attr { target, name } => IpcCommand::Get { prop: GetProp::Attr { name: name.clone() }, target: Some(*target) },
+                GetSubcommand::Box { target } => IpcCommand::Get { prop: GetProp::Box, target: Some(*target) },
+                GetSubcommand::Styles { target } => IpcCommand::Get { prop: GetProp::Styles, target: Some(*target) },
+                GetSubcommand::Title => IpcCommand::Get { prop: GetProp::Title, target: None },
+                GetSubcommand::Url => IpcCommand::Get { prop: GetProp::Url, target: None },
+                GetSubcommand::Count { query } => IpcCommand::Get { prop: GetProp::Count { query: query.clone() }, target: None },
+            },
+            Commands::Is { op } => match op {
+                IsSubcommand::Visible { target } => IpcCommand::Is { state: IsState::Visible, target: *target },
+                IsSubcommand::Enabled { target } => IpcCommand::Is { state: IsState::Enabled, target: *target },
+                IsSubcommand::Checked { target } => IpcCommand::Is { state: IsState::Checked, target: *target },
+            },
+            Commands::Mouse { op } => IpcCommand::Mouse {
+                op: match op {
+                    MouseSubcommand::Move { x, y } => MouseOp::Move { x: *x, y: *y },
+                    MouseSubcommand::Down { button } => MouseOp::Down { button: button.clone() },
+                    MouseSubcommand::Up { button } => MouseOp::Up { button: button.clone() },
+                    MouseSubcommand::Wheel { dx, dy } => MouseOp::Wheel { dx: *dx, dy: *dy },
+                },
+            },
+            Commands::Scroll { direction, amount } => {
+                let (dx, dy) = match direction.trim().to_ascii_lowercase().as_str() {
+                    "up" => (0, -*amount),
+                    "left" => (-*amount, 0),
+                    "right" => (*amount, 0),
+                    _ => (0, *amount),
+                };
+                IpcCommand::ScrollPage { dx, dy }
+            }
+            Commands::ScrollIntoView { target } => IpcCommand::ScrollIntoView { target: *target },
+            Commands::Type { text } => IpcCommand::TypeFocused { text: text.clone() },
+            Commands::SetContent { html } => IpcCommand::SetContent { html: html.clone() },
+            Commands::AddStyleTag { content, path } => IpcCommand::AddStyleTag {
+                content: content.clone(),
+                path: path.as_deref().map(norm_path),
+            },
+            Commands::AddScriptTag { content, path } => IpcCommand::AddScriptTag {
+                content: content.clone(),
+                path: path.as_deref().map(norm_path),
+            },
+            Commands::Highlight { target } => IpcCommand::Highlight { target: *target },
+            Commands::Coverage { op } => IpcCommand::Coverage {
+                op: match op {
+                    CoverageSubcommand::Start { no_js, no_css } => CoverageOp::Start {
+                        js: !*no_js,
+                        css: !*no_css,
+                    },
+                    CoverageSubcommand::Stop => CoverageOp::Stop,
+                },
+            },
+            Commands::Vault { op } => interact::convert_vault(op),
+            Commands::InitScript { op } => IpcCommand::InitScript {
+                op: match op {
+                    InitScriptSubcommand::Add { script } => {
+                        let resolved = if let Some(path) = script.strip_prefix('@') {
+                            let p = normalize_os_path(path);
+                            std::fs::read_to_string(&p).map_err(|e| {
+                                CliError::InvalidArgument(format!(
+                                    "failed to read init-script '{}': {e}",
+                                    p.display()
+                                ))
+                            })?
+                        } else {
+                            script.clone()
+                        };
+                        InitScriptOp::Add { script: resolved }
+                    }
+                    InitScriptSubcommand::List => InitScriptOp::List,
+                    InitScriptSubcommand::Clear => InitScriptOp::Clear,
+                },
+            },
+            Commands::Batch { file } => {
+                let raw = match file {
+                    Some(p) => {
+                        let norm = normalize_os_path(p);
+                        std::fs::read_to_string(&norm).map_err(|e| {
+                            CliError::InvalidArgument(format!(
+                                "failed to read batch file '{}': {e}",
+                                norm.display()
+                            ))
+                        })?
+                    }
+                    None => {
+                        use std::io::Read as _;
+                        let mut s = String::new();
+                        let _ = std::io::stdin().read_to_string(&mut s);
+                        s
+                    }
+                };
+                IpcCommand::Batch {
+                    commands: parse_batch_input(&raw)?,
+                }
+            }
+            Commands::Query { include } => IpcCommand::Query {
+                include: include.clone(),
+            },
+            Commands::Act { target, adaptive, op } => interact::convert_act(*target, adaptive.as_deref(), op),
+            Commands::Press { key } => IpcCommand::Press { key: key.clone() },
+            Commands::Keydown { key } => IpcCommand::KeyDown { key: key.clone() },
+            Commands::Keyup { key } => IpcCommand::KeyUp { key: key.clone() },
+            Commands::Wait {
+                target,
+                state,
+                url,
+                text,
+                fn_expr,
+                network_idle,
+                request_url,
+                response_url,
+                response_status,
+                any,
+                timeout,
+            } => IpcCommand::Wait(WaitSpec {
+                target: *target,
+                state: state.map(Into::into),
+                url: url.clone(),
+                text: text.clone(),
+                fn_expr: fn_expr.clone(),
+                network_idle: *network_idle,
+                request_url: request_url.clone(),
+                response_url: response_url.clone(),
+                response_status: *response_status,
+                any: *any,
+                timeout_ms: *timeout,
+            }),
+            Commands::Download { op } => IpcCommand::Download {
+                op: match op {
+                    DownloadSubcommand::List => DownloadOp::List,
+                    DownloadSubcommand::Get { target, out } => DownloadOp::Trigger {
+                        target: *target,
+                        out: out.as_deref().map(norm_path),
+                    },
+                },
+            },
+            Commands::Clipboard { op } => IpcCommand::Clipboard {
+                op: match op {
+                    ClipboardSubcommand::Read => ClipboardOp::Read,
+                    ClipboardSubcommand::Write { text } => ClipboardOp::Write { text: text.clone() },
+                    ClipboardSubcommand::Copy => ClipboardOp::Copy,
+                    ClipboardSubcommand::Paste => ClipboardOp::Paste,
+                },
+            },
+            Commands::Fill { form, assignments } => {
+                let mut parsed = Vec::with_capacity(assignments.len());
+                for item in assignments {
+                    let (k, v) = item
+                        .split_once('=')
+                        .ok_or_else(|| CliError::InvalidFieldAssignment(item.clone()))?;
+                    parsed.push((k.to_string(), v.to_string()));
+                }
+                IpcCommand::Fill {
+                    form: *form,
+                    fields: parsed,
+                }
+            }
+            Commands::Pick { target, value } => IpcCommand::Pick {
+                target: *target,
+                value: value.clone(),
+            },
+            Commands::SetDate { target, iso_date } => IpcCommand::SetDate {
+                target: *target,
+                iso_date: iso_date.clone(),
+            },
+            Commands::Extract {
+                region,
+                format,
+                schema,
+            } => {
+                let resolved_schema = match schema {
+                    Some(raw) if raw.starts_with('@') => {
+                        let p = normalize_os_path(&raw[1..]);
+                        let txt = std::fs::read_to_string(&p).map_err(|e| {
+                            CliError::InvalidArgument(format!(
+                                "failed to read schema file '{}': {e}",
+                                p.display()
+                            ))
+                        })?;
+                        Some(txt)
+                    }
+                    other => other.clone(),
+                };
+                IpcCommand::Extract {
+                    region: *region,
+                    format: (*format).into(),
+                    schema: resolved_schema,
+                }
+            }
+            Commands::Collect { list, limit } => IpcCommand::Collect {
+                list: *list,
+                limit: *limit,
+            },
+            Commands::Net { op } => net_assert::convert_net(op)?,
+            Commands::ScanJs {
+                endpoints,
+                routes,
+                graphql,
+            } => IpcCommand::ScanJs {
+                endpoints: *endpoints,
+                routes: *routes,
+                graphql: *graphql,
+            },
+            Commands::Api { op } => match op {
+                ApiSubcommand::List => IpcCommand::ApiList,
+                ApiSubcommand::Call {
+                    id,
+                    data,
+                    assertions,
+                } => IpcCommand::ApiCall {
+                    id: *id,
+                    data: data.clone(),
+                    assertions: assertions.clone(),
+                },
+            },
+            Commands::Req {
+                method,
+                url,
+                headers,
+                data,
+                assertions,
+            } => {
+                let mut parsed_headers = Vec::with_capacity(headers.len());
+                for h in headers {
+                    let (k, v) = h.split_once(':').ok_or_else(|| {
+                        CliError::InvalidArgument(format!("header '{h}': expected 'Key: Value'"))
+                    })?;
+                    parsed_headers.push((k.trim().to_string(), v.trim().to_string()));
+                }
+                IpcCommand::Req {
+                    method: method.clone(),
+                    url: url.clone(),
+                    headers: parsed_headers,
+                    data: data.clone(),
+                    assertions: assertions.clone(),
+                }
+            }
+            Commands::Env { op } => {
+                let op = match op {
+                    None | Some(EnvSubcommand::List) => EnvOp::List,
+                    Some(EnvSubcommand::Get { key }) => EnvOp::Get { key: key.clone() },
+                    Some(EnvSubcommand::Set { key, value }) => EnvOp::Set {
+                        key: key.clone(),
+                        value: value.clone(),
+                    },
+                    Some(EnvSubcommand::Clear) => EnvOp::Clear,
+                    Some(EnvSubcommand::Load { path }) => EnvOp::Load {
+                        path: norm_path(path),
+                    },
+                };
+                IpcCommand::Env { op }
+            }
+            Commands::Dom {
+                target,
+                styles,
+                html,
+                listeners,
+            } => IpcCommand::DomInspect {
+                target: *target,
+                styles: *styles,
+                html: *html,
+                listeners: *listeners,
+            },
+            Commands::Eval { expression } => IpcCommand::Eval {
+                expression: expression.clone(),
+            },
+            Commands::Storage { scope, op } => net_assert::convert_storage(*scope, op),
+            Commands::StorageState { op } => match op {
+                StorageStateSubcommand::Save { path } => {
+                    IpcCommand::StorageStateSave {
+                        path: norm_path(path),
+                    }
+                }
+                StorageStateSubcommand::Load { path } => {
+                    IpcCommand::StorageStateLoad {
+                        path: norm_path(path),
+                    }
+                }
+            },
+            Commands::Emulate(args) => interact::convert_emulate(args)?,
+            Commands::Dialog { action, prompt } => IpcCommand::Dialog {
+                action: (*action).into(),
+                prompt: prompt.clone(),
+            },
+            Commands::Speech {
+                transcript,
+                interim,
+                confidence,
+                lang,
+                wav_out,
+            } => IpcCommand::Speech {
+                transcript: transcript.clone(),
+                interim: *interim,
+                confidence: *confidence,
+                lang: lang.clone(),
+                wav_out: wav_out.as_deref().map(norm_path),
+            },
+            Commands::Listen {
+                duration,
+                out,
+                base64,
+            } => IpcCommand::Listen(ListenOptions {
+                duration_ms: duration.or(self.listen_duration),
+                out: out.as_deref().or(self.listen_out.as_deref()).map(norm_path),
+                base64: *base64,
+                transcribe: self.transcribe,
+                transcribe_cmd: self.transcribe_cmd.clone(),
+            }),
+            Commands::Perf => IpcCommand::Perf,
+            Commands::Vitals => IpcCommand::Vitals,
+            Commands::Read { format } => IpcCommand::Read {
+                format: (*format).into(),
+            },
+            Commands::Links {
+                same_origin,
+                check_broken,
+                include_sitemap,
+            } => IpcCommand::Links {
+                same_origin: *same_origin,
+                check_broken: *check_broken,
+                include_sitemap: *include_sitemap,
+            },
+            Commands::AuditSecurity => IpcCommand::AuditSecurity,
+            Commands::Memory {
+                set_baseline,
+                diff_baseline,
+            } => IpcCommand::Memory {
+                set_baseline: *set_baseline,
+                diff_baseline: *diff_baseline,
+            },
+            Commands::Crawl {
+                url,
+                max_pages,
+                max_depth,
+                allow_external,
+                ignore_robots,
+                format,
+            } => IpcCommand::Crawl {
+                url: url.clone(),
+                max_pages: *max_pages,
+                max_depth: *max_depth,
+                same_origin: !*allow_external,
+                respect_robots: !*ignore_robots,
+                format: (*format).into(),
+            },
+            Commands::Window { op } => IpcCommand::Window {
+                op: match op {
+                    WindowSubcommand::Get => WindowOp::Get,
+                    WindowSubcommand::Maximize => WindowOp::Maximize,
+                    WindowSubcommand::Minimize => WindowOp::Minimize,
+                    WindowSubcommand::Fullscreen => WindowOp::Fullscreen,
+                    WindowSubcommand::Restore => WindowOp::Restore,
+                    WindowSubcommand::Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => WindowOp::SetRect {
+                        x: *x,
+                        y: *y,
+                        width: *width,
+                        height: *height,
+                    },
+                },
+            },
+            Commands::Diag => IpcCommand::Diag,
+            Commands::Probe { refs, at, r#box, padding, out, base64 } => interact::convert_probe(refs, at.as_deref(), r#box.as_deref(), *padding, out.as_deref(), *base64)?,
+            Commands::Shot {
+                annotate,
+                full_page,
+                target_ref,
+                out,
+                base64,
+                stdout,
+                format,
+                quality,
+                max_width,
+                mask,
+                animations,
+            } => IpcCommand::Shot(ShotOptions {
+                annotate: *annotate,
+                filmstrip: self.filmstrip,
+                full_page: *full_page,
+                target_ref: *target_ref,
+                out: out.as_deref().or(self.shot_out.as_deref()).map(norm_path),
+                base64: *base64,
+                stdout: *stdout,
+                format: (*format).into(),
+                quality: *quality,
+                max_width: *max_width,
+                start: self.shot_start,
+                duration_ms: self.shot_duration,
+                interval_ms: self.shot_interval,
+                mask: mask.clone(),
+                disable_animations: animations
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case("disabled")),
+            }),
+            Commands::DiffShot {
+                baseline,
+                threshold,
+                out,
+                base64,
+            } => IpcCommand::DiffShot {
+                baseline: norm_path(baseline),
+                threshold: *threshold,
+                out: out.as_deref().map(norm_path),
+                base64: *base64,
+            },
+            Commands::Pdf {
+                path,
+                format,
+                landscape,
+                no_background,
+                margin,
+                header_template,
+                footer_template,
+            } => IpcCommand::Pdf(PdfOptions {
+                path: norm_path(path),
+                format: format.clone(),
+                landscape: *landscape,
+                print_background: !*no_background,
+                margin: margin.clone(),
+                header_template: header_template.clone(),
+                footer_template: footer_template.clone(),
+            }),
+            Commands::Har { path, scrub_pii } => IpcCommand::Har {
+                path: norm_path(path),
+                scrub_pii: *scrub_pii,
+            },
+            Commands::Clock { op } => net_assert::convert_clock(op)?,
+            Commands::Ws { op } => net_assert::convert_ws(op),
+            Commands::Sw { op } => IpcCommand::Sw {
+                op: match op {
+                    SwSubcommand::List => SwOp::List,
+                    SwSubcommand::Clear => SwOp::Clear,
+                    SwSubcommand::Block { off } => SwOp::Block { enabled: !*off },
+                },
+            },
+            Commands::A11y {
+                wcag,
+                check_pixels,
+                diff,
+            } => IpcCommand::A11y(A11yOptions {
+                wcag: (*wcag).into(),
+                check_pixels: *check_pixels,
+                diff: *diff,
+            }),
+            Commands::Webauthn { op } => net_assert::convert_webauthn(op),
+            Commands::Assert { negate, op } => net_assert::convert_assert(*negate, op),
+            Commands::Trace { op } => IpcCommand::Trace {
+                op: match op {
+                    TraceSubcommand::Start => TraceOp::Start,
+                    TraceSubcommand::Stop { out } => TraceOp::Stop {
+                        out: norm_path(out),
+                    },
+                    TraceSubcommand::Inspect { path, failures } => TraceOp::Inspect {
+                        path: norm_path(path),
+                        failures_only: *failures,
+                    },
+                },
+            },
+            Commands::Install { browser, list } => {
+                if *list || browser.is_none() {
+                    IpcCommand::InstallList
+                } else {
+                    IpcCommand::Install {
+                        browser: browser.unwrap().into(),
+                    }
+                }
+            }
+            Commands::Skill { .. } => {
+                return Err(CliError::Transport(
+                    "skill print executes locally, not over IPC".into(),
+                ));
+            }
+            Commands::Checkpoint { name } => IpcCommand::Checkpoint { name: name.clone() },
+            Commands::Fork { name } => IpcCommand::Fork { name: name.clone() },
+            Commands::Rewind { name } => IpcCommand::Rewind { name: name.clone() },
+            Commands::Export(args) => IpcCommand::ExportRecipe {
+                path: norm_path(&args.recipe),
+            },
+            Commands::Replay { path } => IpcCommand::Replay {
+                path: norm_path(path),
+            },
+            Commands::Session { op } => match op {
+                SessionSubcommand::List => IpcCommand::SessionList,
+                SessionSubcommand::Close { name } => IpcCommand::SessionClose { name: name.clone() },
+                SessionSubcommand::CloseAll => IpcCommand::SessionCloseAll,
+                SessionSubcommand::Detach { name } => IpcCommand::SessionDetach { name: name.clone() },
+            },
+            Commands::Daemon { op } => match op {
+                Some(DaemonSubcommand::Status) => IpcCommand::DaemonStatus,
+                Some(DaemonSubcommand::Stop) => IpcCommand::DaemonStop,
+                None | Some(DaemonSubcommand::Run) => {
+                    return Err(CliError::Transport(
+                        "daemon run executes locally, not over IPC".into(),
+                    ));
+                }
+            },
+        };
+
+        Ok(IpcRequest { options, command })
+    }
+}

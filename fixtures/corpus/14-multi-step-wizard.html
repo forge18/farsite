@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Onboarding Wizard</title>
+  <style>
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1a1a1a; background: #fff; line-height: 1.5; }
+header, nav, main, aside, footer, section { box-sizing: border-box; }
+.container { max-width: 960px; margin: 0 auto; padding: 16px; }
+.btn { display: inline-block; padding: 8px 14px; border: 1px solid #333; background: #f5f5f5; cursor: pointer; border-radius: 4px; }
+.btn-primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.btn-danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+.error { color: #b91c1c; font-size: 0.9em; }
+.card { border: 1px solid #ddd; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+.hidden { display: none; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+</style>
+  
+</head>
+<body>
+<main class="container">
+  <h1>Setup Wizard</h1>
+  <section id="step-1"><h2>Step 1: Name</h2><input id="wiz-name" placeholder="Full Name" /><button id="to-2" class="btn btn-primary">Continue</button></section>
+  <section id="step-2" class="hidden"><h2>Step 2: Role</h2><select id="wiz-role"><option>Engineer</option><option>Designer</option></select><button id="to-3" class="btn btn-primary">Review</button></section>
+  <section id="step-3" class="hidden"><h2>Step 3: Confirm</h2><p id="summary"></p><button id="finish" class="btn btn-primary">Finish</button></section>
+  <p id="done-msg"></p>
+</main>
+<script>document.getElementById('to-2').addEventListener('click', () => {
+  document.getElementById('step-1').classList.add('hidden');
+  document.getElementById('step-2').classList.remove('hidden');
+});
+document.getElementById('to-3').addEventListener('click', () => {
+  document.getElementById('step-2').classList.add('hidden');
+  document.getElementById('step-3').classList.remove('hidden');
+  document.getElementById('summary').textContent = document.getElementById('wiz-name').value + ' (' + document.getElementById('wiz-role').value + ')';
+});
+document.getElementById('finish').addEventListener('click', () => {
+  document.getElementById('done-msg').textContent = 'Completed';
+});</script>
+</body>
+</html>

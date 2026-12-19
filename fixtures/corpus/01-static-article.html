@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Farsite Architecture Overview</title>
+  <style>
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1a1a1a; background: #fff; line-height: 1.5; }
+header, nav, main, aside, footer, section { box-sizing: border-box; }
+.container { max-width: 960px; margin: 0 auto; padding: 16px; }
+.btn { display: inline-block; padding: 8px 14px; border: 1px solid #333; background: #f5f5f5; cursor: pointer; border-radius: 4px; }
+.btn-primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.btn-danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+.error { color: #b91c1c; font-size: 0.9em; }
+.card { border: 1px solid #ddd; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+.hidden { display: none; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+</style>
+  
+</head>
+<body>
+<header><nav aria-label="Primary"><a href="/">Home</a> | <a href="/docs">Docs</a> | <a href="/pricing">Pricing</a></nav></header>
+<div class="container" style="display:flex;gap:24px;">
+  <aside aria-label="Sidebar" style="width:200px;"><ul><li><a href="#intro">Intro</a></li><li><a href="#crates">Crates</a></li></ul></aside>
+  <main>
+    <article>
+      <h1 id="intro">Agent-First Browsing</h1>
+      <p>Farsite keeps semantic perception and layout in the same process.</p>
+      <h2 id="crates">Core Crates</h2>
+      <pre><code>farsite open https://example.com</code></pre>
+    </article>
+  </main>
+</div>
+<footer><p>Copyright 2026 Farsite</p></footer>
+
+</body>
+</html>

@@ -1,0 +1,78 @@
+//! Compact response formatting and `--fields` JSON projection for agent-minimal token output.
+
+use farsite_proto::IpcResponse;
+
+pub fn project_json_fields(value: &serde_json::Value, fields: &[String]) -> serde_json::Value {
+    if fields.is_empty() {
+        return value.clone();
+    }
+    match value {
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.iter()
+                .map(|item| project_json_fields(item, fields))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                let keep_direct = fields.iter().any(|f| f == k);
+                if keep_direct {
+                    out.insert(k.clone(), v.clone());
+                } else if matches!(v, serde_json::Value::Array(_) | serde_json::Value::Object(_)) {
+                    let projected = project_json_fields(v, fields);
+                    let non_empty = match &projected {
+                        serde_json::Value::Object(m) => !m.is_empty(),
+                        serde_json::Value::Array(a) => !a.is_empty(),
+                        _ => false,
+                    };
+                    if non_empty {
+                        out.insert(k.clone(), projected);
+                    }
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+pub fn format_response(resp: &IpcResponse, as_json: bool) -> String {
+    format_response_with_fields(resp, as_json, &[])
+}
+
+pub fn format_response_with_fields(
+    resp: &IpcResponse,
+    as_json: bool,
+    fields: &[String],
+) -> String {
+    if as_json || !fields.is_empty() {
+        let val = serde_json::to_value(resp).unwrap_or_default();
+        let projected = if fields.is_empty() {
+            val
+        } else {
+            project_json_fields(&val, fields)
+        };
+        return serde_json::to_string_pretty(&projected)
+            .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+            + "\n";
+    }
+    match resp {
+        IpcResponse::Map(map) => map.format_compact(),
+        IpcResponse::Zoom(view) => view.format_compact(),
+        IpcResponse::Diff { diff, diagnostic } => {
+            let mut out = diff.format_compact();
+            if let Some(d) = diagnostic {
+                out.push_str(&format!("diagnostic [{:?}]: {}\n", d.code, d.message));
+            }
+            out
+        }
+        IpcResponse::Text { content } => format!("{content}\n"),
+        IpcResponse::Json { value } => {
+            serde_json::to_string_pretty(value).unwrap_or_default() + "\n"
+        }
+        IpcResponse::Error { diagnostic } => {
+            format!("error [{:?}]: {}\n", diagnostic.code, diagnostic.message)
+        }
+    }
+}
+
