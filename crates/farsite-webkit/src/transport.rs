@@ -1,0 +1,164 @@
+//! W3C WebDriver HTTP JSON transport for WebKit (`safaridriver` / `WebKitWebDriver`).
+
+use serde_json::{Value, json};
+use std::time::Duration;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum WebKitError {
+    #[error("WebKit WebDriver binary not found ({0})")]
+    DriverNotFound(String),
+    #[error("WebKit launch failed: {0}")]
+    Launch(String),
+    #[error("WebDriver HTTP transport error: {0}")]
+    Transport(String),
+    #[error("WebDriver protocol error ({error}): {message}")]
+    Protocol { error: String, message: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct WebDriverClient {
+    base_url: String,
+    http: reqwest::Client,
+}
+
+impl WebDriverClient {
+    pub fn new(base_url: impl Into<String>) -> Result<Self, WebKitError> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| WebKitError::Transport(e.to_string()))?;
+        Ok(Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            http,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub async fn status(&self) -> Result<Value, WebKitError> {
+        self.request(reqwest::Method::GET, "/status", None).await
+    }
+
+    pub async fn create_session(
+        &self,
+        ignore_https_errors: bool,
+        proxy: Option<&str>,
+    ) -> Result<String, WebKitError> {
+        let mut always = json!({
+            "acceptInsecureCerts": ignore_https_errors,
+            "unhandledPromptBehavior": "ignore",
+        });
+        if let Some(p) = proxy
+            && !p.is_empty()
+        {
+            always["proxy"] = json!({
+                "proxyType": "manual",
+                "httpProxy": p,
+                "sslProxy": p,
+            });
+        }
+        let body = json!({
+            "capabilities": {
+                "alwaysMatch": always,
+                "firstMatch": [{}]
+            }
+        });
+        let val = self
+            .request(reqwest::Method::POST, "/session", Some(body))
+            .await?;
+        val["sessionId"]
+            .as_str()
+            .map(ToString::to_string)
+            .ok_or_else(|| WebKitError::Protocol {
+                error: "invalid session response".into(),
+                message: format!("missing sessionId in {val}"),
+            })
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> Result<(), WebKitError> {
+        let _ = self
+            .request(
+                reqwest::Method::DELETE,
+                &format!("/session/{session_id}"),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get(&self, session_id: &str, path: &str) -> Result<Value, WebKitError> {
+        self.request(
+            reqwest::Method::GET,
+            &format!("/session/{session_id}{path}"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn post(
+        &self,
+        session_id: &str,
+        path: &str,
+        body: Value,
+    ) -> Result<Value, WebKitError> {
+        self.request(
+            reqwest::Method::POST,
+            &format!("/session/{session_id}{path}"),
+            Some(body),
+        )
+        .await
+    }
+
+    pub async fn delete(&self, session_id: &str, path: &str) -> Result<Value, WebKitError> {
+        self.request(
+            reqwest::Method::DELETE,
+            &format!("/session/{session_id}{path}"),
+            None,
+        )
+        .await
+    }
+
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, WebKitError> {
+        let url = format!("{}{}", self.base_url, path);
+        let mut req = self.http.request(method, &url);
+        if let Some(b) = body {
+            req = req
+                .header("content-type", "application/json; charset=utf-8")
+                .body(b.to_string());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| WebKitError::Transport(format!("{url}: {e}")))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| WebKitError::Transport(e.to_string()))?;
+        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "value": text }));
+        let value = parsed.get("value").cloned().unwrap_or(parsed);
+        if !status.is_success() || value.get("error").is_some() {
+            let err = value["error"]
+                .as_str()
+                .unwrap_or_else(|| status.canonical_reason().unwrap_or("webdriver_error"))
+                .to_string();
+            let msg = value["message"]
+                .as_str()
+                .unwrap_or(&text)
+                .to_string();
+            return Err(WebKitError::Protocol {
+                error: err,
+                message: msg,
+            });
+        }
+        Ok(value)
+    }
+}

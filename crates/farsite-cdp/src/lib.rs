@@ -1,0 +1,20 @@
+//! Native Rust Chrome DevTools Protocol (CDP) backend for real Chrome/Chromium
+//! with built-in stealth, isolated execution worlds, OOPIF + closed Shadow DOM stitching,
+//! and unified `PageSnapshot` IR emission.
+
+pub mod install;
+pub mod launcher;
+pub mod session;
+pub mod snapshot;
+pub mod transport;
+
+pub use install::{InstalledChrome, chrome_cache_root, ensure_chrome, find_installed_chrome};
+pub use launcher::{
+    ChromeLaunchOptions, ChromeProcess, acquire_profile_lock, connect_cdp_endpoint,
+    find_chrome_binary,
+};
+pub use session::{
+    CdpNetworkEntry, ChromeCheckpoint, ChromeStorageState, ChromeTab, KeyDispatchMode,
+};
+pub use snapshot::{ChildFrameSession, FRAME_ID_STRIDE, PRELOAD_SCRIPT, split_frame_node_id};
+pub use transport::{CdpConnection, CdpError, CdpEvent};

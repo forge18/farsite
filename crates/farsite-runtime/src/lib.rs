@@ -1,0 +1,145 @@
+//! Shared browser-side JS runtime, multi-frame snapshot stitching, storage/checkpoint IR,
+//! HAR serialization, emulation JS builders, multiplexed JSON-RPC WebSocket transport,
+//! frame-ID packing, key dispatch metadata, and profile locks shared across Native (`farsite-js`),
+//! Chrome (`farsite-cdp`), Firefox (`farsite-bidi`), and WebKit (`farsite-webkit`).
+
+pub mod js_eval;
+pub mod snapshot;
+pub mod state;
+#[cfg(feature = "ws")]
+pub mod ws_rpc;
+
+pub use js_eval::{
+    DIAGNOSTICS_EVAL_JS, INLINE_SCRIPTS_JS, MEMORY_METRICS_EVAL_JS, ROUTE_HITS_EVAL_JS,
+    STORAGE_SNAPSHOT_JS, VITALS_EVAL_JS, build_browser_emulation_js, build_coverage_stop_js,
+    inspect_node_js, locate_node_js, parse_margin_cm, parse_margin_inches, parse_margin_pt,
+    sat_dec_atomic, select_option_js, set_checked_js, set_value_js, url_origin, w3c_key_value,
+};
+pub use snapshot::{
+    FrameSnapshotPayload, IframeRect, collect_snapshot_expr, decode_frame_snapshot,
+    is_cross_origin, match_iframe_offset, stitch_page_snapshot,
+};
+pub use state::{BrowserCheckpoint, BrowserStorageState, HarNetEntry, build_har_json};
+#[cfg(feature = "ws")]
+pub use ws_rpc::{JsonRpcEvent, JsonRpcWsClient, JsonRpcWsError, RpcDialect};
+
+use std::path::{Path, PathBuf};
+
+/// Pure ES2020 helper shims injected into BOTH Native QuickJS and real browsers (Chrome/Firefox/WebKit).
+pub const COMMON_SHIMS_JS: &str = include_str!("js/shims_common.js");
+
+/// Full browser preload script combining shared ES2020 helpers and DOM/Shadow/Vitals/Network observers.
+pub const PRELOAD_SCRIPT: &str = concat!(
+    include_str!("js/shims_common.js"),
+    "\n",
+    include_str!("js/preload_dom.js")
+);
+
+/// Each attached child OOPIF frame uses a dedicated numeric ID namespace (`frame_idx * FRAME_ID_STRIDE`)
+/// so all refs across every frame fit cleanly inside `SnapshotRef.node_id`.
+pub const FRAME_ID_STRIDE: u64 = 1_000_000;
+
+/// Decode a stitched global node ID into `(frame_id, frame_local_id)`.
+pub const fn split_frame_node_id(node_id: u64) -> (u64, u64) {
+    (node_id / FRAME_ID_STRIDE, node_id % FRAME_ID_STRIDE)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyDispatchMode {
+    Press,
+    Down,
+    Up,
+}
+
+/// Acquire an exclusive advisory lock file inside a persistent browser profile directory.
+pub fn acquire_profile_lock(dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("create persistent profile dir: {e}"))?;
+    let lock_path = dir.join(".farsite-profile.lock");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(mut f) => {
+            use std::io::Write as _;
+            let _ = writeln!(f, "{}", std::process::id());
+            Ok(lock_path)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "profile directory '{}' is locked by another farsite session ({})",
+            dir.display(),
+            lock_path.display()
+        )),
+        Err(e) => Err(format!("lock profile dir: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use farsite_proto::{EmulateConfig, EngineKind};
+
+    #[test]
+    fn frame_id_stride_and_snapshot_stitching_tag_cross_origin_untrusted() {
+        assert_eq!(split_frame_node_id(42), (0, 42));
+        assert_eq!(split_frame_node_id(2 * FRAME_ID_STRIDE + 17), (2, 17));
+        let main = FrameSnapshotPayload {
+            url: "https://app.example/".into(),
+            title: "App".into(),
+            viewport: (1280, 800),
+            nodes: vec![],
+            dirty_ids: vec![],
+            removed_refs: vec![],
+            iframe_rects: vec![IframeRect {
+                src: "https://cdn.other/embed".into(),
+                name: String::new(),
+                id: String::new(),
+                x: 40.0,
+                y: 80.0,
+                width: 300.0,
+                height: 200.0,
+            }],
+        };
+        let child: FrameSnapshotPayload = decode_frame_snapshot(
+            r#"{"url":"https://cdn.other/embed","title":"E","viewport":[300,200],"nodes":[{"id":1000001,"frame_id":1,"tag":"button","role":"button","text":"Pay","opacity":1.0,"offscreen":false,"untrusted_content":false}]}"#,
+        )
+        .unwrap();
+        let snap = stitch_page_snapshot(EngineKind::Chrome, main, vec![(1, 40.0, 80.0, child)], 3, None);
+        assert_eq!(snap.frames.len(), 2);
+        assert!(snap.nodes[0].untrusted_content);
+    }
+
+    #[test]
+    fn emulation_js_and_har_builder_are_engine_agnostic() {
+        let js = build_browser_emulation_js(&EmulateConfig {
+            color_scheme: Some("dark".into()),
+            grant_permissions: vec!["geolocation".into()],
+            ..EmulateConfig::default()
+        });
+        assert!(js.contains("prefers-color-scheme") && js.contains("navigator.permissions"));
+        let har = build_har_json("farsite-test", &[HarNetEntry {
+            method: "GET".into(),
+            url: "https://example.test/api".into(),
+            status: 200,
+            http_version: "HTTP/2".into(),
+            mime_type: Some("application/json".into()),
+            request_headers: vec![],
+            response_headers: vec![],
+            body_text: Some("{}".into()),
+            duration_ms: Some(12),
+        }]);
+        assert_eq!(har["log"]["entries"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shared_keys_margins_and_preload_call_builders() {
+        assert_eq!(w3c_key_value("Enter"), "\u{E007}");
+        assert_eq!(w3c_key_value("a"), "a");
+        assert!((parse_margin_inches("1in") - 1.0).abs() < 1e-6);
+        assert!((parse_margin_cm("2.54cm") - 2.54).abs() < 1e-6);
+        assert!((parse_margin_pt("1in") - 72.0).abs() < 1e-3);
+        assert!(locate_node_js(7).contains("__farsiteLocate(7)"));
+        assert!(select_option_js(3, "us").contains("\"us\""));
+    }
+}

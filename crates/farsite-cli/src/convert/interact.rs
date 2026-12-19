@@ -1,0 +1,172 @@
+//! Interaction, find, vault, emulation, and probe CLI-to-IPC translators.
+
+use crate::CliError;
+use crate::batch::{norm_path, parse_geo, parse_viewport};
+use crate::commands::*;
+use farsite_proto::{
+    ActionOp, EmulateConfig, FindQuery, IpcCommand, ProbeOp, SnapshotRef, VaultOp,
+};
+
+pub(super) fn convert_find(args: &FindArgs) -> IpcCommand {
+    let FindArgs {
+        query, role, region, label, placeholder, testid, alt, title, above, below, left_of,
+        right_of, near, near_px, adaptive, css, no_pierce_shadow, xpath, limit,
+    } = args;
+    if let Some(sel) = css {
+        IpcCommand::FindSelector {
+            selector: sel.clone(),
+            xpath: false,
+            limit: *limit,
+            pierce_shadow: !*no_pierce_shadow,
+        }
+    } else if let Some(xp) = xpath {
+        IpcCommand::FindSelector {
+            selector: xp.clone(),
+            xpath: true,
+            limit: *limit,
+            pierce_shadow: !*no_pierce_shadow,
+        }
+    } else {
+        IpcCommand::Find(FindQuery {
+            query: query.clone().unwrap_or_default(),
+            role: role.clone(),
+            region: *region,
+            limit: *limit,
+            label: label.clone(),
+            placeholder: placeholder.clone(),
+            testid: testid.clone(),
+            alt: alt.clone(),
+            title: title.clone(),
+            above: *above,
+            below: *below,
+            left_of: *left_of,
+            right_of: *right_of,
+            near: *near,
+            near_px: *near_px,
+            adaptive_key: adaptive.clone(),
+        })
+    }
+}
+
+pub(super) fn convert_act(target: SnapshotRef, adaptive: Option<&str>, op: &ActSubcommand) -> IpcCommand {
+    let action = match op {
+        ActSubcommand::Click { x: Some(x), y: Some(y) } => ActionOp::ClickAt { x: *x, y: *y },
+        ActSubcommand::Click { .. } => ActionOp::Click,
+        ActSubcommand::Dblclick => ActionOp::DoubleClick,
+        ActSubcommand::Rightclick => ActionOp::RightClick,
+        ActSubcommand::Hover => ActionOp::Hover,
+        ActSubcommand::Focus => ActionOp::Focus,
+        ActSubcommand::Blur => ActionOp::Blur,
+        ActSubcommand::Check => ActionOp::Check,
+        ActSubcommand::Uncheck => ActionOp::Uncheck,
+        ActSubcommand::Drag { from_x, from_y, to_x, to_y, steps } => ActionOp::Drag {
+            from_x: *from_x, from_y: *from_y, to_x: *to_x, to_y: *to_y, steps: *steps,
+        },
+        ActSubcommand::DragTo { target } => ActionOp::DragTo { target: *target },
+        ActSubcommand::Tap => ActionOp::Tap,
+        ActSubcommand::Swipe { dx, dy, steps } => ActionOp::Swipe { dx: *dx, dy: *dy, steps: *steps },
+        ActSubcommand::Type { text, clear } => ActionOp::Type { text: text.clone(), clear: *clear },
+        ActSubcommand::Press { key } => ActionOp::Press { key: key.clone() },
+        ActSubcommand::Keydown { key } => ActionOp::KeyDown { key: key.clone() },
+        ActSubcommand::Keyup { key } => ActionOp::KeyUp { key: key.clone() },
+        ActSubcommand::Select { value } => ActionOp::Select { value: value.clone() },
+        ActSubcommand::Scroll { dx, dy } => ActionOp::Scroll { dx: *dx, dy: *dy },
+        ActSubcommand::Upload { paths } => {
+            let norm: Vec<String> = paths.iter().map(|p| norm_path(p)).collect();
+            if norm.len() == 1 {
+                ActionOp::Upload { path: norm.into_iter().next().unwrap_or_default() }
+            } else {
+                ActionOp::UploadFiles { paths: norm }
+            }
+        }
+    };
+    IpcCommand::Act { target, action, adaptive_key: adaptive.map(ToString::to_string) }
+}
+
+pub(super) fn convert_vault(op: &VaultSubcommand) -> IpcCommand {
+    IpcCommand::Vault {
+        op: match op {
+            VaultSubcommand::Set { name, value, origin } => VaultOp::Set {
+                name: name.clone(), value: value.clone(), origin: origin.clone(),
+            },
+            VaultSubcommand::SetTotp { name, secret, digits, period, origin } => VaultOp::SetTotp {
+                name: name.clone(), secret: secret.clone(), digits: *digits, period: *period, origin: origin.clone(),
+            },
+            VaultSubcommand::List => VaultOp::List,
+            VaultSubcommand::Delete { name } => VaultOp::Delete { name: name.clone() },
+            VaultSubcommand::Fill { name, target } => VaultOp::Fill { name: name.clone(), target: *target },
+            VaultSubcommand::FillTotp { name, target } => VaultOp::FillTotp { name: name.clone(), target: *target },
+        },
+    }
+}
+
+pub(super) fn convert_emulate(args: &EmulateArgs) -> Result<IpcCommand, CliError> {
+    let EmulateArgs {
+        viewport, dpr, mobile, touch, landscape, color_scheme, reduced_motion, throttle, ua,
+        locale, tz, geo, offline, prefers_contrast, forced_colors, clear_permissions, media,
+        cpu_throttle,
+    } = args;
+    Ok(IpcCommand::Emulate(EmulateConfig {
+        viewport: viewport.as_deref().map(parse_viewport).transpose()?,
+        dpr: *dpr,
+        is_mobile: *mobile,
+        has_touch: *touch,
+        user_agent: ua.clone(),
+        locale: locale.clone(),
+        timezone: tz.clone(),
+        geolocation: geo.as_deref().map(parse_geo).transpose()?,
+        offline: *offline,
+        landscape: *landscape,
+        color_scheme: color_scheme.clone(),
+        reduced_motion: *reduced_motion,
+        throttle: throttle.clone(),
+        grant_permissions: Vec::new(),
+        clear_permissions: *clear_permissions,
+        prefers_contrast: prefers_contrast.clone(),
+        forced_colors: forced_colors.clone(),
+        media: media.clone(),
+        cpu_throttle: *cpu_throttle,
+    }))
+}
+
+pub(super) fn convert_probe(
+    refs: &[SnapshotRef],
+    at: Option<&str>,
+    r#box: Option<&str>,
+    padding: u32,
+    out: Option<&str>,
+    base64: bool,
+) -> Result<IpcCommand, CliError> {
+    if let Some(pt) = at {
+        let parts: Vec<f32> = pt
+            .split(',')
+            .map(|s| s.trim().parse::<f32>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| CliError::InvalidArgument(format!("invalid --at '{pt}': expected 'x,y'")))?;
+        if parts.len() != 2 {
+            return Err(CliError::InvalidArgument(format!("invalid --at '{pt}': expected 'x,y'")));
+        }
+        Ok(IpcCommand::Probe(ProbeOp::Point { x: parts[0], y: parts[1] }))
+    } else if let Some(bx) = r#box {
+        let parts: Vec<f32> = bx
+            .split(',')
+            .map(|s| s.trim().parse::<f32>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| CliError::InvalidArgument(format!("invalid --box '{bx}': expected 'x,y,width,height'")))?;
+        if parts.len() != 4 {
+            return Err(CliError::InvalidArgument(format!("invalid --box '{bx}': expected 'x,y,width,height'")));
+        }
+        Ok(IpcCommand::Probe(ProbeOp::Box { x: parts[0], y: parts[1], width: parts[2], height: parts[3] }))
+    } else if !refs.is_empty() {
+        Ok(IpcCommand::Probe(ProbeOp::Refs {
+            refs: refs.to_vec(),
+            padding,
+            out: out.map(norm_path),
+            base64,
+        }))
+    } else {
+        Err(CliError::InvalidArgument(
+            "probe requires one or more @gN:eM refs, --at x,y, or --box x,y,w,h".to_string(),
+        ))
+    }
+}

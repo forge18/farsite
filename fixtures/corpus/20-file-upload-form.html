@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Document Upload</title>
+  <style>
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1a1a1a; background: #fff; line-height: 1.5; }
+header, nav, main, aside, footer, section { box-sizing: border-box; }
+.container { max-width: 960px; margin: 0 auto; padding: 16px; }
+.btn { display: inline-block; padding: 8px 14px; border: 1px solid #333; background: #f5f5f5; cursor: pointer; border-radius: 4px; }
+.btn-primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.btn-danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+.error { color: #b91c1c; font-size: 0.9em; }
+.card { border: 1px solid #ddd; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+.hidden { display: none; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+</style>
+  
+</head>
+<body>
+<main class="container">
+  <h1>Upload Attachments</h1>
+  <form id="upload-form">
+    <label for="file-input">Choose File</label>
+    <input id="file-input" type="file" name="attachment" />
+    <div id="dropzone" role="region" aria-label="Drop files here" style="border:2px dashed #666;padding:24px;margin:12px 0;">
+      Drop files here
+    </div>
+    <button type="submit" class="btn btn-primary">Upload</button>
+  </form>
+</main>
+
+</body>
+</html>

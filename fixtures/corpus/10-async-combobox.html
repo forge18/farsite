@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>City Autocomplete</title>
+  <style>
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1a1a1a; background: #fff; line-height: 1.5; }
+header, nav, main, aside, footer, section { box-sizing: border-box; }
+.container { max-width: 960px; margin: 0 auto; padding: 16px; }
+.btn { display: inline-block; padding: 8px 14px; border: 1px solid #333; background: #f5f5f5; cursor: pointer; border-radius: 4px; }
+.btn-primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.btn-danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+.error { color: #b91c1c; font-size: 0.9em; }
+.card { border: 1px solid #ddd; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+.hidden { display: none; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+</style>
+  
+</head>
+<body>
+<main class="container">
+  <h1>Select Destination</h1>
+  <label for="city-input">City</label>
+  <input id="city-input" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="city-list" />
+  <ul id="city-list" role="listbox" class="hidden"></ul>
+  <p id="selected-city" role="status"></p>
+</main>
+<script>const cities = ['Austin, TX', 'Boston, MA', 'Chicago, IL', 'Denver, CO', 'Seattle, WA'];
+const inp = document.getElementById('city-input'), list = document.getElementById('city-list');
+inp.addEventListener('input', () => {
+  const q = inp.value.toLowerCase();
+  const hits = cities.filter(c => c.toLowerCase().includes(q));
+  list.innerHTML = hits.map(c => `<li role="option" tabindex="0" class="btn">${c}</li>`).join('');
+  list.classList.toggle('hidden', hits.length === 0);
+  inp.setAttribute('aria-expanded', String(hits.length > 0));
+  list.querySelectorAll('[role=option]').forEach(el => el.addEventListener('click', () => {
+    inp.value = el.textContent;
+    document.getElementById('selected-city').textContent = 'Selected: ' + el.textContent;
+    list.classList.add('hidden');
+    inp.setAttribute('aria-expanded', 'false');
+  }));
+});</script>
+</body>
+</html>

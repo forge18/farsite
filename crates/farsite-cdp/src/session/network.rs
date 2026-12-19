@@ -1,0 +1,1108 @@
+//! CDP networking, cookies, storage, emulation, coverage, screenshots, PDF, and WebAuthn.
+
+use super::{CdpNetworkEntry, ChromeStorageState, ChromeTab, diag_err};
+use crate::snapshot::split_frame_node_id;
+use crate::transport::CdpError;
+use base64::Engine as _;
+use farsite_net::MockRule;
+use farsite_paint::{RenderedFrame, decode_image_to_frame};
+use farsite_proto::{
+    ActionDiagnostic, DiagnosticCode, DialogAction, EmulateConfig, HttpPolicy, InterceptStage,
+    PdfOptions, Rect, SnapshotRef, WindowOp,
+};
+use farsite_semantic::validate_target_in_snapshot;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+
+impl ChromeTab {
+    /// Resolve an anchor/download element's `(href, download_attr)` for content-aware download capture.
+    pub async fn href_for_ref(
+        &self,
+        target: SnapshotRef,
+    ) -> Result<(Option<String>, Option<String>), ActionDiagnostic> {
+        validate_target_in_snapshot(&self.last_snapshot, target)?;
+        let (frame_id, local_id) = split_frame_node_id(target.node_id);
+        let (target_sid, _, _) = self.resolve_frame_session(frame_id).await;
+        let res = self
+            .cdp
+            .send(
+                Some(&target_sid),
+                "Runtime.evaluate",
+                json!({
+                    "expression": format!("globalThis.__farsiteGetHref({local_id})"),
+                    "returnByValue": true
+                }),
+            )
+            .await
+            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+        let raw = res["result"]["value"].as_str().unwrap_or("null");
+        let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+        Ok((
+            parsed["href"].as_str().map(ToString::to_string),
+            parsed["download"].as_str().map(ToString::to_string),
+        ))
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.shared.in_flight.load(Ordering::SeqCst)
+    }
+
+    pub async fn last_dialog_message(&self) -> Option<String> {
+        self.shared.last_dialog.lock().await.clone()
+    }
+
+    pub async fn add_init_script(&self, script: &str) -> Result<(), CdpError> {
+        self.cdp
+            .send(
+                Some(&self.session_id),
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": script }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_extra_headers(&self, headers: &[(String, String)]) -> Result<(), CdpError> {
+        let mut map = serde_json::Map::new();
+        let mut auth_val: Option<String> = None;
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("authorization") {
+                // Scope Authorization headers to the tab's origin via Fetch.requestPaused so
+                // credentials never leak to cross-origin third-party requests.
+                auth_val = Some(v.clone());
+            } else {
+                map.insert(k.clone(), Value::String(v.clone()));
+            }
+        }
+        {
+            let mut ao = self.shared.auth_origin.lock().await;
+            if ao.is_empty() && !self.last_snapshot.url.is_empty() {
+                *ao = farsite_runtime::url_origin(&self.last_snapshot.url);
+            }
+        }
+        *self.shared.scoped_auth_header.lock().await = auth_val.clone();
+        if auth_val.is_some() {
+            let _ = self.ensure_fetch_enabled(false).await;
+        }
+        self.cdp
+            .send(
+                Some(&self.session_id),
+                "Network.setExtraHTTPHeaders",
+                json!({ "headers": Value::Object(map) }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_cookie(&self, name: &str, value: &str) -> Result<(), CdpError> {
+        let url = self.last_snapshot.url.clone();
+        self.cdp
+            .send(
+                Some(&self.session_id),
+                "Network.setCookie",
+                json!({ "name": name, "value": value, "url": url }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_cookies(&self) -> Result<Vec<Value>, CdpError> {
+        let res = self
+            .cdp
+            .send(Some(&self.session_id), "Network.getCookies", json!({}))
+            .await?;
+        Ok(res["cookies"].as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn clear_cookies(&self) -> Result<(), CdpError> {
+        let _ = self
+            .cdp
+            .send(Some(&self.session_id), "Network.clearBrowserCookies", json!({}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_cookie(&self, name: &str) -> Result<(), CdpError> {
+        let _ = self
+            .cdp
+            .send(
+                Some(&self.session_id),
+                "Network.deleteCookies",
+                json!({ "name": name, "url": self.url() }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_local_storage(&mut self, key: &str) -> Result<(), CdpError> {
+        let k = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
+        let _ = self.eval(&format!("localStorage.removeItem({k})")).await?;
+        Ok(())
+    }
+
+    pub async fn delete_session_storage(&mut self, key: &str) -> Result<(), CdpError> {
+        let k = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
+        let _ = self.eval(&format!("sessionStorage.removeItem({k})")).await?;
+        Ok(())
+    }
+
+    pub async fn get_response_body(&self, id: u64) -> Result<String, CdpError> {
+        let req_id = {
+            let hist = self.shared.network_history.lock().await;
+            hist.iter()
+                .find(|e| e.id == id)
+                .map(|e| e.request_id.clone())
+        };
+        let Some(request_id) = req_id else {
+            return Err(CdpError::Protocol {
+                code: -1,
+                message: format!("request id {id} not found"),
+            });
+        };
+        let res = self
+            .cdp
+            .send(
+                Some(&self.session_id),
+                "Network.getResponseBody",
+                json!({ "requestId": request_id }),
+            )
+            .await?;
+        let raw = res["body"].as_str().unwrap_or("");
+        if res["base64Encoded"].as_bool().unwrap_or(false) {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(raw)
+                .map_err(|e| CdpError::Protocol {
+                    code: -1,
+                    message: format!("decode response body: {e}"),
+                })?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            Ok(raw.to_string())
+        }
+    }
+
+    pub async fn set_partitioned_cookie(
+        &self,
+        name: &str,
+        value: &str,
+        partition_key: &str,
+    ) -> Result<(), CdpError> {
+        let url = self.last_snapshot.url.clone();
+        self.cdp
+            .send(
+                Some(&self.session_id),
+                "Network.setCookie",
+                json!({
+                    "name": name,
+                    "value": value,
+                    "url": url,
+                    "secure": true,
+                    "sameSite": "None",
+                    "partitionKey": {
+                        "topLevelSite": partition_key,
+                        "hasCrossSiteAncestor": false
+                    }
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Enable CDP WebAuthn virtual authenticator for deterministic passkey testing.
+    pub async fn webauthn_enable(
+        &self,
+        protocol: &str,
+        transport: &str,
+        user_verified: bool,
+    ) -> Result<String, CdpError> {
+        self.cdp
+            .send(Some(&self.session_id), "WebAuthn.enable", json!({}))
+            .await?;
+        let res = self
+            .cdp
+            .send(
+                Some(&self.session_id),
+                "WebAuthn.addVirtualAuthenticator",
+                json!({
+                    "options": {
+                        "protocol": protocol,
+                        "transport": transport,
+                        "hasResidentKey": true,
+                        "hasUserVerification": true,
+                        "isUserVerified": user_verified,
+                        "automaticPresenceSimulation": true
+                    }
+                }),
+            )
+            .await?;
+        let auth_id = res["authenticatorId"]
+            .as_str()
+            .ok_or_else(|| CdpError::Protocol {
+                code: -1,
+                message: "WebAuthn.addVirtualAuthenticator returned no authenticatorId".into(),
+            })?
+            .to_string();
+        *self.shared.authenticator_id.lock().await = Some(auth_id.clone());
+        Ok(auth_id)
+    }
+
+    /// Add a resident passkey credential to the active virtual authenticator (auto-enabling if needed).
+    pub async fn webauthn_add_credential(
+        &self,
+        rp_id: &str,
+        user_handle: &str,
+        private_key_b64: Option<&str>,
+        sign_count: u32,
+    ) -> Result<Value, CdpError> {
+        // Synthetic P-256 PKCS#8 DER test key for local Chromium virtual authenticator only.
+        const DEFAULT_TEST_PKCS8_P256: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQNHPkyD9oXZ+/7gHe7kRvw8sKvifCSgF7U6YFDaLPy6hRANCAATZqaTJuNOr8DXcWtplNz583ZWPFGGX60FjD2F5tfqtkJILko6Yi86eh1mnsUhqEb88DtstjCMZDfeyG+/VG2Un";
+        let auth_id = match self.shared.authenticator_id.lock().await.clone() {
+            Some(id) => id,
+            None => self.webauthn_enable("ctap2", "internal", true).await?,
+        };
+        let cred_id_b64 = base64::engine::general_purpose::STANDARD
+            .encode(format!("farsite-cred-{rp_id}-{user_handle}").as_bytes());
+        let user_handle_b64 =
+            base64::engine::general_purpose::STANDARD.encode(user_handle.as_bytes());
+        let pk = private_key_b64.unwrap_or(DEFAULT_TEST_PKCS8_P256);
+        self.cdp
+            .send(
+                Some(&self.session_id),
+                "WebAuthn.addCredential",
+                json!({
+                    "authenticatorId": auth_id,
+                    "credential": {
+                        "credentialId": cred_id_b64,
+                        "isResidentCredential": true,
+                        "rpId": rp_id,
+                        "privateKey": pk,
+                        "userHandle": user_handle_b64,
+                        "signCount": sign_count
+                    }
+                }),
+            )
+            .await?;
+        Ok(json!({
+            "authenticator_id": auth_id,
+            "credential_id": cred_id_b64,
+            "rp_id": rp_id,
+            "user_handle": user_handle,
+            "sign_count": sign_count,
+        }))
+    }
+
+    pub async fn webauthn_list_credentials(&self) -> Result<Vec<Value>, CdpError> {
+        let Some(auth_id) = self.shared.authenticator_id.lock().await.clone() else {
+            return Ok(Vec::new());
+        };
+        let res = self
+            .cdp
+            .send(
+                Some(&self.session_id),
+                "WebAuthn.getCredentials",
+                json!({ "authenticatorId": auth_id }),
+            )
+            .await?;
+        Ok(res["credentials"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn webauthn_clear_credentials(&self) -> Result<(), CdpError> {
+        let Some(auth_id) = self.shared.authenticator_id.lock().await.clone() else {
+            return Ok(());
+        };
+        let _ = self
+            .cdp
+            .send(
+                Some(&self.session_id),
+                "WebAuthn.clearCredentials",
+                json!({ "authenticatorId": auth_id }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn inspect_node(
+        &self,
+        target: SnapshotRef,
+        styles: bool,
+        html: bool,
+        listeners: bool,
+    ) -> Result<Value, ActionDiagnostic> {
+        let raw_node = validate_target_in_snapshot(&self.last_snapshot, target)?;
+        let (_, local_id) = split_frame_node_id(target.node_id);
+        let (sid, _, _) = self.resolve_frame_session(raw_node.frame_id).await;
+        let res = self
+            .cdp
+            .send(
+                Some(&sid),
+                "Runtime.evaluate",
+                json!({
+                    "expression": farsite_runtime::inspect_node_js(local_id, styles, html),
+                    "returnByValue": true
+                }),
+            )
+            .await
+            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+        let mut parsed: Value = serde_json::from_str(res["result"]["value"].as_str().unwrap_or("{}"))
+            .unwrap_or_else(|_| json!({}));
+        parsed["ref"] = Value::String(target.to_string());
+        if !listeners && let Some(obj) = parsed.as_object_mut() {
+            obj.remove("listeners");
+        }
+        Ok(parsed)
+    }
+
+    pub async fn emulate(&mut self, cfg: &EmulateConfig) -> Result<(), CdpError> {
+        if let Some(vp) = cfg.viewport {
+            self.viewport = vp;
+        }
+        if let Some(land) = cfg.landscape {
+            let (w, h) = self.viewport;
+            if (land && h > w) || (!land && w > h) {
+                self.viewport = (h, w);
+            }
+        }
+        if cfg.viewport.is_some()
+            || cfg.dpr.is_some()
+            || cfg.is_mobile.is_some()
+            || cfg.landscape.is_some()
+        {
+            let is_land = self.viewport.0 >= self.viewport.1;
+            let orient_type = if is_land {
+                "landscapePrimary"
+            } else {
+                "portraitPrimary"
+            };
+            let orient_angle = if is_land { 90 } else { 0 };
+            self.cdp
+                .send(
+                    Some(&self.session_id),
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": self.viewport.0,
+                        "height": self.viewport.1,
+                        "deviceScaleFactor": cfg.dpr.unwrap_or(1.0),
+                        "mobile": cfg.is_mobile.unwrap_or(false),
+                        "screenOrientation": {
+                            "type": orient_type,
+                            "angle": orient_angle
+                        }
+                    }),
+                )
+                .await?;
+        }
+        if let Some(touch) = cfg.has_touch {
+            let _ = self
+                .cdp
+                .send(
+                    Some(&self.session_id),
+                    "Emulation.setTouchEmulationEnabled",
+                    json!({ "enabled": touch, "maxTouchPoints": if touch { 5 } else { 1 } }),
+                )
+                .await;
+            let _ = self
+                .cdp
+                .send(
+                    Some(&self.session_id),
+                    "Emulation.setEmitTouchEventsForMouse",
+                    json!({
+                        "enabled": touch,
+                        "configuration": if cfg.is_mobile.unwrap_or(false) { "mobile" } else { "desktop" }
+                    }),
+                )
+                .await;
+        }
+        if cfg.color_scheme.is_some()
+            || cfg.reduced_motion.is_some()
+            || cfg.prefers_contrast.is_some()
+            || cfg.forced_colors.is_some()
+        {
+            let mut features = Vec::new();
+            if let Some(ref cs) = cfg.color_scheme {
+                features.push(json!({ "name": "prefers-color-scheme", "value": cs.to_ascii_lowercase() }));
+            }
+            if let Some(rm) = cfg.reduced_motion {
+                features.push(json!({
+                    "name": "prefers-reduced-motion",
+                    "value": if rm { "reduce" } else { "no-preference" }
+                }));
+            }
+            if let Some(ref contrast) = cfg.prefers_contrast {
+                features.push(json!({
+                    "name": "prefers-contrast",
+                    "value": contrast.to_ascii_lowercase()
+                }));
+            }
+            if let Some(ref fc) = cfg.forced_colors {
+                features.push(json!({
+                    "name": "forced-colors",
+                    "value": fc.to_ascii_lowercase()
+                }));
+            }
+            let mut params = json!({ "features": features });
+            if let Some(ref media) = cfg.media {
+                params["media"] = Value::String(media.clone());
+            }
+            let _ = self
+                .cdp
+                .send(Some(&self.session_id), "Emulation.setEmulatedMedia", params)
+                .await;
+        } else if let Some(ref media) = cfg.media {
+            let _ = self
+                .cdp
+                .send(
+                    Some(&self.session_id),
+                    "Emulation.setEmulatedMedia",
+                    json!({ "media": media }),
+                )
+                .await;
+        }
+        if let Some(rate) = cfg.cpu_throttle {
+            let _ = self
+                .cdp
+                .send(
+                    Some(&self.session_id),
+                    "Emulation.setCPUThrottlingRate",
+                    json!({ "rate": rate.max(1.0) }),
+                )
+                .await;
+        }
+        if let Some(ref ua) = cfg.user_agent {
+            self.cdp
+                .send(
+                    Some(&self.session_id),
+                    "Emulation.setUserAgentOverride",
+                    json!({ "userAgent": ua }),
+                )
+                .await?;
+        }
+        if let Some(ref loc) = cfg.locale {
+            let _ = self
+                .cdp
+                .send(
+                    Some(&self.session_id),
+                    "Emulation.setLocaleOverride",
+                    json!({ "locale": loc }),
+                )
+                .await;
+        }
+        if let Some(ref tz) = cfg.timezone {
+            let _ = self
+                .cdp
+                .send(
+                    Some(&self.session_id),
+                    "Emulation.setTimezoneOverride",
+                    json!({ "timezoneId": tz }),
+                )
+                .await;
+        }
+        if let Some((lat, lon)) = cfg.geolocation {
+            let _ = self
+                .cdp
+                .send(
+                    Some(&self.session_id),
+                    "Emulation.setGeolocationOverride",
+                    json!({ "latitude": lat, "longitude": lon, "accuracy": 10 }),
+                )
+                .await;
+        }
+        if cfg.offline.is_some() || cfg.throttle.is_some() {
+            let (latency, down, up) = match cfg.throttle.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                Some("slow-3g" | "slow3g") => (400, 50 * 1024, 25 * 1024),
+                Some("fast-3g" | "3g" | "fast3g") => (150, 180 * 1024, 84 * 1024),
+                Some("4g" | "lte") => (40, 1500 * 1024, 750 * 1024),
+                _ => (0, -1, -1),
+            };
+            self.cdp
+                .send(
+                    Some(&self.session_id),
+                    "Network.emulateNetworkConditions",
+                    json!({
+                        "offline": cfg.offline.unwrap_or(false),
+                        "latency": latency,
+                        "downloadThroughput": down,
+                        "uploadThroughput": up
+                    }),
+                )
+                .await?;
+        }
+        if cfg.clear_permissions {
+            let mut params = json!({});
+            if !self.browser_context_id.is_empty() {
+                params["browserContextId"] = Value::String(self.browser_context_id.clone());
+            }
+            let _ = self
+                .cdp
+                .send(None, "Browser.resetPermissions", params)
+                .await;
+        }
+        if !cfg.grant_permissions.is_empty() {
+            let mut params = json!({ "permissions": cfg.grant_permissions });
+            if !self.browser_context_id.is_empty() {
+                params["browserContextId"] = Value::String(self.browser_context_id.clone());
+            }
+            let _ = self
+                .cdp
+                .send(None, "Browser.grantPermissions", params)
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn set_dialog_policy(&self, action: DialogAction, prompt: Option<String>) {
+        *self.shared.dialog_policy.lock().await = (action, prompt);
+    }
+
+    pub async fn set_http_policy(&self, policy: HttpPolicy) -> Result<(), CdpError> {
+        let should_enable = !policy.is_empty();
+        *self.shared.http_policy.lock().await = policy;
+        if should_enable {
+            self.ensure_fetch_enabled(false).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn add_mock(&self, rule: MockRule) -> Result<(), CdpError> {
+        let needs_resp = rule.stage == InterceptStage::Response;
+        self.shared.interceptor.lock().await.add_rule(rule);
+        self.ensure_fetch_enabled(needs_resp).await?;
+        Ok(())
+    }
+
+    pub async fn list_mocks(&self) -> Vec<MockRule> {
+        self.shared.interceptor.lock().await.rules().to_vec()
+    }
+
+    pub async fn route_hits(&self, url_pattern: Option<&str>) -> BTreeMap<String, usize> {
+        self.shared.interceptor.lock().await.route_hits(url_pattern)
+    }
+
+    pub async fn unroute(&self, url_pattern: Option<&str>) -> usize {
+        self.shared.interceptor.lock().await.unroute(url_pattern)
+    }
+
+    pub async fn vitals(&self) -> Result<Value, CdpError> {
+        let res = self
+            .cdp
+            .send(
+                Some(&self.session_id),
+                "Runtime.evaluate",
+                json!({
+                    "expression": farsite_runtime::VITALS_EVAL_JS,
+                    "returnByValue": true
+                }),
+            )
+            .await?;
+        let raw = res["result"]["value"].as_str().unwrap_or("{}");
+        Ok(serde_json::from_str(raw).unwrap_or_else(|_| json!({})))
+    }
+
+    pub async fn memory_metrics(&self) -> Result<Value, CdpError> {
+        let _ = self
+            .cdp
+            .send(Some(&self.session_id), "Performance.enable", json!({}))
+            .await;
+        let perf = self
+            .cdp
+            .send(Some(&self.session_id), "Performance.getMetrics", json!({}))
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let dom_counters = self
+            .cdp
+            .send(Some(&self.session_id), "Memory.getDOMCounters", json!({}))
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let js_eval = self
+            .cdp
+            .send(
+                Some(&self.session_id),
+                "Runtime.evaluate",
+                json!({
+                    "expression": farsite_runtime::MEMORY_METRICS_EVAL_JS,
+                    "returnByValue": true
+                }),
+            )
+            .await
+            .ok()
+            .and_then(|v| v["result"]["value"].as_str().map(ToString::to_string))
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .unwrap_or_else(|| json!({}));
+
+        let mut js_heap_used = js_eval["js_heap_used_bytes"].as_u64();
+        let mut js_heap_total = js_eval["js_heap_total_bytes"].as_u64();
+        let mut nodes = dom_counters["nodes"]
+            .as_u64()
+            .or_else(|| js_eval["dom_nodes"].as_u64())
+            .unwrap_or(0);
+        let mut listeners = dom_counters["jsEventListeners"].as_u64();
+        let mut documents = dom_counters["documents"].as_u64();
+
+        if let Some(arr) = perf["metrics"].as_array() {
+            for m in arr {
+                let name = m["name"].as_str().unwrap_or("");
+                let val = m["value"].as_f64().unwrap_or(0.0) as u64;
+                match name {
+                    "JSHeapUsedSize" => js_heap_used = Some(val),
+                    "JSHeapTotalSize" => js_heap_total = Some(val),
+                    "Nodes" if nodes == 0 => nodes = val,
+                    "JSEventListeners" if listeners.is_none() => listeners = Some(val),
+                    "Documents" if documents.is_none() => documents = Some(val),
+                    _ => {}
+                }
+            }
+        }
+        Ok(json!({
+            "engine": "chrome",
+            "dom_nodes": nodes,
+            "tracked_live_nodes": js_eval["tracked_live_nodes"].as_u64().unwrap_or(0),
+            "detached_dom_nodes": js_eval["detached_dom_nodes"].as_u64().unwrap_or(0),
+            "js_heap_used_bytes": js_heap_used,
+            "js_heap_total_bytes": js_heap_total,
+            "js_heap_limit_bytes": js_eval["js_heap_limit_bytes"].as_u64(),
+            "js_event_listeners": listeners,
+            "documents": documents,
+        }))
+    }
+
+    pub async fn window_op(&mut self, op: &WindowOp) -> Result<Value, CdpError> {
+        let win_info = self
+            .cdp
+            .send(
+                None,
+                "Browser.getWindowForTarget",
+                json!({ "targetId": self.target_id }),
+            )
+            .await?;
+        let window_id = win_info["windowId"].as_i64().unwrap_or(0);
+        match op {
+            WindowOp::Get => {}
+            WindowOp::Maximize => {
+                let _ = self
+                    .cdp
+                    .send(
+                        None,
+                        "Browser.setWindowBounds",
+                        json!({ "windowId": window_id, "bounds": { "windowState": "maximized" } }),
+                    )
+                    .await?;
+            }
+            WindowOp::Minimize => {
+                let _ = self
+                    .cdp
+                    .send(
+                        None,
+                        "Browser.setWindowBounds",
+                        json!({ "windowId": window_id, "bounds": { "windowState": "minimized" } }),
+                    )
+                    .await?;
+            }
+            WindowOp::Fullscreen => {
+                let _ = self
+                    .cdp
+                    .send(
+                        None,
+                        "Browser.setWindowBounds",
+                        json!({ "windowId": window_id, "bounds": { "windowState": "fullscreen" } }),
+                    )
+                    .await?;
+            }
+            WindowOp::Restore => {
+                let _ = self
+                    .cdp
+                    .send(
+                        None,
+                        "Browser.setWindowBounds",
+                        json!({ "windowId": window_id, "bounds": { "windowState": "normal" } }),
+                    )
+                    .await?;
+            }
+            WindowOp::SetRect {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let mut bounds = serde_json::Map::new();
+                bounds.insert("windowState".into(), json!("normal"));
+                if let Some(left) = x {
+                    bounds.insert("left".into(), json!(left));
+                }
+                if let Some(top) = y {
+                    bounds.insert("top".into(), json!(top));
+                }
+                if let Some(w) = width {
+                    bounds.insert("width".into(), json!(w));
+                    self.viewport.0 = *w;
+                }
+                if let Some(h) = height {
+                    bounds.insert("height".into(), json!(h));
+                    self.viewport.1 = *h;
+                }
+                let _ = self
+                    .cdp
+                    .send(
+                        None,
+                        "Browser.setWindowBounds",
+                        json!({ "windowId": window_id, "bounds": Value::Object(bounds) }),
+                    )
+                    .await?;
+            }
+        }
+        let after = self
+            .cdp
+            .send(
+                None,
+                "Browser.getWindowBounds",
+                json!({ "windowId": window_id }),
+            )
+            .await
+            .unwrap_or(win_info);
+        let b = &after["bounds"];
+        Ok(json!({
+            "engine": "chrome",
+            "window_id": window_id,
+            "state": b["windowState"].as_str().unwrap_or("normal"),
+            "x": b["left"].as_i64().unwrap_or(0),
+            "y": b["top"].as_i64().unwrap_or(0),
+            "width": b["width"].as_u64().unwrap_or(self.viewport.0 as u64),
+            "height": b["height"].as_u64().unwrap_or(self.viewport.1 as u64),
+        }))
+    }
+
+    pub async fn coverage_start(&self, js: bool, css: bool) -> Result<(), CdpError> {
+        if js {
+            let _ = self.cdp.send(Some(&self.session_id), "Profiler.enable", json!({})).await;
+            let _ = self
+                .cdp
+                .send(
+                    Some(&self.session_id),
+                    "Profiler.startPreciseCoverage",
+                    json!({ "callCount": false, "detailed": true }),
+                )
+                .await;
+        }
+        if css {
+            let _ = self.cdp.send(Some(&self.session_id), "DOM.enable", json!({})).await;
+            let _ = self.cdp.send(Some(&self.session_id), "CSS.enable", json!({})).await;
+            let _ = self
+                .cdp
+                .send(Some(&self.session_id), "CSS.startRuleUsageTracking", json!({}))
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn coverage_stop(&self) -> Result<Value, CdpError> {
+        let mut js_files = 0usize;
+        let mut js_used = 0usize;
+        let mut js_total = 0usize;
+        if let Ok(res) = self
+            .cdp
+            .send(Some(&self.session_id), "Profiler.takePreciseCoverage", json!({}))
+            .await
+            && let Some(arr) = res["result"].as_array()
+        {
+            js_files = arr.len();
+            for s in arr {
+                if let Some(fns) = s["functions"].as_array() {
+                    for f in fns {
+                        if let Some(ranges) = f["ranges"].as_array() {
+                            for r in ranges {
+                                let start = r["startOffset"].as_u64().unwrap_or(0) as usize;
+                                let end = r["endOffset"].as_u64().unwrap_or(0) as usize;
+                                let len = end.saturating_sub(start);
+                                js_total += len;
+                                if r["count"].as_u64().unwrap_or(0) > 0 {
+                                    js_used += len;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self
+            .cdp
+            .send(Some(&self.session_id), "Profiler.stopPreciseCoverage", json!({}))
+            .await;
+        let mut css_used = 0usize;
+        let mut css_total = 0usize;
+        if let Ok(res) = self
+            .cdp
+            .send(Some(&self.session_id), "CSS.stopRuleUsageTracking", json!({}))
+            .await
+            && let Some(arr) = res["ruleUsage"].as_array()
+        {
+            css_total = arr.len();
+            css_used = arr
+                .iter()
+                .filter(|r| r["used"].as_bool() == Some(true))
+                .count();
+        }
+        let js_pct = if js_total == 0 {
+            0.0
+        } else {
+            ((js_used as f64 / js_total as f64) * 1000.0).round() / 10.0
+        };
+        let css_pct = if css_total == 0 {
+            0.0
+        } else {
+            ((css_used as f64 / css_total as f64) * 1000.0).round() / 10.0
+        };
+        Ok(json!({
+            "engine": "chrome",
+            "js_files": js_files,
+            "js_used_bytes": js_used,
+            "js_total_bytes": js_total,
+            "js_pct": js_pct,
+            "css_rules_used": css_used,
+            "css_rules_total": css_total,
+            "css_pct": css_pct,
+        }))
+    }
+
+    async fn ensure_fetch_enabled(&self, include_response_stage: bool) -> Result<(), CdpError> {
+        let mut enabled = self.shared.fetch_enabled.lock().await;
+        let mut resp_enabled = self.shared.fetch_response_enabled.lock().await;
+        if !*enabled || (include_response_stage && !*resp_enabled) {
+            let need_resp = include_response_stage || *resp_enabled;
+            let patterns = if need_resp {
+                json!([
+                    { "urlPattern": "*", "requestStage": "Request" },
+                    { "urlPattern": "*", "requestStage": "Response" }
+                ])
+            } else {
+                json!([{ "urlPattern": "*", "requestStage": "Request" }])
+            };
+            self.cdp
+                .send(
+                    Some(&self.session_id),
+                    "Fetch.enable",
+                    json!({ "patterns": patterns }),
+                )
+                .await?;
+            *enabled = true;
+            if need_resp {
+                *resp_enabled = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Capture a PNG screenshot directly from Chrome and decode into [`RenderedFrame`]
+    /// so `annotate_frame`, `optimize_frame`, `compose_filmstrip`, and `diff_frames` work identically.
+    pub async fn capture_frame(
+        &self,
+        full_page: bool,
+        clip: Option<Rect>,
+    ) -> Result<RenderedFrame, CdpError> {
+        let mut params = json!({
+            "format": "png",
+            "captureBeyondViewport": full_page,
+        });
+        if let Some(r) = clip {
+            params["clip"] = json!({
+                "x": r.x,
+                "y": r.y,
+                "width": r.width.max(1.0),
+                "height": r.height.max(1.0),
+                "scale": 1.0
+            });
+        }
+        let res = self
+            .cdp
+            .send(Some(&self.session_id), "Page.captureScreenshot", params)
+            .await?;
+        let b64 = res["data"].as_str().ok_or_else(|| CdpError::Protocol {
+            code: -1,
+            message: "missing screenshot data".into(),
+        })?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| CdpError::Protocol {
+                code: -1,
+                message: format!("decode screenshot base64: {e}"),
+            })?;
+        decode_image_to_frame(&bytes).map_err(|e| CdpError::Protocol {
+            code: -1,
+            message: format!("decode PNG frame: {e}"),
+        })
+    }
+
+    /// Render the active page to a real Chromium PDF (`Page.printToPDF`).
+    pub async fn print_pdf(&self) -> Result<Vec<u8>, CdpError> {
+        self.print_pdf_with_options(&PdfOptions::from_path("")).await
+    }
+
+    pub async fn print_pdf_with_options(&self, opts: &PdfOptions) -> Result<Vec<u8>, CdpError> {
+        let mut params = json!({
+            "printBackground": opts.print_background,
+            "landscape": opts.landscape,
+        });
+        if let Some(ref fmt) = opts.format {
+            let (w, h) = match fmt.trim().to_ascii_lowercase().as_str() {
+                "a4" => (8.27, 11.69),
+                "legal" => (8.5, 14.0),
+                "tabloid" => (11.0, 17.0),
+                _ => (8.5, 11.0),
+            };
+            params["paperWidth"] = json!(w);
+            params["paperHeight"] = json!(h);
+        }
+        if let Some(ref m) = opts.margin {
+            let inches = farsite_runtime::parse_margin_inches(m);
+            params["marginTop"] = json!(inches);
+            params["marginBottom"] = json!(inches);
+            params["marginLeft"] = json!(inches);
+            params["marginRight"] = json!(inches);
+        }
+        if opts.header_template.is_some() || opts.footer_template.is_some() {
+            params["displayHeaderFooter"] = json!(true);
+            if let Some(ref ht) = opts.header_template {
+                params["headerTemplate"] = json!(ht);
+            }
+            if let Some(ref ft) = opts.footer_template {
+                params["footerTemplate"] = json!(ft);
+            }
+        }
+        let res = self
+            .cdp
+            .send(Some(&self.session_id), "Page.printToPDF", params)
+            .await?;
+        let b64 = res["data"].as_str().ok_or_else(|| CdpError::Protocol {
+            code: -1,
+            message: "missing PDF data".into(),
+        })?;
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| CdpError::Protocol {
+                code: -1,
+                message: format!("decode PDF base64: {e}"),
+            })
+    }
+
+    pub async fn export_storage_state(&self) -> Result<ChromeStorageState, CdpError> {
+        let cookies = self
+            .cdp
+            .send(Some(&self.session_id), "Network.getCookies", json!({}))
+            .await
+            .ok()
+            .and_then(|v| v["cookies"].as_array().cloned())
+            .unwrap_or_default();
+
+        let storage_json = self
+            .cdp
+            .send(
+                Some(&self.session_id),
+                "Runtime.evaluate",
+                json!({
+                    "expression": "JSON.stringify({ origin: location.origin, local: Object.assign({}, localStorage), session: Object.assign({}, sessionStorage) })",
+                    "returnByValue": true
+                }),
+            )
+            .await
+            .ok()
+            .and_then(|v| v["result"]["value"].as_str().map(ToString::to_string))
+            .unwrap_or_else(|| "{}".into());
+
+        let parsed: Value = serde_json::from_str(&storage_json).unwrap_or_else(|_| json!({}));
+        let local_storage = parsed["local"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let session_storage = parsed["session"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(ChromeStorageState {
+            origin: parsed["origin"].as_str().unwrap_or("").to_string(),
+            cookies,
+            local_storage,
+            session_storage,
+        })
+    }
+
+    pub async fn diagnostics(&self) -> Value {
+        let diag_str = self
+            .cdp
+            .send(
+                Some(&self.session_id),
+                "Runtime.evaluate",
+                json!({
+                    "expression": farsite_runtime::DIAGNOSTICS_EVAL_JS,
+                    "returnByValue": true
+                }),
+            )
+            .await
+            .ok()
+            .and_then(|v| v["result"]["value"].as_str().map(ToString::to_string))
+            .unwrap_or_else(|| "{\"console\":[],\"js_errors\":[]}".into());
+        let mut val: Value = serde_json::from_str(&diag_str).unwrap_or_else(|_| json!({}));
+        let failed: Vec<Value> = self
+            .shared
+            .network_history
+            .lock()
+            .await
+            .iter()
+            .filter(|e| e.failed || e.status >= 400)
+            .map(|e| json!({ "id": e.id, "url": e.url, "status": e.status }))
+            .collect();
+        val["failed_requests"] = Value::Array(failed);
+        val
+    }
+
+    pub async fn inline_scripts(&self) -> Vec<String> {
+        let res = self
+            .cdp
+            .send(
+                Some(&self.session_id),
+                "Runtime.evaluate",
+                json!({
+                    "expression": "JSON.stringify(globalThis.__farsiteInlineScripts ? globalThis.__farsiteInlineScripts() : [])",
+                    "returnByValue": true
+                }),
+            )
+            .await
+            .ok()
+            .and_then(|v| v["result"]["value"].as_str().map(ToString::to_string));
+        res.and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub async fn network_history(&self) -> Vec<CdpNetworkEntry> {
+        self.shared.network_history.lock().await.clone()
+    }
+
+    pub async fn har_json(&self) -> Value {
+        let entries: Vec<farsite_runtime::HarNetEntry> = self
+            .network_history()
+            .await
+            .into_iter()
+            .map(|e| farsite_runtime::HarNetEntry {
+                method: e.method,
+                url: e.url,
+                status: e.status,
+                http_version: e.http_version,
+                mime_type: e.mime_type,
+                request_headers: e.request_headers,
+                response_headers: e.response_headers,
+                body_text: None,
+                duration_ms: None,
+            })
+            .collect();
+        farsite_runtime::build_har_json("farsite-cdp", &entries)
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "farsite-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+farsite-proto.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+serde.workspace = true

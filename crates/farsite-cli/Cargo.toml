@@ -1,0 +1,34 @@
+[package]
+name = "farsite-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+live-chrome = ["farsite-daemon/live-chrome"]
+live-firefox = ["farsite-daemon/live-firefox"]
+
+[[bin]]
+name = "farsite"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+farsite-daemon.workspace = true
+farsite-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+farsite-bidi.workspace = true
+farsite-cdp.workspace = true
+farsite-net.workspace = true
+farsite-testkit.workspace = true

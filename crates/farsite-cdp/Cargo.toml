@@ -1,0 +1,32 @@
+[package]
+name = "farsite-cdp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+live-chrome = []
+
+[dependencies]
+base64.workspace = true
+farsite-net.workspace = true
+farsite-paint.workspace = true
+farsite-proto.workspace = true
+farsite-runtime = { workspace = true, features = ["ws"] }
+farsite-semantic.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+farsite-testkit.workspace = true
+futures-util.workspace = true
+tokio-tungstenite.workspace = true

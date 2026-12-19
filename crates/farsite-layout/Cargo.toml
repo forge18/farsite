@@ -1,0 +1,19 @@
+[package]
+name = "farsite-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+farsite-dom.workspace = true
+farsite-proto.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+farsite-net.workspace = true
+tokio.workspace = true

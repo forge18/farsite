@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SPA Tabs & Routing</title>
+  <style>
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1a1a1a; background: #fff; line-height: 1.5; }
+header, nav, main, aside, footer, section { box-sizing: border-box; }
+.container { max-width: 960px; margin: 0 auto; padding: 16px; }
+.btn { display: inline-block; padding: 8px 14px; border: 1px solid #333; background: #f5f5f5; cursor: pointer; border-radius: 4px; }
+.btn-primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.btn-danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+.error { color: #b91c1c; font-size: 0.9em; }
+.card { border: 1px solid #ddd; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+.hidden { display: none; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+</style>
+  
+</head>
+<body>
+<main class="container">
+  <div role="tablist" aria-label="Settings">
+    <button role="tab" aria-selected="true" data-tab="general" class="btn">General</button>
+    <button role="tab" aria-selected="false" data-tab="billing" class="btn">Billing</button>
+    <button role="tab" aria-selected="false" data-tab="keys" class="btn">API Keys</button>
+  </div>
+  <section id="panel-general" role="tabpanel"><h2>General Settings</h2><p>Workspace name: Farsite</p></section>
+  <section id="panel-billing" role="tabpanel" class="hidden"><h2>Billing</h2><p>Current plan: Pro</p></section>
+  <section id="panel-keys" role="tabpanel" class="hidden"><h2>API Keys</h2><button class="btn">Rotate Key</button></section>
+</main>
+<script>document.querySelectorAll('[role=tab]').forEach(t => t.addEventListener('click', () => {
+  document.querySelectorAll('[role=tab]').forEach(x => x.setAttribute('aria-selected', String(x === t)));
+  document.querySelectorAll('[role=tabpanel]').forEach(p => p.classList.toggle('hidden', p.id !== 'panel-' + t.dataset.tab));
+  history.pushState({}, '', '#' + t.dataset.tab);
+}));</script>
+</body>
+</html>

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sticky Header Occlusion</title>
+  <style>
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1a1a1a; background: #fff; line-height: 1.5; }
+header, nav, main, aside, footer, section { box-sizing: border-box; }
+.container { max-width: 960px; margin: 0 auto; padding: 16px; }
+.btn { display: inline-block; padding: 8px 14px; border: 1px solid #333; background: #f5f5f5; cursor: pointer; border-radius: 4px; }
+.btn-primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.btn-danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+.error { color: #b91c1c; font-size: 0.9em; }
+.card { border: 1px solid #ddd; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+.hidden { display: none; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+</style>
+  
+</head>
+<body>
+<header id="sticky-nav" style="position:fixed;top:0;left:0;right:0;height:64px;background:#111;color:#fff;z-index:50;padding:16px;">
+  Sticky Top Bar
+</header>
+<main class="container" style="padding-top:16px;">
+  <button id="covered-btn" class="btn" style="position:absolute;top:12px;left:20px;z-index:1;">Covered By Sticky Header</button>
+  <button id="visible-btn" class="btn btn-primary" style="margin-top:90px;">Clearly Visible Button</button>
+</main>
+
+</body>
+</html>

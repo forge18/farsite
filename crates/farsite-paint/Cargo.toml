@@ -1,0 +1,23 @@
+[package]
+name = "farsite-paint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyrender.workspace = true
+anyrender_vello.workspace = true
+anyrender_vello_cpu.workspace = true
+base64.workspace = true
+blitz-paint.workspace = true
+image.workspace = true
+png.workspace = true
+farsite-dom.workspace = true
+farsite-layout.workspace = true
+farsite-proto.workspace = true
+thiserror.workspace = true
+winit.workspace = true

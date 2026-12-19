@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Virtualized Directory</title>
+  <style>
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1a1a1a; background: #fff; line-height: 1.5; }
+header, nav, main, aside, footer, section { box-sizing: border-box; }
+.container { max-width: 960px; margin: 0 auto; padding: 16px; }
+.btn { display: inline-block; padding: 8px 14px; border: 1px solid #333; background: #f5f5f5; cursor: pointer; border-radius: 4px; }
+.btn-primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
+.btn-danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+.error { color: #b91c1c; font-size: 0.9em; }
+.card { border: 1px solid #ddd; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+.hidden { display: none; }
+table { width: 100%; border-collapse: collapse; }
+th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+</style>
+  
+</head>
+<body>
+<main class="container">
+  <h1>Employees (1000 rows, virtualized)</h1>
+  <div id="viewport" style="height:240px;overflow-y:auto;border:1px solid #ccc;position:relative;">
+    <div id="spacer" style="height:40000px;position:relative;"></div>
+  </div>
+</main>
+<script>const vp = document.getElementById('viewport'), sp = document.getElementById('spacer');
+function renderWindow(){
+  const start = Math.floor(vp.scrollTop / 40);
+  sp.innerHTML = '';
+  for (let i = start; i < Math.min(1000, start + 10); i++){
+    const row = document.createElement('div');
+    row.style.cssText = `position:absolute;top:${i*40}px;height:38px;left:0;right:0;border-bottom:1px solid #eee;padding:8px;`;
+    row.textContent = `Employee ${i+1} — Dept ${(i%5)+1}`;
+    sp.appendChild(row);
+  }
+}
+vp.addEventListener('scroll', renderWindow);
+renderWindow();</script>
+</body>
+</html>

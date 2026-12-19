@@ -1,0 +1,344 @@
+//! Positive & negative security regression tests covering all 7 `security-review` findings
+//! (IPC permissions/auth, STT/TTS command & arg injection, vault CSPRNG & `--dry-run` redaction,
+//! `HttpPolicy` 3xx redirect SSRF & WebKit enforcement, and origin-scoped `--http-auth` / redaction).
+
+mod common;
+
+use common::isolated_daemon;
+use farsite_daemon::guardrails::check_snapshot_action_guardrail;
+use farsite_daemon::listen::parse_stt_command_argv;
+use farsite_daemon::speech::synthesize_speech_wav;
+use farsite_daemon::vault::{vault_resolve_secret, vault_set};
+use farsite_daemon::{DaemonConfig, DaemonServer, default_socket_path};
+use farsite_net::{NetClient, NetError, NetTransportConfig};
+use farsite_proto::{
+    ActionOp, DiagnosticCode, EngineKind, HttpPolicy, IpcCommand, IpcRequest, IpcResponse, NetOp,
+    PageSnapshot, RawNode, RequestOptions, SnapshotRef, VaultOp,
+};
+use farsite_testkit::TestSandbox;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+async fn spawn_http_server(
+    handler: impl Fn(String, String) -> String + Send + Sync + 'static,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = raw
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let resp = h(path, raw);
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn ipc_socket_permissions_and_stt_command_injection_guard() {
+    // Positive: reject shell metacharacters and shell interpreters in STT commands.
+    assert!(parse_stt_command_argv("whisper; id", "a.wav").is_err());
+    assert!(parse_stt_command_argv("whisper | cat", "a.wav").is_err());
+    assert!(parse_stt_command_argv("whisper $(whoami)", "a.wav").is_err());
+    assert!(parse_stt_command_argv("sh -c 'echo pwn'", "a.wav").is_err());
+    assert!(parse_stt_command_argv("cmd.exe /C whoami", "a.wav").is_err());
+
+    // Negative: safe direct executable + literal WAV path (even with single quote) parses cleanly.
+    let (prog, args) = parse_stt_command_argv("echo STT:{wav}", "o'reilly;id.wav").unwrap();
+    assert_eq!(prog, "echo");
+    assert_eq!(args, vec!["STT:o'reilly;id.wav"]);
+
+    // Default socket lives under user cache dir (`run/`), never world-shared temp dir.
+    let def_sock = default_socket_path();
+    assert!(def_sock.to_string_lossy().contains("farsite-daemon.sock"));
+
+    let sb = TestSandbox::new("sec_ipc_perms");
+    let sock = sb.path().join("daemon.sock");
+    let cfg = DaemonConfig {
+        runtime_dir: Some(sb.path().join("runtime")),
+        ..DaemonConfig::default()
+    };
+    let server = DaemonServer::start(&sock, cfg).await.unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "Unix IPC socket must be owner-only 0600");
+    }
+    drop(server);
+}
+
+#[test]
+fn tts_blocks_flag_injection_from_untrusted_speech() {
+    let sb = TestSandbox::new("sec_tts_arg_inject");
+    // Positive: leading `-f<path>` must be treated as literal speech text, not an input-file flag.
+    let out_flag = sb.path().join("flag_text.wav");
+    synthesize_speech_wav("-f/nonexistent_farsite_security_probe", &out_flag).unwrap();
+    let bytes = std::fs::read(&out_flag).unwrap();
+    assert!(bytes.len() > 44 && &bytes[0..4] == b"RIFF");
+
+    // Negative: normal speech text still produces a valid RIFF WAV.
+    let out_ok = sb.path().join("normal.wav");
+    synthesize_speech_wav("hello farsite", &out_ok).unwrap();
+    let ok_bytes = std::fs::read(&out_ok).unwrap();
+    assert!(ok_bytes.len() > 44 && &ok_bytes[0..4] == b"RIFF");
+}
+
+#[tokio::test]
+async fn vault_uses_random_nonces_owner_perms_and_redacts_dry_run() {
+    let sb = TestSandbox::new("sec_vault_crypto");
+    let vp = sb.path().join("vault.json");
+    vault_set(&vp, "db_pass", "S3cr3t!VaultValue").unwrap();
+    let raw1: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&vp).unwrap()).unwrap();
+    assert_eq!(raw1["version"], 3);
+    let nonce1 = raw1["entries"]["db_pass"]["nonce_b64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Immediate second write must generate a fresh CSPRNG nonce (never collide on same tick).
+    vault_set(&vp, "db_pass", "S3cr3t!VaultValue").unwrap();
+    let raw2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&vp).unwrap()).unwrap();
+    let nonce2 = raw2["entries"]["db_pass"]["nonce_b64"].as_str().unwrap();
+    assert_ne!(nonce1, nonce2);
+    assert_eq!(vault_resolve_secret(&vp, "db_pass").unwrap(), "S3cr3t!VaultValue");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let key_mode = std::fs::metadata(vp.with_extension("key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(key_mode, 0o600);
+    }
+
+    // Tampered ciphertext must fail HMAC verification.
+    let mut tampered = raw2.clone();
+    tampered["entries"]["db_pass"]["ciphertext_b64"] = serde_json::json!("AAAA");
+    std::fs::write(&vp, serde_json::to_string(&tampered).unwrap()).unwrap();
+    assert!(vault_resolve_secret(&vp, "db_pass").is_err());
+
+    // Positive: `--dry-run` on `ActionOp::Type` and `VaultOp::Fill` never echoes plaintext secrets.
+    let snap = PageSnapshot {
+        engine: EngineKind::Native,
+        url: "https://app.test".into(),
+        title: "Login".into(),
+        generation: 1,
+        viewport: (800, 600),
+        frames: vec![],
+        nodes: vec![RawNode {
+            id: 5,
+            parent_id: None,
+            frame_id: 0,
+            tag: "input".into(),
+            role: "textbox".into(),
+            name: Some("Password".into()),
+            value: None,
+            attrs: vec![("type".into(), "password".into())],
+            text: String::new(),
+            states: vec![],
+            rect: None,
+            occluded_by: None,
+            listeners: vec![],
+            opacity: 1.0,
+            offscreen: false,
+            untrusted_content: false,
+        }],
+        dirty_ids: vec![],
+        removed_refs: vec![],
+        active_dialog: None,
+    };
+    let dry = RequestOptions {
+        dry_run: true,
+        ..RequestOptions::default()
+    };
+    let diag = check_snapshot_action_guardrail(
+        &snap,
+        SnapshotRef::new(1, 5),
+        &ActionOp::Type {
+            text: "TopSecretPwd99".into(),
+            clear: true,
+        },
+        &dry,
+    )
+    .expect("dry run diagnostic");
+    assert!(diag.message.contains("[REDACTED]"));
+    assert!(!diag.message.contains("TopSecretPwd99"));
+
+    let mut daemon = isolated_daemon(&sb);
+    let resp = daemon
+        .handle_request(IpcRequest {
+            command: IpcCommand::Vault {
+                op: VaultOp::Fill {
+                    name: "db_pass".into(),
+                    target: SnapshotRef::new(1, 5),
+                },
+            },
+            options: dry,
+        })
+        .await;
+    let IpcResponse::Error { diagnostic } = resp else {
+        panic!("expected BlockedByGuardrail for dry-run vault fill");
+    };
+    assert_eq!(diagnostic.code, DiagnosticCode::BlockedByGuardrail);
+    assert!(diagnostic.message.contains("DRY_RUN"));
+    assert!(!diagnostic.message.contains("S3cr3t!VaultValue"));
+}
+
+#[tokio::test]
+async fn http_policy_blocks_3xx_redirect_ssrf_and_webkit_and_scopes_http_auth() {
+    let internal_hit = Arc::new(AtomicBool::new(false));
+    let hit_c = Arc::clone(&internal_hit);
+    let saw_auth_on_other = Arc::new(AtomicBool::new(false));
+    let auth_c = Arc::clone(&saw_auth_on_other);
+
+    let blocked_server = spawn_http_server(move |_path, raw| {
+        hit_c.store(true, Ordering::SeqCst);
+        if raw.to_ascii_lowercase().contains("authorization:") {
+            auth_c.store(true, Ordering::SeqCst);
+        }
+        "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret".into()
+    })
+    .await;
+
+    let blocked_target = format!("{blocked_server}/meta");
+    let allowed_server = spawn_http_server(move |path, raw| {
+        if path == "/redir-internal" {
+            return format!(
+                "HTTP/1.1 302 Found\r\nLocation: {blocked_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+        if path == "/redir-local" {
+            return "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into();
+        }
+        let body = if raw.to_ascii_lowercase().contains("authorization: basic ") {
+            "authed"
+        } else {
+            "anon"
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nSet-Cookie: sid=topsecretcookie\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    })
+    .await;
+
+    // Positive: 3xx redirect from allowed origin to disallowed origin is blocked before hitting target.
+    let policy = HttpPolicy {
+        allow_origins: vec![allowed_server.clone()],
+        ..HttpPolicy::default()
+    };
+    assert!(policy.check("GET", "not a valid url").is_err());
+    assert!(policy.check("GET", "file:///etc/passwd").is_err());
+
+    let net = NetClient::new().unwrap();
+    net.set_policy(policy.clone());
+    let err = net
+        .get(&format!("{allowed_server}/redir-internal"))
+        .await
+        .expect_err("cross-origin redirect must be blocked");
+    assert!(matches!(err, NetError::PolicyBlocked(_)));
+    assert!(!internal_hit.load(Ordering::SeqCst));
+
+    // Negative: same-origin redirect succeeds cleanly.
+    let ok = net.get(&format!("{allowed_server}/redir-local")).await.unwrap();
+    assert_eq!(ok.status, 200);
+
+    // Positive: WebKit Open enforces HttpPolicy and fails closed before launching driver.
+    let sb = TestSandbox::new("sec_webkit_policy");
+    let mut daemon = isolated_daemon(&sb);
+    let wk_resp = daemon
+        .handle_request(IpcRequest {
+            command: IpcCommand::Open {
+                url: blocked_server.clone(),
+                headed: false,
+            },
+            options: RequestOptions {
+                session: Some("wk".into()),
+                engine: EngineKind::Webkit,
+                http_policy: policy,
+                ..RequestOptions::default()
+            },
+        })
+        .await;
+    let IpcResponse::Error { diagnostic } = wk_resp else {
+        panic!("expected WebKit HttpPolicy block");
+    };
+    assert_eq!(diagnostic.code, DiagnosticCode::BlockedByGuardrail);
+
+    // Positive + Negative: `--http-auth` is sent to pinned origin only, never to a second origin.
+    let auth_net = NetClient::with_config(NetTransportConfig {
+        http_auth: Some("alice:supersecret".into()),
+        ..NetTransportConfig::default()
+    })
+    .unwrap();
+    let r1 = auth_net.get(&format!("{allowed_server}/ok")).await.unwrap();
+    assert_eq!(r1.text(), "authed");
+    let _ = auth_net.get(&format!("{blocked_server}/cross")).await.unwrap();
+    assert!(
+        !saw_auth_on_other.load(Ordering::SeqCst),
+        "Basic auth must never leak to cross-origin host"
+    );
+
+    // Positive: `net inspect` redacts both Authorization and Set-Cookie headers.
+    let IpcResponse::Json { value: req_json } = daemon
+        .handle_request(IpcRequest {
+            command: IpcCommand::Req {
+                method: "GET".into(),
+                url: format!("{allowed_server}/ok"),
+                headers: vec![("Authorization".into(), "Bearer leak-check-99".into())],
+                data: None,
+                assertions: vec![],
+            },
+            options: RequestOptions {
+                session: Some("inspect".into()),
+                ..RequestOptions::default()
+            },
+        })
+        .await
+    else {
+        panic!("expected req json");
+    };
+    let rid = req_json["id"].as_u64().unwrap();
+    let IpcResponse::Json { value: insp } = daemon
+        .handle_request(IpcRequest {
+            command: IpcCommand::Net {
+                op: NetOp::Inspect { request_id: rid },
+            },
+            options: RequestOptions {
+                session: Some("inspect".into()),
+                ..RequestOptions::default()
+            },
+        })
+        .await
+    else {
+        panic!("expected inspect json");
+    };
+    let dumped = insp.to_string();
+    assert!(!dumped.contains("leak-check-99"));
+    assert!(!dumped.contains("topsecretcookie"));
+    assert!(dumped.contains("[REDACTED]"));
+}

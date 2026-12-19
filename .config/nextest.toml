@@ -1,0 +1,12 @@
+# Cargo-nextest profiles for fast local iteration vs. live-browser parity runs.
+# Time budgets emit non-blocking warnings (never hard build failures).
+
+[profile.default]
+test-threads = "num-cpus"
+slow-timeout = { period = "15s", terminate-after = 0 }
+fail-fast = false
+
+[profile.live-browsers]
+test-threads = 4
+slow-timeout = { period = "45s", terminate-after = 0 }
+fail-fast = false

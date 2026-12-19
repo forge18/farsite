@@ -1,0 +1,17 @@
+[package]
+name = "bench-runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+farsite-daemon.workspace = true
+farsite-net.workspace = true
+farsite-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

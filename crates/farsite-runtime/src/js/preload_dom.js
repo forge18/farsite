@@ -1,0 +1,1392 @@
+(function () {
+  if (globalThis.__farsitePreloadInstalled) return;
+  globalThis.__farsitePreloadInstalled = true;
+
+  // Stealth guard: keep navigator.webdriver false.
+  try {
+    Object.defineProperty(Navigator.prototype, "webdriver", {
+      get: () => false,
+      configurable: true,
+    });
+  } catch (_) {}
+
+  const shadowRoots = new WeakMap();
+  const listenerMap = new WeakMap();
+  const nodeIds = new WeakMap();
+  const byId = new Map();
+  const dirtyIds = new Set();
+  const removedIds = new Set();
+  let nextId = 1;
+  let lastMutationTs = Date.now();
+  const consoleLogs = [];
+  const jsErrors = [];
+
+  // Capture console logs & uncaught JS errors without needing Runtime.enable.
+  for (const level of ["log", "info", "warn", "error", "debug"]) {
+    const orig = console[level];
+    if (typeof orig === "function") {
+      console[level] = function (...args) {
+        try {
+          if (consoleLogs.length >= 200) consoleLogs.shift();
+          consoleLogs.push({
+            level,
+            message: args
+              .map((a) => {
+                if (typeof a === "string") return a;
+                try {
+                  return JSON.stringify(a);
+                } catch (_) {
+                  return String(a);
+                }
+              })
+              .join(" "),
+          });
+        } catch (_) {}
+        return orig.apply(this, args);
+      };
+    }
+  }
+  globalThis.addEventListener("error", (ev) => {
+    try {
+      if (jsErrors.length >= 100) jsErrors.shift();
+      jsErrors.push(ev && ev.message ? String(ev.message) : "uncaught error");
+    } catch (_) {}
+  });
+  globalThis.addEventListener("unhandledrejection", (ev) => {
+    try {
+      if (jsErrors.length >= 100) jsErrors.shift();
+      jsErrors.push("UnhandledRejection: " + String(ev && ev.reason));
+    } catch (_) {}
+  });
+
+  // Intercept open & closed shadow roots.
+  const origAttachShadow = Element.prototype.attachShadow;
+  if (typeof origAttachShadow === "function") {
+    Element.prototype.attachShadow = function (init) {
+      const root = origAttachShadow.call(this, init);
+      try {
+        shadowRoots.set(this, root);
+        observeRoot(root);
+      } catch (_) {}
+      return root;
+    };
+  }
+
+  // Track event listeners added to DOM targets.
+  const origAdd = EventTarget.prototype.addEventListener;
+  const origRemove = EventTarget.prototype.removeEventListener;
+  if (typeof origAdd === "function") {
+    EventTarget.prototype.addEventListener = function (type, listener, options) {
+      try {
+        if (type && listener) {
+          let set = listenerMap.get(this);
+          if (!set) {
+            set = new Set();
+            listenerMap.set(this, set);
+          }
+          set.add(String(type).toLowerCase());
+        }
+      } catch (_) {}
+      return origAdd.call(this, type, listener, options);
+    };
+  }
+  if (typeof origRemove === "function") {
+    EventTarget.prototype.removeEventListener = function (type, listener, options) {
+      try {
+        const set = listenerMap.get(this);
+        if (set && type) set.delete(String(type).toLowerCase());
+      } catch (_) {}
+      return origRemove.call(this, type, listener, options);
+    };
+  }
+
+  function ensureId(el) {
+    let id = nodeIds.get(el);
+    if (!id) {
+      id = nextId++;
+      nodeIds.set(el, id);
+      byId.set(id, new WeakRef(el));
+    }
+    return id;
+  }
+
+  function observeRoot(root) {
+    if (!root || typeof MutationObserver !== "function") return;
+    try {
+      const mo = new MutationObserver((records) => {
+        lastMutationTs = Date.now();
+        for (const rec of records) {
+          if (rec.target && rec.target.nodeType === 1) {
+            dirtyIds.add(ensureId(rec.target));
+          } else if (rec.target && rec.target.parentElement) {
+            dirtyIds.add(ensureId(rec.target.parentElement));
+          }
+          for (const added of rec.addedNodes || []) {
+            if (added && added.nodeType === 1) {
+              dirtyIds.add(ensureId(added));
+            }
+          }
+          for (const rem of rec.removedNodes || []) {
+            if (rem && rem.nodeType === 1) {
+              const rid = nodeIds.get(rem);
+              if (rid) removedIds.add(rid);
+            }
+          }
+        }
+      });
+      mo.observe(root, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        characterData: true,
+      });
+    } catch (_) {}
+  }
+
+  if (document.documentElement) {
+    observeRoot(document);
+  } else {
+    document.addEventListener("DOMContentLoaded", () => observeRoot(document), { once: true });
+  }
+
+  function collapseWs(s) {
+    return String(s || "").replace(/\s+/g, " ").trim();
+  }
+
+  function inferRole(el) {
+    const explicit = el.getAttribute("role");
+    if (explicit && explicit.trim()) return explicit.trim().toLowerCase();
+    const tag = el.tagName.toLowerCase();
+    switch (tag) {
+      case "a":
+        return el.hasAttribute("href") ? "link" : "generic";
+      case "button":
+        return "button";
+      case "textarea":
+        return "textbox";
+      case "select":
+        return "combobox";
+      case "option":
+        return "option";
+      case "nav":
+        return "navigation";
+      case "main":
+        return "main";
+      case "aside":
+        return "complementary";
+      case "header":
+        return "banner";
+      case "footer":
+        return "contentinfo";
+      case "form":
+        return "form";
+      case "table":
+        return "table";
+      case "dialog":
+        return "dialog";
+      case "article":
+        return "article";
+      case "input": {
+        const t = (el.getAttribute("type") || "text").toLowerCase();
+        if (t === "checkbox") return "checkbox";
+        if (t === "radio") return "radio";
+        if (t === "submit" || t === "button" || t === "reset") return "button";
+        if (t === "search") return "searchbox";
+        return "textbox";
+      }
+      default:
+        return "generic";
+    }
+  }
+
+  function inferName(el, role) {
+    const aria = el.getAttribute("aria-label");
+    if (aria && aria.trim()) return collapseWs(aria);
+    const labelledBy = el.getAttribute("aria-labelledby");
+    if (labelledBy) {
+      const root = el.getRootNode ? el.getRootNode() : document;
+      const parts = labelledBy
+        .split(/\s+/)
+        .map((id) => (root && root.getElementById ? root.getElementById(id) : document.getElementById(id)))
+        .filter(Boolean)
+        .map((n) => collapseWs(n.textContent));
+      if (parts.length) return parts.join(" ");
+    }
+    if (el.id) {
+      const root = el.getRootNode ? el.getRootNode() : document;
+      try {
+        const lbl = root.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (lbl && collapseWs(lbl.textContent)) return collapseWs(lbl.textContent);
+      } catch (_) {}
+    }
+    const closestLabel = el.closest && el.closest("label");
+    if (closestLabel && (el.tagName === "INPUT" || el.tagName === "SELECT" || el.tagName === "TEXTAREA")) {
+      const txt = collapseWs(closestLabel.textContent);
+      if (txt) return txt;
+    }
+    const placeholder = el.getAttribute("placeholder");
+    if (placeholder && placeholder.trim()) return collapseWs(placeholder);
+    const title = el.getAttribute("title");
+    if (title && title.trim()) return collapseWs(title);
+    const alt = el.getAttribute("alt");
+    if (alt && alt.trim()) return collapseWs(alt);
+    if (
+      role === "button" ||
+      role === "link" ||
+      role === "tab" ||
+      role === "option" ||
+      role === "menuitem"
+    ) {
+      const txt = collapseWs(el.innerText || el.textContent);
+      if (txt) return txt.slice(0, 120);
+      if (el.tagName === "INPUT" && el.value) return collapseWs(el.value);
+    }
+    return null;
+  }
+
+  function isUntrustedMarker(el, role) {
+    const tag = el.tagName.toLowerCase();
+    if (tag === "article" || role === "article" || el.hasAttribute("data-untrusted")) {
+      return true;
+    }
+    const cls = (el.getAttribute("class") || "") + " " + (el.getAttribute("id") || "");
+    const tokens = cls.toLowerCase().split(/[^a-z0-9_-]+/);
+    for (const t of tokens) {
+      if (
+        t === "comment" ||
+        t === "comments" ||
+        t === "review" ||
+        t === "reviews" ||
+        t === "user-content" ||
+        t === "untrusted" ||
+        t === "ugc"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function getListeners(el) {
+    const out = new Set();
+    const set = listenerMap.get(el);
+    if (set) {
+      for (const l of set) out.add(l);
+    }
+    for (const attr of ["onclick", "onmousedown", "onpointerdown", "oninput", "onchange", "onsubmit"]) {
+      if (el.hasAttribute(attr)) out.add(attr.slice(2));
+    }
+    return Array.from(out);
+  }
+
+  function isAncestorOrSelf(ancestor, candidate) {
+    let cur = candidate;
+    let guard = 0;
+    while (cur && guard++ < 256) {
+      if (cur === ancestor) return true;
+      if (cur.parentNode) {
+        cur = cur.parentNode;
+      } else if (cur.host) {
+        cur = cur.host;
+      } else {
+        break;
+      }
+    }
+    return false;
+  }
+
+  function hitTestOcclusion(el, rect, generation) {
+    const cx = rect.left + rect.width * 0.5;
+    const cy = rect.top + rect.height * 0.5;
+    if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) {
+      return null;
+    }
+    const root = el.getRootNode ? el.getRootNode() : document;
+    const top =
+      root && typeof root.elementFromPoint === "function"
+        ? root.elementFromPoint(cx, cy)
+        : document.elementFromPoint(cx, cy);
+    if (!top) return null;
+    if (isAncestorOrSelf(el, top) || isAncestorOrSelf(top, el)) {
+      return null;
+    }
+    const topId = ensureId(top);
+    return `@g${generation}:e${topId}`;
+  }
+
+  const INTERACTIVE = new Set([
+    "button",
+    "link",
+    "textbox",
+    "searchbox",
+    "checkbox",
+    "radio",
+    "combobox",
+    "tab",
+    "option",
+    "menuitem",
+  ]);
+
+  globalThis.__farsiteCollectSnapshot = function (frameId, offsetX, offsetY, generation, idBase) {
+    const base = Number(idBase || 0);
+    const nodes = [];
+    const iframeRects = [];
+
+    function walk(el, parentOutId, inheritedUntrusted) {
+      if (!el || el.nodeType !== 1) return;
+      const tag = el.tagName.toLowerCase();
+      if (
+        tag === "script" ||
+        tag === "style" ||
+        tag === "noscript" ||
+        tag === "head" ||
+        tag === "meta" ||
+        tag === "link" ||
+        tag === "title" ||
+        tag === "base"
+      ) {
+        return;
+      }
+      const localId = ensureId(el);
+      const outId = base + localId;
+      const role = inferRole(el);
+      const name = inferName(el, role);
+      const cs = window.getComputedStyle(el);
+      const opacity = cs ? parseFloat(cs.opacity || "1") : 1.0;
+      const fontSize = cs ? parseFloat(cs.fontSize || "16") : 16.0;
+      const hidden =
+        el.hasAttribute("hidden") ||
+        el.getAttribute("aria-hidden") === "true" ||
+        (cs && (cs.display === "none" || cs.visibility === "hidden"));
+
+      const r = el.getBoundingClientRect();
+      const rect =
+        r && (r.width > 0 || r.height > 0)
+          ? {
+              x: r.left + offsetX,
+              y: r.top + offsetY,
+              width: r.width,
+              height: r.height,
+            }
+          : null;
+
+      const offscreen =
+        fontSize <= 0.5 ||
+        !rect ||
+        rect.width <= 0 ||
+        rect.height <= 0 ||
+        r.right < -500 ||
+        r.bottom < -500;
+
+      const states = [];
+      if (el.disabled || el.getAttribute("aria-disabled") === "true") states.push("disabled");
+      if (el.checked || el.getAttribute("aria-checked") === "true") states.push("checked");
+      if (el.getAttribute("aria-expanded") === "true") states.push("expanded");
+      if (el.selected || el.getAttribute("aria-selected") === "true") states.push("selected");
+      if (el.getAttribute("aria-invalid") === "true") states.push("invalid");
+      if (el.required || el.getAttribute("aria-required") === "true") states.push("required");
+      if (el.readOnly || el.getAttribute("aria-readonly") === "true") states.push("readonly");
+      if (document.activeElement === el) states.push("focused");
+      if (hidden) states.push("hidden");
+
+      const listeners = getListeners(el);
+      const isInteractive =
+        INTERACTIVE.has(role) ||
+        listeners.includes("click") ||
+        listeners.includes("mousedown") ||
+        el.getAttribute("contenteditable") === "true";
+
+      let occludedBy = null;
+      if (!hidden && isInteractive && rect && rect.width > 0 && rect.height > 0) {
+        const occ = hitTestOcclusion(el, r, generation);
+        if (occ) {
+          if (base === 0) {
+            occludedBy = occ;
+          } else {
+            const m = occ.match(/@g(\d+):e(\d+)/);
+            occludedBy = m ? `@g${m[1]}:e${base + Number(m[2])}` : occ;
+          }
+        }
+      }
+
+      const isPasswordInput = tag === "input" && String(el.type || "").toLowerCase() === "password";
+      const attrs = [];
+      for (const a of el.attributes || []) {
+        const av = isPasswordInput && a.name.toLowerCase() === "value" && a.value ? "[REDACTED]" : a.value;
+        attrs.push([a.name, av]);
+      }
+
+      let value = null;
+      if (tag === "input" || tag === "textarea" || tag === "select") {
+        if (el.value !== undefined && el.value !== null && String(el.value).length > 0) {
+          value = isPasswordInput ? "[REDACTED]" : String(el.value);
+        }
+      }
+
+      function cleanText(root, maxLen) {
+        let out = "";
+        const stack = [root];
+        while (stack.length > 0 && out.length < maxLen) {
+          const cur = stack.pop();
+          if (!cur) continue;
+          if (cur.nodeType === 3) {
+            const v = cur.nodeValue;
+            if (v) out += v + " ";
+          } else if (cur.nodeType === 1) {
+            const t = cur.tagName ? cur.tagName.toLowerCase() : "";
+            if (t === "script" || t === "style" || t === "noscript" || t === "template") continue;
+            const kids = cur.childNodes;
+            for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+          }
+        }
+        return collapseWs(out).slice(0, maxLen);
+      }
+
+      const untrusted = inheritedUntrusted || isUntrustedMarker(el, role);
+      const rawText = tag === "html" || tag === "body" ? "" : cleanText(el, 2048);
+
+      nodes.push({
+        id: outId,
+        parent_id: parentOutId,
+        frame_id: frameId,
+        tag,
+        role,
+        name,
+        value,
+        attrs,
+        text: rawText,
+        states,
+        rect,
+        occluded_by: occludedBy,
+        listeners,
+        opacity: Number.isFinite(opacity) ? opacity : 1.0,
+        offscreen,
+        untrusted_content: untrusted,
+      });
+
+      if (tag === "iframe" && rect) {
+        iframeRects.push({
+          src: el.getAttribute("src") || "",
+          name: el.getAttribute("name") || "",
+          id: el.getAttribute("id") || "",
+          x: rect.x,
+          y: rect.y,
+          width: rect.width,
+          height: rect.height,
+        });
+      }
+
+      // Traverse open OR closed shadow root first, then light DOM children.
+      const sr = el.shadowRoot || shadowRoots.get(el);
+      if (sr) {
+        for (const child of sr.children || []) {
+          walk(child, outId, untrusted);
+        }
+      }
+      for (const child of el.children || []) {
+        walk(child, outId, untrusted);
+      }
+    }
+
+    if (document.documentElement) {
+      walk(document.documentElement, null, false);
+    }
+
+    const dirtyOut = Array.from(dirtyIds).map((id) => base + id);
+    const removedOut = Array.from(removedIds).map((id) => `@g${generation}:e${base + id}`);
+
+    return {
+      url: location.href,
+      title: document.title || "",
+      viewport: [window.innerWidth || 1280, window.innerHeight || 720],
+      nodes,
+      dirty_ids: dirtyOut,
+      removed_refs: removedOut,
+      iframe_rects: iframeRects,
+    };
+  };
+
+  globalThis.__farsiteClearDirty = function () {
+    dirtyIds.clear();
+    removedIds.clear();
+  };
+
+  globalThis.__farsiteLastMutationAgeMs = function () {
+    return Date.now() - lastMutationTs;
+  };
+
+  globalThis.__farsiteLocate = function (localId) {
+    const wr = byId.get(Number(localId));
+    const el = wr ? wr.deref() : null;
+    if (!el || !el.isConnected) return null;
+    try {
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    } catch (_) {}
+    const r = el.getBoundingClientRect();
+    return {
+      x: r.left + r.width * 0.5,
+      y: r.top + r.height * 0.5,
+      left: r.left,
+      top: r.top,
+      width: r.width,
+      height: r.height,
+      tag: el.tagName.toLowerCase(),
+      inputType: (el.getAttribute("type") || "").toLowerCase(),
+      isEditable: el.getAttribute("contenteditable") === "true",
+      isSelect: el.tagName.toLowerCase() === "select",
+      value: el.value !== undefined ? String(el.value) : null,
+    };
+  };
+
+  globalThis.__farsiteSetValue = function (localId, val, clearFirst) {
+    const wr = byId.get(Number(localId));
+    const el = wr ? wr.deref() : null;
+    if (!el || !el.isConnected) return false;
+    el.focus();
+    if (el.getAttribute("contenteditable") === "true") {
+      el.textContent = clearFirst ? String(val) : (el.textContent || "") + String(val);
+    } else if ("value" in el) {
+      el.value = clearFirst ? String(val) : String(el.value || "") + String(val);
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  };
+
+  globalThis.__farsiteSelectOption = function (localId, val) {
+    const wr = byId.get(Number(localId));
+    const el = wr ? wr.deref() : null;
+    if (!el || !el.isConnected) return false;
+    el.focus();
+    el.value = String(val);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  };
+
+  globalThis.__farsiteInspectNode = function (localId, wantStyles, wantHtml) {
+    const wr = byId.get(Number(localId));
+    const el = wr ? wr.deref() : null;
+    if (!el || !el.isConnected) return null;
+    const r = el.getBoundingClientRect();
+    const attrs = [];
+    for (const a of el.attributes || []) attrs.push([a.name, a.value]);
+    let styles = null;
+    if (wantStyles) {
+      const cs = window.getComputedStyle(el);
+      styles = [
+        "display",
+        "position",
+        "visibility",
+        "opacity",
+        "z-index",
+        "color",
+        "background-color",
+        "overflow-x",
+        "overflow-y",
+      ].map((p) => [p, cs.getPropertyValue(p)]);
+    }
+    return {
+      tag: el.tagName.toLowerCase(),
+      role: inferRole(el),
+      name: inferName(el, inferRole(el)),
+      rect: { x: r.left, y: r.top, width: r.width, height: r.height },
+      attributes: attrs,
+      listeners: getListeners(el),
+      html: wantHtml ? el.outerHTML : null,
+      styles,
+    };
+  };
+
+  globalThis.__farsiteInlineScripts = function () {
+    const out = [];
+    for (const s of document.querySelectorAll("script:not([src])")) {
+      const t = (s.getAttribute("type") || "").toLowerCase();
+      if (!t || t === "text/javascript" || t === "application/javascript" || t === "module") {
+        if (s.textContent && s.textContent.trim()) out.push(s.textContent);
+      }
+    }
+    return out;
+  };
+
+  globalThis.__farsiteDiagnostics = function () {
+    return { console: consoleLogs.slice(), js_errors: jsErrors.slice() };
+  };
+
+  globalThis.__farsiteResolveElement = function (localId) {
+    const wr = byId.get(Number(localId));
+    return wr ? wr.deref() || null : null;
+  };
+
+  globalThis.__farsiteSetChecked = function (localId, desired) {
+    const wr = byId.get(Number(localId));
+    const el = wr ? wr.deref() : null;
+    if (!el || !el.isConnected) return false;
+    const want = Boolean(desired);
+    el.focus();
+    const cur = Boolean(el.checked || el.getAttribute("aria-checked") === "true");
+    if (cur !== want) {
+      if ("checked" in el) el.checked = want;
+      if (el.hasAttribute("aria-checked")) el.setAttribute("aria-checked", want ? "true" : "false");
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    return true;
+  };
+
+  globalThis.__farsiteFocusElement = function (localId) {
+    const wr = byId.get(Number(localId));
+    const el = wr ? wr.deref() : null;
+    if (!el || !el.isConnected) return false;
+    el.focus();
+    return true;
+  };
+
+  globalThis.__farsiteBlurElement = function (localId) {
+    const wr = byId.get(Number(localId));
+    const el = wr ? wr.deref() : null;
+    if (!el || !el.isConnected) return false;
+    el.blur();
+    return true;
+  };
+
+  globalThis.__farsiteGetHref = function (localId) {
+    const wr = byId.get(Number(localId));
+    const el = wr ? wr.deref() : null;
+    if (!el || !el.isConnected) return null;
+    const href = el.href || el.getAttribute("href");
+    const dl = el.getAttribute("download");
+    return JSON.stringify({ href: href ? String(href) : null, download: dl });
+  };
+
+  // CSS & XPath escape hatch returning tracked local element IDs for fresh @g:e refs.
+  // Supports deep open/closed Shadow DOM piercing (default) and explicit `>>>` shadow combinator.
+  function queryShadowDeep(root, selector, max, out, seen) {
+    if (!root || out.length >= max) return;
+    try {
+      const matched = root.querySelectorAll(selector);
+      for (const el of matched) {
+        if (out.length >= max) break;
+        if (!seen.has(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+    } catch (_) {}
+    if (out.length >= max) return;
+    try {
+      const all = root.querySelectorAll("*");
+      for (const el of all) {
+        if (out.length >= max) break;
+        const sr = el.shadowRoot || shadowRoots.get(el);
+        if (sr) queryShadowDeep(sr, selector, max, out, seen);
+      }
+    } catch (_) {}
+  }
+
+  function queryShadowCombinator(doc, selector, max) {
+    const parts = String(selector)
+      .split(">>>")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return [];
+    let roots = [doc];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const next = [];
+      const seen = new Set();
+      for (const r of roots) {
+        if (!r || !r.querySelectorAll) continue;
+        const hits = r.querySelectorAll(part);
+        for (const el of hits) {
+          if (i === parts.length - 1) {
+            if (!seen.has(el)) {
+              seen.add(el);
+              next.push(el);
+            }
+          } else {
+            const sr = el.shadowRoot || shadowRoots.get(el);
+            if (sr && !seen.has(sr)) {
+              seen.add(sr);
+              next.push(sr);
+            }
+          }
+        }
+      }
+      roots = next;
+      if (roots.length === 0) break;
+    }
+    return roots.slice(0, max);
+  }
+
+  function findInDoc(doc, selector, isXpath, limit, pierceShadow) {
+    const max = Math.max(1, Number(limit || 10));
+    const pierce = pierceShadow !== false;
+    const out = [];
+    try {
+      if (isXpath) {
+        const res = doc.evaluate(
+          String(selector),
+          doc,
+          null,
+          XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,
+          null
+        );
+        for (let i = 0; i < res.snapshotLength && out.length < max; i++) {
+          const el = res.snapshotItem(i);
+          if (el && el.nodeType === 1) {
+            const role = inferRole(el);
+            const text = collapseWs(el.innerText || el.textContent).slice(0, 160);
+            out.push({ id: ensureId(el), tag: el.tagName.toLowerCase(), role, name: inferName(el, role), text });
+          }
+        }
+      } else {
+        const selStr = String(selector);
+        let elems = [];
+        if (selStr.includes(">>>")) {
+          elems = queryShadowCombinator(doc, selStr, max);
+        } else if (pierce) {
+          queryShadowDeep(doc, selStr, max, elems, new Set());
+        } else {
+          elems = Array.from(doc.querySelectorAll(selStr)).slice(0, max);
+        }
+        for (const el of elems) {
+          if (out.length >= max) break;
+          const role = inferRole(el);
+          const text = collapseWs(el.innerText || el.textContent).slice(0, 160);
+          out.push({ id: ensureId(el), tag: el.tagName.toLowerCase(), role, name: inferName(el, role), text });
+        }
+      }
+    } catch (err) {
+      return JSON.stringify({ error: String(err && err.message ? err.message : err) });
+    }
+    return JSON.stringify({ hits: out });
+  }
+
+  function findSameOriginIframe(srcHint) {
+    const iframes = Array.from(document.querySelectorAll("iframe"));
+    for (const f of iframes) {
+      try {
+        const href = f.contentWindow && f.contentWindow.location ? f.contentWindow.location.href : "";
+        const rawSrc = f.getAttribute("src") || "";
+        if (!srcHint || href === srcHint || href.endsWith(srcHint) || rawSrc === srcHint || (f.src && f.src === srcHint)) {
+          if (f.contentDocument && f.contentWindow) return f;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  globalThis.__farsiteFindSelector = function (selector, isXpath, limit, pierceShadow) {
+    return findInDoc(document, selector, isXpath, limit, pierceShadow);
+  };
+
+  globalThis.__farsiteFindSelectorInFrame = function (srcHint, selector, isXpath, limit, pierceShadow) {
+    const f = findSameOriginIframe(srcHint);
+    if (!f || !f.contentDocument) {
+      return JSON.stringify({ error: "same-origin frame not found", hits: [] });
+    }
+    return findInDoc(f.contentDocument, selector, isXpath, limit, pierceShadow);
+  };
+
+  globalThis.__farsiteEvalSameOriginFrame = function (srcHint, expression) {
+    const f = findSameOriginIframe(srcHint);
+    if (!f || !f.contentWindow) {
+      throw new Error("same-origin frame not found for: " + srcHint);
+    }
+    return f.contentWindow.eval(String(expression));
+  };
+
+  // Phase 10: Opt-in Virtual Clock (zero overhead until freeze/set/fastForward is called).
+  const OrigDate = globalThis.Date;
+  const origSetTimeout = globalThis.setTimeout.bind(globalThis);
+  const origClearTimeout = globalThis.clearTimeout.bind(globalThis);
+  const origSetInterval = globalThis.setInterval.bind(globalThis);
+  const origClearInterval = globalThis.clearInterval.bind(globalThis);
+  const origRAF = globalThis.requestAnimationFrame
+    ? globalThis.requestAnimationFrame.bind(globalThis)
+    : null;
+  const origCancelRAF = globalThis.cancelAnimationFrame
+    ? globalThis.cancelAnimationFrame.bind(globalThis)
+    : null;
+  let clkActive = false;
+  let clkNow = 0;
+  let clkNextId = 1;
+  const clkTimers = new Map();
+
+  function activateVirtualClock(initialMs) {
+    if (clkActive) return;
+    clkActive = true;
+    clkNow = initialMs !== null && initialMs !== undefined ? Number(initialMs) : OrigDate.now();
+    function VirtualDate(...args) {
+      if (!(this instanceof VirtualDate)) {
+        return new OrigDate(clkNow).toString();
+      }
+      if (args.length === 0) return new OrigDate(clkNow);
+      return new OrigDate(...args);
+    }
+    VirtualDate.prototype = OrigDate.prototype;
+    VirtualDate.now = () => clkNow;
+    VirtualDate.parse = OrigDate.parse.bind(OrigDate);
+    VirtualDate.UTC = OrigDate.UTC.bind(OrigDate);
+    globalThis.Date = VirtualDate;
+    globalThis.setTimeout = function (fn, delay, ...args) {
+      const id = clkNextId++;
+      const ms = Math.max(0, Number(delay) || 0);
+      clkTimers.set(id, { fn, args, due: clkNow + ms, interval: null });
+      return id;
+    };
+    globalThis.clearTimeout = function (id) {
+      clkTimers.delete(Number(id));
+    };
+    globalThis.setInterval = function (fn, delay, ...args) {
+      const id = clkNextId++;
+      const ms = Math.max(10, Number(delay) || 10);
+      clkTimers.set(id, { fn, args, due: clkNow + ms, interval: ms });
+      return id;
+    };
+    globalThis.clearInterval = globalThis.clearTimeout;
+    if (origRAF) {
+      globalThis.requestAnimationFrame = function (fn) {
+        return globalThis.setTimeout(() => fn(clkNow), 16);
+      };
+      globalThis.cancelAnimationFrame = globalThis.clearTimeout;
+    }
+  }
+
+  function fireClkUpTo(targetMs) {
+    let fired = 0;
+    let guard = 0;
+    while (guard++ < 1000) {
+      let pickId = null;
+      let pickDue = Infinity;
+      for (const [id, t] of clkTimers.entries()) {
+        if (t.due <= targetMs && t.due < pickDue) {
+          pickDue = t.due;
+          pickId = id;
+        }
+      }
+      if (pickId === null) break;
+      const t = clkTimers.get(pickId);
+      if (!t) break;
+      if (pickDue > clkNow) clkNow = pickDue;
+      if (t.interval !== null) {
+        t.due = pickDue + t.interval;
+      } else {
+        clkTimers.delete(pickId);
+      }
+      fired++;
+      try {
+        if (typeof t.fn === "function") t.fn.apply(globalThis, t.args);
+      } catch (err) {
+        jsErrors.push(err && err.message ? `${err.name || "Error"}: ${err.message}` : String(err));
+      }
+    }
+    return fired;
+  }
+
+  globalThis.__farsiteClock = {
+    freeze(tsMs) {
+      activateVirtualClock(tsMs);
+      if (tsMs !== null && tsMs !== undefined) clkNow = Number(tsMs);
+      return JSON.stringify({ frozen: true, now_ms: clkNow, pending_timers: clkTimers.size });
+    },
+    set(tsMs) {
+      activateVirtualClock(tsMs);
+      clkNow = Number(tsMs);
+      const fired = fireClkUpTo(clkNow);
+      return JSON.stringify({ frozen: true, now_ms: clkNow, fired, pending_timers: clkTimers.size });
+    },
+    fastForward(ms) {
+      activateVirtualClock(null);
+      const delta = Math.max(0, Number(ms) || 0);
+      const target = clkNow + delta;
+      const fired = fireClkUpTo(target);
+      clkNow = target;
+      return JSON.stringify({
+        frozen: true,
+        now_ms: clkNow,
+        advanced_ms: delta,
+        fired,
+        pending_timers: clkTimers.size,
+      });
+    },
+    pending() {
+      const now = clkActive ? clkNow : OrigDate.now();
+      const list = Array.from(clkTimers.entries())
+        .map(([id, t]) => ({
+          id,
+          kind: t.interval !== null ? "interval" : "timeout",
+          due_in_ms: Math.max(0, Math.round(t.due - now)),
+          interval_ms: t.interval,
+        }))
+        .sort((a, b) => a.due_in_ms - b.due_in_ms);
+      return JSON.stringify({ frozen: clkActive, now_ms: now, timers: list });
+    },
+    next() {
+      activateVirtualClock(null);
+      let nextDue = null;
+      for (const t of clkTimers.values()) {
+        if (nextDue === null || t.due < nextDue) nextDue = t.due;
+      }
+      if (nextDue === null) {
+        return JSON.stringify({ frozen: true, now_ms: clkNow, jumped_ms: 0, fired: 0, pending_timers: 0 });
+      }
+      const jumped = Math.max(0, Math.round(nextDue - clkNow));
+      clkNow = nextDue;
+      const fired = fireClkUpTo(clkNow);
+      return JSON.stringify({
+        frozen: true,
+        now_ms: clkNow,
+        jumped_ms: jumped,
+        fired,
+        pending_timers: clkTimers.size,
+      });
+    },
+    resume() {
+      if (clkActive) {
+        clkActive = false;
+        clkTimers.clear();
+        globalThis.Date = OrigDate;
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        globalThis.setInterval = origSetInterval;
+        globalThis.clearInterval = origClearInterval;
+        if (origRAF) globalThis.requestAnimationFrame = origRAF;
+        if (origCancelRAF) globalThis.cancelAnimationFrame = origCancelRAF;
+      }
+      return JSON.stringify({ frozen: false, now_ms: OrigDate.now(), pending_timers: 0 });
+    },
+  };
+
+  // Bounded fetch + XMLHttpRequest response body capture (enables Firefox BiDi `net body <id>` parity).
+  const netBodies = [];
+  const MAX_NET_BODIES = 200;
+  const MAX_NET_BODY_CHARS = 262144;
+  function recordNetBody(url, method, status, body) {
+    try {
+      const absUrl = new URL(String(url || ""), globalThis.location ? globalThis.location.href : undefined).href;
+      const text = typeof body === "string" ? body.slice(0, MAX_NET_BODY_CHARS) : "";
+      if (netBodies.length >= MAX_NET_BODIES) netBodies.shift();
+      netBodies.push({
+        url: absUrl,
+        method: String(method || "GET").toUpperCase(),
+        status: Number(status || 0),
+        body: text,
+      });
+    } catch (_) {}
+  }
+  // Unified request + response-stage interception, extra headers, and route hit counting.
+  let requestRules = [];
+  let responseRules = [];
+  let extraReqHeaders = [];
+  let nextNetLogId = 1;
+  const netLog = [];
+  globalThis.__farsiteWkNet = netLog;
+  const jsRouteHits = Object.create(null);
+  function matchUrlPattern(pat, url) {
+    return globalThis.__farsiteGlobMatch ? globalThis.__farsiteGlobMatch(pat, url) : String(url || "").includes(String(pat || ""));
+  }
+  function jsonMergePatch(target, patch) {
+    return globalThis.__farsiteJsonMergePatch ? globalThis.__farsiteJsonMergePatch(target, patch) : patch;
+  }
+  function pushNetLog(entry) {
+    if (netLog.length >= MAX_NET_BODIES) netLog.shift();
+    netLog.push(entry);
+  }
+  function findMatchingRule(list, url) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (matchUrlPattern(list[i].url_pattern, url)) return list[i];
+    }
+    return null;
+  }
+  globalThis.__farsiteSetExtraHeaders = function (hdrsJson) {
+    try {
+      const parsed = typeof hdrsJson === "string" ? JSON.parse(hdrsJson) : hdrsJson;
+      extraReqHeaders = Array.isArray(parsed) ? parsed : [];
+    } catch (_) {
+      extraReqHeaders = [];
+    }
+    return extraReqHeaders.length;
+  };
+  globalThis.__farsiteSetRequestRules = function (rulesJson) {
+    try {
+      const parsed = typeof rulesJson === "string" ? JSON.parse(rulesJson) : rulesJson;
+      requestRules = Array.isArray(parsed) ? parsed : [];
+    } catch (_) {
+      requestRules = [];
+    }
+    return requestRules.length;
+  };
+  globalThis.__farsiteSetResponseRules = function (rulesJson) {
+    try {
+      const parsed = typeof rulesJson === "string" ? JSON.parse(rulesJson) : rulesJson;
+      responseRules = Array.isArray(parsed) ? parsed : [];
+    } catch (_) {
+      responseRules = [];
+    }
+    return responseRules.length;
+  };
+  let httpPolicy = null;
+  globalThis.__farsiteSetHttpPolicy = function (policyJson) {
+    try {
+      httpPolicy = typeof policyJson === "string" ? JSON.parse(policyJson) : policyJson;
+    } catch (_) {
+      httpPolicy = null;
+    }
+    return !!httpPolicy;
+  };
+  function policyOriginMatches(pattern, origin, host) {
+    const p = String(pattern || "").trim().replace(/\/+$/, "").toLowerCase();
+    if (!p) return false;
+    if (p === origin.toLowerCase() || p === host.toLowerCase()) return true;
+    if (p.startsWith("*.")) {
+      const suf = p.slice(2);
+      const h = host.toLowerCase();
+      return h === suf || h.endsWith("." + suf);
+    }
+    return false;
+  }
+  function checkClientHttpPolicy(method, rawUrl) {
+    if (!httpPolicy) return null;
+    const m = String(method || "GET").toUpperCase();
+    const isMut = m === "POST" || m === "PUT" || m === "PATCH" || m === "DELETE";
+    if (httpPolicy.read_only_http && isMut) return "HTTP policy (read_only_http) blocked " + m + " " + rawUrl;
+    if (httpPolicy.gate_mutations && isMut) return "HTTP policy (confirm_writes) gated mutating " + m + " " + rawUrl;
+    const allow = Array.isArray(httpPolicy.allow_origins) ? httpPolicy.allow_origins : [];
+    const block = Array.isArray(httpPolicy.block_origins) ? httpPolicy.block_origins : [];
+    if (allow.length === 0 && block.length === 0) return null;
+    let u;
+    try { u = new URL(rawUrl, globalThis.location ? globalThis.location.href : undefined); } catch (_) {
+      return "HTTP policy rejected unparseable URL " + rawUrl;
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "HTTP policy blocked non-HTTP scheme " + u.protocol;
+    const origin = u.origin || "";
+    const host = u.hostname || "";
+    if (block.some((b) => policyOriginMatches(b, origin, host))) return "HTTP policy (block_origins) blocked " + m + " " + rawUrl;
+    if (allow.length > 0 && !allow.some((a) => policyOriginMatches(a, origin, host))) return "HTTP policy (allow_origins) blocked cross-origin " + m + " " + rawUrl;
+    return null;
+  }
+  globalThis.__farsiteRouteHits = function () {
+    return JSON.stringify(jsRouteHits);
+  };
+  globalThis.__farsiteClearRouteHits = function (pattern) {
+    if (pattern) delete jsRouteHits[pattern];
+    else {
+      for (const k of Object.keys(jsRouteHits)) delete jsRouteHits[k];
+    }
+    return true;
+  };
+
+  if (typeof globalThis.fetch === "function") {
+    const origFetch = globalThis.fetch.bind(globalThis);
+    globalThis.fetch = async function (input, init) {
+      const rawUrl = typeof input === "string" ? input : input && input.url ? input.url : String(input || "");
+      let reqUrl = rawUrl;
+      try { reqUrl = new URL(rawUrl, globalThis.location ? globalThis.location.href : undefined).href; } catch (_) {}
+      const reqMethod = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+      const reqBody = init && typeof init.body === "string" ? init.body : null;
+      const logId = nextNetLogId++;
+
+      const policyErr = checkClientHttpPolicy(reqMethod, reqUrl);
+      if (policyErr) {
+        pushNetLog({ id: logId, method: reqMethod, url: reqUrl, status: 0, mime_type: null, request_headers: [], request_body: reqBody, response_headers: [["x-farsite-policy", policyErr]], failed: true, body: null });
+        throw new TypeError(policyErr);
+      }
+
+      let nextInit = init;
+      let reqHdrPairs = [];
+      if (extraReqHeaders.length > 0) {
+        const hdrs = new Headers((init && init.headers) || undefined);
+        const pageOrigin = globalThis.location ? globalThis.location.origin : "";
+        let targetOrigin = pageOrigin;
+        try { targetOrigin = new URL(reqUrl, pageOrigin || undefined).origin; } catch (_) {}
+        const sameOrigin = !pageOrigin || targetOrigin === pageOrigin;
+        for (const pair of extraReqHeaders) {
+          if (!Array.isArray(pair) || pair.length < 2) continue;
+          const k = String(pair[0]);
+          if (k.toLowerCase() === "authorization" && !sameOrigin) continue;
+          if (!hdrs.has(k)) hdrs.set(k, pair[1]);
+        }
+        reqHdrPairs = Array.from(hdrs.entries());
+        nextInit = Object.assign({}, init || {}, { headers: hdrs });
+      }
+
+      const reqRule = findMatchingRule(requestRules, reqUrl);
+      if (reqRule) {
+        jsRouteHits[reqRule.url_pattern] = (jsRouteHits[reqRule.url_pattern] || 0) + 1;
+        if (reqRule.delay_ms > 0) await new Promise((r) => setTimeout(r, reqRule.delay_ms));
+        if (reqRule.action === "abort") {
+          pushNetLog({ id: logId, method: reqMethod, url: reqUrl, status: 0, mime_type: null, request_headers: reqHdrPairs, request_body: reqBody, response_headers: [], failed: true, body: null });
+          throw new TypeError("Aborted by farsite net intercept");
+        }
+        if (reqRule.action === "fulfill") {
+          const ct = reqRule.content_type || "application/json";
+          const st = reqRule.status || 200;
+          const b = String(reqRule.body || "");
+          recordNetBody(reqUrl, reqMethod, st, b);
+          pushNetLog({ id: logId, method: reqMethod, url: reqUrl, status: st, mime_type: ct, request_headers: reqHdrPairs, request_body: reqBody, response_headers: [["content-type", ct]], failed: st >= 400, body: b });
+          return new Response(b, { status: st, headers: { "content-type": ct } });
+        }
+      }
+
+      const resp = await origFetch(input, nextInit);
+      const finalUrl = resp.url || reqUrl;
+      const rule = findMatchingRule(responseRules, finalUrl) || findMatchingRule(responseRules, reqUrl);
+      if (rule) {
+        jsRouteHits[rule.url_pattern] = (jsRouteHits[rule.url_pattern] || 0) + 1;
+        try {
+          let bodyText = await resp.text();
+          if (typeof rule.replace_body === "string") {
+            bodyText = rule.replace_body;
+          }
+          if (typeof rule.patch_json === "string") {
+            try {
+              const origObj = JSON.parse(bodyText || "{}");
+              const patchObj = JSON.parse(rule.patch_json);
+              bodyText = JSON.stringify(jsonMergePatch(origObj, patchObj));
+            } catch (_) {}
+          }
+          const hdrs = new Headers(resp.headers);
+          if (Array.isArray(rule.set_headers)) {
+            for (const pair of rule.set_headers) {
+              if (Array.isArray(pair) && pair.length >= 2) hdrs.set(String(pair[0]), String(pair[1]));
+            }
+          }
+          const outStatus = rule.status && rule.status !== 200 ? rule.status : resp.status;
+          const rHdrs = [];
+          hdrs.forEach((v, k) => rHdrs.push([k, v]));
+          recordNetBody(finalUrl, reqMethod, outStatus, bodyText);
+          pushNetLog({ id: logId, method: reqMethod, url: finalUrl, status: outStatus, mime_type: hdrs.get("content-type"), request_headers: reqHdrPairs, request_body: reqBody, response_headers: rHdrs, failed: outStatus >= 400, body: bodyText });
+          return new Response(bodyText, { status: outStatus, statusText: resp.statusText, headers: hdrs });
+        } catch (_) {}
+      }
+      try {
+        const clone = resp.clone();
+        const rHdrs = [];
+        resp.headers.forEach((v, k) => rHdrs.push([k, v]));
+        clone.text().then((txt) => {
+          recordNetBody(finalUrl, reqMethod, resp.status, txt);
+          pushNetLog({ id: logId, method: reqMethod, url: finalUrl, status: resp.status, mime_type: resp.headers.get("content-type"), request_headers: reqHdrPairs, request_body: reqBody, response_headers: rHdrs, failed: resp.status >= 400, body: txt });
+        }).catch(() => {});
+      } catch (_) {}
+      return resp;
+    };
+  }
+  if (typeof globalThis.XMLHttpRequest === "function") {
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.__farsiteMethod = method || "GET";
+      this.__farsiteUrl = url || "";
+      const policyErr = checkClientHttpPolicy(this.__farsiteMethod, this.__farsiteUrl);
+      if (policyErr) {
+        throw new DOMException(policyErr, "SecurityError");
+      }
+      return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function () {
+      try {
+        this.addEventListener("loadend", function () {
+          try {
+            if (!this.responseType || this.responseType === "text" || this.responseType === "json") {
+              const txt = this.responseType === "json" ? JSON.stringify(this.response) : String(this.responseText || "");
+              recordNetBody(this.responseURL || this.__farsiteUrl, this.__farsiteMethod, this.status, txt);
+            }
+          } catch (_) {}
+        });
+      } catch (_) {}
+      return origSend.apply(this, arguments);
+    };
+  }
+  globalThis.__farsiteGetNetBody = function (url, method) {
+    const targetUrl = String(url || "");
+    const targetMethod = String(method || "").toUpperCase();
+    for (let i = netBodies.length - 1; i >= 0; i--) {
+      const e = netBodies[i];
+      if (e.url === targetUrl && (!targetMethod || e.method === targetMethod)) {
+        return JSON.stringify({ found: true, body: e.body });
+      }
+    }
+    for (let i = netBodies.length - 1; i >= 0; i--) {
+      const e = netBodies[i];
+      if (e.url === targetUrl) {
+        return JSON.stringify({ found: true, body: e.body });
+      }
+    }
+    return JSON.stringify({ found: false, body: "" });
+  };
+
+  // Direct node lookup, visual highlight overlay, and animation freezing helpers (shared across Chrome, Firefox, WebKit).
+  globalThis.__farsiteNodeById = function (localId) {
+    const wr = byId.get(Number(localId));
+    return wr ? wr.deref() || null : null;
+  };
+  globalThis.__farsiteHighlight = function (localId) {
+    const el = globalThis.__farsiteNodeById(localId);
+    if (!el || !el.getBoundingClientRect) return JSON.stringify({ highlighted: false });
+    const r = el.getBoundingClientRect();
+    let box = document.getElementById("__farsite_highlight_box");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "__farsite_highlight_box";
+      box.style.cssText =
+        "position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #e11d48;background:rgba(225,29,72,0.14);border-radius:3px;";
+      (document.body || document.documentElement).appendChild(box);
+    }
+    box.style.left = r.left + "px";
+    box.style.top = r.top + "px";
+    box.style.width = Math.max(2, r.width) + "px";
+    box.style.height = Math.max(2, r.height) + "px";
+    return JSON.stringify({ highlighted: true, rect: { x: r.left, y: r.top, width: r.width, height: r.height } });
+  };
+  globalThis.__farsiteSetAnimationsDisabled = function (disabled) {
+    let style = document.getElementById("__farsite_freeze_anim");
+    if (disabled) {
+      if (!style) {
+        style = document.createElement("style");
+        style.id = "__farsite_freeze_anim";
+        style.textContent = "*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;transition-duration:0s!important;transition-delay:0s!important;}";
+        (document.head || document.documentElement).appendChild(style);
+      }
+    } else if (style && style.parentNode) {
+      style.parentNode.removeChild(style);
+    }
+    return true;
+  };
+
+  // Core Web Vitals observer (LCP, CLS, INP, FCP, TTFB) shared across Chrome, Firefox, WebKit.
+  const vitalsState = { lcp_ms: null, cls: 0, inp_ms: null, fcp_ms: null };
+  if (typeof PerformanceObserver === "function") {
+    try {
+      new PerformanceObserver((list) => {
+        for (const e of list.getEntries()) {
+          const t = e.renderTime || e.loadTime || e.startTime;
+          if (typeof t === "number" && t >= 0) vitalsState.lcp_ms = t;
+        }
+      }).observe({ type: "largest-contentful-paint", buffered: true });
+    } catch (_) {}
+    try {
+      new PerformanceObserver((list) => {
+        for (const e of list.getEntries()) {
+          if (!e.hadRecentInput && typeof e.value === "number") {
+            vitalsState.cls += e.value;
+          }
+        }
+      }).observe({ type: "layout-shift", buffered: true });
+    } catch (_) {}
+    try {
+      new PerformanceObserver((list) => {
+        for (const e of list.getEntries()) {
+          if (typeof e.duration === "number") {
+            vitalsState.inp_ms = vitalsState.inp_ms === null ? e.duration : Math.max(vitalsState.inp_ms, e.duration);
+          }
+        }
+      }).observe({ type: "event", buffered: true, durationThreshold: 16 });
+    } catch (_) {}
+    try {
+      new PerformanceObserver((list) => {
+        for (const e of list.getEntries()) {
+          if (e.name === "first-contentful-paint" && typeof e.startTime === "number") {
+            vitalsState.fcp_ms = e.startTime;
+          }
+        }
+      }).observe({ type: "paint", buffered: true });
+    } catch (_) {}
+  }
+  globalThis.__farsiteVitals = function () {
+    let ttfb = null;
+    let dcl = null;
+    let load = null;
+    try {
+      const nav = performance.getEntriesByType && performance.getEntriesByType("navigation")[0];
+      if (nav) {
+        if (typeof nav.responseStart === "number" && typeof nav.requestStart === "number") {
+          ttfb = Math.max(0, nav.responseStart - nav.requestStart);
+        }
+        if (typeof nav.domContentLoadedEventEnd === "number") dcl = Math.max(0, nav.domContentLoadedEventEnd);
+        if (typeof nav.loadEventEnd === "number" && nav.loadEventEnd > 0) load = Math.max(0, nav.loadEventEnd);
+      }
+      if (vitalsState.fcp_ms === null && performance.getEntriesByType) {
+        for (const p of performance.getEntriesByType("paint")) {
+          if (p.name === "first-contentful-paint") vitalsState.fcp_ms = p.startTime;
+        }
+      }
+    } catch (_) {}
+    return JSON.stringify({
+      lcp_ms: vitalsState.lcp_ms,
+      cls: Math.round(vitalsState.cls * 10000) / 10000,
+      inp_ms: vitalsState.inp_ms,
+      fcp_ms: vitalsState.fcp_ms,
+      ttfb_ms: ttfb,
+      dom_content_loaded_ms: dcl,
+      load_ms: load,
+    });
+  };
+
+  // Memory & detached-DOM leak probe shared across Chrome, Firefox, WebKit.
+  globalThis.__farsiteMemoryMetrics = function () {
+    let domNodes = 0;
+    function countTree(root) {
+      if (!root || !root.querySelectorAll) return;
+      const els = root.querySelectorAll("*");
+      domNodes += els.length;
+      for (const el of els) {
+        const sr = el.shadowRoot || shadowRoots.get(el);
+        if (sr) countTree(sr);
+      }
+    }
+    try { countTree(document); } catch (_) {}
+    let detached = 0;
+    let trackedLive = 0;
+    for (const wr of byId.values()) {
+      const el = wr.deref();
+      if (el) {
+        trackedLive++;
+        if (!el.isConnected) detached++;
+      }
+    }
+    const mem = performance && performance.memory ? performance.memory : null;
+    return JSON.stringify({
+      dom_nodes: domNodes,
+      tracked_live_nodes: trackedLive,
+      detached_dom_nodes: detached,
+      js_heap_used_bytes: mem ? mem.usedJSHeapSize : null,
+      js_heap_total_bytes: mem ? mem.totalJSHeapSize : null,
+      js_heap_limit_bytes: mem ? mem.jsHeapSizeLimit : null,
+    });
+  };
+
+  // Bidirectional reverse hit-test (`farsite probe --at x,y`) shared across Chrome, Firefox, WebKit.
+  globalThis.__farsiteProbePoint = function (x, y, generation) {
+    const gen = Number(generation || 1);
+    const hits = [];
+    const seen = new Set();
+    let els = [];
+    try {
+      els = document.elementsFromPoint ? document.elementsFromPoint(Number(x), Number(y)) : [];
+    } catch (_) {
+      els = [];
+    }
+    for (const el of els) {
+      if (!el || el.nodeType !== 1) continue;
+      const id = ensureId(el);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const tag = el.tagName.toLowerCase();
+      const role = inferRole(el);
+      const name = inferName(el, role);
+      const r = el.getBoundingClientRect();
+      hits.push({
+        ref: `@g${gen}:e${id}`,
+        id,
+        tag,
+        role,
+        name: name || null,
+        rect: r ? { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) } : null,
+      });
+      if (hits.length >= 20) break;
+    }
+    return JSON.stringify(hits);
+  };
+})();
