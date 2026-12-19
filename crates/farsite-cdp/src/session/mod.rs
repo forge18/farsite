@@ -15,15 +15,16 @@ use crate::snapshot::{
 use crate::transport::{CdpConnection, CdpError};
 use farsite_net::{MockRule, RouteInterceptor};
 use farsite_proto::{
-    ActionDiagnostic, DiagnosticCode, DialogAction, EngineKind, HttpPolicy, PageSnapshot,
-    SnapshotRef,
+    ActionDiagnostic, DiagnosticCode, DialogAction, EmulateConfig, EngineKind, HttpPolicy,
+    PageSnapshot, SnapshotRef,
 };
 pub use farsite_runtime::KeyDispatchMode;
 use farsite_semantic::{SemanticGraph, SemanticOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -37,13 +38,17 @@ pub struct CdpNetworkEntry {
     pub status: u16,
     pub http_version: String,
     pub mime_type: Option<String>,
+    #[serde(serialize_with = "network::serialize_redacted_headers")]
     pub request_headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body: Option<String>,
+    #[serde(serialize_with = "network::serialize_redacted_headers")]
     pub response_headers: Vec<(String, String)>,
     pub failed: bool,
     pub mocked: bool,
 }
+
+pub use network::redact_headers;
 
 pub type ChromeStorageState = farsite_runtime::BrowserStorageState;
 pub type ChromeCheckpoint = farsite_runtime::BrowserCheckpoint;
@@ -53,7 +58,7 @@ struct SharedTabState {
     main_session_id: String,
     child_frames: Mutex<Vec<ChildFrameSession>>,
     next_frame_idx: AtomicU64,
-    in_flight: AtomicUsize,
+    in_flight: SyncMutex<HashSet<(String, String)>>,
     next_net_id: AtomicU64,
     network_history: Mutex<Vec<CdpNetworkEntry>>,
     http_policy: Mutex<HttpPolicy>,
@@ -76,6 +81,10 @@ pub struct ChromeTab {
     target_id: String,
     session_id: String,
     pub attached: bool,
+    owned_target: bool,
+    owns_context: bool,
+    init_script_ids: Mutex<Vec<String>>,
+    emulate_state: EmulateConfig,
     viewport: (u32, u32),
     generation: u64,
     last_snapshot: PageSnapshot,
@@ -190,14 +199,14 @@ impl ChromeTab {
             main_session_id: session_id.clone(),
             child_frames: Mutex::new(Vec::new()),
             next_frame_idx: AtomicU64::new(1),
-            in_flight: AtomicUsize::new(0),
+            in_flight: SyncMutex::new(HashSet::new()),
             next_net_id: AtomicU64::new(1),
             network_history: Mutex::new(Vec::new()),
             http_policy: Mutex::new(http_policy),
             interceptor: Mutex::new(RouteInterceptor::from_rules(mocks)),
             dialog_policy: Mutex::new((DialogAction::Dismiss, None)),
             last_dialog: Mutex::new(None),
-            fetch_enabled: Mutex::new(needs_fetch),
+            fetch_enabled: Mutex::new(false),
             fetch_response_enabled: Mutex::new(false),
             pending_popups: Mutex::new(Vec::new()),
             authenticator_id: Mutex::new(None),
@@ -207,93 +216,6 @@ impl ChromeTab {
 
         let rx = cdp.subscribe();
         let watcher = spawn_event_watcher(cdp.clone(), Arc::clone(&shared), rx);
-
-        // Enable target discovery so popups opened via window.open / target="_blank" are captured.
-        let _ = cdp
-            .send(None, "Target.setDiscoverTargets", json!({ "discover": true }))
-            .await;
-
-        // Enable Page, Network, and auto-attach to OOPIFs WITHOUT calling Runtime.enable!
-        cdp.send(Some(&session_id), "Page.enable", json!({})).await?;
-        cdp.send(Some(&session_id), "Network.enable", json!({}))
-            .await?;
-        cdp.send(
-            Some(&session_id),
-            "Target.setAutoAttach",
-            json!({
-                "autoAttach": true,
-                "waitForDebuggerOnStart": false,
-                "flatten": true
-            }),
-        )
-        .await?;
-        cdp.send(
-            Some(&session_id),
-            "Emulation.setDeviceMetricsOverride",
-            json!({
-                "width": viewport.0,
-                "height": viewport.1,
-                "deviceScaleFactor": 1.0,
-                "mobile": false
-            }),
-        )
-        .await?;
-        cdp.send(
-            Some(&session_id),
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": PRELOAD_SCRIPT }),
-        )
-        .await?;
-
-        if needs_fetch {
-            let has_resp_rule = shared.interceptor.lock().await.has_response_rules();
-            let patterns = if has_resp_rule {
-                *shared.fetch_response_enabled.lock().await = true;
-                json!([
-                    { "urlPattern": "*", "requestStage": "Request" },
-                    { "urlPattern": "*", "requestStage": "Response" }
-                ])
-            } else {
-                json!([{ "urlPattern": "*", "requestStage": "Request" }])
-            };
-            cdp.send(
-                Some(&session_id),
-                "Fetch.enable",
-                json!({ "patterns": patterns }),
-            )
-            .await?;
-        }
-
-        // Preload cookies/storage before navigating when spawning from a checkpoint or storageState.
-        if let Some(st) = initial_storage {
-            if !st.cookies.is_empty() {
-                let _ = cdp
-                    .send(
-                        Some(&session_id),
-                        "Network.setCookies",
-                        json!({ "cookies": st.cookies }),
-                    )
-                    .await;
-            }
-            if !st.local_storage.is_empty() || !st.session_storage.is_empty() {
-                let ls = serde_json::to_string(&st.local_storage).unwrap_or_else(|_| "{}".into());
-                let ss =
-                    serde_json::to_string(&st.session_storage).unwrap_or_else(|_| "{}".into());
-                let init_js = format!(
-                    "(function(){{\
-                       try {{ const ls = {ls}; for (const [k,v] of Object.entries(ls)) localStorage.setItem(k,v); }} catch(_){{}}\
-                       try {{ const ss = {ss}; for (const [k,v] of Object.entries(ss)) sessionStorage.setItem(k,v); }} catch(_){{}}\
-                     }})();"
-                );
-                let _ = cdp
-                    .send(
-                        Some(&session_id),
-                        "Page.addScriptToEvaluateOnNewDocument",
-                        json!({ "source": init_js }),
-                    )
-                    .await;
-            }
-        }
 
         let placeholder_snap = PageSnapshot {
             url: url.to_string(),
@@ -313,10 +235,14 @@ impl ChromeTab {
         let mut tab = Self {
             id,
             cdp,
+            owns_context: !browser_context_id.is_empty(),
+            owned_target: true,
             browser_context_id,
             target_id,
             session_id,
             attached: headed,
+            init_script_ids: Mutex::new(Vec::new()),
+            emulate_state: EmulateConfig::default(),
             viewport,
             generation: 1,
             last_snapshot: placeholder_snap,
@@ -325,15 +251,99 @@ impl ChromeTab {
             watcher,
         };
 
-        for script in init_scripts {
-            let _ = tab.add_init_script(script).await;
-        }
-        if !extra_headers.is_empty() {
-            let _ = tab.set_extra_headers(extra_headers).await;
-        }
+        let initialized = async {
+            // Enable target discovery so popups opened via window.open / target="_blank" are captured.
+            let _ = tab
+                .cdp
+                .send(
+                    None,
+                    "Target.setDiscoverTargets",
+                    json!({ "discover": true }),
+                )
+                .await;
 
-        tab.navigate(url, Duration::from_secs(5), SemanticOptions::default())
-            .await?;
+            // Enable Page, Network, and auto-attach to OOPIFs WITHOUT calling Runtime.enable!
+            tab.cdp
+                .send(Some(&tab.session_id), "Page.enable", json!({}))
+                .await?;
+            tab.cdp
+                .send(Some(&tab.session_id), "Network.enable", json!({}))
+                .await?;
+            if needs_fetch {
+                let has_response_mocks = tab.shared.interceptor.lock().await.has_response_rules();
+                tab.ensure_fetch_enabled(has_response_mocks).await?;
+            }
+            tab.cdp
+                .send(
+                    Some(&tab.session_id),
+                    "Target.setAutoAttach",
+                    json!({
+                        "autoAttach": true,
+                        "waitForDebuggerOnStart": false,
+                        "flatten": true
+                    }),
+                )
+                .await?;
+            tab.cdp
+                .send(
+                    Some(&tab.session_id),
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": viewport.0,
+                        "height": viewport.1,
+                        "deviceScaleFactor": 1.0,
+                        "mobile": false
+                    }),
+                )
+                .await?;
+            tab.cdp
+                .send(
+                    Some(&tab.session_id),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": PRELOAD_SCRIPT }),
+                )
+                .await?;
+
+            let storage_script_id = if let Some(st) = initial_storage {
+                if !st.cookies.is_empty() {
+                    let _ = tab
+                        .cdp
+                        .send(
+                            Some(&tab.session_id),
+                            "Network.setCookies",
+                            json!({ "cookies": st.cookies }),
+                        )
+                        .await;
+                }
+                if let Some(source) = storage_restore_script(st, url) {
+                    Some(tab.register_document_script(&source).await?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            for script in init_scripts {
+                let _ = tab.add_init_script(script).await;
+            }
+            if !extra_headers.is_empty() {
+                let _ = tab.set_extra_headers(extra_headers).await;
+            }
+
+            tab.navigate_with_storage_script(
+                url,
+                Duration::from_secs(5),
+                SemanticOptions::default(),
+                storage_script_id.as_deref(),
+            )
+            .await
+        }
+        .await;
+        if let Err(err) = initialized {
+            tab.close().await;
+            return Err(err);
+        }
         Ok(tab)
     }
 
@@ -367,26 +377,49 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), CdpError> {
-        if let Err(reason) = self.shared.http_policy.lock().await.check("GET", url) {
-            return Err(CdpError::Protocol {
-                code: -32001,
-                message: reason,
-            });
+        self.navigate_with_storage_script(url, settle_timeout, options, None)
+            .await
+    }
+
+    async fn navigate_with_storage_script(
+        &mut self,
+        url: &str,
+        settle_timeout: Duration,
+        options: SemanticOptions,
+        storage_script_id: Option<&str>,
+    ) -> Result<(), CdpError> {
+        let navigation = async {
+            if let Err(reason) = self.shared.http_policy.lock().await.check("GET", url) {
+                return Err(CdpError::Protocol {
+                    code: -32001,
+                    message: reason,
+                });
+            }
+            let nav = self
+                .cdp
+                .send(
+                    Some(&self.session_id),
+                    "Page.navigate",
+                    json!({ "url": url }),
+                )
+                .await?;
+            if let Some(err_text) = nav.get("errorText").and_then(Value::as_str)
+                && !err_text.is_empty()
+                && err_text != "net::ERR_HTTP_RESPONSE_CODE_FAILURE"
+            {
+                return Err(CdpError::Protocol {
+                    code: -2,
+                    message: format!("navigation failed: {err_text}"),
+                });
+            }
+            Ok(())
         }
-        self.shared.child_frames.lock().await.clear();
-        let nav = self
-            .cdp
-            .send(Some(&self.session_id), "Page.navigate", json!({ "url": url }))
-            .await?;
-        if let Some(err_text) = nav.get("errorText").and_then(Value::as_str)
-            && !err_text.is_empty()
-            && err_text != "net::ERR_HTTP_RESPONSE_CODE_FAILURE"
-        {
-            return Err(CdpError::Protocol {
-                code: -2,
-                message: format!("navigation failed: {err_text}"),
-            });
+        .await;
+        // Page.navigate completes at commit; disarm the one-shot restore before settling.
+        if let Some(identifier) = storage_script_id {
+            self.remove_document_script(identifier).await?;
         }
+        navigation?;
         self.wait_for_document_ready(settle_timeout).await;
         let _ = self.settle(settle_timeout).await;
         self.generation += 1;
@@ -508,7 +541,7 @@ impl ChromeTab {
         let deadline = Instant::now() + timeout;
         let _ = ensure_preload_installed(&self.cdp, &self.session_id).await;
         loop {
-            let in_flight = self.shared.in_flight.load(Ordering::SeqCst);
+            let in_flight = self.in_flight_count();
             let eval_res = self
                 .cdp
                 .send_with_timeout(
@@ -748,7 +781,7 @@ impl ChromeTab {
         std::mem::take(&mut *guard)
     }
 
-    /// Attach to an already-created popup target inside the same `BrowserContext`.
+    /// Attach to a popup in an owned context, or borrow an external target in the default context.
     #[allow(clippy::too_many_arguments)]
     pub async fn attach_existing_target(
         cdp: CdpConnection,
@@ -780,14 +813,14 @@ impl ChromeTab {
             main_session_id: session_id.clone(),
             child_frames: Mutex::new(Vec::new()),
             next_frame_idx: AtomicU64::new(1),
-            in_flight: AtomicUsize::new(0),
+            in_flight: SyncMutex::new(HashSet::new()),
             next_net_id: AtomicU64::new(1),
             network_history: Mutex::new(Vec::new()),
             http_policy: Mutex::new(http_policy),
             interceptor: Mutex::new(RouteInterceptor::from_rules(mocks)),
             dialog_policy: Mutex::new((DialogAction::Dismiss, None)),
             last_dialog: Mutex::new(None),
-            fetch_enabled: Mutex::new(needs_fetch),
+            fetch_enabled: Mutex::new(false),
             fetch_response_enabled: Mutex::new(false),
             pending_popups: Mutex::new(Vec::new()),
             authenticator_id: Mutex::new(None),
@@ -796,16 +829,6 @@ impl ChromeTab {
         });
         let rx = cdp.subscribe();
         let watcher = spawn_event_watcher(cdp.clone(), Arc::clone(&shared), rx);
-        let _ = cdp.send(Some(&session_id), "Page.enable", json!({})).await;
-        let _ = cdp.send(Some(&session_id), "Network.enable", json!({})).await;
-        let _ = cdp
-            .send(
-                Some(&session_id),
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": PRELOAD_SCRIPT }),
-            )
-            .await;
-        let _ = ensure_preload_installed(&cdp, &session_id).await;
         let placeholder_snap = PageSnapshot {
             engine: EngineKind::Chrome,
             url: "about:blank".into(),
@@ -823,10 +846,14 @@ impl ChromeTab {
         let mut tab = Self {
             id,
             cdp,
+            owned_target: !browser_context_id.is_empty(),
+            owns_context: false,
             browser_context_id,
             target_id,
             session_id,
             attached,
+            init_script_ids: Mutex::new(Vec::new()),
+            emulate_state: EmulateConfig::default(),
             viewport,
             generation: 1,
             last_snapshot: placeholder_snap,
@@ -834,6 +861,40 @@ impl ChromeTab {
             shared,
             watcher,
         };
+        let initialized = async {
+            tab.cdp
+                .send(Some(&tab.session_id), "Page.enable", json!({}))
+                .await?;
+            tab.cdp
+                .send(Some(&tab.session_id), "Network.enable", json!({}))
+                .await?;
+            if needs_fetch {
+                let has_response_mocks = tab.shared.interceptor.lock().await.has_response_rules();
+                tab.ensure_fetch_enabled(has_response_mocks).await?;
+            }
+            tab.cdp
+                .send(
+                    Some(&tab.session_id),
+                    "Target.setAutoAttach",
+                    json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+                )
+                .await?;
+            let _ = tab
+                .cdp
+                .send(
+                    Some(&tab.session_id),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": PRELOAD_SCRIPT }),
+                )
+                .await;
+            let _ = ensure_preload_installed(&tab.cdp, &tab.session_id).await;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = initialized {
+            tab.close().await;
+            return Err(err);
+        }
         let _ = tab.settle(Duration::from_millis(1500)).await;
         let _ = tab.refresh_snapshot(SemanticOptions::default()).await;
         Ok(tab)
@@ -964,16 +1025,19 @@ impl ChromeTab {
 
     pub async fn close(self) {
         self.watcher.abort();
+        let (method, params) = if self.owned_target {
+            ("Target.closeTarget", json!({ "targetId": self.target_id }))
+        } else {
+            (
+                "Target.detachFromTarget",
+                json!({ "sessionId": self.session_id }),
+            )
+        };
         let _ = self
             .cdp
-            .send_with_timeout(
-                None,
-                "Target.closeTarget",
-                json!({ "targetId": self.target_id }),
-                Duration::from_secs(2),
-            )
+            .send_with_timeout(None, method, params, Duration::from_secs(2))
             .await;
-        if !self.browser_context_id.is_empty() {
+        if self.owns_context && !self.browser_context_id.is_empty() {
             let _ = self
                 .cdp
                 .send_with_timeout(
@@ -991,6 +1055,34 @@ impl Drop for ChromeTab {
     fn drop(&mut self) {
         self.watcher.abort();
     }
+}
+
+fn storage_restore_script(state: &ChromeStorageState, initial_url: &str) -> Option<String> {
+    if state.local_storage.is_empty() && state.session_storage.is_empty() {
+        return None;
+    }
+    // Legacy state files omit the origin; bind them to the explicitly requested URL.
+    let raw_origin = if state.origin.is_empty() {
+        initial_url
+    } else {
+        &state.origin
+    };
+    let origin = url::Url::parse(raw_origin).ok()?.origin();
+    if !matches!(origin, url::Origin::Tuple(..)) {
+        return None;
+    }
+    let expected_origin = json!(origin.ascii_serialization());
+    let ls = json!(state.local_storage);
+    let ss = json!(state.session_storage);
+    Some(format!(
+        "(function(){{\
+           if (window === window.top && location.origin === {expected_origin} && !globalThis.__farsiteStorageRestored) {{\
+             globalThis.__farsiteStorageRestored = true;\
+             try {{ const ls = {ls}; for (const [k,v] of Object.entries(ls)) localStorage.setItem(k,v); }} catch(_){{}}\
+             try {{ const ss = {ss}; for (const [k,v] of Object.entries(ss)) sessionStorage.setItem(k,v); }} catch(_){{}}\
+           }}\
+         }})();"
+    ))
 }
 
 fn diag_err(code: DiagnosticCode, message: impl Into<String>) -> ActionDiagnostic {

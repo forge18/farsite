@@ -1,6 +1,6 @@
 //! CDP background event watcher for dialogs, OOPIF child frames, popups, and Fetch/Network.
 
-use super::{CdpNetworkEntry, SharedTabState};
+use super::{CdpNetworkEntry, SharedTabState, network::enable_fetch_for_session};
 use crate::snapshot::{ChildFrameSession, PRELOAD_SCRIPT, ensure_preload_installed};
 use crate::transport::{CdpConnection, CdpEvent};
 use base64::Engine as _;
@@ -38,6 +38,21 @@ pub(super) fn spawn_event_watcher(
                 }
                 continue;
             }
+            if ev.method == "Target.detachedFromTarget" {
+                if let Some(child_sid) = ev.params["sessionId"].as_str() {
+                    shared
+                        .child_frames
+                        .lock()
+                        .await
+                        .retain(|c| c.session_id != child_sid);
+                    shared
+                        .in_flight
+                        .lock()
+                        .unwrap()
+                        .retain(|(session, _)| session != child_sid);
+                }
+                continue;
+            }
             let Some(ref sid) = ev.session_id else {
                 continue;
             };
@@ -68,8 +83,36 @@ pub(super) fn spawn_event_watcher(
                             session_id: child_sid.clone(),
                             url: target_url,
                         });
+                        // Synchronize with policy/mock changes installing Fetch on existing sessions.
+                        {
+                            let enabled = shared.fetch_enabled.lock().await;
+                            let response_enabled = shared.fetch_response_enabled.lock().await;
+                            let _ = cdp
+                                .send(Some(&child_sid), "Network.enable", json!({}))
+                                .await;
+                            let (has_mocks, has_response_mocks) = {
+                                let interceptor = shared.interceptor.lock().await;
+                                (!interceptor.is_empty(), interceptor.has_response_rules())
+                            };
+                            if *enabled || !shared.http_policy.lock().await.is_empty() || has_mocks
+                            {
+                                let _ = enable_fetch_for_session(
+                                    &cdp,
+                                    &child_sid,
+                                    *response_enabled || has_response_mocks,
+                                )
+                                .await;
+                            }
+                        }
                         let cdp_c = cdp.clone();
                         tokio::spawn(async move {
+                            let _ = cdp_c
+                                .send(
+                                    Some(&child_sid),
+                                    "Target.setAutoAttach",
+                                    json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+                                )
+                                .await;
                             let _ = cdp_c.send(Some(&child_sid), "Page.enable", json!({})).await;
                             let _ = cdp_c
                                 .send(
@@ -83,8 +126,12 @@ pub(super) fn spawn_event_watcher(
                     }
                 }
                 "Network.requestWillBeSent" => {
-                    shared.in_flight.fetch_add(1, Ordering::SeqCst);
                     let req_id = ev.params["requestId"].as_str().unwrap_or("").to_string();
+                    shared
+                        .in_flight
+                        .lock()
+                        .unwrap()
+                        .insert((sid.clone(), req_id.clone()));
                     let method = ev.params["request"]["method"]
                         .as_str()
                         .unwrap_or("GET")
@@ -141,11 +188,20 @@ pub(super) fn spawn_event_watcher(
                     }
                 }
                 "Network.loadingFinished" => {
-                    farsite_runtime::sat_dec_atomic(&shared.in_flight);
+                    let req_id = ev.params["requestId"].as_str().unwrap_or("");
+                    shared
+                        .in_flight
+                        .lock()
+                        .unwrap()
+                        .remove(&(sid.clone(), req_id.to_string()));
                 }
                 "Network.loadingFailed" => {
-                    farsite_runtime::sat_dec_atomic(&shared.in_flight);
                     let req_id = ev.params["requestId"].as_str().unwrap_or("");
+                    shared
+                        .in_flight
+                        .lock()
+                        .unwrap()
+                        .remove(&(sid.clone(), req_id.to_string()));
                     let mut hist = shared.network_history.lock().await;
                     if let Some(entry) = hist.iter_mut().rev().find(|e| e.request_id == req_id) {
                         entry.failed = true;

@@ -2,7 +2,7 @@
 
 use super::{CdpNetworkEntry, ChromeStorageState, ChromeTab, diag_err};
 use crate::snapshot::split_frame_node_id;
-use crate::transport::CdpError;
+use crate::transport::{CdpConnection, CdpError};
 use base64::Engine as _;
 use farsite_net::MockRule;
 use farsite_paint::{RenderedFrame, decode_image_to_frame};
@@ -11,9 +11,36 @@ use farsite_proto::{
     PdfOptions, Rect, SnapshotRef, WindowOp,
 };
 use farsite_semantic::validate_target_in_snapshot;
+use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+
+pub use farsite_net::redact_headers;
+
+pub(super) fn serialize_redacted_headers<S: Serializer>(
+    headers: &[(String, String)],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    redact_headers(headers).serialize(serializer)
+}
+
+pub(super) async fn enable_fetch_for_session(
+    cdp: &CdpConnection,
+    session_id: &str,
+    include_response_stage: bool,
+) -> Result<(), CdpError> {
+    let mut patterns = vec![json!({ "urlPattern": "*", "requestStage": "Request" })];
+    if include_response_stage {
+        patterns.push(json!({ "urlPattern": "*", "requestStage": "Response" }));
+    }
+    cdp.send(
+        Some(session_id),
+        "Fetch.enable",
+        json!({ "patterns": patterns }),
+    )
+    .await?;
+    Ok(())
+}
 
 impl ChromeTab {
     /// Resolve an anchor/download element's `(href, download_attr)` for content-aware download capture.
@@ -45,21 +72,53 @@ impl ChromeTab {
     }
 
     pub fn in_flight_count(&self) -> usize {
-        self.shared.in_flight.load(Ordering::SeqCst)
+        self.shared.in_flight.lock().unwrap().len()
     }
 
     pub async fn last_dialog_message(&self) -> Option<String> {
         self.shared.last_dialog.lock().await.clone()
     }
 
-    pub async fn add_init_script(&self, script: &str) -> Result<(), CdpError> {
-        self.cdp
+    pub(super) async fn register_document_script(&self, script: &str) -> Result<String, CdpError> {
+        let result = self
+            .cdp
             .send(
                 Some(&self.session_id),
                 "Page.addScriptToEvaluateOnNewDocument",
                 json!({ "source": script }),
             )
             .await?;
+        result["identifier"]
+            .as_str()
+            .map(ToString::to_string)
+            .ok_or_else(|| CdpError::Protocol {
+                code: -1,
+                message: "missing new-document script identifier".into(),
+            })
+    }
+
+    pub(super) async fn remove_document_script(&self, identifier: &str) -> Result<(), CdpError> {
+        self.cdp
+            .send(
+                Some(&self.session_id),
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": identifier }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn add_init_script(&self, script: &str) -> Result<(), CdpError> {
+        let mut ids = self.init_script_ids.lock().await;
+        ids.push(self.register_document_script(script).await?);
+        Ok(())
+    }
+
+    pub async fn clear_init_scripts(&mut self) -> Result<(), CdpError> {
+        while let Some(identifier) = self.init_script_ids.get_mut().last().cloned() {
+            self.remove_document_script(&identifier).await?;
+            self.init_script_ids.get_mut().pop();
+        }
         Ok(())
     }
 
@@ -359,21 +418,22 @@ impl ChromeTab {
     }
 
     pub async fn emulate(&mut self, cfg: &EmulateConfig) -> Result<(), CdpError> {
-        if let Some(vp) = cfg.viewport {
-            self.viewport = vp;
-        }
-        if let Some(land) = cfg.landscape {
-            let (w, h) = self.viewport;
-            if (land && h > w) || (!land && w > h) {
-                self.viewport = (h, w);
-            }
-        }
         if cfg.viewport.is_some()
             || cfg.dpr.is_some()
             || cfg.is_mobile.is_some()
             || cfg.landscape.is_some()
         {
-            let is_land = self.viewport.0 >= self.viewport.1;
+            let mut viewport = cfg.viewport.unwrap_or(self.viewport);
+            let landscape = cfg.landscape.or(self.emulate_state.landscape);
+            if let Some(land) = landscape {
+                let (w, h) = viewport;
+                if (land && h > w) || (!land && w > h) {
+                    viewport = (h, w);
+                }
+            }
+            let dpr = cfg.dpr.or(self.emulate_state.dpr);
+            let is_mobile = cfg.is_mobile.or(self.emulate_state.is_mobile);
+            let is_land = viewport.0 >= viewport.1;
             let orient_type = if is_land {
                 "landscapePrimary"
             } else {
@@ -385,10 +445,10 @@ impl ChromeTab {
                     Some(&self.session_id),
                     "Emulation.setDeviceMetricsOverride",
                     json!({
-                        "width": self.viewport.0,
-                        "height": self.viewport.1,
-                        "deviceScaleFactor": cfg.dpr.unwrap_or(1.0),
-                        "mobile": cfg.is_mobile.unwrap_or(false),
+                        "width": viewport.0,
+                        "height": viewport.1,
+                        "deviceScaleFactor": dpr.unwrap_or(1.0),
+                        "mobile": is_mobile.unwrap_or(false),
                         "screenOrientation": {
                             "type": orient_type,
                             "angle": orient_angle
@@ -396,6 +456,11 @@ impl ChromeTab {
                     }),
                 )
                 .await?;
+            self.viewport = viewport;
+            self.emulate_state.viewport = Some(viewport);
+            self.emulate_state.dpr = dpr;
+            self.emulate_state.is_mobile = is_mobile;
+            self.emulate_state.landscape = landscape;
         }
         if let Some(touch) = cfg.has_touch {
             let _ = self
@@ -413,7 +478,7 @@ impl ChromeTab {
                     "Emulation.setEmitTouchEventsForMouse",
                     json!({
                         "enabled": touch,
-                        "configuration": if cfg.is_mobile.unwrap_or(false) { "mobile" } else { "desktop" }
+                        "configuration": if self.emulate_state.is_mobile.unwrap_or(false) { "mobile" } else { "desktop" }
                     }),
                 )
                 .await;
@@ -513,24 +578,32 @@ impl ChromeTab {
                 .await;
         }
         if cfg.offline.is_some() || cfg.throttle.is_some() {
-            let (latency, down, up) = match cfg.throttle.as_deref().map(str::to_ascii_lowercase).as_deref() {
-                Some("slow-3g" | "slow3g") => (400, 50 * 1024, 25 * 1024),
-                Some("fast-3g" | "3g" | "fast3g") => (150, 180 * 1024, 84 * 1024),
-                Some("4g" | "lte") => (40, 1500 * 1024, 750 * 1024),
-                _ => (0, -1, -1),
-            };
+            let offline = cfg.offline.or(self.emulate_state.offline);
+            let throttle = cfg
+                .throttle
+                .clone()
+                .or_else(|| self.emulate_state.throttle.clone());
+            let (latency, down, up) =
+                match throttle.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                    Some("slow-3g" | "slow3g") => (400, 50 * 1024, 25 * 1024),
+                    Some("fast-3g" | "3g" | "fast3g") => (150, 180 * 1024, 84 * 1024),
+                    Some("4g" | "lte") => (40, 1500 * 1024, 750 * 1024),
+                    _ => (0, -1, -1),
+                };
             self.cdp
                 .send(
                     Some(&self.session_id),
                     "Network.emulateNetworkConditions",
                     json!({
-                        "offline": cfg.offline.unwrap_or(false),
+                        "offline": offline.unwrap_or(false),
                         "latency": latency,
                         "downloadThroughput": down,
                         "uploadThroughput": up
                     }),
                 )
                 .await?;
+            self.emulate_state.offline = offline;
+            self.emulate_state.throttle = throttle;
         }
         if cfg.clear_permissions {
             let mut params = json!({});
@@ -867,30 +940,21 @@ impl ChromeTab {
         }))
     }
 
-    async fn ensure_fetch_enabled(&self, include_response_stage: bool) -> Result<(), CdpError> {
+    pub(super) async fn ensure_fetch_enabled(
+        &self,
+        include_response_stage: bool,
+    ) -> Result<(), CdpError> {
         let mut enabled = self.shared.fetch_enabled.lock().await;
         let mut resp_enabled = self.shared.fetch_response_enabled.lock().await;
         if !*enabled || (include_response_stage && !*resp_enabled) {
             let need_resp = include_response_stage || *resp_enabled;
-            let patterns = if need_resp {
-                json!([
-                    { "urlPattern": "*", "requestStage": "Request" },
-                    { "urlPattern": "*", "requestStage": "Response" }
-                ])
-            } else {
-                json!([{ "urlPattern": "*", "requestStage": "Request" }])
-            };
-            self.cdp
-                .send(
-                    Some(&self.session_id),
-                    "Fetch.enable",
-                    json!({ "patterns": patterns }),
-                )
-                .await?;
-            *enabled = true;
-            if need_resp {
-                *resp_enabled = true;
+            enable_fetch_for_session(&self.cdp, &self.session_id, need_resp).await?;
+            let children = self.shared.child_frames.lock().await.clone();
+            for child in children {
+                enable_fetch_for_session(&self.cdp, &child.session_id, need_resp).await?;
             }
+            *enabled = true;
+            *resp_enabled = need_resp;
         }
         Ok(())
     }
@@ -1093,8 +1157,8 @@ impl ChromeTab {
                 status: e.status,
                 http_version: e.http_version,
                 mime_type: e.mime_type,
-                request_headers: e.request_headers,
-                response_headers: e.response_headers,
+                request_headers: redact_headers(&e.request_headers),
+                response_headers: redact_headers(&e.response_headers),
                 body_text: None,
                 duration_ms: None,
             })
