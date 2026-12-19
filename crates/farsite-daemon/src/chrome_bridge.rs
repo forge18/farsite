@@ -794,7 +794,6 @@ pub async fn handle_chrome_request(
                     }
                     let _ = tab.refresh_snapshot(sem_opts).await;
                     let map = tab.graph().region_map();
-                    // Integration hook: use attach_borrowed_target here once available.
                     session.borrowed_chrome_tabs.insert(tab_id);
                     session.chrome_tabs.insert(tab_id, tab);
                     session.active_chrome_tab = Some(tab_id);
