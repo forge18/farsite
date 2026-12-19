@@ -229,21 +229,33 @@ impl<'a> EngineTab<'a> {
                 .await
                 .into_iter()
                 .filter(|e| !only_failed || e.failed || e.status >= 400)
-                .filter_map(|e| serde_json::to_value(e).ok())
+                .filter_map(|mut e| {
+                    e.request_headers = farsite_net::redact_headers(&e.request_headers);
+                    e.response_headers = farsite_net::redact_headers(&e.response_headers);
+                    serde_json::to_value(e).ok()
+                })
                 .collect(),
             Self::Firefox(t) => t
                 .network_history()
                 .await
                 .into_iter()
                 .filter(|e| !only_failed || e.failed || e.status >= 400)
-                .filter_map(|e| serde_json::to_value(e).ok())
+                .filter_map(|mut e| {
+                    e.request_headers = farsite_net::redact_headers(&e.request_headers);
+                    e.response_headers = farsite_net::redact_headers(&e.response_headers);
+                    serde_json::to_value(e).ok()
+                })
                 .collect(),
             Self::WebKit(t) => t
                 .network_history()
                 .await
                 .into_iter()
                 .filter(|e| !only_failed || e.failed || e.status >= 400)
-                .filter_map(|e| serde_json::to_value(e).ok())
+                .filter_map(|mut e| {
+                    e.request_headers = farsite_net::redact_headers(&e.request_headers);
+                    e.response_headers = farsite_net::redact_headers(&e.response_headers);
+                    serde_json::to_value(e).ok()
+                })
                 .collect(),
         }
     }

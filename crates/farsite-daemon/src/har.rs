@@ -2,36 +2,57 @@
 
 use base64::Engine as _;
 use farsite_net::{MockRule, NetTransportConfig, redact_url_credentials};
-use farsite_proto::{ActionDiagnostic, DiagnosticCode, RequestOptions};
+use farsite_proto::{ActionDiagnostic, DiagnosticCode, IpcCommand, IpcRequest};
 use serde_json::Value;
 use std::path::Path;
 
-pub fn transport_config_from_options(opts: &RequestOptions) -> Option<NetTransportConfig> {
+pub fn transport_config_from_options(
+    net: &farsite_net::NetClient,
+    req: &IpcRequest,
+) -> Option<NetTransportConfig> {
+    let opts = &req.options;
     if opts.proxy.is_none()
         && opts.proxy_bypass.is_empty()
         && opts.http_auth.is_none()
         && !opts.ignore_https_errors
+        && !matches!(req.command, IpcCommand::Open { .. })
     {
         return None;
     }
-    Some(NetTransportConfig {
-        proxy: opts.proxy.clone(),
-        proxy_bypass: opts.proxy_bypass.clone(),
-        http_auth: opts.http_auth.clone(),
-        http_auth_origin: None,
-        ignore_https_errors: opts.ignore_https_errors,
-    })
+    let mut config = net.transport_config();
+    if opts.proxy.is_some() {
+        config.proxy = opts.proxy.clone();
+    }
+    if !opts.proxy_bypass.is_empty() {
+        config.proxy_bypass = opts.proxy_bypass.clone();
+    }
+    config.ignore_https_errors |= opts.ignore_https_errors;
+    if config.http_auth_origin.is_none()
+        && let IpcCommand::Open { url, .. } = &req.command
+    {
+        config.http_auth_origin = canonical_http_origin(url);
+    }
+    if config.http_auth_origin.is_some() && opts.http_auth.is_some() {
+        config.http_auth = opts.http_auth.clone();
+    }
+    Some(config)
 }
 
-/// Merge session custom headers with HTTP Basic Auth from `--http-auth` (or stored session transport config).
+fn canonical_http_origin(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
+}
+
+/// Only hand credentials to an engine tab whose initial URL matches their pinned origin.
 pub fn merged_tab_extra_headers(
     net: &farsite_net::NetClient,
-    opts: &RequestOptions,
+    target_url: &str,
 ) -> Vec<(String, String)> {
     let mut hdrs = net.extra_headers();
-    let saved_auth = net.transport_config().http_auth;
-    let auth = opts.http_auth.as_deref().or(saved_auth.as_deref());
-    if let Some(creds) = auth
+    let config = net.transport_config();
+    if canonical_http_origin(target_url)
+        .is_some_and(|origin| config.http_auth_origin.as_deref() == Some(origin.as_str()))
+        && let Some(creds) = config.http_auth.as_deref()
         && !creds.is_empty()
         && !hdrs
             .iter()

@@ -4,7 +4,7 @@ use super::{diag, engine_label};
 use crate::engine_tab::EngineTab;
 use crate::session_state::Session;
 use farsite_proto::{
-    ClipboardOp, DiagnosticCode, EngineKind, IpcResponse, StorageOp, StorageScope,
+    ClipboardOp, DiagnosticCode, EngineKind, IpcResponse, RequestOptions, StorageOp, StorageScope,
 };
 use farsite_semantic::SemanticOptions;
 use serde_json::json;
@@ -53,7 +53,19 @@ pub(super) async fn dispatch_storage(
     engine: EngineKind,
     scope: StorageScope,
     op: &StorageOp,
+    options: &RequestOptions,
 ) -> IpcResponse {
+    if matches!(
+        op,
+        StorageOp::Set { .. }
+            | StorageOp::SetPartitioned { .. }
+            | StorageOp::Delete { .. }
+            | StorageOp::Clear
+    ) && let Some(diagnostic) =
+        crate::guardrails::check_command_guardrail(options, "storage mutation")
+    {
+        return IpcResponse::Error { diagnostic };
+    }
     match EngineTab::from_session(session, engine) {
         Ok(mut tab) => tab
             .storage_op(scope, op)

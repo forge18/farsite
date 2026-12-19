@@ -4,7 +4,7 @@
 
 mod capture;
 mod inspect;
-mod interact;
+pub(crate) mod interact;
 mod net;
 mod storage;
 
@@ -42,7 +42,7 @@ pub async fn try_dispatch_unified(
         }
         IpcCommand::Download { op } => Some(net::dispatch_download(session, engine, op).await),
         IpcCommand::Storage { scope, op } => {
-            Some(storage::dispatch_storage(session, engine, *scope, op).await)
+            Some(storage::dispatch_storage(session, engine, *scope, op, &req.options).await)
         }
         IpcCommand::StorageStateSave { path } => {
             Some(storage::dispatch_storage_state_save(session, engine, path).await)

@@ -3,7 +3,7 @@
 use super::{diag, engine_label, resolve_tag_text};
 use crate::assertions::evaluate_expectations;
 use crate::engine_tab::EngineTab;
-use crate::guardrails::{check_snapshot_action_guardrail, redacted_action_summary};
+use crate::guardrails::{check_command_guardrail, check_snapshot_action_guardrail};
 use crate::js_shims::{
     build_tag_inject_js, clock_js_expression, sw_js_expression, ws_js_expression,
 };
@@ -34,6 +34,23 @@ pub(super) async fn dispatch_interact_cmd(
     max_tabs: usize,
     default_viewport: (u32, u32),
 ) -> Option<IpcResponse> {
+    let guarded_command = match &req.command {
+        IpcCommand::Press { .. } | IpcCommand::KeyDown { .. } | IpcCommand::KeyUp { .. } => {
+            "keyboard input"
+        }
+        IpcCommand::TypeFocused { .. } => "focused typing",
+        IpcCommand::Pick { .. } => "pick",
+        IpcCommand::SetDate { .. } => "set-date",
+        IpcCommand::Collect { .. } => "collect",
+        IpcCommand::Eval { .. } => "eval",
+        IpcCommand::Fill { .. } => "fill",
+        _ => "",
+    };
+    if !guarded_command.is_empty()
+        && let Some(diagnostic) = check_command_guardrail(&req.options, guarded_command)
+    {
+        return Some(IpcResponse::Error { diagnostic });
+    }
     match &req.command {
         IpcCommand::Window { op } => {
             let mut tab = match EngineTab::from_session(session, engine) {
@@ -423,14 +440,6 @@ pub(super) async fn dispatch_interact_cmd(
             .await,
         ),
         IpcCommand::Fill { form, fields } => {
-            if req.options.dry_run {
-                return Some(IpcResponse::Error {
-                    diagnostic: diag(
-                        DiagnosticCode::BlockedByGuardrail,
-                        format!("DRY_RUN: would fill {} field(s) in {form}", fields.len()),
-                    ),
-                });
-            }
             let res = {
                 let mut tab = match EngineTab::from_session(session, engine) {
                     Ok(t) => t,
@@ -509,12 +518,24 @@ pub(super) async fn dispatch_interact_cmd(
         }
         IpcCommand::Replay { path } => {
             let norm = farsite_proto::normalize_os_path(path);
-            let mut tab = match EngineTab::from_session(session, engine) {
-                Ok(t) => t,
-                Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
-            };
+            if req.options.dry_run
+                && let Some(diagnostic) = check_command_guardrail(&req.options, "replay")
+            {
+                return Some(IpcResponse::Error { diagnostic });
+            }
             Some(
-                match replay_recipe_from_path(&mut tab, &norm, settle_timeout, sem_opts).await {
+                match replay_recipe_from_path(
+                    session,
+                    engine,
+                    req,
+                    &norm,
+                    settle_timeout,
+                    sem_opts,
+                    max_tabs,
+                    default_viewport,
+                )
+                .await
+                {
                     Ok(report) => IpcResponse::Json {
                         value: serde_json::to_value(report).unwrap_or_default(),
                     },
@@ -527,7 +548,7 @@ pub(super) async fn dispatch_interact_cmd(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_act(
+pub(crate) async fn dispatch_act(
     session: &mut Session,
     engine: EngineKind,
     req: &IpcRequest,
@@ -544,13 +565,16 @@ async fn dispatch_act(
             Ok(t) => t,
             Err(d) => return IpcResponse::Error { diagnostic: d },
         };
-        if req.options.clear_overlays {
-            clear_blocking_overlays(&mut tab, settle_timeout, sem_opts).await;
-        }
         let needs_pre_snap =
             adaptive_key.is_some() || req.options.dry_run || req.options.confirm_writes;
         if needs_pre_snap {
             let snap = tab.snapshot();
+            if req.options.dry_run
+                && let Some(diagnostic) =
+                    check_snapshot_action_guardrail(&snap, target, action, &req.options)
+            {
+                return IpcResponse::Error { diagnostic };
+            }
             if let Some(key) = adaptive_key {
                 let exists = snap.nodes.iter().any(|n| n.id == target.node_id);
                 if exists && target.generation == tab.generation() {
@@ -565,15 +589,10 @@ async fn dispatch_act(
                 return IpcResponse::Error {
                     diagnostic: guard_diag,
                 };
-            } else if req.options.dry_run {
-                let action_desc = redacted_action_summary(action);
-                return IpcResponse::Error {
-                    diagnostic: diag(
-                        DiagnosticCode::BlockedByGuardrail,
-                        format!("DRY_RUN: would execute {action_desc} on {target}"),
-                    ),
-                };
             }
+        }
+        if req.options.clear_overlays && !req.options.confirm_writes && !req.options.dry_run {
+            clear_blocking_overlays(&mut tab, settle_timeout, sem_opts).await;
         }
         let rec = record_step_from_graph(&tab.url(), tab.graph(), target, action);
         match tab.act(target, action, settle_timeout, sem_opts).await {

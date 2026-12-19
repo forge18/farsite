@@ -280,20 +280,16 @@ pub fn resolve_target_frame_url(
     target: SnapshotRef,
     frame_override: Option<u64>,
 ) -> Option<String> {
-    let target_frame_id = if let Some(node) = snap.nodes.iter().find(|n| n.id == target.node_id) {
-        if node.frame_id > 0 {
-            node.frame_id
-        } else {
-            frame_override.unwrap_or(0)
-        }
-    } else {
-        let (inferred_frame, _) = farsite_runtime::split_frame_node_id(target.node_id);
-        if inferred_frame > 0 {
-            inferred_frame
-        } else {
-            frame_override.unwrap_or(0)
-        }
-    };
+    let target_frame_id = farsite_runtime::split_frame_node_id(target.node_id).0;
+    let node = snap.nodes.iter().find(|node| node.id == target.node_id)?;
+    if node.frame_id != target_frame_id {
+        return None;
+    }
+    if target.generation != snap.generation
+        || frame_override.is_some_and(|frame| frame != target_frame_id)
+    {
+        return None;
+    }
     if target_frame_id == 0 {
         return (!snap.url.is_empty()).then(|| snap.url.clone());
     }
@@ -407,9 +403,17 @@ pub fn prepare_vault_action(
                 });
             }
             let target_url = session
-                .and_then(|s| EngineTab::from_active_session(s, req.options.engine))
+                .and_then(|s| EngineTab::from_session(s, req.options.engine).ok())
                 .and_then(|t| resolve_target_frame_url(&t.snapshot(), *target, frame_override));
-            let secret = match vault_resolve_secret_for_origin(&vp, name, target_url.as_deref()) {
+            let Some(target_url) = target_url else {
+                return immediate(IpcResponse::Error {
+                    diagnostic: diag_err(
+                        DiagnosticCode::BlockedByGuardrail,
+                        "vault target frame cannot be verified",
+                    ),
+                });
+            };
+            let secret = match vault_resolve_secret_for_origin(&vp, name, Some(&target_url)) {
                 Ok(s) => s,
                 Err(VaultResolveError::OriginMismatch(msg)) => {
                     return immediate(IpcResponse::Error {
@@ -452,9 +456,17 @@ pub fn prepare_vault_action(
                 });
             }
             let target_url = session
-                .and_then(|s| EngineTab::from_active_session(s, req.options.engine))
+                .and_then(|s| EngineTab::from_session(s, req.options.engine).ok())
                 .and_then(|t| resolve_target_frame_url(&t.snapshot(), *target, frame_override));
-            let totp = match vault_generate_totp_for_origin(&vp, name, target_url.as_deref()) {
+            let Some(target_url) = target_url else {
+                return immediate(IpcResponse::Error {
+                    diagnostic: diag_err(
+                        DiagnosticCode::BlockedByGuardrail,
+                        "vault target frame cannot be verified",
+                    ),
+                });
+            };
+            let totp = match vault_generate_totp_for_origin(&vp, name, Some(&target_url)) {
                 Ok(t) => t,
                 Err(VaultResolveError::OriginMismatch(msg)) => {
                     return immediate(IpcResponse::Error {
@@ -519,7 +531,7 @@ mod tests {
     #[test]
     fn resolve_target_frame_url_tracks_cross_origin_iframes_and_fails_closed() {
         let child_id = farsite_runtime::FRAME_ID_STRIDE + 5;
-        let snap = PageSnapshot {
+        let mut snap = PageSnapshot {
             url: "https://app.example.com/login".into(),
             title: "Login".into(),
             generation: 1,
@@ -540,6 +552,10 @@ mod tests {
             }],
             dirty_ids: vec![], removed_refs: vec![], active_dialog: None,
         };
+        let mut main = snap.nodes[0].clone();
+        main.id = 2;
+        main.frame_id = 0;
+        snap.nodes.push(main);
         assert_eq!(resolve_target_frame_url(&snap, SnapshotRef::new(1, 2), None).as_deref(), Some("https://app.example.com/login"));
         assert_eq!(resolve_target_frame_url(&snap, SnapshotRef::new(1, child_id), None).as_deref(), Some("https://evil.attacker.com/phish"));
         assert_eq!(resolve_target_frame_url(&snap, SnapshotRef::new(1, 2 * farsite_runtime::FRAME_ID_STRIDE + 1), None), None);

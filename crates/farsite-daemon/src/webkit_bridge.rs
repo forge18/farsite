@@ -2,10 +2,8 @@
 //! when `--engine webkit` is active, reusing the exact same semantic, paint, and guardrail crates.
 
 use crate::external_bridge::{
-    apply_session_policy_and_transport, check_open_preconditions, load_optional_storage_state,
-    resolve_open_profile, tab_list_entries,
+    check_open_preconditions, load_optional_storage_state, resolve_open_profile, tab_list_entries,
 };
-use crate::har::merged_tab_extra_headers;
 use crate::session_state::Session;
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, IpcCommand, IpcRequest, IpcResponse, TabOp,
@@ -21,30 +19,16 @@ use std::time::Duration;
 pub struct WebKitHost {
     process: Option<WebKitProcess>,
     client: Option<WebDriverClient>,
-    external_url: Option<String>,
 }
 
 impl WebKitHost {
     pub fn is_running(&self) -> bool {
-        self.process.is_some() || self.external_url.is_some()
-    }
-
-    pub fn is_external(&self) -> bool {
-        self.external_url.is_some()
-    }
-
-    pub fn detach_external(&mut self) -> bool {
-        if self.external_url.is_some() {
-            self.external_url = None;
-            self.client = None;
-            true
-        } else {
-            false
-        }
+        self.process.is_some()
     }
 
     pub async fn connect_or_launch(
         &mut self,
+        session: &mut Session,
         connect_url: Option<&str>,
         viewport: (u32, u32),
         headed: bool,
@@ -54,9 +38,11 @@ impl WebKitHost {
         if let Some(url) = connect_url {
             let client = WebDriverClient::new(url)
                 .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-            self.external_url = Some(url.to_string());
-            self.client = Some(client.clone());
+            session.webkit_external = Some((url.to_string(), client.clone()));
             return Ok(client);
+        }
+        if let Some((_, client)) = &session.webkit_external {
+            return Ok(client.clone());
         }
         if let Some(ref c) = self.client {
             return Ok(c.clone());
@@ -78,7 +64,6 @@ impl WebKitHost {
 
     pub fn shutdown(&mut self) {
         self.client = None;
-        self.external_url = None;
         self.process = None;
     }
 }
@@ -97,18 +82,6 @@ pub async fn handle_webkit_request(
         collapse_repeating: false,
     };
 
-    match apply_session_policy_and_transport(session, &req.options) {
-        Ok(Some(pol)) => {
-            if let Some(tid) = session.active_webkit_tab
-                && let Some(tab) = session.webkit_tabs.get_mut(&tid)
-            {
-                tab.set_http_policy(pol).await;
-            }
-        }
-        Ok(None) => {}
-        Err(d) => return IpcResponse::Error { diagnostic: d },
-    }
-
     match req.command {
         IpcCommand::Open { url, headed } => {
             if let Err(d) = check_open_preconditions(session, max_tabs, &url) {
@@ -117,6 +90,7 @@ pub async fn handle_webkit_request(
             let (resolved, open_vp, _) = resolve_open_profile(&req.options, default_viewport);
             let client = match host
                 .connect_or_launch(
+                    session,
                     req.options.connect.as_deref(),
                     open_vp,
                     headed,
@@ -128,6 +102,8 @@ pub async fn handle_webkit_request(
                 Ok(c) => c,
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
+            // Scoped HTTP auth remains in NetClient. Integration hook: pass the pinned origin and
+            // header to WebKit's origin-aware setter once available; current extra headers are page-scoped.
             let initial_storage: Option<WebKitStorageState> =
                 load_optional_storage_state(req.options.state_path.as_deref());
             // Reuse the active WebKit tab in-place when possible (macOS safaridriver allows only
@@ -137,7 +113,7 @@ pub async fn handle_webkit_request(
                 && let Some(tid) = session.active_webkit_tab
                 && let Some(tab) = session.webkit_tabs.get_mut(&tid)
             {
-                let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+                let extra_headers = session.net.extra_headers();
                 let _ = tab.set_extra_headers(extra_headers).await;
                 tab.set_http_policy(session.net.policy()).await;
                 match tab.navigate_to(&url, sem_opts).await {
@@ -169,7 +145,7 @@ pub async fn handle_webkit_request(
                 }
             }
             let tid = session.alloc_tab_id();
-            let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+            let extra_headers = session.net.extra_headers();
             match WebKitTab::open_with_options(
                 client,
                 tid,
@@ -247,6 +223,7 @@ pub async fn handle_webkit_request(
             let target_url = if url.is_empty() { "about:blank".to_string() } else { url };
             let client = match host
                 .connect_or_launch(
+                    session,
                     req.options.connect.as_deref(),
                     default_viewport,
                     false,
@@ -259,7 +236,7 @@ pub async fn handle_webkit_request(
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let tid = session.alloc_tab_id();
-            let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+            let extra_headers = session.net.extra_headers();
             match WebKitTab::open_with_options(
                 client,
                 tid,
@@ -342,14 +319,21 @@ pub async fn handle_webkit_request(
             };
             let url = active_wk_ref(session).map(|t| t.url().to_string()).unwrap_or_else(|_| "about:blank".into());
             let client = match host
-                .connect_or_launch(req.options.connect.as_deref(), default_viewport, false, None, false)
+                .connect_or_launch(
+                    session,
+                    req.options.connect.as_deref(),
+                    default_viewport,
+                    false,
+                    None,
+                    false,
+                )
                 .await
             {
                 Ok(c) => c,
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let tid = session.alloc_tab_id();
-            let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+            let extra_headers = session.net.extra_headers();
             match WebKitTab::open_with_options(
                 client, tid, &url, default_viewport, false, false, None, session.net.policy(),
                 session.net.mocks(), Some(&st), &session.init_scripts, &extra_headers,
@@ -377,12 +361,22 @@ pub async fn handle_webkit_request(
             let Some(cp) = session.webkit_checkpoints.get(&name).cloned() else {
                 return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, format!("WebKit checkpoint '{name}' not found")) };
             };
-            let client = match host.connect_or_launch(req.options.connect.as_deref(), default_viewport, false, None, false).await {
+            let client = match host
+                .connect_or_launch(
+                    session,
+                    req.options.connect.as_deref(),
+                    default_viewport,
+                    false,
+                    None,
+                    false,
+                )
+                .await
+            {
                 Ok(c) => c,
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let tid = session.alloc_tab_id();
-            let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+            let extra_headers = session.net.extra_headers();
             match WebKitTab::fork_from_checkpoint_with_options(
                 client, tid, &cp, session.net.policy(), session.net.mocks(), &session.init_scripts, &extra_headers,
             ).await {
@@ -409,12 +403,22 @@ pub async fn handle_webkit_request(
                     },
                 };
             }
-            let client = match host.connect_or_launch(req.options.connect.as_deref(), default_viewport, false, None, false).await {
+            let client = match host
+                .connect_or_launch(
+                    session,
+                    req.options.connect.as_deref(),
+                    default_viewport,
+                    false,
+                    None,
+                    false,
+                )
+                .await
+            {
                 Ok(c) => c,
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let tid = session.alloc_tab_id();
-            let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+            let extra_headers = session.net.extra_headers();
             match WebKitTab::fork_from_checkpoint_with_options(
                 client, tid, &cp, session.net.policy(), session.net.mocks(), &session.init_scripts, &extra_headers,
             ).await {

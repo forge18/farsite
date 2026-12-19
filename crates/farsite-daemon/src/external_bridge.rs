@@ -5,7 +5,7 @@
 use crate::har::transport_config_from_options;
 use crate::profiles::ResolvedProfile;
 use crate::session_state::Session;
-use farsite_proto::{ActionDiagnostic, DiagnosticCode, HttpPolicy, RequestOptions};
+use farsite_proto::{ActionDiagnostic, DiagnosticCode, RequestOptions};
 use farsite_runtime::BrowserStorageState;
 use serde_json::{Value, json};
 
@@ -19,24 +19,51 @@ pub fn bridge_diag(code: DiagnosticCode, message: impl Into<String>) -> ActionDi
     }
 }
 
-/// Apply per-request `HttpPolicy` and enterprise transport config to `session.net`,
-/// returning `Ok(Some(pol))` when the active external tab should also update its policy.
-pub fn apply_session_policy_and_transport(
+/// Merge request restrictions and synchronize all tabs before any dispatch.
+pub async fn apply_session_policy_and_transport(
     session: &mut Session,
-    opts: &RequestOptions,
-) -> Result<Option<HttpPolicy>, ActionDiagnostic> {
-    let applied_policy = if !opts.http_policy.is_empty() {
-        let mut pol = opts.http_policy.clone();
-        if opts.confirm_writes {
-            pol.gate_mutations = true;
+    req: &farsite_proto::IpcRequest,
+) -> Result<(), ActionDiagnostic> {
+    let opts = &req.options;
+    let mut policy = session.net.policy();
+    for origin in &opts.http_policy.allow_origins {
+        if !policy.allow_origins.contains(origin) {
+            policy.allow_origins.push(origin.clone());
         }
-        session.net.set_policy(pol.clone());
-        Some(pol)
-    } else {
-        None
-    };
-
-    if let Some(tcfg) = transport_config_from_options(opts)
+    }
+    for origin in &opts.http_policy.block_origins {
+        if !policy.block_origins.contains(origin) {
+            policy.block_origins.push(origin.clone());
+        }
+    }
+    policy.read_only_http |= opts.http_policy.read_only_http;
+    policy.gate_mutations |= opts.http_policy.gate_mutations || opts.confirm_writes;
+    session.net.set_policy(policy.clone());
+    if !policy.is_empty() {
+        for tab in session.chrome_tabs.values() {
+            tab.set_http_policy(policy.clone())
+                .await
+                .map_err(policy_install_error)?;
+        }
+        for tab in session.firefox_tabs.values() {
+            tab.set_http_policy(policy.clone())
+                .await
+                .map_err(policy_install_error)?;
+        }
+        for tab in session.webkit_tabs.values_mut() {
+            let _ = tab.set_http_policy(policy.clone()).await;
+            // The current WebKit setter discards installation errors. Verify the shim directly.
+            let expression = format!(
+                "globalThis.__farsiteSetHttpPolicy({})",
+                serde_json::to_string(&policy).expect("serializable HTTP policy")
+            );
+            let installed = tab.eval(&expression).await.map_err(policy_install_error)?;
+            if installed != "true" {
+                return Err(policy_install_error("WebKit policy shim unavailable"));
+            }
+        }
+    }
+    if let Some(tcfg) = transport_config_from_options(&session.net, req)
         && let Err(e) = session.net.reconfigure(tcfg)
     {
         return Err(bridge_diag(
@@ -44,8 +71,14 @@ pub fn apply_session_policy_and_transport(
             format!("failed to apply enterprise network config: {e}"),
         ));
     }
+    Ok(())
+}
 
-    Ok(applied_policy)
+fn policy_install_error(error: impl std::fmt::Display) -> ActionDiagnostic {
+    bridge_diag(
+        DiagnosticCode::BlockedByGuardrail,
+        format!("failed to install HTTP policy: {error}"),
+    )
 }
 
 /// Enforce `HttpPolicy` (blocking `file://` and disallowed origins before process launch)
