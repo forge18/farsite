@@ -42,17 +42,45 @@ impl FirefoxTab {
         self.shared.last_dialog.lock().await.clone()
     }
 
-    pub async fn add_init_script(&self, script: &str) -> Result<(), BidiError> {
-        let _ = self
+    pub(super) async fn register_preload_script(
+        &self,
+        function: &str,
+    ) -> Result<String, BidiError> {
+        let res = self
             .bidi
             .send(
                 "script.addPreloadScript",
                 json!({
-                    "functionDeclaration": format!("() => {{ {script} }}"),
+                    "functionDeclaration": function,
                     "contexts": [self.context_id]
                 }),
             )
             .await?;
+        res["script"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| BidiError::Protocol {
+                error: "missing_script".into(),
+                message: "script.addPreloadScript returned no script id".into(),
+            })
+    }
+
+    pub async fn add_init_script(&mut self, script: &str) -> Result<(), BidiError> {
+        let id = self
+            .register_preload_script(&format!("() => {{ {script} }}"))
+            .await?;
+        self.init_script_ids.push(id);
+        Ok(())
+    }
+
+    pub async fn clear_init_scripts(&mut self) -> Result<(), BidiError> {
+        while let Some(script) = self.init_script_ids.last() {
+            self.bidi
+                .send("script.removePreloadScript", json!({ "script": script }))
+                .await?;
+            self.init_script_ids.pop();
+        }
         Ok(())
     }
 
@@ -124,7 +152,32 @@ impl FirefoxTab {
                 json!({ "partition": { "type": "storageKey", "userContext": self.user_context } }),
             )
             .await?;
-        Ok(res["cookies"].as_array().cloned().unwrap_or_default())
+        let mut cookies = res["cookies"].as_array().cloned().unwrap_or_default();
+        for cookie in &mut cookies {
+            if cookie["value"]["type"] == "string"
+                && let Some(value) = cookie["value"]["value"].as_str()
+            {
+                cookie["value"] = json!(value);
+            }
+        }
+        Ok(cookies)
+    }
+
+    pub(super) async fn set_cookie_raw(&self, cookie: &Value) -> Result<(), BidiError> {
+        let mut cookie = cookie.clone();
+        if let Some(value) = cookie["value"].as_str() {
+            cookie["value"] = json!({ "type": "string", "value": value });
+        }
+        self.bidi
+            .send(
+                "storage.setCookie",
+                json!({
+                    "cookie": cookie,
+                    "partition": { "type": "storageKey", "userContext": self.user_context }
+                }),
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn clear_cookies(&self) -> Result<(), BidiError> {
@@ -196,28 +249,49 @@ impl FirefoxTab {
     }
 
     pub async fn emulate(&mut self, cfg: &EmulateConfig) -> Result<(), BidiError> {
-        if let Some(vp) = cfg.viewport {
-            self.viewport = vp;
-        }
-        if let Some(land) = cfg.landscape {
-            let (w, h) = self.viewport;
-            if (land && h > w) || (!land && w > h) {
-                self.viewport = (h, w);
-            }
-        }
+        let mut state = self.emulate_state.clone();
+        let previous_offline = state.offline;
+        // Keep incremental overrides, while applying one-shot commands only from cfg.
+        state.viewport = cfg.viewport.or(state.viewport);
+        state.dpr = cfg.dpr.or(state.dpr);
+        state.landscape = cfg.landscape.or(state.landscape);
+        state.is_mobile = cfg.is_mobile.or(state.is_mobile);
+        state.has_touch = cfg.has_touch.or(state.has_touch);
+        state.user_agent = cfg.user_agent.clone().or(state.user_agent.take());
+        state.locale = cfg.locale.clone().or(state.locale.take());
+        state.timezone = cfg.timezone.clone().or(state.timezone.take());
+        state.geolocation = cfg.geolocation.or(state.geolocation);
+        state.offline = cfg.offline.or(state.offline);
+        state.color_scheme = cfg.color_scheme.clone().or(state.color_scheme.take());
+        state.reduced_motion = cfg.reduced_motion.or(state.reduced_motion);
+        state.throttle = cfg.throttle.clone().or(state.throttle.take());
+        state.prefers_contrast = cfg
+            .prefers_contrast
+            .clone()
+            .or(state.prefers_contrast.take());
+        state.forced_colors = cfg.forced_colors.clone().or(state.forced_colors.take());
+        state.media = cfg.media.clone().or(state.media.take());
+        state.cpu_throttle = cfg.cpu_throttle.or(state.cpu_throttle);
         if cfg.viewport.is_some() || cfg.dpr.is_some() || cfg.landscape.is_some() {
-            let _ = self
-                .bidi
+            let (mut w, mut h) = state.viewport.unwrap_or(self.viewport);
+            if let Some(land) = state.landscape
+                && ((land && h > w) || (!land && w > h))
+            {
+                std::mem::swap(&mut w, &mut h);
+            }
+            self.bidi
                 .send(
                     "browsingContext.setViewport",
                     json!({
                         "context": self.context_id,
-                        "viewport": { "width": self.viewport.0, "height": self.viewport.1 },
-                        "devicePixelRatio": cfg.dpr.unwrap_or(1.0)
+                        "viewport": { "width": w, "height": h },
+                        "devicePixelRatio": state.dpr.unwrap_or(1.0)
                     }),
                 )
-                .await;
+                .await?;
+            self.viewport = (w, h);
         }
+        self.emulate_state = state;
         if let Some((lat, lon)) = cfg.geolocation {
             let _ = self
                 .bidi
@@ -258,9 +332,11 @@ impl FirefoxTab {
                 .await;
         }
         if let Some(offline) = cfg.offline {
-            self.shared.offline.store(offline, Ordering::SeqCst);
-            if offline {
-                let _ = self.ensure_intercept().await;
+            let previous = self.shared.offline.swap(offline, Ordering::SeqCst);
+            if offline && let Err(err) = self.ensure_intercept().await {
+                self.shared.offline.store(previous, Ordering::SeqCst);
+                self.emulate_state.offline = previous_offline;
+                return Err(err);
             }
         }
         if let Some(ref throttle) = cfg.throttle {
@@ -322,7 +398,12 @@ impl FirefoxTab {
             || cfg.cpu_throttle.is_some()
             || cfg.offline.is_some()
         {
-            let patch = farsite_runtime::build_browser_emulation_js(cfg);
+            let patch_config = EmulateConfig {
+                grant_permissions: cfg.grant_permissions.clone(),
+                clear_permissions: cfg.clear_permissions,
+                ..self.emulate_state.clone()
+            };
+            let patch = farsite_runtime::build_browser_emulation_js(&patch_config);
             let _ = self
                 .bidi
                 .send(
@@ -529,7 +610,7 @@ impl FirefoxTab {
         Ok(serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "engine": "firefox" })))
     }
 
-    async fn ensure_intercept(&self) -> Result<(), BidiError> {
+    pub(super) async fn ensure_intercept(&self) -> Result<(), BidiError> {
         let mut slot = self.shared.intercept_id.lock().await;
         if slot.is_none() {
             let res = self
@@ -542,7 +623,16 @@ impl FirefoxTab {
                     }),
                 )
                 .await?;
-            *slot = res["intercept"].as_str().map(ToString::to_string);
+            *slot = Some(
+                res["intercept"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| BidiError::Protocol {
+                        error: "missing_intercept".into(),
+                        message: "network.addIntercept returned no intercept id".into(),
+                    })?
+                    .to_owned(),
+            );
         }
         Ok(())
     }
@@ -619,16 +709,7 @@ impl FirefoxTab {
     }
 
     pub async fn export_storage_state(&self) -> Result<FirefoxStorageState, BidiError> {
-        let cookies = self
-            .bidi
-            .send(
-                "storage.getCookies",
-                json!({ "partition": { "type": "storageKey", "userContext": self.user_context } }),
-            )
-            .await
-            .ok()
-            .and_then(|v| v["cookies"].as_array().cloned())
-            .unwrap_or_default();
+        let cookies = self.get_cookies().await.unwrap_or_default();
 
         let raw = self
             .eval_in_context(

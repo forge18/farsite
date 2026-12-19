@@ -23,9 +23,19 @@ pub(super) fn spawn_bidi_watcher(
                 Err(broadcast::error::RecvError::Closed) => break,
             };
             if ev.method == "browsingContext.contextCreated" {
+                let parent = ev.params["parent"].as_str().unwrap_or("");
                 let opener = ev.params["originalOpener"].as_str().unwrap_or("");
                 let new_ctx = ev.params["context"].as_str().unwrap_or("");
-                if opener == shared.context_id && !new_ctx.is_empty() && new_ctx != shared.context_id {
+                let mut children = shared.child_contexts.lock().await;
+                if !new_ctx.is_empty() && (parent == shared.context_id || children.contains(parent))
+                {
+                    children.insert(new_ctx.to_string());
+                }
+                drop(children);
+                if opener == shared.context_id
+                    && !new_ctx.is_empty()
+                    && new_ctx != shared.context_id
+                {
                     let mut popups = shared.pending_popups.lock().await;
                     if !popups.iter().any(|p| p == new_ctx) {
                         popups.push(new_ctx.to_string());
@@ -34,8 +44,47 @@ pub(super) fn spawn_bidi_watcher(
                 continue;
             }
             let ctx = ev.params["context"].as_str().unwrap_or("");
-            if !ctx.is_empty() && ctx != shared.context_id {
+            if ev.method == "browsingContext.contextDestroyed" {
+                let mut children = shared.child_contexts.lock().await;
+                let mut destroyed = vec![&ev.params];
+                while let Some(context) = destroyed.pop() {
+                    if let Some(id) = context["context"].as_str() {
+                        children.remove(id);
+                    }
+                    if let Some(descendants) = context["children"].as_array() {
+                        destroyed.extend(descendants);
+                    }
+                }
                 continue;
+            }
+            let blocked = ev.params["isBlocked"].as_bool().unwrap_or(false);
+            // The intercept ID also identifies requests from frames whose creation event was missed.
+            if blocked && let Some(intercepts) = ev.params["intercepts"].as_array() {
+                let intercept_id = shared.intercept_id.lock().await;
+                if !intercept_id
+                    .as_ref()
+                    .is_some_and(|id| intercepts.iter().any(|i| i == id))
+                {
+                    continue;
+                }
+                if !ctx.is_empty() && ctx != shared.context_id {
+                    shared.child_contexts.lock().await.insert(ctx.to_string());
+                }
+            } else if !ctx.is_empty()
+                && ctx != shared.context_id
+                && !shared.child_contexts.lock().await.contains(ctx)
+            {
+                // Requests can complete after their child browsing context is destroyed.
+                let request = ev.params["request"]["request"].as_str().unwrap_or("");
+                let completion = matches!(
+                    ev.method.as_str(),
+                    "network.responseCompleted" | "network.fetchError"
+                );
+                if !completion
+                    || !shared.network_history.lock().await.iter().any(|entry| entry.request_id == request)
+                {
+                    continue;
+                }
             }
 
             match ev.method.as_str() {
@@ -53,7 +102,6 @@ pub(super) fn spawn_bidi_watcher(
                         .as_str()
                         .unwrap_or("")
                         .to_string();
-                    let is_blocked = ev.params["isBlocked"].as_bool().unwrap_or(false);
 
                     let orig_hdrs = extract_bidi_headers(&ev.params["request"]["headers"]);
                     let id = shared.next_net_id.fetch_add(1, Ordering::SeqCst);
@@ -79,19 +127,15 @@ pub(super) fn spawn_bidi_watcher(
                         });
                     }
 
-                    if is_blocked {
-                        let is_offline = shared.offline.load(Ordering::SeqCst);
+                    if blocked {
                         let latency_ms = shared.throttle_latency_ms.load(Ordering::SeqCst);
                         let policy_err = shared.http_policy.lock().await.check(&method, &url).err();
-                        let matched_mock = if !is_offline && policy_err.is_none() {
-                            shared
-                                .interceptor
-                                .lock()
-                                .await
-                                .match_request(&method, &url)
+                        let matched_mock = if policy_err.is_none() {
+                            shared.interceptor.lock().await.match_request(&method, &url)
                         } else {
                             None
                         };
+                        let is_offline = shared.offline.load(Ordering::SeqCst);
                         let auth_orig = shared.auth_origin.lock().await.clone();
                         let same_auth_origin = !auth_orig.is_empty()
                             && farsite_runtime::url_origin(&url).eq_ignore_ascii_case(&auth_orig);
@@ -108,7 +152,7 @@ pub(super) fn spawn_bidi_watcher(
                         let bidi_c = bidi.clone();
                         let shared_c = Arc::clone(&shared);
                         tokio::spawn(async move {
-                            if is_offline || policy_err.is_some() {
+                            if policy_err.is_some() {
                                 let _ = bidi_c
                                     .send("network.failRequest", json!({ "request": req_id }))
                                     .await;
@@ -121,6 +165,14 @@ pub(super) fn spawn_bidi_watcher(
                                     InterceptAction::Abort => {
                                         let _ = bidi_c
                                             .send("network.failRequest", json!({ "request": req_id }))
+                                            .await;
+                                    }
+                                    InterceptAction::Continue if is_offline => {
+                                        let _ = bidi_c
+                                            .send(
+                                                "network.failRequest",
+                                                json!({ "request": req_id }),
+                                            )
                                             .await;
                                     }
                                     InterceptAction::Continue => {
@@ -182,6 +234,10 @@ pub(super) fn spawn_bidi_watcher(
                                             .await;
                                     }
                                 }
+                            } else if is_offline {
+                                let _ = bidi_c
+                                    .send("network.failRequest", json!({ "request": req_id }))
+                                    .await;
                             } else {
                                 if latency_ms > 0 {
                                     tokio::time::sleep(Duration::from_millis(latency_ms)).await;
@@ -244,7 +300,7 @@ pub(super) fn spawn_bidi_watcher(
                     *shared.last_dialog.lock().await = Some(msg);
                     let (action, prompt) = shared.dialog_policy.lock().await.clone();
                     let mut params = json!({
-                        "context": shared.context_id,
+                        "context": ctx,
                         "accept": action == DialogAction::Accept
                     });
                     if let Some(p) = prompt {
