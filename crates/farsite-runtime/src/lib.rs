@@ -142,4 +142,71 @@ mod tests {
         assert!(locate_node_js(7).contains("__farsiteLocate(7)"));
         assert!(select_option_js(3, "us").contains("\"us\""));
     }
+
+    // Guard the bundled preload against losing clock controls, real-time DOM settling,
+    // or bounded network recording.
+    #[test]
+    fn preload_exports_clock_and_initial_state_support() {
+        for export in [
+            "globalThis.__farsiteClock =",
+            "freeze(tsMs)",
+            "set(tsMs)",
+            "fastForward(ms)",
+            "pending()",
+            "next()",
+            "step(frames, fps)",
+            "resume()",
+            "activateVirtualClock(globalThis.__farsiteInitialClock.nowMs)",
+        ] {
+            assert!(PRELOAD_SCRIPT.contains(export), "missing {export}");
+        }
+    }
+
+    #[test]
+    fn preload_uses_high_resolution_time_for_animation_frames() {
+        assert!(PRELOAD_SCRIPT.contains("clkPerfNow = origPerfNow()"));
+        assert!(PRELOAD_SCRIPT.contains("globalThis.performance.now = () => clkPerfNow"));
+        assert!(PRELOAD_SCRIPT.contains("fn(clkPerfNow)"));
+        assert!(PRELOAD_SCRIPT.contains("globalThis.performance.now = origPerfNow"));
+        assert!(PRELOAD_SCRIPT.contains("Object.setPrototypeOf(VirtualDate, OrigDate)"));
+        assert!(PRELOAD_SCRIPT.contains("VirtualDate.prototype = OrigDate.prototype"));
+    }
+
+    #[test]
+    fn preload_settle_heuristic_uses_real_wall_time() {
+        assert!(PRELOAD_SCRIPT.contains("let lastMutationTs = OrigDate.now()"));
+        assert_eq!(
+            PRELOAD_SCRIPT.matches("lastMutationTs = OrigDate.now()").count(),
+            2
+        );
+        assert!(PRELOAD_SCRIPT.contains("return OrigDate.now() - lastMutationTs"));
+        assert!(!PRELOAD_SCRIPT.contains("lastMutationTs = Date.now()"));
+    }
+
+    #[test]
+    fn preload_preserves_pending_work_and_reports_callback_limits() {
+        assert!(PRELOAD_SCRIPT.contains("Math.max(0, t.due - clkNow)"));
+        assert!(PRELOAD_SCRIPT.contains("origSetInterval(t.fn, t.interval, ...t.args)"));
+        assert!(PRELOAD_SCRIPT.contains("resumedRafs.set(id, origRAF("));
+        assert!(PRELOAD_SCRIPT.contains("batchCancellations.has(id)"));
+        assert!(PRELOAD_SCRIPT.contains("truncated: fired === 1000"));
+        assert!(PRELOAD_SCRIPT.contains(
+            "controller.abort(new DOMException(\"TimeoutError\", \"TimeoutError\"))"
+        ));
+    }
+
+    #[test]
+    fn preload_fetch_capture_uses_a_bounded_stream_reader() {
+        assert!(PRELOAD_SCRIPT.contains("const MAX_NET_BODY_CHARS = 262144"));
+        assert!(PRELOAD_SCRIPT.contains("clone.body.getReader()"));
+        assert!(PRELOAD_SCRIPT.contains("value.subarray(0, remaining)"));
+        assert!(PRELOAD_SCRIPT.contains("reader.cancel()"));
+        assert!(!PRELOAD_SCRIPT.contains("clone.text()"));
+        assert!(!PRELOAD_SCRIPT.contains("resp.text()"));
+        assert!(PRELOAD_SCRIPT.contains(
+            "recordNetBody(finalUrl, reqMethod, resp.status, body, truncated)"
+        ));
+        assert!(PRELOAD_SCRIPT.contains("failed: resp.status >= 400, body, truncated"));
+        assert!(PRELOAD_SCRIPT.contains("body: e.body, truncated: e.truncated"));
+    }
 }
