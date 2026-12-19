@@ -9,6 +9,10 @@ pub enum CliStorageScope {
     Cookies,
     Local,
     Session,
+    #[value(name = "indexeddb", alias = "idb")]
+    IndexedDb,
+    #[value(name = "cache", alias = "cache-storage")]
+    CacheStorage,
 }
 
 impl From<CliStorageScope> for StorageScope {
@@ -17,6 +21,8 @@ impl From<CliStorageScope> for StorageScope {
             CliStorageScope::Cookies => Self::Cookies,
             CliStorageScope::Local => Self::Local,
             CliStorageScope::Session => Self::Session,
+            CliStorageScope::IndexedDb => Self::IndexedDb,
+            CliStorageScope::CacheStorage => Self::CacheStorage,
         }
     }
 }
@@ -44,6 +50,13 @@ pub enum ClockSubcommand {
     Set { at: String },
     /// Advance virtual clock by `ms` milliseconds, firing all due timers in order
     FastForward { ms: u64 },
+    /// Deterministically step N animation frames (`requestAnimationFrame` + due timers) at `--fps`
+    Step {
+        #[arg(default_value_t = 1)]
+        frames: u32,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+    },
     /// List pending scheduled timers (`id`, `kind`, `due_in_ms`)
     Pending,
     /// Jump directly to the next scheduled timer and fire it

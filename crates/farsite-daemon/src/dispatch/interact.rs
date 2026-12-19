@@ -58,12 +58,30 @@ pub(super) async fn dispatch_interact_cmd(
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
         }
-        IpcCommand::ScrollPage { dx, dy } => {
+        IpcCommand::ScrollPage { dx, dy, target } => {
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            Some(match tab.scroll_page(*dx, *dy).await {
+            let res = if let Some(t) = target {
+                let (_, local_id) = farsite_runtime::split_frame_node_id(t.node_id);
+                match tab {
+                    EngineTab::Native(_) => tab.scroll_page(*dx, *dy).await,
+                    _ => {
+                        let expr = format!(
+                            "globalThis.__farsiteScrollContainer ? globalThis.__farsiteScrollContainer({local_id}, {dx}, {dy}) : JSON.stringify({{ok:false,error:'scroll helper unavailable'}})"
+                        );
+                        tab.eval_js(&expr, None, Duration::from_millis(500))
+                            .await
+                            .map(|raw| {
+                                serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "raw": raw }))
+                            })
+                    }
+                }
+            } else {
+                tab.scroll_page(*dx, *dy).await
+            };
+            Some(match res {
                 Ok(value) => {
                     tab.refresh_snapshot(sem_opts).await;
                     IpcResponse::Json { value }

@@ -168,7 +168,7 @@ async fn settling_waits_for_async_fetch_and_reports_timeout_when_stuck() {
         panic!("expected Zoom");
     };
     let IpcResponse::Diff { diagnostic, .. } = short_state
-        .handle_request(req("slow", IpcCommand::Act { target: z2.nodes[0].r#ref, action: ActionOp::Click, adaptive_key: None }))
+        .handle_request(req("slow", IpcCommand::Act { target: z2.nodes[0].r#ref, action: ActionOp::Hover, adaptive_key: None }))
         .await
     else { panic!("expected Diff with settle diagnostic"); };
     assert_eq!(diagnostic.unwrap().code, DiagnosticCode::SettleTimeout);

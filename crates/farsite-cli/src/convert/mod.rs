@@ -21,7 +21,7 @@ impl Cli {
             read_only_http: self.read_only_http,
             gate_mutations: false,
         };
-        let is_shot_cmd = matches!(self.command, Commands::Shot { .. });
+        let is_shot_cmd = matches!(self.command, Commands::Shot(_));
         let is_listen_cmd = matches!(self.command, Commands::Listen { .. });
         let capture = if !is_shot_cmd && (self.shot || self.filmstrip) {
             Some(InlineCaptureOptions {
@@ -135,14 +135,22 @@ impl Cli {
                     MouseSubcommand::Wheel { dx, dy } => MouseOp::Wheel { dx: *dx, dy: *dy },
                 },
             },
-            Commands::Scroll { direction, amount } => {
+            Commands::Scroll {
+                direction,
+                amount,
+                target,
+            } => {
                 let (dx, dy) = match direction.trim().to_ascii_lowercase().as_str() {
                     "up" => (0, -*amount),
                     "left" => (-*amount, 0),
                     "right" => (*amount, 0),
                     _ => (0, *amount),
                 };
-                IpcCommand::ScrollPage { dx, dy }
+                IpcCommand::ScrollPage {
+                    dx,
+                    dy,
+                    target: *target,
+                }
             }
             Commands::ScrollIntoView { target } => IpcCommand::ScrollIntoView { target: *target },
             Commands::Type { text } => IpcCommand::TypeFocused { text: text.clone() },
@@ -215,30 +223,18 @@ impl Cli {
             Commands::Press { key } => IpcCommand::Press { key: key.clone() },
             Commands::Keydown { key } => IpcCommand::KeyDown { key: key.clone() },
             Commands::Keyup { key } => IpcCommand::KeyUp { key: key.clone() },
-            Commands::Wait {
-                target,
-                state,
-                url,
-                text,
-                fn_expr,
-                network_idle,
-                request_url,
-                response_url,
-                response_status,
-                any,
-                timeout,
-            } => IpcCommand::Wait(WaitSpec {
-                target: *target,
-                state: state.map(Into::into),
-                url: url.clone(),
-                text: text.clone(),
-                fn_expr: fn_expr.clone(),
-                network_idle: *network_idle,
-                request_url: request_url.clone(),
-                response_url: response_url.clone(),
-                response_status: *response_status,
-                any: *any,
-                timeout_ms: *timeout,
+            Commands::Wait(w) => IpcCommand::Wait(WaitSpec {
+                target: w.target,
+                state: w.state.map(Into::into),
+                url: w.url.clone(),
+                text: w.text.clone(),
+                fn_expr: w.fn_expr.clone(),
+                network_idle: w.network_idle,
+                request_url: w.request_url.clone(),
+                response_url: w.response_url.clone(),
+                response_status: w.response_status,
+                any: w.any,
+                timeout_ms: w.timeout,
             }),
             Commands::Download { op } => IpcCommand::Download {
                 op: match op {
@@ -306,7 +302,7 @@ impl Cli {
                 list: *list,
                 limit: *limit,
             },
-            Commands::Net { op } => net_assert::convert_net(op)?,
+            Commands::Net(n) => net_assert::convert_net(&n.op)?,
             Commands::ScanJs {
                 endpoints,
                 routes,
@@ -479,35 +475,33 @@ impl Cli {
                 },
             },
             Commands::Diag => IpcCommand::Diag,
-            Commands::Probe { refs, at, r#box, padding, out, base64 } => interact::convert_probe(refs, at.as_deref(), r#box.as_deref(), *padding, out.as_deref(), *base64)?,
-            Commands::Shot {
-                annotate,
-                full_page,
-                target_ref,
-                out,
-                base64,
-                stdout,
-                format,
-                quality,
-                max_width,
-                mask,
-                animations,
-            } => IpcCommand::Shot(ShotOptions {
-                annotate: *annotate,
+            Commands::Targets => IpcCommand::Targets,
+            Commands::AttachTarget { target, url_match } => IpcCommand::AttachTarget {
+                target: target.clone(),
+                url_match: url_match.clone(),
+            },
+            Commands::Scene { target, limit } => IpcCommand::Scene {
+                target: *target,
+                limit: *limit,
+            },
+            Commands::Probe(p) => interact::convert_probe(&p.refs, p.at.as_deref(), p.r#box.as_deref(), p.padding, p.out.as_deref(), p.base64)?,
+            Commands::Shot(s) => IpcCommand::Shot(ShotOptions {
+                annotate: s.annotate,
                 filmstrip: self.filmstrip,
-                full_page: *full_page,
-                target_ref: *target_ref,
-                out: out.as_deref().or(self.shot_out.as_deref()).map(norm_path),
-                base64: *base64,
-                stdout: *stdout,
-                format: (*format).into(),
-                quality: *quality,
-                max_width: *max_width,
+                full_page: s.full_page,
+                target_ref: s.target_ref,
+                out: s.out.as_deref().or(self.shot_out.as_deref()).map(norm_path),
+                base64: s.base64,
+                stdout: s.stdout,
+                format: s.format.into(),
+                quality: s.quality,
+                max_width: s.max_width,
                 start: self.shot_start,
                 duration_ms: self.shot_duration,
                 interval_ms: self.shot_interval,
-                mask: mask.clone(),
-                disable_animations: animations
+                mask: s.mask.clone(),
+                disable_animations: s
+                    .animations
                     .as_deref()
                     .is_some_and(|a| a.eq_ignore_ascii_case("disabled")),
             }),
@@ -522,22 +516,14 @@ impl Cli {
                 out: out.as_deref().map(norm_path),
                 base64: *base64,
             },
-            Commands::Pdf {
-                path,
-                format,
-                landscape,
-                no_background,
-                margin,
-                header_template,
-                footer_template,
-            } => IpcCommand::Pdf(PdfOptions {
-                path: norm_path(path),
-                format: format.clone(),
-                landscape: *landscape,
-                print_background: !*no_background,
-                margin: margin.clone(),
-                header_template: header_template.clone(),
-                footer_template: footer_template.clone(),
+            Commands::Pdf(p) => IpcCommand::Pdf(PdfOptions {
+                path: norm_path(&p.path),
+                format: p.format.clone(),
+                landscape: p.landscape,
+                print_background: !p.no_background,
+                margin: p.margin.clone(),
+                header_template: p.header_template.clone(),
+                footer_template: p.footer_template.clone(),
             }),
             Commands::Har { path, scrub_pii } => IpcCommand::Har {
                 path: norm_path(path),
@@ -562,7 +548,7 @@ impl Cli {
                 diff: *diff,
             }),
             Commands::Webauthn { op } => net_assert::convert_webauthn(op),
-            Commands::Assert { negate, op } => net_assert::convert_assert(*negate, op),
+            Commands::Assert(a) => net_assert::convert_assert(a.negate, &a.op),
             Commands::Trace { op } => IpcCommand::Trace {
                 op: match op {
                     TraceSubcommand::Start => TraceOp::Start,

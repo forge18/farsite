@@ -10,8 +10,8 @@ pub mod transport;
 
 pub use install::{InstalledChrome, chrome_cache_root, ensure_chrome, find_installed_chrome};
 pub use launcher::{
-    ChromeLaunchOptions, ChromeProcess, acquire_profile_lock, connect_cdp_endpoint,
-    find_chrome_binary,
+    CdpTargetInfo, ChromeLaunchOptions, ChromeProcess, acquire_profile_lock, connect_cdp_endpoint,
+    find_chrome_binary, list_cdp_targets, list_cdp_targets_via_cdp,
 };
 pub use session::{
     CdpNetworkEntry, ChromeCheckpoint, ChromeStorageState, ChromeTab, KeyDispatchMode,

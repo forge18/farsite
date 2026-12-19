@@ -120,7 +120,81 @@ pub struct ChromeProcess {
     cdp: CdpConnection,
 }
 
-/// Connect to an already-running Chrome/Chromium/Electron CDP endpoint (`ws://...` or `http://host:port`).
+/// Metadata describing a live attachable CDP target (Electron window, WebView2,
+/// CEF, Qt WebEngine, Android/MAUI WebView, Chrome tab, or extension view).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CdpTargetInfo {
+    pub id: String,
+    pub target_type: String,
+    pub title: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+}
+
+/// Query `/json/list` (for HTTP endpoints) or `Target.getTargets` (for WS endpoints) to list
+/// already-open pages, webviews, Electron windows, and extension targets.
+pub async fn list_cdp_targets(endpoint: &str) -> Result<Vec<CdpTargetInfo>, CdpError> {
+    let trimmed = endpoint.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let base = trimmed
+            .trim_end_matches('/')
+            .trim_end_matches("/json/version")
+            .trim_end_matches("/json/list");
+        let list_url = format!("{base}/json/list");
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| CdpError::Launch(format!("http client init failed: {e}")))?;
+        let resp = client
+            .get(&list_url)
+            .send()
+            .await
+            .map_err(|e| CdpError::Launch(format!("failed to query '{list_url}': {e}")))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| CdpError::Launch(format!("failed to read '{list_url}': {e}")))?;
+        let arr: Vec<serde_json::Value> = serde_json::from_str(&body)
+            .map_err(|e| CdpError::Launch(format!("invalid JSON from '{list_url}': {e}")))?;
+        return Ok(arr
+            .into_iter()
+            .map(|v| CdpTargetInfo {
+                id: v["id"].as_str().unwrap_or("").to_string(),
+                target_type: v["type"].as_str().unwrap_or("page").to_string(),
+                title: v["title"].as_str().unwrap_or("").to_string(),
+                url: v["url"].as_str().unwrap_or("").to_string(),
+                ws_url: v["webSocketDebuggerUrl"].as_str().map(ToString::to_string),
+            })
+            .collect());
+    }
+    let cdp = CdpConnection::connect(trimmed).await?;
+    list_cdp_targets_via_cdp(&cdp).await
+}
+
+pub async fn list_cdp_targets_via_cdp(cdp: &CdpConnection) -> Result<Vec<CdpTargetInfo>, CdpError> {
+    let val = cdp
+        .send(None, "Target.getTargets", serde_json::json!({}))
+        .await?;
+    let infos = val["targetInfos"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| CdpTargetInfo {
+            id: v["targetId"].as_str().unwrap_or("").to_string(),
+            target_type: v["type"].as_str().unwrap_or("page").to_string(),
+            title: v["title"].as_str().unwrap_or("").to_string(),
+            url: v["url"].as_str().unwrap_or("").to_string(),
+            ws_url: None,
+        })
+        .collect();
+    Ok(infos)
+}
+
+/// Connect to an already-running Chrome/Chromium/Electron/WebView2/CEF/Qt/Android CDP endpoint
+/// (`ws://...`, `wss://...`, or `http://host:port`). Falls back to `/json/list` when `/json/version`
+/// does not expose a browser-level `webSocketDebuggerUrl` (e.g. Android/MAUI WebViews).
 pub async fn connect_cdp_endpoint(endpoint: &str) -> Result<CdpConnection, CdpError> {
     let trimmed = endpoint.trim();
     if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
@@ -136,22 +210,22 @@ pub async fn connect_cdp_endpoint(endpoint: &str) -> Result<CdpConnection, CdpEr
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| CdpError::Launch(format!("http client init failed: {e}")))?;
-    let resp = client
-        .get(&version_url)
-        .send()
-        .await
-        .map_err(|e| CdpError::Launch(format!("failed to query CDP endpoint '{version_url}': {e}")))?;
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| CdpError::Launch(format!("failed to read '{version_url}': {e}")))?;
-    let parsed: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| CdpError::Launch(format!("invalid JSON from '{version_url}': {e}")))?;
-    let ws_url = parsed["webSocketDebuggerUrl"]
-        .as_str()
+    if let Ok(resp) = client.get(&version_url).send().await
+        && let Ok(body) = resp.text().await
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body)
+        && let Some(ws_url) = parsed["webSocketDebuggerUrl"].as_str()
+    {
+        return CdpConnection::connect(ws_url).await;
+    }
+    let targets = list_cdp_targets(base).await?;
+    let ws_url = targets
+        .iter()
+        .find(|t| t.target_type == "page" && t.ws_url.is_some())
+        .or_else(|| targets.iter().find(|t| t.ws_url.is_some()))
+        .and_then(|t| t.ws_url.as_deref())
         .ok_or_else(|| {
             CdpError::Launch(format!(
-                "'{version_url}' did not return `webSocketDebuggerUrl`"
+                "'{version_url}' and '/json/list' did not return any `webSocketDebuggerUrl`"
             ))
         })?;
     CdpConnection::connect(ws_url).await

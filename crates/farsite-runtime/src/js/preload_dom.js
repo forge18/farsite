@@ -58,6 +58,18 @@
       jsErrors.push("UnhandledRejection: " + String(ev && ev.reason));
     } catch (_) {}
   });
+  globalThis.addEventListener(
+    "webglcontextlost",
+    (ev) => {
+      try {
+        if (jsErrors.length >= 100) jsErrors.shift();
+        jsErrors.push(
+          "WebGLContextLost: " + String((ev && ev.statusMessage) || "context lost"),
+        );
+      } catch (_) {}
+    },
+    true,
+  );
 
   // Intercept open & closed shadow roots.
   const origAttachShadow = Element.prototype.attachShadow;
@@ -394,7 +406,7 @@
         INTERACTIVE.has(role) ||
         listeners.includes("click") ||
         listeners.includes("mousedown") ||
-        el.getAttribute("contenteditable") === "true";
+        Boolean(el.isContentEditable);
 
       let occludedBy = null;
       if (!hidden && isInteractive && rect && rect.width > 0 && rect.height > 0) {
@@ -532,21 +544,61 @@
       height: r.height,
       tag: el.tagName.toLowerCase(),
       inputType: (el.getAttribute("type") || "").toLowerCase(),
-      isEditable: el.getAttribute("contenteditable") === "true",
+      isEditable: Boolean(el.isContentEditable),
       isSelect: el.tagName.toLowerCase() === "select",
       value: el.value !== undefined ? String(el.value) : null,
     };
   };
+
+  function setNativeControlValue(el, nextVal) {
+    const tag = el.tagName ? el.tagName.toLowerCase() : "";
+    const proto =
+      tag === "textarea"
+        ? globalThis.HTMLTextAreaElement && globalThis.HTMLTextAreaElement.prototype
+        : tag === "select"
+          ? globalThis.HTMLSelectElement && globalThis.HTMLSelectElement.prototype
+          : globalThis.HTMLInputElement && globalThis.HTMLInputElement.prototype;
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+    if (desc && typeof desc.set === "function") {
+      desc.set.call(el, nextVal);
+    } else {
+      el.value = nextVal;
+    }
+  }
 
   globalThis.__farsiteSetValue = function (localId, val, clearFirst) {
     const wr = byId.get(Number(localId));
     const el = wr ? wr.deref() : null;
     if (!el || !el.isConnected) return false;
     el.focus();
-    if (el.getAttribute("contenteditable") === "true") {
-      el.textContent = clearFirst ? String(val) : (el.textContent || "") + String(val);
+    const text = String(val);
+    if (el.isContentEditable) {
+      const next = clearFirst ? text : (el.textContent || "") + text;
+      try {
+        const bi = new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: clearFirst ? "insertReplacementText" : "insertText",
+          data: text,
+        });
+        if (el.dispatchEvent(bi)) {
+          el.textContent = next;
+        }
+      } catch (_) {
+        el.textContent = next;
+      }
+      try {
+        el.dispatchEvent(
+          new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }),
+        );
+      } catch (_) {
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
     } else if ("value" in el) {
-      el.value = clearFirst ? String(val) : String(el.value || "") + String(val);
+      const next = clearFirst ? text : String(el.value || "") + text;
+      setNativeControlValue(el, next);
     }
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -813,6 +865,8 @@
   let clkNow = 0;
   let clkNextId = 1;
   const clkTimers = new Map();
+  const clkRafs = new Map();
+  let clkRafNextId = 1;
 
   function activateVirtualClock(initialMs) {
     if (clkActive) return;
@@ -848,9 +902,13 @@
     globalThis.clearInterval = globalThis.clearTimeout;
     if (origRAF) {
       globalThis.requestAnimationFrame = function (fn) {
-        return globalThis.setTimeout(() => fn(clkNow), 16);
+        const id = clkRafNextId++;
+        clkRafs.set(id, fn);
+        return id;
       };
-      globalThis.cancelAnimationFrame = globalThis.clearTimeout;
+      globalThis.cancelAnimationFrame = function (id) {
+        clkRafs.delete(Number(id));
+      };
     }
   }
 
@@ -943,10 +1001,43 @@
         pending_timers: clkTimers.size,
       });
     },
+    step(frames, fps) {
+      activateVirtualClock(null);
+      const count = Math.max(1, Math.min(600, Number(frames) || 1));
+      const rate = Math.max(1, Math.min(240, Number(fps) || 60));
+      const dt = 1000 / rate;
+      let rafFired = 0;
+      let timerFired = 0;
+      for (let i = 0; i < count; i++) {
+        clkNow += dt;
+        timerFired += fireClkUpTo(clkNow);
+        const batch = Array.from(clkRafs.entries());
+        clkRafs.clear();
+        for (const [, fn] of batch) {
+          rafFired++;
+          try {
+            if (typeof fn === "function") fn(clkNow);
+          } catch (err) {
+            jsErrors.push(err && err.message ? `${err.name || "Error"}: ${err.message}` : String(err));
+          }
+        }
+      }
+      return JSON.stringify({
+        frozen: true,
+        frames_stepped: count,
+        fps: rate,
+        now_ms: Math.round(clkNow),
+        raf_fired: rafFired,
+        timers_fired: timerFired,
+        pending_raf: clkRafs.size,
+        pending_timers: clkTimers.size,
+      });
+    },
     resume() {
       if (clkActive) {
         clkActive = false;
         clkTimers.clear();
+        clkRafs.clear();
         globalThis.Date = OrigDate;
         globalThis.setTimeout = origSetTimeout;
         globalThis.clearTimeout = origClearTimeout;
@@ -1388,5 +1479,262 @@
       if (hits.length >= 20) break;
     }
     return JSON.stringify(hits);
+  };
+
+  // Scroll an inner overflow/virtualized container by (dx, dy) without mutating window scroll.
+  globalThis.__farsiteScrollContainer = function (localId, dx, dy) {
+    const wr = byId.get(Number(localId));
+    const el = wr ? wr.deref() : null;
+    if (!el || !el.isConnected) return JSON.stringify({ ok: false, error: "element not found" });
+    if (typeof el.scrollBy === "function") {
+      el.scrollBy(Number(dx) || 0, Number(dy) || 0);
+    } else {
+      el.scrollLeft = (el.scrollLeft || 0) + (Number(dx) || 0);
+      el.scrollTop = (el.scrollTop || 0) + (Number(dy) || 0);
+    }
+    return JSON.stringify({
+      ok: true,
+      scrollLeft: Math.round(el.scrollLeft || 0),
+      scrollTop: Math.round(el.scrollTop || 0),
+      scrollWidth: Math.round(el.scrollWidth || 0),
+      scrollHeight: Math.round(el.scrollHeight || 0),
+    });
+  };
+
+  // Unified web canvas/WebGL/SVG scene introspection (`farsite scene`):
+  // 1) Custom `window.__farsiteScene()` hook
+  // 2) Phaser 3 (`Phaser.GAMES`)
+  // 3) Three.js (`__THREE_SCENE__` / `scene` + `camera` with 3D->2D projection & raycast occlusion)
+  // 4) PixiJS (`__PIXI_APP__`) / Babylon.js (`__BABYLON_SCENE__` / `BABYLON.Engine.Instances`)
+  // 5) D3 / SVG chart primitives & bound `__data__`
+  function safeSceneData(v) {
+    if (v === undefined || v === null) return null;
+    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return v;
+    try {
+      const s = JSON.stringify(v);
+      return s && s.length <= 256 ? JSON.parse(s) : s ? s.slice(0, 256) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  globalThis.__farsiteInspectScene = function (targetLocalId, limit) {
+    const maxNodes = Math.max(1, Math.min(200, Number(limit) || 64));
+    const targetEl = targetLocalId ? (byId.get(Number(targetLocalId)) || { deref: () => null }).deref() : null;
+
+    // 1. Explicit custom hook
+    if (typeof globalThis.__farsiteScene === "function") {
+      try {
+        const res = globalThis.__farsiteScene(targetEl || null);
+        if (res && Array.isArray(res.nodes)) {
+          return JSON.stringify({
+            adapter: res.engine || res.adapter || "custom",
+            count: res.nodes.length,
+            nodes: res.nodes.slice(0, maxNodes),
+          });
+        }
+      } catch (e) {
+        return JSON.stringify({ adapter: "custom", error: String(e), count: 0, nodes: [] });
+      }
+    }
+
+    // 2. Phaser 3 auto-adapter
+    const phaserGames =
+      (globalThis.Phaser && Array.isArray(globalThis.Phaser.GAMES) && globalThis.Phaser.GAMES) ||
+      (globalThis.__PHASER_GAME__ ? [globalThis.__PHASER_GAME__] : null);
+    if (phaserGames && phaserGames.length > 0) {
+      const nodes = [];
+      for (const game of phaserGames) {
+        if (!game || !game.canvas) continue;
+        if (targetEl && game.canvas !== targetEl) continue;
+        const cr = game.canvas.getBoundingClientRect();
+        const scaleX = game.scale && game.scale.width ? cr.width / game.scale.width : 1;
+        const scaleY = game.scale && game.scale.height ? cr.height / game.scale.height : 1;
+        const scenes = (game.scene && game.scene.scenes) || [];
+        for (const sc of scenes) {
+          if (!sc || (sc.sys && sc.sys.isActive && !sc.sys.isActive())) continue;
+          const list = (sc.children && sc.children.list) || [];
+          for (let i = 0; i < list.length && nodes.length < maxNodes; i++) {
+            const obj = list[i];
+            if (!obj || obj.visible === false) continue;
+            const b = typeof obj.getBounds === "function" ? obj.getBounds() : null;
+            const rect = b
+              ? {
+                  x: Math.round(cr.left + b.x * scaleX),
+                  y: Math.round(cr.top + b.y * scaleY),
+                  width: Math.round(b.width * scaleX),
+                  height: Math.round(b.height * scaleY),
+                }
+              : {
+                  x: Math.round(cr.left + (obj.x || 0) * scaleX),
+                  y: Math.round(cr.top + (obj.y || 0) * scaleY),
+                  width: Math.round((obj.displayWidth || obj.width || 0) * scaleX),
+                  height: Math.round((obj.displayHeight || obj.height || 0) * scaleY),
+                };
+            nodes.push({
+              id: obj.name || `phaser_${i}`,
+              name: obj.name || (typeof obj.text === "string" ? obj.text : null) || obj.type || "GameObject",
+              kind: String(obj.type || "sprite").toLowerCase(),
+              rect,
+              interactive: Boolean(obj.input && obj.input.enabled),
+              data: safeSceneData(obj.data && obj.data.list ? obj.data.list : null),
+            });
+          }
+        }
+      }
+      if (nodes.length > 0) {
+        return JSON.stringify({ adapter: "phaser", count: nodes.length, nodes });
+      }
+    }
+
+    // 3. Three.js auto-adapter (3D world AABB -> camera View-Projection -> viewport 2D rect + raycast occlusion)
+    const threeScene = globalThis.__THREE_SCENE__ || (globalThis.scene && globalThis.scene.isScene ? globalThis.scene : null);
+    const threeCam = globalThis.__THREE_CAMERA__ || (globalThis.camera && globalThis.camera.isCamera ? globalThis.camera : null);
+    if (threeScene && threeCam) {
+      const canvas = targetEl || document.querySelector("canvas");
+      const cr = canvas ? canvas.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+      const THREE = globalThis.THREE;
+      if (threeScene.updateMatrixWorld) threeScene.updateMatrixWorld(true);
+      if (threeCam.updateMatrixWorld) threeCam.updateMatrixWorld(true);
+      const raycaster = THREE && THREE.Raycaster ? new THREE.Raycaster() : null;
+      const nodes = [];
+      const visit = (obj) => {
+        if (!obj || obj.visible === false || nodes.length >= maxNodes) return;
+        const isRenderable = obj.isMesh || obj.isSprite || (obj.name && obj !== threeScene);
+        if (isRenderable && obj.matrixWorld) {
+          let pts = [];
+          if (THREE && THREE.Box3 && THREE.Vector3) {
+            const box = new THREE.Box3().setFromObject(obj);
+            if (!box.isEmpty()) {
+              const mn = box.min, mx = box.max;
+              for (const x of [mn.x, mx.x])
+                for (const y of [mn.y, mx.y])
+                  for (const z of [mn.z, mx.z])
+                    pts.push(new THREE.Vector3(x, y, z).project(threeCam));
+            }
+          }
+          if (pts.length === 0 && obj.getWorldPosition && THREE && THREE.Vector3) {
+            const wp = obj.getWorldPosition(new THREE.Vector3());
+            pts.push(wp.clone().project(threeCam));
+          }
+          if (pts.length > 0) {
+            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity;
+            for (const p of pts) {
+              if (p.z < minZ) minZ = p.z;
+              const sx = cr.left + (p.x * 0.5 + 0.5) * cr.width;
+              const sy = cr.top + (-p.y * 0.5 + 0.5) * cr.height;
+              if (sx < minX) minX = sx;
+              if (sx > maxX) maxX = sx;
+              if (sy < minY) minY = sy;
+              if (sy > maxY) maxY = sy;
+            }
+            const inFrustum = minZ >= -1 && minZ <= 1 && maxX >= cr.left && minX <= cr.left + cr.width && maxY >= cr.top && minY <= cr.top + cr.height;
+            if (inFrustum) {
+              const wpos = obj.position ? [Number(obj.position.x.toFixed(2)), Number(obj.position.y.toFixed(2)), Number(obj.position.z.toFixed(2))] : null;
+              const dist = threeCam.position && obj.position && threeCam.position.distanceTo ? Number(threeCam.position.distanceTo(obj.position).toFixed(2)) : null;
+              let occludedBy = null;
+              if (raycaster && THREE && THREE.Vector2 && cr.width > 0 && cr.height > 0) {
+                try {
+                  const cx = (minX + maxX) * 0.5;
+                  const cy = (minY + maxY) * 0.5;
+                  const ndc = new THREE.Vector2(((cx - cr.left) / cr.width) * 2 - 1, -((cy - cr.top) / cr.height) * 2 + 1);
+                  raycaster.setFromCamera(ndc, threeCam);
+                  const hits = raycaster.intersectObjects(threeScene.children, true);
+                  if (hits.length > 0 && hits[0].object !== obj) {
+                    occludedBy = hits[0].object.name || hits[0].object.uuid || "mesh";
+                  }
+                } catch (_) {}
+              }
+              nodes.push({
+                id: obj.name || obj.uuid || `three_${nodes.length}`,
+                name: obj.name || obj.type || "Object3D",
+                kind: String(obj.type || "object3d").toLowerCase(),
+                pos3d: wpos,
+                dist,
+                rect: {
+                  x: Math.round(minX),
+                  y: Math.round(minY),
+                  width: Math.max(1, Math.round(maxX - minX)),
+                  height: Math.max(1, Math.round(maxY - minY)),
+                },
+                occluded_by: occludedBy,
+                interactive: true,
+                data: safeSceneData(obj.userData && Object.keys(obj.userData).length ? obj.userData : null),
+              });
+            }
+          }
+        }
+        if (Array.isArray(obj.children)) {
+          for (const c of obj.children) visit(c);
+        }
+      };
+      visit(threeScene);
+      return JSON.stringify({ adapter: "threejs", count: nodes.length, nodes });
+    }
+
+    // 4. PixiJS auto-adapter
+    const pixiApp = globalThis.__PIXI_APP__ || null;
+    if (pixiApp && pixiApp.stage) {
+      const cv = pixiApp.canvas || pixiApp.view || targetEl;
+      const cr = cv ? cv.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+      const nodes = [];
+      const walkPixi = (node) => {
+        if (!node || node.visible === false || nodes.length >= maxNodes) return;
+        if (node !== pixiApp.stage && typeof node.getBounds === "function") {
+          const b = node.getBounds();
+          nodes.push({
+            id: node.label || node.name || `pixi_${nodes.length}`,
+            name: node.label || node.name || (typeof node.text === "string" ? node.text : "DisplayObject"),
+            kind: "pixi",
+            rect: { x: Math.round(cr.left + b.x), y: Math.round(cr.top + b.y), width: Math.round(b.width), height: Math.round(b.height) },
+            interactive: Boolean(node.eventMode && node.eventMode !== "none") || Boolean(node.interactive),
+            data: null,
+          });
+        }
+        if (Array.isArray(node.children)) for (const c of node.children) walkPixi(c);
+      };
+      walkPixi(pixiApp.stage);
+      return JSON.stringify({ adapter: "pixijs", count: nodes.length, nodes });
+    }
+
+    // 5. D3 / SVG chart primitive + `__data__` auto-adapter
+    const svgs = targetEl && targetEl.tagName && targetEl.tagName.toLowerCase() === "svg"
+      ? [targetEl]
+      : Array.from(document.querySelectorAll("svg"));
+    if (svgs.length > 0) {
+      const nodes = [];
+      let hasD3 = Boolean(globalThis.d3);
+      for (const svg of svgs) {
+        const items = svg.querySelectorAll("rect, circle, ellipse, path, polygon, line, text, g[role], g[aria-label]");
+        for (const el of items) {
+          if (nodes.length >= maxNodes) break;
+          const r = el.getBoundingClientRect();
+          if (!r || r.width <= 0 || r.height <= 0) continue;
+          const datum = "__data__" in el ? safeSceneData(el.__data__) : null;
+          if (datum !== null) hasD3 = true;
+          const titleEl = el.querySelector && el.querySelector(":scope > title");
+          const label =
+            el.getAttribute("aria-label") ||
+            (titleEl ? titleEl.textContent.trim() : "") ||
+            (el.tagName.toLowerCase() === "text" ? (el.textContent || "").trim() : "") ||
+            el.getAttribute("id") ||
+            el.getAttribute("class") ||
+            el.tagName.toLowerCase();
+          nodes.push({
+            id: ensureId(el),
+            name: label || el.tagName.toLowerCase(),
+            kind: el.tagName.toLowerCase(),
+            rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
+            interactive: Boolean(datum !== null || el.getAttribute("role") || getListeners(el).length > 0),
+            data: datum,
+          });
+        }
+      }
+      if (nodes.length > 0) {
+        return JSON.stringify({ adapter: hasD3 ? "d3-svg" : "svg", count: nodes.length, nodes });
+      }
+    }
+
+    return JSON.stringify({ adapter: "none", count: 0, nodes: [] });
   };
 })();

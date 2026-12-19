@@ -87,6 +87,10 @@ pub(super) fn convert_clock(op: &ClockSubcommand) -> Result<IpcCommand, CliError
             },
             ClockSubcommand::Set { at } => ClockOp::Set { timestamp_ms: parse_timestamp_ms(at)? },
             ClockSubcommand::FastForward { ms } => ClockOp::FastForward { ms: *ms },
+            ClockSubcommand::Step { frames, fps } => ClockOp::Step {
+                frames: *frames,
+                fps: *fps,
+            },
             ClockSubcommand::Pending => ClockOp::Pending,
             ClockSubcommand::Next => ClockOp::Next,
             ClockSubcommand::Resume => ClockOp::Resume,

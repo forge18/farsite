@@ -56,7 +56,7 @@ fn main() {
         }
     );
     let transport = SocketTransport::new(socket, auto_start);
-    let is_assert = matches!(cli.command, Commands::Assert { .. });
+    let is_assert = matches!(cli.command, Commands::Assert(_));
     let err_code = if is_assert { 2 } else { 1 };
     let req = match cli.to_ipc_request() {
         Ok(r) => r,
@@ -74,7 +74,7 @@ fn main() {
     };
 
     // Binary image stream directly to stdout when `shot --stdout` is requested.
-    if matches!(cli.command, Commands::Shot { stdout: true, .. })
+    if matches!(cli.command, Commands::Shot(ref s) if s.stdout)
         && let IpcResponse::Json { ref value } = resp
         && let Some(b64) = value.get("base64").and_then(|v| v.as_str())
         && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
