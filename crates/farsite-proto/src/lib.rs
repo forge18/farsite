@@ -6,11 +6,11 @@ pub mod paths;
 pub use ir::{
     A11yOptions, ApiAction, AssertOp, BrowserProfile, ClipboardOp, ClockOp, CoverageOp,
     DialogAction, DiffShotReport, DownloadOp, EmulateConfig, EngineKind, ExpectationOutcome,
-    FilmstripStart, FindHit, FindQuery, FocusedSummary, FrameInfo, FrameOp, GetProp, HttpPolicy,
+    FileChooserOp, FilmstripStart, FindHit, FindQuery, FocusedSummary, FrameInfo, FrameOp, GetProp, HttpPolicy,
     InitScriptOp, InlineCaptureOptions, InterceptAction, InterceptStage, IsState, ListenOptions,
     MouseOp, PageHealthReport, PageHealthStatus, PageSnapshot, PdfOptions, ProbeOp, RawNode,
-    ReadFormat, ShotFormat, ShotOptions, SwOp, TabOp, TraceOp, VaultOp, WaitElementState, WaitSpec,
-    WcagLevel, WebAuthnOp, WindowOp, WsOp,
+    ReadFormat, ShotFormat, ShotOptions, SwOp, TabOp, TouchOp, TraceOp, VaultOp, WaitElementState,
+    WaitSpec, WcagLevel, WebAuthnOp, WindowOp, WsOp,
 };
 pub use paths::{farsite_cache_dir, format_display_path, normalize_os_path, user_home_dir};
 
@@ -21,17 +21,21 @@ use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtoError {
-    #[error("invalid snapshot ref '{0}': expected '@g<gen>:e<id>'")]
+    #[error("invalid snapshot ref '{0}': expected '@g<gen>:e<id>' with optional 't<tab>:' and 'd<epoch>:' prefixes")]
     InvalidSnapshotRef(String),
     #[error("invalid region id '{0}': expected 'r<id>'")]
     InvalidRegionId(String),
 }
 
 /// Snapshot-qualified element reference (`@g<generation>:e<node_id>`).
+/// Fully qualified form: `@t<tab>:d<epoch>:g<generation>:e<node_id>`.
+/// Each of the tab and document epoch prefixes is optional.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SnapshotRef {
     pub generation: u64,
     pub node_id: u64,
+    pub tab_id: Option<u64>,
+    pub doc_epoch: Option<u64>,
 }
 
 impl SnapshotRef {
@@ -39,17 +43,34 @@ impl SnapshotRef {
         Self {
             generation,
             node_id,
+            tab_id: None,
+            doc_epoch: None,
         }
     }
 
+    /// Compare generations. Use `matches_snapshot` to check document identity.
     pub const fn is_fresh(&self, current_generation: u64) -> bool {
         self.generation == current_generation
+    }
+
+    /// Check all supplied qualifiers against the snapshot's identity.
+    pub fn matches_snapshot(&self, snapshot: &PageSnapshot) -> bool {
+        self.is_fresh(snapshot.generation)
+            && self.tab_id.is_none_or(|tab| tab == snapshot.tab_id)
+            && self.doc_epoch.is_none_or(|epoch| epoch == snapshot.doc_epoch)
     }
 }
 
 impl fmt::Display for SnapshotRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "@g{}:e{}", self.generation, self.node_id)
+        write!(f, "@")?;
+        if let Some(tab) = self.tab_id {
+            write!(f, "t{tab}:")?;
+        }
+        if let Some(epoch) = self.doc_epoch {
+            write!(f, "d{epoch}:")?;
+        }
+        write!(f, "g{}:e{}", self.generation, self.node_id)
     }
 }
 
@@ -57,21 +78,29 @@ impl FromStr for SnapshotRef {
     type Err = ProtoError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let rest = s
-            .strip_prefix("@g")
-            .ok_or_else(|| ProtoError::InvalidSnapshotRef(s.to_string()))?;
-        let (gen_str, id_str) = rest
-            .split_once(":e")
-            .ok_or_else(|| ProtoError::InvalidSnapshotRef(s.to_string()))?;
-        let generation = gen_str
-            .parse::<u64>()
-            .map_err(|_| ProtoError::InvalidSnapshotRef(s.to_string()))?;
-        let node_id = id_str
-            .parse::<u64>()
-            .map_err(|_| ProtoError::InvalidSnapshotRef(s.to_string()))?;
+        let invalid = || ProtoError::InvalidSnapshotRef(s.to_string());
+        let mut rest = s.strip_prefix('@').ok_or_else(invalid)?;
+        let mut tab_id = None;
+        let mut doc_epoch = None;
+        if let Some(tab) = rest.strip_prefix('t') {
+            let (value, tail) = tab.split_once(':').ok_or_else(invalid)?;
+            tab_id = Some(value.parse().map_err(|_| invalid())?);
+            rest = tail;
+        }
+        if let Some(epoch) = rest.strip_prefix('d') {
+            let (value, tail) = epoch.split_once(':').ok_or_else(invalid)?;
+            doc_epoch = Some(value.parse().map_err(|_| invalid())?);
+            rest = tail;
+        }
+        let rest = rest.strip_prefix('g').ok_or_else(invalid)?;
+        let (gen_str, id_str) = rest.split_once(":e").ok_or_else(invalid)?;
+        let generation = gen_str.parse::<u64>().map_err(|_| invalid())?;
+        let node_id = id_str.parse::<u64>().map_err(|_| invalid())?;
         Ok(Self {
             generation,
             node_id,
+            tab_id,
+            doc_epoch,
         })
     }
 }
@@ -184,6 +213,10 @@ pub struct RegionMap {
     pub url: String,
     pub title: String,
     pub generation: u64,
+    #[serde(default)]
+    pub tab_id: u64,
+    #[serde(default)]
+    pub doc_epoch: u64,
     pub regions: Vec<RegionSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_health: Option<PageHealthReport>,
@@ -229,6 +262,9 @@ pub enum NodeState {
     Readonly,
     Focused,
     Hidden,
+    Inert,
+    Mixed,
+    Pressed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -425,8 +461,32 @@ pub enum ExtractFormat {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ActionOp {
-    Click,
-    ClickAt { x: f32, y: f32 },
+    Click {
+        #[serde(default)]
+        modifiers: Vec<String>,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        trial: bool,
+        #[serde(default)]
+        button: Option<String>,
+        #[serde(default)]
+        click_count: Option<u8>,
+    },
+    ClickAt {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        modifiers: Vec<String>,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        trial: bool,
+        #[serde(default)]
+        button: Option<String>,
+        #[serde(default)]
+        click_count: Option<u8>,
+    },
     DoubleClick,
     RightClick,
     Hover,
@@ -443,6 +503,7 @@ pub enum ActionOp {
     KeyDown { key: String },
     KeyUp { key: String },
     Select { value: String },
+    SelectMultiple { values: Vec<String> },
     Scroll { dx: i32, dy: i32 },
     Upload { path: String },
     UploadFiles { paths: Vec<String> },
@@ -623,6 +684,8 @@ pub enum IpcCommand {
         target: SnapshotRef,
     },
     Mouse { op: MouseOp },
+    Touch { op: TouchOp },
+    FileChooser { op: FileChooserOp },
     ScrollPage {
         dx: i32,
         dy: i32,
@@ -848,95 +911,4 @@ pub enum IpcResponse {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshot_ref_roundtrip() {
-        let r = SnapshotRef::new(4, 12);
-        assert_eq!(r.to_string(), "@g4:e12");
-        assert_eq!("@g4:e12".parse::<SnapshotRef>().unwrap(), r);
-        assert!(r.is_fresh(4));
-        assert!(!r.is_fresh(5));
-
-        let json = serde_json::to_string(&r).unwrap();
-        assert_eq!(json, "\"@g4:e12\"");
-        let back: SnapshotRef = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, r);
-    }
-
-    #[test]
-    fn snapshot_ref_rejects_malformed() {
-        for bad in ["e12", "@g4", "@g:e12", "@g4:e", "g4:e12", "@g-1:e2"] {
-            assert!(bad.parse::<SnapshotRef>().is_err(), "expected err for {bad}");
-        }
-    }
-
-    #[test]
-    fn region_id_roundtrip() {
-        let id = RegionId(3);
-        assert_eq!(id.to_string(), "r3");
-        assert_eq!("r3".parse::<RegionId>().unwrap(), id);
-        assert!("x3".parse::<RegionId>().is_err());
-    }
-
-    #[test]
-    fn ipc_request_and_response_roundtrip() {
-        let req = IpcRequest {
-            options: RequestOptions {
-                session: Some("work".into()),
-                dry_run: true,
-                confirm_writes: true,
-                clear_overlays: false,
-                ..RequestOptions::default()
-            },
-            command: IpcCommand::Act {
-                target: SnapshotRef::new(2, 9),
-                action: ActionOp::Click,
-                adaptive_key: None,
-            },
-        };
-        let encoded = serde_json::to_string(&req).unwrap();
-        let decoded: IpcRequest = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, req);
-
-        let resp = IpcResponse::Map(RegionMap {
-            url: "https://example.com".into(),
-            title: "Example".into(),
-            generation: 1,
-            regions: vec![RegionSummary {
-                id: RegionId(1),
-                kind: RegionKind::Form,
-                label: Some("Sign In".into()),
-                interactive_count: 3,
-                hint: None,
-            }],
-            page_health: None,
-        });
-        let resp_json = serde_json::to_string(&resp).unwrap();
-        let resp_back: IpcResponse = serde_json::from_str(&resp_json).unwrap();
-        assert_eq!(resp_back, resp);
-    }
-
-    #[test]
-    fn recipe_roundtrip() {
-        let recipe = Recipe {
-            version: 1,
-            origin: "https://example.com".into(),
-            route_template: "/items/:id".into(),
-            steps: vec![RecipeStep {
-                target: TargetFingerprint {
-                    region_kind: RegionKind::Form,
-                    role: "button".into(),
-                    name: Some("Submit".into()),
-                },
-                action: "click".into(),
-                param_slot: None,
-                expected_url_pattern: Some("/items/:id/done".into()),
-            }],
-        };
-        let encoded = serde_json::to_string(&recipe).unwrap();
-        let decoded: Recipe = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, recipe);
-    }
-}
+mod tests;

@@ -1,5 +1,5 @@
 //! *Prune4Web*-style programmatic DOM pruning (`farsite find`).
-//! Scores interactive candidates deterministically in Rust and returns only the top-N `@g:e` refs.
+//! Scores interactive candidates deterministically in Rust and returns only the top-N snapshot refs.
 
 use crate::graph::SemanticGraph;
 use farsite_proto::{FindHit, FindQuery, NodeState, PageSnapshot, RawNode, Rect, SnapshotRef};
@@ -37,7 +37,7 @@ pub fn find_targets(
         || query.right_of.is_some()
         || query.near.is_some();
     let anchor_rect = |r: Option<SnapshotRef>| -> Option<(u64, Rect)> {
-        let sr = r?;
+        let sr = r.filter(|r| r.matches_snapshot(snapshot))?;
         raw_by_id
             .get(&sr.node_id)
             .and_then(|n| n.rect.map(|rect| (sr.node_id, rect)))
@@ -66,6 +66,9 @@ pub fn find_targets(
             .to_ascii_lowercase();
 
         for node in &entry.nodes {
+            if !node.r#ref.matches_snapshot(snapshot) {
+                continue;
+            }
             if let Some(ref rf) = role_filter
                 && !node.role.eq_ignore_ascii_case(rf)
             {
@@ -73,6 +76,11 @@ pub fn find_targets(
             }
 
             let raw = raw_by_id.get(&node.r#ref.node_id).copied();
+            if let Some(frame_id) = query.frame_id
+                && raw.is_none_or(|n| n.frame_id != frame_id)
+            {
+                continue;
+            }
             let name_lower = node.name.as_deref().unwrap_or("").to_ascii_lowercase();
             let val_lower = node.value.as_deref().unwrap_or("").to_ascii_lowercase();
             let role_lower = node.role.to_ascii_lowercase();

@@ -24,6 +24,15 @@ pub fn node(id: u64, parent_id: Option<u64>, tag: &str, role: &str, text: &str) 
         opacity: 1.0,
         offscreen: false,
         untrusted_content: false,
+        aria_level: None,
+        aria_controls: None,
+        aria_owns: None,
+        aria_activedescendant: None,
+        aria_describedby: None,
+        aria_errormessage: None,
+        is_modal_top_layer: false,
+        is_popover_open: false,
+        is_content_editable: false,
     }
 }
 pub fn snapshot(nodes: Vec<RawNode>) -> PageSnapshot {
@@ -31,6 +40,8 @@ pub fn snapshot(nodes: Vec<RawNode>) -> PageSnapshot {
         url: "https://example.test/".into(),
         title: "Example".into(),
         generation: 1,
+        tab_id: 0,
+        doc_epoch: 0,
         engine: EngineKind::Chrome,
         viewport: (1280, 720),
         frames: Vec::new(),

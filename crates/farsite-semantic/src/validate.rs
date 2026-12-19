@@ -1,7 +1,11 @@
 //! Fail-closed snapshot-qualified ref validation with rich root-cause diagnostics.
+#![allow(
+    clippy::result_large_err,
+    reason = "Preserve the ActionDiagnostic API with three fully qualified refs."
+)]
 
 use farsite_proto::{
-    ActionDiagnostic, DiagnosticCode, NodeState, PageSnapshot, RawNode, SnapshotRef,
+    ActionDiagnostic, ActionOp, DiagnosticCode, NodeState, PageSnapshot, RawNode, SnapshotRef,
 };
 use std::collections::HashMap;
 
@@ -10,12 +14,36 @@ pub fn validate_target_in_snapshot(
     snapshot: &PageSnapshot,
     target: SnapshotRef,
 ) -> Result<&RawNode, ActionDiagnostic> {
-    if !target.is_fresh(snapshot.generation) {
+    validate_target(snapshot, target, None)
+}
+
+/// Validate the target using the action's specific visibility and state requirements.
+pub fn validate_action_target_in_snapshot<'a>(
+    snapshot: &'a PageSnapshot,
+    target: SnapshotRef,
+    action: &ActionOp,
+) -> Result<&'a RawNode, ActionDiagnostic> {
+    let node = validate_target(snapshot, target, Some(action))?;
+    if let ActionOp::DragTo {
+        target: destination,
+    } = action
+    {
+        validate_target_in_snapshot(snapshot, *destination)?;
+    }
+    Ok(node)
+}
+
+fn validate_target<'a>(
+    snapshot: &'a PageSnapshot,
+    target: SnapshotRef,
+    action: Option<&ActionOp>,
+) -> Result<&'a RawNode, ActionDiagnostic> {
+    if !target.matches_snapshot(snapshot) {
         return Err(ActionDiagnostic {
             code: DiagnosticCode::StaleRef,
             message: format!(
-                "ref {target} is stale (document is now at g{}); re-run map/zoom",
-                snapshot.generation
+                "ref {target} is stale (document is now at t{}:d{}:g{}); re-run map/zoom",
+                snapshot.tab_id, snapshot.doc_epoch, snapshot.generation
             ),
             target: Some(target),
             blocking_ref: None,
@@ -33,10 +61,64 @@ pub fn validate_target_in_snapshot(
         });
     };
 
-    if node.states.contains(&NodeState::Disabled) {
+    if matches!(
+        action,
+        Some(ActionOp::Upload { .. } | ActionOp::UploadFiles { .. })
+    ) {
+        return if node.tag.eq_ignore_ascii_case("input")
+            && node
+                .attr("type")
+                .is_some_and(|ty| ty.eq_ignore_ascii_case("file"))
+        {
+            Ok(node)
+        } else {
+            Err(ActionDiagnostic {
+                code: DiagnosticCode::Detached,
+                message: format!("target {target} is not a file input"),
+                target: Some(target),
+                blocking_ref: None,
+                suggested_ref: None,
+            })
+        };
+    }
+
+    if node.states.contains(&NodeState::Inert) {
+        return Err(ActionDiagnostic {
+            code: DiagnosticCode::Disabled,
+            message: format!("target {target} is inert"),
+            target: Some(target),
+            blocking_ref: None,
+            suggested_ref: None,
+        });
+    }
+
+    let forced = matches!(
+        action,
+        Some(ActionOp::Click { force: true, .. } | ActionOp::ClickAt { force: true, .. })
+    );
+    let allow_disabled = forced
+        || matches!(
+            action,
+            Some(ActionOp::Hover | ActionOp::Focus | ActionOp::Blur)
+        );
+    if !allow_disabled && node.states.contains(&NodeState::Disabled) {
         return Err(ActionDiagnostic {
             code: DiagnosticCode::Disabled,
             message: format!("target {target} is disabled"),
+            target: Some(target),
+            blocking_ref: None,
+            suggested_ref: None,
+        });
+    }
+
+    if matches!(
+        action,
+        Some(ActionOp::Type { .. } | ActionOp::Select { .. } | ActionOp::SelectMultiple { .. })
+    ) && node.states.contains(&NodeState::Readonly)
+    {
+        return Err(ActionDiagnostic {
+            code: DiagnosticCode::Disabled,
+            message: format!("target {target} is readonly"),
             target: Some(target),
             blocking_ref: None,
             suggested_ref: None,
@@ -63,8 +145,12 @@ pub fn validate_target_in_snapshot(
         });
     }
 
-    if let Some(by_ref) = node.occluded_by {
-        let suggested = find_dismiss_in_snapshot(snapshot, by_ref.node_id);
+    if !forced && let Some(by_ref) = node.occluded_by {
+        let suggested = if by_ref.matches_snapshot(snapshot) {
+            find_dismiss_in_snapshot(snapshot, by_ref.node_id)
+        } else {
+            None
+        };
         return Err(ActionDiagnostic {
             code: DiagnosticCode::Occluded,
             message: format!("target {target} is occluded by {by_ref}"),
@@ -85,7 +171,11 @@ fn find_dismiss_in_snapshot(snapshot: &PageSnapshot, blocker_id: u64) -> Option<
         let Some(n) = by_id.get(&id) else {
             break;
         };
-        if n.attr("role") == Some("dialog") || n.attr("aria-modal") == Some("true") {
+        if n.attr("role") == Some("dialog")
+            || n.attr("aria-modal") == Some("true")
+            || n.is_modal_top_layer
+            || n.is_popover_open
+        {
             overlay_root = id;
             break;
         }
@@ -117,7 +207,7 @@ fn find_dismiss_in_snapshot(snapshot: &PageSnapshot, blocker_id: u64) -> Option<
                 || low.contains("ok")
                 || low.contains("reject")
             {
-                return Some(SnapshotRef::new(snapshot.generation, n.id));
+                return Some(snapshot.node_ref(n.id));
             }
         }
     }

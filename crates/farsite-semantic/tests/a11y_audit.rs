@@ -32,6 +32,15 @@ fn mk_node(
         opacity: 1.0,
         offscreen: false,
         untrusted_content: false,
+        aria_level: None,
+        aria_controls: None,
+        aria_owns: None,
+        aria_activedescendant: None,
+        aria_describedby: None,
+        aria_errormessage: None,
+        is_modal_top_layer: false,
+        is_popover_open: false,
+        is_content_editable: false,
     }
 }
 
@@ -42,6 +51,8 @@ fn a11y_audit_catches_wcag_violations_and_diffs_fixes() {
         url: "https://a11y.test/broken".into(),
         title: String::new(),
         generation: 1,
+        tab_id: 0,
+        doc_epoch: 0,
         viewport: (1280, 720),
         frames: Vec::new(),
         nodes: vec![
@@ -96,6 +107,8 @@ fn aria_snapshot_diff_and_zero_llm_schema_extraction() {
         url: "https://shop.test/product".into(),
         title: "Widget".into(),
         generation: 1,
+        tab_id: 0,
+        doc_epoch: 0,
         viewport: (1280, 720),
         frames: Vec::new(),
         nodes: vec![
