@@ -92,9 +92,7 @@ fn main() {
         std::process::exit(err_code);
     }
 
-    if let IpcResponse::Diff { diff, .. } = &resp
-        && diff.expectations.iter().any(|e| !e.passed)
-    {
+    if response_failed(&resp, &cli.command) {
         std::process::exit(1);
     }
 
@@ -103,5 +101,79 @@ fn main() {
         && value.get("passed").and_then(|v| v.as_bool()) == Some(false)
     {
         std::process::exit(1);
+    }
+}
+
+fn response_failed(response: &IpcResponse, command: &Commands) -> bool {
+    match response {
+        IpcResponse::Diff { diff, .. } => diff.expectations.iter().any(|e| !e.passed),
+        IpcResponse::Json { value } => {
+            let mut result = value;
+            loop {
+                if result["expectations"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item["passed"].as_bool() == Some(false))
+                }) || (matches!(command, Commands::Batch { .. }) && result["ok"] == false)
+                    || (matches!(command, Commands::Replay { .. }) && result["replayed"] == false)
+                {
+                    return true;
+                }
+                match result.get("result") {
+                    Some(inner) => result = inner,
+                    None => return false,
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn failed_expectation_in_capture_and_listen_keeps_failure_exit() {
+        let cli = Cli::parse_from([
+            "farsite",
+            "--shot",
+            "--expect",
+            "text~missing",
+            "act",
+            "@g1:e2",
+            "click",
+        ]);
+        for value in [
+            json!({"result": {"expectations": [{"passed": false}]}, "capture": {}}),
+            json!({"expectations": [{"passed": false}], "listen": {}}),
+        ] {
+            assert!(response_failed(&IpcResponse::Json { value }, &cli.command));
+        }
+        assert!(!response_failed(
+            &IpcResponse::Json {
+                value: json!({"result": {"expectations": [{"passed": true}]}}),
+            },
+            &cli.command
+        ));
+    }
+
+    #[test]
+    fn batch_and_replay_failure_reports_exit_unsuccessfully() {
+        let batch = Cli::parse_from(["farsite", "batch", "--file", "steps.json"]);
+        let replay = Cli::parse_from(["farsite", "replay", "recipe.json"]);
+        assert!(response_failed(
+            &IpcResponse::Json {
+                value: json!({"ok": false})
+            },
+            &batch.command
+        ));
+        assert!(response_failed(
+            &IpcResponse::Json {
+                value: json!({"replayed": false})
+            },
+            &replay.command
+        ));
     }
 }

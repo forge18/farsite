@@ -4,8 +4,8 @@
 use crate::capture::attach_capture_to_response;
 use crate::chrome_bridge::{ChromeHost, handle_chrome_request};
 use crate::crawl::run_polite_crawl;
+use crate::external_bridge::apply_session_policy_and_transport;
 use crate::firefox_bridge::{FirefoxHost, handle_firefox_request};
-use crate::har::transport_config_from_options;
 use crate::listen::attach_listen_to_response;
 use crate::middleware::{
     VaultDispatchAction, capture_active_frame, collect_active_listen, finalize_vault_fill_response,
@@ -170,8 +170,10 @@ impl DaemonState {
         let Some(sess) = self.sessions.remove(session_id) else {
             return false;
         };
-        for (_, tab) in sess.chrome_tabs {
-            tab.close().await;
+        for (id, tab) in sess.chrome_tabs {
+            if !sess.borrowed_chrome_tabs.contains(&id) {
+                tab.close().await;
+            }
         }
         for (_, tab) in sess.firefox_tabs {
             tab.close().await;
@@ -198,8 +200,10 @@ impl DaemonState {
     pub async fn shutdown(&mut self) {
         let sessions: Vec<Session> = self.sessions.drain().map(|(_, s)| s).collect();
         for sess in sessions {
-            for (_, tab) in sess.chrome_tabs {
-                tab.close().await;
+            for (id, tab) in sess.chrome_tabs {
+                if !sess.borrowed_chrome_tabs.contains(&id) {
+                    tab.close().await;
+                }
             }
             for (_, tab) in sess.firefox_tabs {
                 tab.close().await;
@@ -332,7 +336,21 @@ impl DaemonState {
                     options: base_opts.clone(),
                 };
                 let resp = Box::pin(self.handle_request(sub_req)).await;
-                let is_err = matches!(resp, IpcResponse::Error { .. });
+                let is_err = match &resp {
+                    IpcResponse::Error { .. } => true,
+                    IpcResponse::Diff { diff, diagnostic } => {
+                        diagnostic.is_some() || diff.expectations.iter().any(|e| !e.passed)
+                    }
+                    IpcResponse::Json { value } => {
+                        let result = value.get("result").unwrap_or(value);
+                        result["ok"] == false
+                            || result["replayed"] == false
+                            || result["expectations"].as_array().is_some_and(|items| {
+                                items.iter().any(|item| item["passed"] == false)
+                            })
+                    }
+                    _ => false,
+                };
                 let val = serde_json::to_value(&resp).unwrap_or_default();
                 results.push(serde_json::json!({
                     "step": idx,
@@ -552,15 +570,8 @@ impl DaemonState {
             } => {
                 let net = match self.get_or_create_session(&session_id) {
                     Ok(s) => {
-                        if !req.options.http_policy.is_empty() {
-                            s.net.set_policy(req.options.http_policy.clone());
-                        }
-                        if let Some(tcfg) = transport_config_from_options(&req.options)
-                            && let Err(e) = s.net.reconfigure(tcfg)
-                        {
-                            return IpcResponse::Error {
-                                diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
-                            };
+                        if let Err(d) = apply_session_policy_and_transport(s, &req).await {
+                            return IpcResponse::Error { diagnostic: d };
                         }
                         s.net.clone()
                     }
@@ -580,15 +591,19 @@ impl DaemonState {
             }
             IpcCommand::SessionDetach { name } => {
                 let target = name.clone().unwrap_or(session_id);
-                let removed = self.sessions.remove(&target).is_some();
-                let detached_chrome = self.chrome_host.detach_external();
-                let detached_ff = self.firefox_host.detach_external();
-                let detached_wk = self.webkit_host.detach_external();
-                let detached_external = detached_chrome || detached_ff || detached_wk;
+                let detached = self.sessions.remove(&target);
+                let detached_external = detached.as_ref().is_some_and(|s| {
+                    s.chrome_external.is_some()
+                        || s.firefox_external.is_some()
+                        || s.webkit_external.is_some()
+                });
+                let removed = detached.is_some();
+                // Detach drops the session's handles while leaving its browser targets alive.
+                drop(detached);
                 return IpcResponse::Json {
                     value: serde_json::json!({
                         "session": target,
-                        "detached": removed || detached_external,
+                        "detached": removed,
                         "external_browser_kept_alive": detached_external,
                         "active_sessions": self.sessions.len(),
                     }),
@@ -671,25 +686,12 @@ impl DaemonState {
 
         // Apply per-request ceLLMate HTTP policy & enterprise transport config ONCE before
         // unified dispatch and engine bridges so every engine enforces policy identically.
-        if !req.options.http_policy.is_empty()
-            && let Ok(s) = self.get_or_create_session(&session_id)
-        {
-            let mut pol = req.options.http_policy.clone();
-            if req.options.confirm_writes {
-                pol.gate_mutations = true;
-            }
-            s.net.set_policy(pol);
-        }
-        if let Some(tcfg) = transport_config_from_options(&req.options)
-            && let Ok(s) = self.get_or_create_session(&session_id)
-            && let Err(e) = s.net.reconfigure(tcfg)
-        {
-            return IpcResponse::Error {
-                diagnostic: diag_err(
-                    DiagnosticCode::Detached,
-                    format!("failed to apply enterprise network config: {e}"),
-                ),
-            };
+        let session = match self.get_or_create_session(&session_id) {
+            Ok(s) => s,
+            Err(d) => return IpcResponse::Error { diagnostic: d },
+        };
+        if let Err(d) = apply_session_policy_and_transport(session, &req).await {
+            return IpcResponse::Error { diagnostic: d };
         }
 
         if matches!(req.command, IpcCommand::Open { .. }) {

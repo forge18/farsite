@@ -3,8 +3,8 @@
 use crate::engine_tab::EngineTab;
 use farsite_cache::{RecipeMatch, RouteCache, normalize_route, resolve_target_fingerprint};
 use farsite_proto::{
-    ActionDiagnostic, ActionOp, DiagnosticCode, Recipe, RecipeStep, RegionSummary, SemanticNode,
-    SnapshotRef, TargetFingerprint,
+    ActionDiagnostic, ActionOp, DiagnosticCode, EngineKind, IpcRequest, IpcResponse, Recipe,
+    RecipeStep, RegionSummary, SemanticNode, SnapshotRef, TargetFingerprint,
 };
 use farsite_semantic::{SemanticGraph, SemanticOptions};
 use std::path::Path;
@@ -193,22 +193,29 @@ pub fn step_action_to_op(action: &str) -> Option<ActionOp> {
 }
 
 /// Execute a verified [`Recipe`] across any engine adapter, failing closed with `fallback_reason` on drift.
+#[allow(clippy::too_many_arguments)]
 pub async fn replay_recipe_from_path(
-    tab: &mut EngineTab<'_>,
+    session: &mut crate::session_state::Session,
+    engine: EngineKind,
+    req: &IpcRequest,
     path: &Path,
     settle_timeout: Duration,
     sem_opts: SemanticOptions,
+    max_tabs: usize,
+    default_viewport: (u32, u32),
 ) -> Result<ReplayReport, ActionDiagnostic> {
     let recipe = load_recipe_from_path(path)?;
+    EngineTab::from_session(session, engine)?;
 
     let total_steps = recipe.steps.len();
     for (idx, step) in recipe.steps.iter().enumerate() {
-        let region_pairs: Vec<(RegionSummary, Vec<SemanticNode>)> = tab
-            .graph()
-            .regions()
-            .iter()
-            .map(|r| (r.summary.clone(), r.nodes.clone()))
-            .collect();
+        let region_pairs: Vec<(RegionSummary, Vec<SemanticNode>)> =
+            EngineTab::from_session(session, engine)?
+                .graph()
+                .regions()
+                .iter()
+                .map(|r| (r.summary.clone(), r.nodes.clone()))
+                .collect();
 
         let matched_ref = match resolve_target_fingerprint(&region_pairs, &step.target) {
             RecipeMatch::Matched(sref) => sref,
@@ -231,9 +238,24 @@ pub async fn replay_recipe_from_path(
             });
         };
 
-        if let Err(d) = tab
-            .act(matched_ref, &op, settle_timeout, sem_opts)
-            .await
+        let response = crate::dispatch::interact::dispatch_act(
+            session,
+            engine,
+            req,
+            matched_ref,
+            &op,
+            None,
+            sem_opts,
+            settle_timeout,
+            max_tabs,
+            default_viewport,
+        )
+        .await;
+        if let IpcResponse::Error { diagnostic: d }
+        | IpcResponse::Diff {
+            diagnostic: Some(d),
+            ..
+        } = response
         {
             return Ok(ReplayReport {
                 replayed: false,

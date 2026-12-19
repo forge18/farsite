@@ -284,16 +284,29 @@ impl<'a> EngineTab<'a> {
     }
 
     pub async fn refresh_snapshot(&mut self, sem_opts: SemanticOptions) {
+        let _ = self.refresh_snapshot_checked(sem_opts).await;
+    }
+
+    pub async fn refresh_snapshot_checked(
+        &mut self,
+        sem_opts: SemanticOptions,
+    ) -> Result<(), ActionDiagnostic> {
         match self {
-            Self::Chrome(t) => {
-                let _ = t.refresh_snapshot(sem_opts).await;
-            }
-            Self::Firefox(t) => {
-                let _ = t.refresh_snapshot(sem_opts).await;
-            }
-            Self::WebKit(t) => {
-                let _ = t.refresh_snapshot(sem_opts).await;
-            }
+            Self::Chrome(t) => t
+                .refresh_snapshot(sem_opts)
+                .await
+                .map(|_| ())
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::Firefox(t) => t
+                .refresh_snapshot(sem_opts)
+                .await
+                .map(|_| ())
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::WebKit(t) => t
+                .refresh_snapshot(sem_opts)
+                .await
+                .map(|_| ())
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
         }
     }
 

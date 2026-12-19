@@ -2,8 +2,7 @@
 //! when `--engine chrome` is active, reusing the exact same semantic, paint, and policy crates.
 
 use crate::external_bridge::{
-    apply_session_policy_and_transport, check_open_preconditions, load_optional_storage_state,
-    resolve_open_profile, tab_list_entries,
+    check_open_preconditions, load_optional_storage_state, resolve_open_profile, tab_list_entries,
 };
 use crate::har::merged_tab_extra_headers;
 use crate::session_state::Session;
@@ -21,8 +20,6 @@ use std::time::Duration;
 #[derive(Default)]
 pub struct ChromeHost {
     process: Option<ChromeProcess>,
-    external_cdp: Option<CdpConnection>,
-    external_endpoint: Option<String>,
     headed: bool,
     extensions: Vec<String>,
     fake_audio: Option<String>,
@@ -37,6 +34,7 @@ impl ChromeHost {
     #[allow(clippy::too_many_arguments)]
     pub async fn connect_or_launch(
         &mut self,
+        session: &mut Session,
         connect: Option<&str>,
         profile_dir: Option<&str>,
         viewport: (u32, u32),
@@ -48,19 +46,18 @@ impl ChromeHost {
         ignore_https_errors: bool,
     ) -> Result<CdpConnection, ActionDiagnostic> {
         if let Some(endpoint) = connect {
-            if self.external_endpoint.as_deref() == Some(endpoint)
-                && let Some(ref cdp) = self.external_cdp
+            if let Some((saved, cdp)) = &session.chrome_external
+                && saved == endpoint
             {
                 return Ok(cdp.clone());
             }
             let cdp = farsite_cdp::connect_cdp_endpoint(endpoint)
                 .await
                 .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-            self.external_cdp = Some(cdp.clone());
-            self.external_endpoint = Some(endpoint.to_string());
+            session.chrome_external = Some((endpoint.to_string(), cdp.clone()));
             return Ok(cdp);
         }
-        if let Some(ref cdp) = self.external_cdp {
+        if let Some((_, cdp)) = &session.chrome_external {
             return Ok(cdp.clone());
         }
         self.get_or_launch_with_profile(
@@ -79,6 +76,7 @@ impl ChromeHost {
     #[allow(clippy::too_many_arguments)]
     pub async fn get_or_launch(
         &mut self,
+        session: &Session,
         viewport: (u32, u32),
         headed: bool,
         extensions: &[String],
@@ -87,7 +85,7 @@ impl ChromeHost {
         proxy_bypass: &[String],
         ignore_https_errors: bool,
     ) -> Result<CdpConnection, ActionDiagnostic> {
-        if let Some(ref cdp) = self.external_cdp {
+        if let Some((_, cdp)) = &session.chrome_external {
             return Ok(cdp.clone());
         }
         self.get_or_launch_with_profile(
@@ -165,20 +163,12 @@ impl ChromeHost {
         Ok(self.process.as_ref().expect("chrome launched").cdp().clone())
     }
 
-    pub fn detach_external(&mut self) -> bool {
-        let had = self.external_cdp.take().is_some();
-        self.external_endpoint = None;
-        had
-    }
-
-    pub fn current_cdp(&self) -> Option<CdpConnection> {
-        self.external_cdp
-            .clone()
+    pub fn current_cdp(&self, session: &Session) -> Option<CdpConnection> {
+        session
+            .chrome_external
+            .as_ref()
+            .map(|(_, cdp)| cdp.clone())
             .or_else(|| self.process.as_ref().map(|p| p.cdp().clone()))
-    }
-
-    pub fn is_external(&self) -> bool {
-        self.external_cdp.is_some()
     }
 
     pub fn has_persistent_profile(&self) -> bool {
@@ -203,18 +193,17 @@ impl ChromeHost {
     }
 
     pub fn is_running(&self) -> bool {
-        self.process.is_some() || self.external_cdp.is_some()
+        self.process.is_some()
     }
 
     pub async fn shutdown(&mut self) -> bool {
-        let had_ext = self.detach_external();
         if let Some(proc) = self.process.take() {
             proc.close().await;
             self.headed = false;
             self.profile_dir = None;
             return true;
         }
-        had_ext
+        false
     }
 }
 
@@ -232,18 +221,6 @@ pub async fn handle_chrome_request(
         collapse_repeating: false,
     };
 
-    match apply_session_policy_and_transport(session, &req.options) {
-        Ok(Some(pol)) => {
-            if let Some(tid) = session.active_chrome_tab
-                && let Some(tab) = session.chrome_tabs.get(&tid)
-            {
-                let _ = tab.set_http_policy(pol).await;
-            }
-        }
-        Ok(None) => {}
-        Err(d) => return IpcResponse::Error { diagnostic: d },
-    }
-
     match req.command {
         IpcCommand::Open { url, headed } => {
             if let Err(d) = check_open_preconditions(session, max_tabs, &url) {
@@ -253,6 +230,7 @@ pub async fn handle_chrome_request(
                 resolve_open_profile(&req.options, default_viewport);
             let cdp = match host
                 .connect_or_launch(
+                    session,
                     req.options.connect.as_deref(),
                     req.options.profile_dir.as_deref(),
                     open_viewport,
@@ -272,8 +250,9 @@ pub async fn handle_chrome_request(
                 load_optional_storage_state(req.options.state_path.as_deref());
             let tab_id = session.alloc_tab_id();
             let pol = session.net.policy();
-            let use_default_ctx = host.is_external() || host.has_persistent_profile();
-            let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+            let use_default_ctx =
+                session.chrome_external.is_some() || host.has_persistent_profile();
+            let extra_headers = merged_tab_extra_headers(&session.net, &url);
             match ChromeTab::open_with_options(
                 cdp,
                 tab_id,
@@ -310,10 +289,19 @@ pub async fn handle_chrome_request(
                                 ..EmulateConfig::default()
                             })
                             .await;
-                    } else if sem_opts.mask_untrusted {
-                        let _ = tab.refresh_snapshot(sem_opts).await;
                     }
-                    if req.options.clear_overlays {
+                    if sem_opts.mask_untrusted
+                        && let Err(e) = tab.refresh_snapshot(sem_opts).await
+                    {
+                        tab.close().await;
+                        return IpcResponse::Error {
+                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                        };
+                    }
+                    if req.options.clear_overlays
+                        && !req.options.dry_run
+                        && !req.options.confirm_writes
+                    {
                         crate::widgets::clear_blocking_overlays(
                             &mut crate::engine_tab::EngineTab::Chrome(&mut tab),
                             settle_timeout,
@@ -399,6 +387,7 @@ pub async fn handle_chrome_request(
                 };
                 let cdp = match host
                     .get_or_launch(
+                        session,
                         default_viewport,
                         false,
                         &req.options.extensions,
@@ -413,8 +402,9 @@ pub async fn handle_chrome_request(
                     Err(d) => return IpcResponse::Error { diagnostic: d },
                 };
                 let tab_id = session.alloc_tab_id();
-                let use_default_ctx = host.is_external() || host.has_persistent_profile();
-                let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+                let use_default_ctx =
+                    session.chrome_external.is_some() || host.has_persistent_profile();
+                let extra_headers = merged_tab_extra_headers(&session.net, &target_url);
                 match ChromeTab::open_with_options(
                     cdp,
                     tab_id,
@@ -486,7 +476,9 @@ pub async fn handle_chrome_request(
                         ),
                     };
                 };
-                removed.close().await;
+                if !session.borrowed_chrome_tabs.remove(&tid) {
+                    removed.close().await;
+                }
                 if session.active_chrome_tab == Some(tid) {
                     session.active_chrome_tab = session.chrome_tabs.keys().next_back().copied();
                 }
@@ -520,15 +512,25 @@ pub async fn handle_chrome_request(
                 .map(|t| t.url().to_string())
                 .unwrap_or_else(|_| "about:blank".into());
             let cdp = match host
-                .get_or_launch(default_viewport, false, &[], None, None, &[], false)
+                .get_or_launch(
+                    session,
+                    default_viewport,
+                    false,
+                    &[],
+                    None,
+                    None,
+                    &[],
+                    false,
+                )
                 .await
             {
                 Ok(c) => c,
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let tab_id = session.alloc_tab_id();
-            let use_default_ctx = host.is_external() || host.has_persistent_profile();
-            let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+            let use_default_ctx =
+                session.chrome_external.is_some() || host.has_persistent_profile();
+            let extra_headers = merged_tab_extra_headers(&session.net, &url);
             match ChromeTab::open_with_options(
                 cdp,
                 tab_id,
@@ -581,15 +583,25 @@ pub async fn handle_chrome_request(
                 };
             };
             let cdp = match host
-                .get_or_launch(default_viewport, false, &[], None, None, &[], false)
+                .get_or_launch(
+                    session,
+                    default_viewport,
+                    false,
+                    &[],
+                    None,
+                    None,
+                    &[],
+                    false,
+                )
                 .await
             {
                 Ok(c) => c,
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let new_id = session.alloc_tab_id();
-            let use_default_ctx = host.is_external() || host.has_persistent_profile();
-            let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+            let use_default_ctx =
+                session.chrome_external.is_some() || host.has_persistent_profile();
+            let extra_headers = merged_tab_extra_headers(&session.net, &cp.url);
             match ChromeTab::fork_from_checkpoint_with_options(
                 cdp,
                 new_id,
@@ -631,15 +643,25 @@ pub async fn handle_chrome_request(
                 };
             };
             let cdp = match host
-                .get_or_launch(default_viewport, false, &[], None, None, &[], false)
+                .get_or_launch(
+                    session,
+                    default_viewport,
+                    false,
+                    &[],
+                    None,
+                    None,
+                    &[],
+                    false,
+                )
                 .await
             {
                 Ok(c) => c,
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let new_id = session.alloc_tab_id();
-            let use_default_ctx = host.is_external() || host.has_persistent_profile();
-            let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+            let use_default_ctx =
+                session.chrome_external.is_some() || host.has_persistent_profile();
+            let extra_headers = merged_tab_extra_headers(&session.net, &cp.url);
             match ChromeTab::fork_from_checkpoint_with_options(
                 cdp,
                 new_id,
@@ -666,7 +688,7 @@ pub async fn handle_chrome_request(
         IpcCommand::Targets => {
             let list_res = if let Some(endpoint) = req.options.connect.as_deref() {
                 farsite_cdp::list_cdp_targets(endpoint).await
-            } else if let Some(cdp) = host.current_cdp() {
+            } else if let Some(cdp) = host.current_cdp(session) {
                 farsite_cdp::list_cdp_targets_via_cdp(&cdp).await
             } else {
                 return IpcResponse::Error {
@@ -689,6 +711,7 @@ pub async fn handle_chrome_request(
             let cdp = if let Some(endpoint) = req.options.connect.as_deref() {
                 match host
                     .connect_or_launch(
+                        session,
                         Some(endpoint),
                         req.options.profile_dir.as_deref(),
                         default_viewport,
@@ -704,7 +727,7 @@ pub async fn handle_chrome_request(
                     Ok(c) => c,
                     Err(d) => return IpcResponse::Error { diagnostic: d },
                 }
-            } else if let Some(c) = host.current_cdp() {
+            } else if let Some(c) = host.current_cdp(session) {
                 c
             } else {
                 return IpcResponse::Error {
@@ -765,12 +788,14 @@ pub async fn handle_chrome_request(
             .await
             {
                 Ok(mut tab) => {
-                    let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+                    let extra_headers = merged_tab_extra_headers(&session.net, &chosen.url);
                     if !extra_headers.is_empty() {
                         let _ = tab.set_extra_headers(&extra_headers).await;
                     }
                     let _ = tab.refresh_snapshot(sem_opts).await;
                     let map = tab.graph().region_map();
+                    // Integration hook: use attach_borrowed_target here once available.
+                    session.borrowed_chrome_tabs.insert(tab_id);
                     session.chrome_tabs.insert(tab_id, tab);
                     session.active_chrome_tab = Some(tab_id);
                     IpcResponse::Map(map)

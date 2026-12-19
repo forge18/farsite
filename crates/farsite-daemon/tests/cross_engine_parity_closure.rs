@@ -387,7 +387,12 @@ fn snapshot_guardrail_and_http_auth_header_parity() {
     assert!(farsite_daemon::guardrails::check_snapshot_action_guardrail(&snap, SnapshotRef::new(1, 11), &ActionOp::Click, &cw).is_none());
 
     let net = farsite_net::NetClient::new().expect("net client");
-    let auth_opts = RequestOptions { http_auth: Some("user:pass".into()), ..RequestOptions::default() };
-    let hdrs = farsite_daemon::har::merged_tab_extra_headers(&net, &auth_opts);
+    net.reconfigure(farsite_net::NetTransportConfig {
+        http_auth: Some("user:pass".into()),
+        http_auth_origin: Some("https://example.com".into()),
+        ..Default::default()
+    }).unwrap();
+    let hdrs = farsite_daemon::har::merged_tab_extra_headers(&net, "https://example.com/path");
+    assert!(farsite_daemon::har::merged_tab_extra_headers(&net, "https://other.example/").is_empty());
     assert!(hdrs.iter().any(|(k, v)| k == "Authorization" && v == "Basic dXNlcjpwYXNz"));
 }

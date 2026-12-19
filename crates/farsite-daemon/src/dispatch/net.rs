@@ -6,7 +6,7 @@ use crate::downloads::{
     build_download_record, decode_data_uri, infer_download_filename, resolve_href,
 };
 use crate::engine_tab::EngineTab;
-use crate::har::{merged_tab_extra_headers, parse_har_to_mocks, sanitize_har_json};
+use crate::har::{parse_har_to_mocks, sanitize_har_json};
 use crate::session_state::Session;
 use farsite_net::MockRule;
 use farsite_proto::{
@@ -99,6 +99,12 @@ pub(super) async fn dispatch_net_cmd(
             data,
             assertions,
         } => {
+            if req.options.dry_run
+                && let Some(diagnostic) =
+                    crate::guardrails::check_command_guardrail(&req.options, "API call")
+            {
+                return Some(IpcResponse::Error { diagnostic });
+            }
             let net = session.net.clone();
             let actions = match EngineTab::from_session(session, engine) {
                 Ok(mut tab) => {
@@ -128,6 +134,11 @@ pub(super) async fn dispatch_net_cmd(
             }
             if let Some((ck, cv)) = action.csrf_header {
                 hdrs.push((ck, cv));
+            }
+            if let Err(reason) = net.policy().check(&action.method, &action.sample_url) {
+                return Some(IpcResponse::Error {
+                    diagnostic: diag(DiagnosticCode::BlockedByGuardrail, reason),
+                });
             }
             inherit_browser_cookies(session, engine, &action.sample_url).await;
             Some(
@@ -313,7 +324,7 @@ pub(super) async fn dispatch_net_cmd(
 pub(super) async fn dispatch_net(
     session: &mut Session,
     engine: EngineKind,
-    req: &IpcRequest,
+    _req: &IpcRequest,
     op: &NetOp,
 ) -> IpcResponse {
     let net = session.net.clone();
@@ -527,7 +538,7 @@ pub(super) async fn dispatch_net(
         NetOp::HeadersSet { headers } => {
             let count = headers.len();
             session.net.set_extra_headers(headers.clone());
-            let merged = merged_tab_extra_headers(&session.net, &req.options);
+            let merged = session.net.extra_headers();
             let total = session.net.extra_headers().len();
             if let Ok(mut tab) = EngineTab::from_session(session, engine) {
                 tab.set_extra_headers(merged).await;

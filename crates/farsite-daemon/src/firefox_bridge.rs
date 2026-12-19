@@ -2,8 +2,7 @@
 //! when `--engine firefox` is active, reusing the exact same semantic, paint, and policy crates.
 
 use crate::external_bridge::{
-    apply_session_policy_and_transport, check_open_preconditions, load_optional_storage_state,
-    resolve_open_profile, tab_list_entries,
+    check_open_preconditions, load_optional_storage_state, resolve_open_profile, tab_list_entries,
 };
 use crate::har::merged_tab_extra_headers;
 use crate::session_state::Session;
@@ -21,8 +20,6 @@ use std::time::Duration;
 #[derive(Default)]
 pub struct FirefoxHost {
     process: Option<FirefoxProcess>,
-    external_bidi: Option<BidiConnection>,
-    external_endpoint: Option<String>,
     headed: bool,
     fake_audio: bool,
     proxy_server: Option<String>,
@@ -35,6 +32,7 @@ impl FirefoxHost {
     #[allow(clippy::too_many_arguments)]
     pub async fn connect_or_launch(
         &mut self,
+        session: &mut Session,
         connect: Option<&str>,
         profile_dir: Option<&str>,
         viewport: (u32, u32),
@@ -45,19 +43,18 @@ impl FirefoxHost {
         ignore_https_errors: bool,
     ) -> Result<BidiConnection, ActionDiagnostic> {
         if let Some(endpoint) = connect {
-            if self.external_endpoint.as_deref() == Some(endpoint)
-                && let Some(ref bidi) = self.external_bidi
+            if let Some((saved, bidi)) = &session.firefox_external
+                && saved == endpoint
             {
                 return Ok(bidi.clone());
             }
             let bidi = BidiConnection::connect(endpoint)
                 .await
                 .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-            self.external_bidi = Some(bidi.clone());
-            self.external_endpoint = Some(endpoint.to_string());
+            session.firefox_external = Some((endpoint.to_string(), bidi.clone()));
             return Ok(bidi);
         }
-        if let Some(ref bidi) = self.external_bidi {
+        if let Some((_, bidi)) = &session.firefox_external {
             return Ok(bidi.clone());
         }
         self.get_or_launch_with_profile(
@@ -72,18 +69,10 @@ impl FirefoxHost {
         .await
     }
 
-    pub fn detach_external(&mut self) -> bool {
-        let had = self.external_bidi.take().is_some();
-        self.external_endpoint = None;
-        had
-    }
-
-    pub fn is_external(&self) -> bool {
-        self.external_bidi.is_some()
-    }
     #[allow(clippy::too_many_arguments)]
     pub async fn get_or_launch(
         &mut self,
+        session: &Session,
         viewport: (u32, u32),
         headed: bool,
         fake_audio: bool,
@@ -91,6 +80,9 @@ impl FirefoxHost {
         proxy_bypass: &[String],
         ignore_https_errors: bool,
     ) -> Result<BidiConnection, ActionDiagnostic> {
+        if let Some((_, bidi)) = &session.firefox_external {
+            return Ok(bidi.clone());
+        }
         self.get_or_launch_with_profile(
             None,
             viewport,
@@ -166,11 +158,10 @@ impl FirefoxHost {
     }
 
     pub fn is_running(&self) -> bool {
-        self.process.is_some() || self.external_bidi.is_some()
+        self.process.is_some()
     }
 
     pub async fn shutdown(&mut self) -> bool {
-        let had_ext = self.detach_external();
         if let Some(proc) = self.process.take() {
             proc.close().await;
             self.headed = false;
@@ -178,7 +169,7 @@ impl FirefoxHost {
             self.profile_dir = None;
             return true;
         }
-        had_ext
+        false
     }
 }
 
@@ -196,18 +187,6 @@ pub async fn handle_firefox_request(
         collapse_repeating: false,
     };
 
-    match apply_session_policy_and_transport(session, &req.options) {
-        Ok(Some(pol)) => {
-            if let Some(tid) = session.active_firefox_tab
-                && let Some(tab) = session.firefox_tabs.get(&tid)
-            {
-                let _ = tab.set_http_policy(pol).await;
-            }
-        }
-        Ok(None) => {}
-        Err(d) => return IpcResponse::Error { diagnostic: d },
-    }
-
     match req.command {
         IpcCommand::Open { url, headed } => {
             if let Err(d) = check_open_preconditions(session, max_tabs, &url) {
@@ -217,6 +196,7 @@ pub async fn handle_firefox_request(
                 resolve_open_profile(&req.options, default_viewport);
             let bidi = match host
                 .connect_or_launch(
+                    session,
                     req.options.connect.as_deref(),
                     req.options.profile_dir.as_deref(),
                     open_vp,
@@ -234,7 +214,7 @@ pub async fn handle_firefox_request(
             let initial_storage: Option<FirefoxStorageState> =
                 load_optional_storage_state(req.options.state_path.as_deref());
             let tab_id = session.alloc_tab_id();
-            let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+            let extra_headers = merged_tab_extra_headers(&session.net, &url);
             match FirefoxTab::open_with_options(
                 bidi,
                 tab_id,
@@ -244,7 +224,7 @@ pub async fn handle_firefox_request(
                 session.net.policy(),
                 session.net.mocks(),
                 initial_storage.as_ref(),
-                host.is_external() || host.has_persistent_profile(),
+                session.firefox_external.is_some() || host.has_persistent_profile(),
                 &session.init_scripts,
                 &extra_headers,
             )
@@ -265,10 +245,19 @@ pub async fn handle_firefox_request(
                                 ..EmulateConfig::default()
                             })
                             .await;
-                    } else if sem_opts.mask_untrusted {
-                        let _ = tab.refresh_snapshot(sem_opts).await;
                     }
-                    if req.options.clear_overlays {
+                    if sem_opts.mask_untrusted
+                        && let Err(e) = tab.refresh_snapshot(sem_opts).await
+                    {
+                        tab.close().await;
+                        return IpcResponse::Error {
+                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                        };
+                    }
+                    if req.options.clear_overlays
+                        && !req.options.dry_run
+                        && !req.options.confirm_writes
+                    {
                         crate::widgets::clear_blocking_overlays(
                             &mut crate::engine_tab::EngineTab::Firefox(&mut tab),
                             settle_timeout,
@@ -349,6 +338,7 @@ pub async fn handle_firefox_request(
                 };
                 let bidi = match host
                     .get_or_launch(
+                        session,
                         default_viewport,
                         false,
                         req.options.fake_audio.is_some(),
@@ -362,7 +352,7 @@ pub async fn handle_firefox_request(
                     Err(d) => return IpcResponse::Error { diagnostic: d },
                 };
                 let tab_id = session.alloc_tab_id();
-                let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+                let extra_headers = merged_tab_extra_headers(&session.net, &target_url);
                 match FirefoxTab::open_with_options(
                     bidi,
                     tab_id,
@@ -372,7 +362,7 @@ pub async fn handle_firefox_request(
                     session.net.policy(),
                     session.net.mocks(),
                     None,
-                    host.is_external() || host.has_persistent_profile(),
+                    session.firefox_external.is_some() || host.has_persistent_profile(),
                     &session.init_scripts,
                     &extra_headers,
                 )
@@ -468,15 +458,16 @@ pub async fn handle_firefox_request(
                 .map(|t| t.url().to_string())
                 .unwrap_or_else(|_| "about:blank".into());
             let bidi = match host
-                .get_or_launch(default_viewport, false, false, None, &[], false)
+                .get_or_launch(session, default_viewport, false, false, None, &[], false)
                 .await
             {
                 Ok(b) => b,
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let tid = session.alloc_tab_id();
-            let use_default_ctx = host.is_external() || host.has_persistent_profile();
-            let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+            let use_default_ctx =
+                session.firefox_external.is_some() || host.has_persistent_profile();
+            let extra_headers = merged_tab_extra_headers(&session.net, &url);
             match FirefoxTab::open_with_options(
                 bidi,
                 tid,
@@ -529,15 +520,16 @@ pub async fn handle_firefox_request(
                 };
             };
             let bidi = match host
-                .get_or_launch(default_viewport, false, false, None, &[], false)
+                .get_or_launch(session, default_viewport, false, false, None, &[], false)
                 .await
             {
                 Ok(b) => b,
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let tid = session.alloc_tab_id();
-            let use_default_ctx = host.is_external() || host.has_persistent_profile();
-            let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+            let use_default_ctx =
+                session.firefox_external.is_some() || host.has_persistent_profile();
+            let extra_headers = merged_tab_extra_headers(&session.net, &cp.url);
             match FirefoxTab::fork_from_checkpoint_with_options(
                 bidi,
                 tid,
@@ -579,15 +571,16 @@ pub async fn handle_firefox_request(
                 };
             };
             let bidi = match host
-                .get_or_launch(default_viewport, false, false, None, &[], false)
+                .get_or_launch(session, default_viewport, false, false, None, &[], false)
                 .await
             {
                 Ok(b) => b,
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let tid = session.alloc_tab_id();
-            let use_default_ctx = host.is_external() || host.has_persistent_profile();
-            let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+            let use_default_ctx =
+                session.firefox_external.is_some() || host.has_persistent_profile();
+            let extra_headers = merged_tab_extra_headers(&session.net, &cp.url);
             match FirefoxTab::fork_from_checkpoint_with_options(
                 bidi,
                 tid,

@@ -25,7 +25,28 @@ pub fn redacted_action_summary(action: &ActionOp) -> String {
     }
 }
 
-/// Evaluate `--dry-run` and `--confirm-writes` against a `PageSnapshot` (Chrome CDP & Firefox BiDi).
+/// Guard commands that can cause writes without a statically identifiable target.
+pub fn check_command_guardrail(
+    options: &RequestOptions,
+    command: &str,
+) -> Option<ActionDiagnostic> {
+    let reason = if options.dry_run {
+        "DRY_RUN"
+    } else if options.confirm_writes {
+        "CONFIRM_WRITES"
+    } else {
+        return None;
+    };
+    Some(ActionDiagnostic {
+        code: DiagnosticCode::BlockedByGuardrail,
+        message: format!("{reason}: blocked {command}"),
+        target: None,
+        blocking_ref: None,
+        suggested_ref: None,
+    })
+}
+
+/// Evaluate side-effect guardrails against a snapshot-qualified action.
 pub fn check_snapshot_action_guardrail(
     snapshot: &PageSnapshot,
     target_ref: SnapshotRef,
@@ -67,6 +88,13 @@ pub fn check_snapshot_action_guardrail(
 
     if !options.confirm_writes {
         return None;
+    }
+
+    if matches!(
+        action,
+        ActionOp::Press { .. } | ActionOp::KeyDown { .. } | ActionOp::KeyUp { .. }
+    ) {
+        return check_command_guardrail(options, "keyboard action");
     }
 
     let node = node?;

@@ -17,6 +17,10 @@ use std::time::Instant;
 pub struct Session {
     pub id: String,
     pub net: NetClient,
+    pub chrome_external: Option<(String, farsite_cdp::CdpConnection)>,
+    pub firefox_external: Option<(String, farsite_bidi::BidiConnection)>,
+    pub webkit_external: Option<(String, farsite_webkit::WebDriverClient)>,
+    pub borrowed_chrome_tabs: std::collections::HashSet<u64>,
     pub chrome_tabs: BTreeMap<u64, ChromeTab>,
     pub active_chrome_tab: Option<u64>,
     pub chrome_checkpoints: HashMap<String, ChromeCheckpoint>,
@@ -48,6 +52,10 @@ impl Session {
         Ok(Self {
             id,
             net,
+            chrome_external: None,
+            firefox_external: None,
+            webkit_external: None,
+            borrowed_chrome_tabs: Default::default(),
             chrome_tabs: BTreeMap::new(),
             active_chrome_tab: None,
             chrome_checkpoints: HashMap::new(),

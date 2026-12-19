@@ -9,8 +9,8 @@ use farsite_paint::{
     mask_frame_rects, optimize_frame,
 };
 use farsite_proto::{
-    ActionDiagnostic, DiagnosticCode, PdfOptions, ProbeOp, Rect, ShotFormat, ShotOptions,
-    SnapshotRef, WebAuthnOp,
+    ActionDiagnostic, DiagnosticCode, PageSnapshot, PdfOptions, ProbeOp, Rect, ShotFormat,
+    ShotOptions, SnapshotRef, WebAuthnOp,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -65,6 +65,12 @@ impl<'a> EngineTab<'a> {
                 .find(|n| n.id == tref.node_id)
                 .and_then(|n| n.rect)
         });
+        let masks = resolve_mask_rects(&snap, &opts.mask)?;
+        let raster_clip = if matches!(self, Self::WebKit(_)) {
+            None
+        } else {
+            clip
+        };
         if opts.disable_animations {
             let _ = self
                 .eval_js(
@@ -102,7 +108,10 @@ impl<'a> EngineTab<'a> {
                 }
             }
             .map_err(|e| diag(DiagnosticCode::Detached, e));
-            captured.and_then(|frames| {
+            captured.and_then(|mut frames| {
+                for (_, frame) in &mut frames {
+                    apply_shot_masks(frame, &masks, snap.viewport.0, raster_clip);
+                }
                 let count = frames.len();
                 compose_filmstrip(&frames, 320)
                     .map(|s| (s, count))
@@ -111,7 +120,10 @@ impl<'a> EngineTab<'a> {
         } else {
             self.capture_frame(opts.full_page, clip)
                 .await
-                .map(|f| (f, 1usize))
+                .map(|mut frame| {
+                    apply_shot_masks(&mut frame, &masks, snap.viewport.0, raster_clip);
+                    (frame, 1usize)
+                })
         };
         if opts.disable_animations {
             let _ = self
@@ -123,19 +135,6 @@ impl<'a> EngineTab<'a> {
                 .await;
         }
         let (mut frame, frame_count) = capture_res?;
-        if !opts.mask.is_empty() {
-            let rects: Vec<Rect> = opts
-                .mask
-                .iter()
-                .filter_map(|mref| {
-                    snap.nodes
-                        .iter()
-                        .find(|n| n.id == mref.node_id)
-                        .and_then(|n| n.rect)
-                })
-                .collect();
-            mask_frame_rects(&mut frame, &rects);
-        }
         let annotated_count = if opts.annotate {
             let targets: Vec<AnnotationTarget> = self
                 .graph()
@@ -481,4 +480,54 @@ impl<'a> EngineTab<'a> {
             }
         }
     }
+}
+
+fn resolve_mask_rects(
+    snap: &PageSnapshot,
+    refs: &[SnapshotRef],
+) -> Result<Vec<Rect>, ActionDiagnostic> {
+    refs.iter()
+        .map(|target| {
+            snap.nodes
+                .iter()
+                .find(|node| target.is_fresh(snap.generation) && node.id == target.node_id)
+                .and_then(|node| node.rect)
+                .filter(|rect| {
+                    [rect.x, rect.y, rect.width, rect.height]
+                        .iter()
+                        .all(|v| v.is_finite())
+                        && rect.width > 0.0
+                        && rect.height > 0.0
+                })
+                .ok_or_else(|| {
+                    diag(
+                        DiagnosticCode::StaleRef,
+                        format!("screenshot mask {target} has no current rectangle"),
+                    )
+                })
+        })
+        .collect()
+}
+
+fn apply_shot_masks(
+    frame: &mut RenderedFrame,
+    masks: &[Rect],
+    viewport_width: u32,
+    clip: Option<Rect>,
+) {
+    if masks.is_empty() {
+        return;
+    }
+    let (x, y, width) = clip.map_or((0.0, 0.0, viewport_width as f32), |r| (r.x, r.y, r.width));
+    let scale = frame.width as f32 / width.max(1.0);
+    let rects: Vec<_> = masks
+        .iter()
+        .map(|r| Rect {
+            x: (r.x - x) * scale,
+            y: (r.y - y) * scale,
+            width: r.width * scale,
+            height: r.height * scale,
+        })
+        .collect();
+    mask_frame_rects(frame, &rects);
 }
