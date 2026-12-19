@@ -840,7 +840,9 @@ impl DaemonState {
             .await;
         }
 
-        if use_chrome {
+        if use_chrome
+            || matches!(req.command, IpcCommand::Targets | IpcCommand::AttachTarget { .. })
+        {
             if let Err(d) = self.get_or_create_session(&session_id) {
                 return IpcResponse::Error { diagnostic: d };
             }

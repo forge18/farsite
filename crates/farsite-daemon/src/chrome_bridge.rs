@@ -171,6 +171,12 @@ impl ChromeHost {
         had
     }
 
+    pub fn current_cdp(&self) -> Option<CdpConnection> {
+        self.external_cdp
+            .clone()
+            .or_else(|| self.process.as_ref().map(|p| p.cdp().clone()))
+    }
+
     pub fn is_external(&self) -> bool {
         self.external_cdp.is_some()
     }
@@ -651,6 +657,123 @@ pub async fn handle_chrome_request(
                     let map = tab.graph().region_map();
                     session.chrome_tabs.insert(new_id, tab);
                     session.active_chrome_tab = Some(new_id);
+                    IpcResponse::Map(map)
+                }
+                Err(e) => IpcResponse::Error {
+                    diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                },
+            }
+        }
+        IpcCommand::Targets => {
+            let list_res = if let Some(endpoint) = req.options.connect.as_deref() {
+                farsite_cdp::list_cdp_targets(endpoint).await
+            } else if let Some(cdp) = host.current_cdp() {
+                farsite_cdp::list_cdp_targets_via_cdp(&cdp).await
+            } else {
+                return IpcResponse::Error {
+                    diagnostic: diag_err(
+                        DiagnosticCode::Detached,
+                        "no active CDP browser; pass `--connect http://127.0.0.1:9222` (or `ws://...`) or open a Chrome tab first",
+                    ),
+                };
+            };
+            match list_res {
+                Ok(targets) => IpcResponse::Json {
+                    value: json!({ "count": targets.len(), "targets": targets }),
+                },
+                Err(e) => IpcResponse::Error {
+                    diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                },
+            }
+        }
+        IpcCommand::AttachTarget { target, url_match } => {
+            let cdp = if let Some(endpoint) = req.options.connect.as_deref() {
+                match host
+                    .connect_or_launch(
+                        Some(endpoint),
+                        req.options.profile_dir.as_deref(),
+                        default_viewport,
+                        false,
+                        &[],
+                        None,
+                        None,
+                        &[],
+                        req.options.ignore_https_errors,
+                    )
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(d) => return IpcResponse::Error { diagnostic: d },
+                }
+            } else if let Some(c) = host.current_cdp() {
+                c
+            } else {
+                return IpcResponse::Error {
+                    diagnostic: diag_err(
+                        DiagnosticCode::Detached,
+                        "no active CDP endpoint; pass `--connect http://127.0.0.1:9222` (or `ws://...`)",
+                    ),
+                };
+            };
+            let targets = if let Some(endpoint) = req.options.connect.as_deref() {
+                farsite_cdp::list_cdp_targets(endpoint).await
+            } else {
+                farsite_cdp::list_cdp_targets_via_cdp(&cdp).await
+            };
+            let targets = match targets {
+                Ok(t) => t,
+                Err(e) => {
+                    return IpcResponse::Error {
+                        diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                    };
+                }
+            };
+            let picked = if let Some(ref tid) = target {
+                targets
+                    .iter()
+                    .find(|t| t.id == *tid || t.id.starts_with(tid.as_str()))
+            } else if let Some(ref pat) = url_match {
+                let low = pat.to_ascii_lowercase();
+                targets.iter().find(|t| {
+                    t.url.to_ascii_lowercase().contains(&low)
+                        || t.title.to_ascii_lowercase().contains(&low)
+                })
+            } else {
+                targets
+                    .iter()
+                    .find(|t| matches!(t.target_type.as_str(), "page" | "webview" | "app"))
+                    .or_else(|| targets.first())
+            };
+            let Some(chosen) = picked else {
+                return IpcResponse::Error {
+                    diagnostic: diag_err(
+                        DiagnosticCode::Detached,
+                        "no matching CDP target found; run `farsite targets --connect <url>` to list open windows/webviews",
+                    ),
+                };
+            };
+            let tab_id = session.alloc_tab_id();
+            match ChromeTab::attach_existing_target(
+                cdp,
+                tab_id,
+                String::new(),
+                chosen.id.clone(),
+                default_viewport,
+                true,
+                session.net.policy(),
+                session.net.mocks(),
+            )
+            .await
+            {
+                Ok(mut tab) => {
+                    let extra_headers = merged_tab_extra_headers(&session.net, &req.options);
+                    if !extra_headers.is_empty() {
+                        let _ = tab.set_extra_headers(&extra_headers).await;
+                    }
+                    let _ = tab.refresh_snapshot(sem_opts).await;
+                    let map = tab.graph().region_map();
+                    session.chrome_tabs.insert(tab_id, tab);
+                    session.active_chrome_tab = Some(tab_id);
                     IpcResponse::Map(map)
                 }
                 Err(e) => IpcResponse::Error {

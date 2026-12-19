@@ -113,6 +113,29 @@
       frozenNowMs = target;
       return JSON.stringify({ frozen: true, now_ms: frozenNowMs, advanced_ms: delta, fired, pending_timers: timers.size });
     },
+    step(frames, fps) {
+      const count = Math.max(1, Math.min(600, Math.round(Number(frames) || 1)));
+      const rate = Math.max(1, Math.min(240, Number(fps) || 60));
+      const frameMs = 1000 / rate;
+      if (!clockFrozen) {
+        clockFrozen = true;
+        frozenNowMs = __sim_now_ms() + virtualClockOffsetMs;
+      }
+      let fired = 0;
+      for (let i = 0; i < count; i++) {
+        frozenNowMs += frameMs;
+        fired += fireDueUpTo(frozenNowMs);
+      }
+      return JSON.stringify({
+        frozen: true,
+        frames: count,
+        fps: rate,
+        frame_ms: Number(frameMs.toFixed(3)),
+        now_ms: Math.round(frozenNowMs),
+        fired,
+        pending_timers: timers.size,
+      });
+    },
     pending() {
       const now = currentNowMs();
       const list = Array.from(timers.entries())

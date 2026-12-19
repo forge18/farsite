@@ -6,7 +6,7 @@ mod net_tools;
 pub use nav_inspect::*;
 pub use net_tools::*;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use farsite_proto::{
     BrowserProfile, EngineKind, FilmstripStart, RegionId, ShotFormat, SnapshotRef,
 };
@@ -292,6 +292,9 @@ pub enum Commands {
         direction: String,
         #[arg(default_value_t = 500)]
         amount: i32,
+        /// Optional inner scrollable container ref (for virtualized lists, tables, or sidebars)
+        #[arg(long = "ref")]
+        target: Option<SnapshotRef>,
     },
     /// Scroll a specific element ref into the viewport
     #[command(name = "scrollintoview", alias = "scroll-into-view")]
@@ -360,34 +363,7 @@ pub enum Commands {
     /// Release a held key on the active focus
     Keyup { key: String },
     /// Wait for element state, URL, text, JS predicate, or network idle (supports `--any` racing)
-    Wait {
-        #[arg(long = "ref")]
-        target: Option<SnapshotRef>,
-        #[arg(long, value_enum)]
-        state: Option<CliWaitState>,
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long)]
-        text: Option<String>,
-        #[arg(long = "fn")]
-        fn_expr: Option<String>,
-        #[arg(long = "network-idle")]
-        network_idle: bool,
-        /// Wait for a matching outgoing HTTP request URL glob
-        #[arg(long = "request")]
-        request_url: Option<String>,
-        /// Wait for a matching completed HTTP response URL glob
-        #[arg(long = "response")]
-        response_url: Option<String>,
-        /// Optional required HTTP status code when using `--response`
-        #[arg(long = "status")]
-        response_status: Option<u16>,
-        /// Race all supplied conditions and return as soon as any one matches
-        #[arg(long)]
-        any: bool,
-        #[arg(long, default_value_t = 5000)]
-        timeout: u64,
-    },
+    Wait(Box<WaitArgs>),
     /// Trigger or inspect content-aware file downloads (`download list|get <ref> [--out <path>]`)
     Download {
         #[command(subcommand)]
@@ -424,10 +400,7 @@ pub enum Commands {
         limit: Option<usize>,
     },
     /// Inspect or mock network traffic
-    Net {
-        #[command(subcommand)]
-        op: NetSubcommand,
-    },
+    Net(Box<NetArgs>),
     /// Scan loaded page scripts and bundles via oxc_parser for endpoints, routes, and GraphQL ops
     ScanJs {
         #[arg(long)]
@@ -564,33 +537,26 @@ pub enum Commands {
     },
     /// Show console logs, uncaught JS errors, and failed fetches
     Diag,
-    /// Lazy-render an optimized screenshot or change-triggered filmstrip
-    Shot {
-        #[arg(long)]
-        annotate: bool,
-        #[arg(long)]
-        full_page: bool,
-        #[arg(long = "ref")]
-        target_ref: Option<SnapshotRef>,
-        #[arg(long)]
-        out: Option<String>,
-        #[arg(long)]
-        base64: bool,
-        #[arg(long)]
-        stdout: bool,
-        #[arg(long, value_enum, default_value_t = CliShotFormat::Png)]
-        format: CliShotFormat,
-        #[arg(long, default_value_t = 78)]
-        quality: u8,
-        #[arg(long)]
-        max_width: Option<u32>,
-        /// Mask dynamic/sensitive element refs with opaque boxes (repeatable)
-        #[arg(long = "mask")]
-        mask: Vec<SnapshotRef>,
-        /// Control CSS animations during capture (`allow` or `disabled`)
-        #[arg(long = "animations")]
-        animations: Option<String>,
+    /// List live attachable CDP targets (Electron/CEF/WebView2/Qt/Android/MAUI/extension windows)
+    Targets,
+    /// Attach to an existing open CDP target window/webview instead of creating a new tab
+    #[command(name = "attach-target", alias = "connect-target")]
+    AttachTarget {
+        /// Optional exact target ID or ID prefix (from `farsite targets`)
+        target: Option<String>,
+        /// Substring match against target URL or window title
+        #[arg(long = "url-match", alias = "url")]
+        url_match: Option<String>,
     },
+    /// Inspect web canvas/WebGL/SVG scenes (custom `__farsiteScene`, Phaser, Three.js, PixiJS, D3/SVG)
+    Scene {
+        /// Optional target `<canvas>` or `<svg>` ref
+        target: Option<SnapshotRef>,
+        #[arg(long, default_value_t = 64)]
+        limit: usize,
+    },
+    /// Lazy-render an optimized screenshot or change-triggered filmstrip
+    Shot(Box<ShotArgs>),
     /// Perceptual visual diff against a baseline screenshot, mapped back to @g:e refs
     DiffShot {
         baseline: String,
@@ -602,41 +568,9 @@ pub enum Commands {
         base64: bool,
     },
     /// Bidirectional visual/spatial probe: micro-crop candidate refs, reverse hit-test `--at x,y`, or query `--box x,y,w,h`
-    Probe {
-        /// Candidate `@gN:eM` refs to stitch into a compact labeled micro-crop strip
-        refs: Vec<SnapshotRef>,
-        /// Reverse hit-test screen point `x,y` -> stacked semantic refs
-        #[arg(long)]
-        at: Option<String>,
-        /// Spatial query screen box `x,y,width,height` -> intersecting visible refs
-        #[arg(long = "box")]
-        r#box: Option<String>,
-        /// Pixel padding around each cropped ref (default 8)
-        #[arg(long, default_value_t = 8)]
-        padding: u32,
-        /// Write micro-crop strip PNG to path
-        #[arg(long)]
-        out: Option<String>,
-        /// Include base64/data_uri in JSON output
-        #[arg(long)]
-        base64: bool,
-    },
+    Probe(Box<ProbeArgs>),
     /// Export page to PDF across Native, Chrome, Firefox, and WebKit
-    Pdf {
-        path: String,
-        #[arg(long)]
-        format: Option<String>,
-        #[arg(long)]
-        landscape: bool,
-        #[arg(long = "no-background")]
-        no_background: bool,
-        #[arg(long)]
-        margin: Option<String>,
-        #[arg(long = "header-template")]
-        header_template: Option<String>,
-        #[arg(long = "footer-template")]
-        footer_template: Option<String>,
-    },
+    Pdf(Box<PdfArgs>),
     /// Export captured session network history as HAR 1.2 JSON
     /// Export captured network history as a HAR 1.2 archive (optional `--scrub-pii`)
     Har {
@@ -674,12 +608,7 @@ pub enum Commands {
         op: WebAuthnSubcommand,
     },
     /// CLI assertions with exit codes (`0` pass, `1` fail, `2` error); supports `--not` negation
-    Assert {
-        #[arg(long = "not")]
-        negate: bool,
-        #[command(subcommand)]
-        op: AssertSubcommand,
-    },
+    Assert(Box<AssertArgs>),
     /// Agent-readable trace bundle & post-mortem digest (`trace start|stop|inspect`)
     Trace {
         #[command(subcommand)]
@@ -717,5 +646,115 @@ pub enum Commands {
         #[command(subcommand)]
         op: Option<DaemonSubcommand>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct WaitArgs {
+    #[arg(long = "ref")]
+    pub target: Option<SnapshotRef>,
+    #[arg(long, value_enum)]
+    pub state: Option<CliWaitState>,
+    #[arg(long)]
+    pub url: Option<String>,
+    #[arg(long)]
+    pub text: Option<String>,
+    #[arg(long = "fn")]
+    pub fn_expr: Option<String>,
+    #[arg(long = "network-idle")]
+    pub network_idle: bool,
+    /// Wait for a matching outgoing HTTP request URL glob
+    #[arg(long = "request")]
+    pub request_url: Option<String>,
+    /// Wait for a matching completed HTTP response URL glob
+    #[arg(long = "response")]
+    pub response_url: Option<String>,
+    /// Optional required HTTP status code when using `--response`
+    #[arg(long = "status")]
+    pub response_status: Option<u16>,
+    /// Race all supplied conditions and return as soon as any one matches
+    #[arg(long)]
+    pub any: bool,
+    #[arg(long, default_value_t = 5000)]
+    pub timeout: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct NetArgs {
+    #[command(subcommand)]
+    pub op: NetSubcommand,
+}
+
+#[derive(Debug, Args)]
+pub struct ShotArgs {
+    #[arg(long)]
+    pub annotate: bool,
+    #[arg(long)]
+    pub full_page: bool,
+    #[arg(long = "ref")]
+    pub target_ref: Option<SnapshotRef>,
+    #[arg(long)]
+    pub out: Option<String>,
+    #[arg(long)]
+    pub base64: bool,
+    #[arg(long)]
+    pub stdout: bool,
+    #[arg(long, value_enum, default_value_t = CliShotFormat::Png)]
+    pub format: CliShotFormat,
+    #[arg(long, default_value_t = 78)]
+    pub quality: u8,
+    #[arg(long)]
+    pub max_width: Option<u32>,
+    /// Mask dynamic/sensitive element refs with opaque boxes (repeatable)
+    #[arg(long = "mask")]
+    pub mask: Vec<SnapshotRef>,
+    /// Control CSS animations during capture (`allow` or `disabled`)
+    #[arg(long = "animations")]
+    pub animations: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ProbeArgs {
+    /// Candidate `@gN:eM` refs to stitch into a compact labeled micro-crop strip
+    pub refs: Vec<SnapshotRef>,
+    /// Reverse hit-test screen point `x,y` -> stacked semantic refs
+    #[arg(long)]
+    pub at: Option<String>,
+    /// Spatial query screen box `x,y,width,height` -> intersecting visible refs
+    #[arg(long = "box")]
+    pub r#box: Option<String>,
+    /// Pixel padding around each cropped ref (default 8)
+    #[arg(long, default_value_t = 8)]
+    pub padding: u32,
+    /// Write micro-crop strip PNG to path
+    #[arg(long)]
+    pub out: Option<String>,
+    /// Include base64/data_uri in JSON output
+    #[arg(long)]
+    pub base64: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PdfArgs {
+    pub path: String,
+    #[arg(long)]
+    pub format: Option<String>,
+    #[arg(long)]
+    pub landscape: bool,
+    #[arg(long = "no-background")]
+    pub no_background: bool,
+    #[arg(long)]
+    pub margin: Option<String>,
+    #[arg(long = "header-template")]
+    pub header_template: Option<String>,
+    #[arg(long = "footer-template")]
+    pub footer_template: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AssertArgs {
+    #[arg(long = "not")]
+    pub negate: bool,
+    #[command(subcommand)]
+    pub op: AssertSubcommand,
 }
 

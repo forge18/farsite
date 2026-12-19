@@ -433,6 +433,82 @@ pub(super) async fn dispatch_inspect_cmd(
                 Err(d) => Some(IpcResponse::Error { diagnostic: d }),
             }
         }
+        IpcCommand::Scene { target, limit } => {
+            let mut tab = match EngineTab::from_session(session, engine) {
+                Ok(t) => t,
+                Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
+            };
+            let local_id = target
+                .map(|t| farsite_runtime::split_frame_node_id(t.node_id).1)
+                .unwrap_or(0);
+            let out = match tab {
+                EngineTab::Native(_) => {
+                    let custom = tab
+                        .eval_js(
+                            "(typeof globalThis.__farsiteScene === 'function') ? JSON.stringify(globalThis.__farsiteScene()) : ''",
+                            None,
+                            std::time::Duration::from_millis(500),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|raw| (!raw.is_empty()).then(|| serde_json::from_str::<Value>(&raw).ok()).flatten());
+                    if let Some(custom_val) = custom {
+                        let nodes = if custom_val.is_array() {
+                            custom_val
+                        } else if let Some(arr) = custom_val.get("nodes").or_else(|| custom_val.get("entities")) {
+                            arr.clone()
+                        } else {
+                            json!([custom_val])
+                        };
+                        let count = nodes.as_array().map_or(0, Vec::len);
+                        Ok(json!({ "adapter": "custom", "count": count, "nodes": nodes, "engine": "native" }))
+                    } else {
+                        let snap = tab.snapshot();
+                        let nodes: Vec<Value> = snap
+                            .nodes
+                            .iter()
+                            .filter(|n| {
+                                matches!(
+                                    n.tag.as_str(),
+                                    "svg" | "rect" | "circle" | "ellipse" | "path" | "polygon" | "line" | "text" | "canvas"
+                                )
+                            })
+                            .take(*limit)
+                            .map(|n| {
+                                json!({
+                                    "id": n.id,
+                                    "name": n.name.as_deref().filter(|s| !s.is_empty()).unwrap_or(&n.tag),
+                                    "kind": n.tag,
+                                    "rect": n.rect,
+                                    "interactive": !n.listeners.is_empty(),
+                                    "data": null,
+                                })
+                            })
+                            .collect();
+                        let adapter = if nodes.is_empty() { "none" } else { "svg" };
+                        Ok(json!({ "adapter": adapter, "count": nodes.len(), "nodes": nodes, "engine": "native" }))
+                    }
+                }
+                _ => {
+                    let eng_name = tab.engine_name();
+                    let expr = format!(
+                        "globalThis.__farsiteInspectScene ? globalThis.__farsiteInspectScene({local_id}, {limit}) : JSON.stringify({{adapter:'none',count:0,nodes:[]}})"
+                    );
+                    tab.eval_js(&expr, None, std::time::Duration::from_millis(2000))
+                        .await
+                        .map(|raw| {
+                            let mut v: Value = serde_json::from_str(&raw)
+                                .unwrap_or_else(|_| json!({ "adapter": "none", "count": 0, "nodes": [] }));
+                            v["engine"] = json!(eng_name);
+                            v
+                        })
+                }
+            };
+            Some(match out {
+                Ok(value) => IpcResponse::Json { value },
+                Err(d) => IpcResponse::Error { diagnostic: d },
+            })
+        }
         IpcCommand::Coverage { op } => Some(match op {
             CoverageOp::Start { js, css } => {
                 session.coverage_active = true;

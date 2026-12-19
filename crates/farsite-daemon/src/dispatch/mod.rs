@@ -83,6 +83,7 @@ pub async fn try_dispatch_unified(
         | IpcCommand::DomInspect { .. }
         | IpcCommand::Perf
         | IpcCommand::Diag
+        | IpcCommand::Scene { .. }
         | IpcCommand::Coverage { .. } => {
             inspect::dispatch_inspect_cmd(session, engine, req, sem_opts, paint_backend).await
         }

@@ -198,7 +198,7 @@ async fn mouse_scroll_inject_shot_pdf_coverage_and_session_lifecycle() {
 
     for cmd in [
         IpcCommand::Mouse { op: MouseOp::Move { x: 10.0, y: 12.0 } },
-        IpcCommand::ScrollPage { dx: 0, dy: 200 },
+        IpcCommand::ScrollPage { dx: 0, dy: 200, target: None },
         IpcCommand::ScrollIntoView { target: btn_ref },
         IpcCommand::Frame { op: FrameOp::Current },
         IpcCommand::Highlight { target: btn_ref },

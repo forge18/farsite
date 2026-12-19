@@ -247,7 +247,7 @@ fn parse_competitor_parity_and_webkit_commands() {
     assert!(matches!(parse_req(&["get", "title"]).command, IpcCommand::Get { prop: GetProp::Title, target: None }));
     assert!(matches!(parse_req(&["is", "visible", "@g1:e2"]).command, IpcCommand::Is { state: IsState::Visible, .. }));
     assert!(matches!(parse_req(&["mouse", "move", "10", "20"]).command, IpcCommand::Mouse { op: MouseOp::Move { .. } }));
-    assert!(matches!(parse_req(&["scroll", "up", "250"]).command, IpcCommand::ScrollPage { dx: 0, dy: -250 }));
+    assert!(matches!(parse_req(&["scroll", "up", "250"]).command, IpcCommand::ScrollPage { dx: 0, dy: -250, target: None }));
     assert!(matches!(parse_req(&["frame", "switch", "1"]).command, IpcCommand::Frame { op: FrameOp::Switch { frame_id: 1 } }));
     assert!(matches!(parse_req(&["vault", "list"]).command, IpcCommand::Vault { op: VaultOp::List }));
     assert!(matches!(parse_req(&["coverage", "stop"]).command, IpcCommand::Coverage { op: CoverageOp::Stop }));
@@ -290,4 +290,16 @@ fn parse_reliability_and_probe_commands() {
     assert!(matches!(parse_req(&["probe", "--at", "120,240"]).command, IpcCommand::Probe(ProbeOp::Point { x, y }) if x == 120.0 && y == 240.0));
     assert!(matches!(parse_req(&["probe", "--box", "10,20,300,150"]).command, IpcCommand::Probe(ProbeOp::Box { x, y, width, height }) if x == 10.0 && y == 20.0 && width == 300.0 && height == 150.0));
     assert!(matches!(parse_req(&["query", "--include", "map,health"]).command, IpcCommand::Query { ref include } if include == &["map", "health"]));
+}
+
+#[test]
+fn parse_web_gap_closure_commands() {
+    assert_eq!(parse_req(&["targets"]).command, IpcCommand::Targets);
+    assert!(matches!(parse_req(&["attach-target", "TGT-1"]).command, IpcCommand::AttachTarget { target: Some(ref t), url_match: None } if t == "TGT-1"));
+    assert!(matches!(parse_req(&["connect-target", "--url-match", "localhost:3000"]).command, IpcCommand::AttachTarget { target: None, url_match: Some(ref u) } if u == "localhost:3000"));
+    assert!(matches!(parse_req(&["scene", "@g1:e2", "--limit", "40"]).command, IpcCommand::Scene { target: Some(_), limit: 40 }));
+    assert!(matches!(parse_req(&["clock", "step", "5", "--fps", "30"]).command, IpcCommand::Clock { op: ClockOp::Step { frames: 5, fps: 30 } }));
+    assert!(matches!(parse_req(&["scroll", "down", "180", "--ref", "@g1:e4"]).command, IpcCommand::ScrollPage { dx: 0, dy: 180, target: Some(_) }));
+    assert!(matches!(parse_req(&["storage", "indexeddb", "list"]).command, IpcCommand::Storage { scope: StorageScope::IndexedDb, op: StorageOp::List }));
+    assert!(matches!(parse_req(&["storage", "cache", "clear"]).command, IpcCommand::Storage { scope: StorageScope::CacheStorage, op: StorageOp::Clear }));
 }

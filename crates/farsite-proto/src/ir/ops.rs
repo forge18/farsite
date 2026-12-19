@@ -102,6 +102,12 @@ pub enum ClockOp {
     FastForward {
         ms: u64,
     },
+    Step {
+        #[serde(default = "default_step_frames")]
+        frames: u32,
+        #[serde(default = "default_step_fps")]
+        fps: u32,
+    },
     Pending,
     Next,
     Resume,
@@ -378,5 +384,13 @@ pub enum InitScriptOp {
     Add { script: String },
     List,
     Clear,
+}
+
+fn default_step_frames() -> u32 {
+    1
+}
+
+fn default_step_fps() -> u32 {
+    60
 }
 

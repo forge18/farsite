@@ -15,6 +15,9 @@ pub fn clock_js_expression(op: &ClockOp) -> String {
         ClockOp::FastForward { ms } => {
             format!("globalThis.__farsiteClock.fastForward({ms})")
         }
+        ClockOp::Step { frames, fps } => {
+            format!("globalThis.__farsiteClock.step({frames}, {fps})")
+        }
         ClockOp::Pending => "globalThis.__farsiteClock.pending()".to_string(),
         ClockOp::Next => "globalThis.__farsiteClock.next()".to_string(),
         ClockOp::Resume => "globalThis.__farsiteClock.resume()".to_string(),

@@ -346,6 +346,44 @@ pub(crate) fn execute_trusted_action(
                         tab.pending_form =
                             collect_form_submission(&tab.doc.borrow(), form_id, Some(node_id));
                     }
+                } else {
+                    let nav_href = {
+                        let d = tab.doc.borrow();
+                        let a_id = if tag == "a" {
+                            Some(node_id)
+                        } else {
+                            find_enclosing_tag(&d, node_id, "a")
+                        };
+                        a_id.and_then(|aid| {
+                            if d.attr_value(aid, "target") == Some("_blank") {
+                                return None;
+                            }
+                            let href = d.attr_value(aid, "href")?.trim();
+                            if href.is_empty()
+                                || href.starts_with('#')
+                                || href.to_ascii_lowercase().starts_with("javascript:")
+                            {
+                                return None;
+                            }
+                            let cur = d.url();
+                            if !cur.starts_with("http://") && !cur.starts_with("https://") {
+                                return None;
+                            }
+                            let resolved = crate::downloads::resolve_href(cur, href);
+                            if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                                Some(resolved)
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(action_url) = nav_href {
+                        tab.pending_form = Some(FormSubmission {
+                            method: "GET".to_string(),
+                            action_url,
+                            fields: Vec::new(),
+                        });
+                    }
                 }
             }
             Ok("click")

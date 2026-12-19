@@ -454,6 +454,8 @@ pub enum StorageScope {
     Cookies,
     Local,
     Session,
+    IndexedDb,
+    CacheStorage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -621,7 +623,12 @@ pub enum IpcCommand {
         target: SnapshotRef,
     },
     Mouse { op: MouseOp },
-    ScrollPage { dx: i32, dy: i32 },
+    ScrollPage {
+        dx: i32,
+        dy: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<SnapshotRef>,
+    },
     ScrollIntoView { target: SnapshotRef },
     TypeFocused { text: String },
     SetContent { html: String },
@@ -749,6 +756,19 @@ pub enum IpcCommand {
         op: WindowOp,
     },
     Diag,
+    Targets,
+    AttachTarget {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url_match: Option<String>,
+    },
+    Scene {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<SnapshotRef>,
+        #[serde(default = "default_scene_limit")]
+        limit: usize,
+    },
     Probe(ProbeOp),
     Shot(ShotOptions),
     DiffShot {
@@ -787,6 +807,10 @@ pub enum IpcCommand {
 
 fn default_selector_limit() -> usize {
     10
+}
+
+fn default_scene_limit() -> usize {
+    64
 }
 
 fn default_true_flag() -> bool {

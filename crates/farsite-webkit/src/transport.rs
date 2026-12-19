@@ -51,6 +51,20 @@ impl WebDriverClient {
             "acceptInsecureCerts": ignore_https_errors,
             "unhandledPromptBehavior": "ignore",
         });
+        // Optional extra WebDriver capabilities (e.g. Tauri/Wails/Dioxus `tauri:options: { application }`).
+        if let Ok(extra_caps) = std::env::var("FARSITE_WEBKIT_CAPABILITIES")
+            && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&extra_caps)
+            && let Some(dst) = always.as_object_mut()
+        {
+            for (k, v) in map {
+                dst.insert(k, v);
+            }
+        }
+        if let Ok(app_path) = std::env::var("FARSITE_TAURI_APP")
+            && !app_path.trim().is_empty()
+        {
+            always["tauri:options"] = json!({ "application": app_path.trim() });
+        }
         if let Some(p) = proxy
             && !p.is_empty()
         {

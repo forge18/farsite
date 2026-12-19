@@ -243,12 +243,36 @@ impl WebKitTab {
             .await
     }
 
+    async fn execute_async(&self, script: &str) -> Result<Value, WebKitError> {
+        self.client
+            .post(
+                &self.session_id,
+                "/execute/async",
+                json!({ "script": script, "args": [] }),
+            )
+            .await
+    }
+
     pub async fn eval(&mut self, expression: &str) -> Result<String, WebKitError> {
         let expr_json = serde_json::to_string(expression).unwrap_or_else(|_| "\"\"".into());
-        let wrapped = format!(
-            "const __r = (0, eval)({expr_json}); if (__r === undefined) return 'undefined'; if (typeof __r === 'string') return __r; try {{ return JSON.stringify(__r); }} catch (_) {{ return String(__r); }}"
-        );
-        let val = self.execute_sync(&wrapped).await?;
+        let val = if expression.trim_start().starts_with("(async")
+            || expression.contains(".then(")
+        {
+            let wrapped = format!(
+                "const __done = arguments[arguments.length - 1]; \
+                 Promise.resolve().then(() => (0, eval)({expr_json})).then((__r) => {{ \
+                   if (__r === undefined) __done('undefined'); \
+                   else if (typeof __r === 'string') __done(__r); \
+                   else {{ try {{ __done(JSON.stringify(__r)); }} catch (_) {{ __done(String(__r)); }} }} \
+                 }}, (e) => __done('Error: ' + String(e)));"
+            );
+            self.execute_async(&wrapped).await?
+        } else {
+            let wrapped = format!(
+                "const __r = (0, eval)({expr_json}); if (__r === undefined) return 'undefined'; if (typeof __r === 'string') return __r; try {{ return JSON.stringify(__r); }} catch (_) {{ return String(__r); }}"
+            );
+            self.execute_sync(&wrapped).await?
+        };
         Ok(match val {
             Value::String(s) => s,
             Value::Null => "null".into(),

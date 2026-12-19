@@ -171,6 +171,76 @@ impl<'a> EngineTab<'a> {
                     value: serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "raw": raw })),
                 })
             }
+            (this, StorageScope::IndexedDb) => {
+                let expr = match op {
+                    StorageOp::List => "(async () => { \
+                        if (!globalThis.indexedDB) return JSON.stringify({ databases: [], supported: false }); \
+                        if (typeof indexedDB.databases === 'function') { \
+                            const dbs = await indexedDB.databases(); \
+                            return JSON.stringify({ databases: dbs.map(d => ({ name: d.name, version: d.version })), count: dbs.length }); \
+                        } \
+                        return JSON.stringify({ databases: [], note: 'indexedDB.databases() unsupported in this engine' }); \
+                    })()".to_string(),
+                    StorageOp::Delete { key } => {
+                        let k = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
+                        format!("(async () => {{ \
+                            if (!globalThis.indexedDB) return JSON.stringify({{ deleted: false }}); \
+                            await new Promise((res) => {{ const r = indexedDB.deleteDatabase({k}); r.onsuccess = r.onerror = r.onblocked = () => res(); }}); \
+                            return JSON.stringify({{ database: {k}, deleted: true }}); \
+                        }})()")
+                    }
+                    StorageOp::Clear => "(async () => { \
+                        if (!globalThis.indexedDB || typeof indexedDB.databases !== 'function') return JSON.stringify({ cleared: 0 }); \
+                        const dbs = await indexedDB.databases(); \
+                        let cleared = 0; \
+                        for (const d of dbs) { \
+                            if (!d.name) continue; \
+                            await new Promise((res) => { const r = indexedDB.deleteDatabase(d.name); r.onsuccess = r.onerror = r.onblocked = () => res(); }); \
+                            cleared++; \
+                        } \
+                        return JSON.stringify({ cleared }); \
+                    })()".to_string(),
+                    _ => "JSON.stringify({ note: 'use list, delete <db>, or clear for indexeddb' })".to_string(),
+                };
+                let raw = this.eval_js(&expr, None, Duration::from_millis(2000)).await?;
+                Ok(IpcResponse::Json {
+                    value: serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "raw": raw })),
+                })
+            }
+            (this, StorageScope::CacheStorage) => {
+                let expr = match op {
+                    StorageOp::List => "(async () => { \
+                        if (!globalThis.caches) return JSON.stringify({ caches: [], supported: false }); \
+                        const names = await caches.keys(); \
+                        const out = []; \
+                        for (const n of names) { \
+                            const c = await caches.open(n); \
+                            const reqs = await c.keys(); \
+                            out.push({ name: n, entries: reqs.length, urls: reqs.slice(0, 20).map(r => r.url) }); \
+                        } \
+                        return JSON.stringify({ caches: out, count: out.length }); \
+                    })()".to_string(),
+                    StorageOp::Delete { key } => {
+                        let k = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
+                        format!("(async () => {{ \
+                            const ok = globalThis.caches ? await caches.delete({k}) : false; \
+                            return JSON.stringify({{ cache: {k}, deleted: ok }}); \
+                        }})()")
+                    }
+                    StorageOp::Clear => "(async () => { \
+                        if (!globalThis.caches) return JSON.stringify({ cleared: 0 }); \
+                        const names = await caches.keys(); \
+                        let cleared = 0; \
+                        for (const n of names) { if (await caches.delete(n)) cleared++; } \
+                        return JSON.stringify({ cleared }); \
+                    })()".to_string(),
+                    _ => "JSON.stringify({ note: 'use list, delete <cache>, or clear for cache storage' })".to_string(),
+                };
+                let raw = this.eval_js(&expr, None, Duration::from_millis(2000)).await?;
+                Ok(IpcResponse::Json {
+                    value: serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "raw": raw })),
+                })
+            }
         }
     }
 
@@ -452,5 +522,11 @@ pub(crate) fn native_storage_op(
                 }
             }
         }
+        StorageScope::IndexedDb => IpcResponse::Json {
+            value: json!({ "databases": [], "count": 0, "engine": "native" }),
+        },
+        StorageScope::CacheStorage => IpcResponse::Json {
+            value: json!({ "caches": [], "count": 0, "engine": "native" }),
+        },
     }
 }
