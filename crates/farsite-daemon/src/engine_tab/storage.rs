@@ -337,9 +337,17 @@ impl<'a> EngineTab<'a> {
         }
     }
 
-    pub fn clear_init_scripts(&mut self) {
-        if let Self::WebKit(t) = self {
-            t.clear_init_scripts();
+    pub async fn clear_init_scripts(&mut self) {
+        match self {
+            Self::Chrome(t) => {
+                let _ = t.clear_init_scripts().await;
+            }
+            Self::Firefox(t) => {
+                let _ = t.clear_init_scripts().await;
+            }
+            Self::WebKit(t) => {
+                t.clear_init_scripts();
+            }
         }
     }
 }

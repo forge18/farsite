@@ -343,7 +343,13 @@ pub(super) async fn dispatch_interact_cmd(
             },
             InitScriptOp::Clear => {
                 session.init_scripts.clear();
-                if let Ok(mut tab) = EngineTab::from_session(session, engine) {
+                for tab in session.chrome_tabs.values_mut() {
+                    let _ = tab.clear_init_scripts().await;
+                }
+                for tab in session.firefox_tabs.values_mut() {
+                    let _ = tab.clear_init_scripts().await;
+                }
+                for tab in session.webkit_tabs.values_mut() {
                     tab.clear_init_scripts();
                 }
                 IpcResponse::Json {
