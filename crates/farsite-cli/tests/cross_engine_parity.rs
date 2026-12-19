@@ -95,6 +95,7 @@ fn verify_engine_parity(
     assert!(eval_val["content"].as_str().unwrap_or("").contains("42"));
     assert!(run_cli(sock, &["--session", session, "--engine", engine, "--mask-untrusted", "map"]).contains("Sign In"));
 
+    let _ = run_cli(sock, &["--session", session, "--engine", engine, "eval", "document.activeElement.blur()"]);
     let shot_path = tmp_dir.join(format!("{engine}-base.png"));
     let shot_str = shot_path.display().to_string();
     let shot_out: serde_json::Value = serde_json::from_str(&run_cli(
@@ -138,8 +139,8 @@ fn verify_engine_parity(
 }
 
 #[tokio::test]
-async fn native_engine_parity_never_spawns_external_browsers() {
-    let sandbox = TestSandbox::new("parity-native");
+async fn chrome_engine_parity_closes_browser() {
+    let sandbox = TestSandbox::new("parity-default-chrome");
     let corpus = CorpusServer::start(&corpus_root()).await.unwrap();
     let sock_path = sandbox.socket("parity.sock");
     let _daemon = DaemonServer::start(&sock_path, sandbox_daemon_config(&sandbox)).await.unwrap();
@@ -148,7 +149,7 @@ async fn native_engine_parity_never_spawns_external_browsers() {
     let art = sandbox.dir("art");
 
     tokio::task::spawn_blocking(move || {
-        verify_engine_parity(&sock, "par-native", "native", &login_url, &art);
+        verify_engine_parity(&sock, "par-chrome", "chrome", &login_url, &art);
         let st: serde_json::Value =
             serde_json::from_str(&run_cli(&sock, &["--json", "daemon", "status"])).unwrap();
         assert!(st["value"]["chrome_pid"].is_null());
@@ -159,7 +160,7 @@ async fn native_engine_parity_never_spawns_external_browsers() {
 }
 
 #[tokio::test]
-async fn auto_engine_stays_native_for_canvas_2d() {
+async fn default_chrome_supports_canvas_2d() {
     let sandbox = TestSandbox::new("parity-auto2d");
     let gl_base = start_canvas_and_webgl_server().await;
     let sock_path = sandbox.socket("auto2d.sock");
@@ -167,10 +168,10 @@ async fn auto_engine_stays_native_for_canvas_2d() {
     let sock = sock_path.clone();
 
     tokio::task::spawn_blocking(move || {
-        let _ = run_cli(&sock, &["--session", "a2d", "--engine", "auto", "open", &format!("{gl_base}/2d")]);
+        let _ = run_cli(&sock, &["--session", "a2d", "open", &format!("{gl_base}/2d")]);
         let st: serde_json::Value =
             serde_json::from_str(&run_cli(&sock, &["--json", "daemon", "status"])).unwrap();
-        assert!(st["value"]["chrome_pid"].is_null());
+        assert!(st["value"]["chrome_pid"].is_u64());
         let _ = run_cli(&sock, &["--session", "a2d", "session", "close"]);
     })
     .await
@@ -179,7 +180,7 @@ async fn auto_engine_stays_native_for_canvas_2d() {
 
 #[cfg(feature = "live-chrome")]
 #[tokio::test]
-async fn chrome_engine_parity_pdf_checkpoint_and_webgl_auto_escalation() {
+async fn chrome_engine_parity_pdf_checkpoint_and_webgl() {
     assert!(find_chrome_binary().is_some(), "live-chrome enabled but no Chrome binary found");
     let sandbox = TestSandbox::new("parity-chrome");
     let corpus = CorpusServer::start(&corpus_root()).await.unwrap();
@@ -195,7 +196,7 @@ async fn chrome_engine_parity_pdf_checkpoint_and_webgl_auto_escalation() {
             serde_json::from_str(&run_cli(&sock, &["--json", "install", "chrome"])).unwrap();
         assert!(!inst["value"]["executable_path"].as_str().unwrap_or("").is_empty());
 
-        let gl_out = run_cli(&sock, &["--session", "agl", "--engine", "auto", "open", &format!("{gl_base}/webgl")]);
+        let gl_out = run_cli(&sock, &["--session", "agl", "open", &format!("{gl_base}/webgl")]);
         assert!(gl_out.contains("WebGL Scene"));
         let st: serde_json::Value =
             serde_json::from_str(&run_cli(&sock, &["--json", "daemon", "status"])).unwrap();

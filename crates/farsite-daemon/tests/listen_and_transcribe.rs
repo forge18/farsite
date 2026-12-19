@@ -96,8 +96,8 @@ fn wav_wrapper_and_silence_analyzer_work() {
 }
 
 #[tokio::test]
-async fn listen_captures_speech_audio_and_stt_on_native() {
-    let sandbox = TestSandbox::new("listen-native");
+async fn listen_captures_speech_audio_and_stt_on_chrome() {
+    let sandbox = TestSandbox::new("listen-chrome");
     let base = start_audio_test_server().await;
     let url = format!("{base}/");
     let mut state = DaemonState::new(DaemonConfig {
@@ -107,11 +107,11 @@ async fn listen_captures_speech_audio_and_stt_on_native() {
     });
     let tmp_dir = sandbox.path();
 
-    // 1. Native engine: open + inline `act click --listen` + custom STT command
+    // 1. Chrome: open + inline `act click --listen` + custom STT command
     let _ = state
         .handle_request(IpcRequest {
             options: RequestOptions {
-                session: Some("listen-native".into()),
+                session: Some("listen-chrome".into()),
                 ..Default::default()
             },
             command: IpcCommand::Open {
@@ -124,7 +124,7 @@ async fn listen_captures_speech_audio_and_stt_on_native() {
     let IpcResponse::Json { value: fv } = state
         .handle_request(IpcRequest {
             options: RequestOptions {
-                session: Some("listen-native".into()),
+                session: Some("listen-chrome".into()),
                 ..Default::default()
             },
             command: IpcCommand::Find(FindQuery {
@@ -139,14 +139,14 @@ async fn listen_captures_speech_audio_and_stt_on_native() {
     };
     let speak_ref = fv["hits"][0]["ref"].as_str().unwrap().parse().unwrap();
 
-    let native_wav = tmp_dir.join("native-reply.wav");
+    let chrome_wav = tmp_dir.join("chrome-reply.wav");
     let act_resp = state
         .handle_request(IpcRequest {
             options: RequestOptions {
-                session: Some("listen-native".into()),
+                session: Some("listen-chrome".into()),
                 listen: Some(ListenOptions {
                     duration_ms: Some(220),
-                    out: Some(native_wav.display().to_string()),
+                    out: Some(chrome_wav.display().to_string()),
                     base64: false,
                     transcribe: true,
                     transcribe_cmd: Some("echo STT_CUSTOM_OK:{wav}".into()),
@@ -164,19 +164,19 @@ async fn listen_captures_speech_audio_and_stt_on_native() {
         panic!("expected Json response with listen payload, got: {act_resp:?}");
     };
     let listen = &av["listen"];
-    assert_eq!(listen["engine"], "native");
+    assert_eq!(listen["engine"], "chrome");
     assert_eq!(listen["has_sound"], true);
     assert_eq!(listen["speech_synthesis"].as_array().unwrap().len(), 2);
     assert_eq!(listen["audio_events"].as_array().unwrap().len(), 1);
     let stt_str = listen["stt_transcript"].as_str().unwrap();
     assert!(
-        stt_str.starts_with("STT_CUSTOM_OK:") && stt_str.contains("native-reply.wav"),
+        stt_str.starts_with("STT_CUSTOM_OK:") && stt_str.contains("chrome-reply.wav"),
         "stt_transcript: {stt_str}"
     );
     let transcript = listen["transcript"].as_str().unwrap();
     assert!(transcript.contains("Order confirmed"), "transcript: {transcript}");
     assert!(transcript.contains("Arriving tomorrow"), "transcript: {transcript}");
-    let wav_bytes = std::fs::read(&native_wav).unwrap();
+    let wav_bytes = std::fs::read(&chrome_wav).unwrap();
     assert_eq!(&wav_bytes[0..4], b"RIFF");
     assert_eq!(&wav_bytes[8..12], b"WAVE");
 
@@ -184,7 +184,7 @@ async fn listen_captures_speech_audio_and_stt_on_native() {
     let _ = state
         .handle_request(IpcRequest {
             options: RequestOptions {
-                session: Some("listen-native".into()),
+                session: Some("listen-chrome".into()),
                 ..Default::default()
             },
             command: IpcCommand::Eval {
@@ -197,7 +197,7 @@ async fn listen_captures_speech_audio_and_stt_on_native() {
     let IpcResponse::Json { value: sv } = state
         .handle_request(IpcRequest {
             options: RequestOptions {
-                session: Some("listen-native".into()),
+                session: Some("listen-chrome".into()),
                 ..Default::default()
             },
             command: IpcCommand::Listen(ListenOptions {

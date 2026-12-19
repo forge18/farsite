@@ -31,6 +31,7 @@ pub struct DaemonServer {
     runtime_dir: Option<PathBuf>,
     tx: mpsc::UnboundedSender<EngineJob>,
     ipc_handle: JoinHandle<()>,
+    actor: Option<std::thread::JoinHandle<()>>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -64,9 +65,9 @@ impl DaemonServer {
         let sock_for_actor = socket_path.clone();
         let runtime_for_actor = runtime_dir.clone();
 
-        // Dedicated single-threaded engine actor owning `!Send` BaseDocument & QuickJS contexts
+        // Dedicated single-threaded engine actor owning browser sessions
         // plus a background reaper ticker that shuts down idle browsers and auto-exits when idle.
-        std::thread::Builder::new()
+        let actor = std::thread::Builder::new()
             .name("farsite-engine".into())
             .spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -139,6 +140,7 @@ impl DaemonServer {
             runtime_dir,
             tx,
             ipc_handle,
+            actor: Some(actor),
             shutdown_rx,
         })
     }
@@ -189,6 +191,14 @@ impl DaemonServer {
 impl Drop for DaemonServer {
     fn drop(&mut self) {
         self.ipc_handle.abort();
+        let (reply, _) = oneshot::channel();
+        let _ = self.tx.send(EngineJob {
+            request: IpcRequest { command: IpcCommand::DaemonStop, options: Default::default() },
+            reply,
+        });
+        if let Some(actor) = self.actor.take() {
+            let _ = actor.join();
+        }
         remove_pid_record_in(&self.socket_path, self.runtime_dir.as_deref());
         let _ = std::fs::remove_file(&self.socket_path);
     }

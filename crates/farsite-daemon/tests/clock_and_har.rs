@@ -65,8 +65,8 @@ const CLOCK_HTML: &str = r#"<!doctype html>
 </html>"#;
 
 #[tokio::test]
-async fn native_virtual_clock_freeze_pending_next_fast_forward_and_resume() {
-    let sb = TestSandbox::new("phase10_clock_native");
+async fn chrome_virtual_clock_freeze_pending_next_fast_forward_and_resume() {
+    let sb = TestSandbox::new("phase10_clock_chrome");
     let base = start_clock_har_server().await;
     let mut daemon = isolated_daemon(&sb);
     let opts = RequestOptions::default();
@@ -184,8 +184,8 @@ async fn native_virtual_clock_freeze_pending_next_fast_forward_and_resume() {
 }
 
 #[tokio::test]
-async fn native_har_export_scrubs_pii_and_replays_ignoring_volatile_params() {
-    let sb = TestSandbox::new("phase10_har_native");
+async fn chrome_har_export_scrubs_pii_and_replays_ignoring_volatile_params() {
+    let sb = TestSandbox::new("phase10_har_chrome");
     let base = start_clock_har_server().await;
     let mut daemon = isolated_daemon(&sb);
     let opts = RequestOptions {

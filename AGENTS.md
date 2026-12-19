@@ -5,7 +5,7 @@ Agent-first, cross-OS (macOS, Linux, Windows) browser automation engine and CLI 
 ## Non-Negotiable Product Boundaries
 
 - **CLI + `skills/farsite/SKILL.md` only — zero MCP / WebMCP.** Never add an MCP server or MCP transport.
-- **Zero Playwright, Puppeteer, or Node.js dependencies.** Native Rust engine (`--engine native`) is the default; Chrome uses direct CDP (`farsite-cdp`) and Firefox uses direct W3C WebDriver BiDi (`farsite-bidi`).
+- **Zero Playwright, Puppeteer, or Node.js dependencies.** Chrome is the default and uses direct CDP (`farsite-cdp`), Firefox uses direct W3C WebDriver BiDi (`farsite-bidi`), and WebKit uses W3C WebDriver (`farsite-webkit`).
 - **Zero browser UI chrome** in headed/attached mode.
 - **Cross-OS paths:** Normalize every user-supplied path via `farsite_proto::normalize_os_path` and `format_display_path`. Keep Windows `x86_64-pc-windows-gnu` clippy green.
 - **No GitHub Actions workflows** (`.github/workflows/`).

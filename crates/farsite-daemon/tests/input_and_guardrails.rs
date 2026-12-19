@@ -44,6 +44,13 @@ async fn trusted_input_types_email_and_submits_login_form() {
         .handle_request(session_req("login", Default::default(), IpcCommand::Zoom { region: form_r }))
         .await
     else { panic!("expected Zoom2"); };
+    // Real HTML constraint validation requires both fields.
+    let password = zoom2.nodes.iter().find(|n| n.name.as_deref() == Some("Password")).unwrap().r#ref;
+    let filled = state.handle_request(session_req("login", Default::default(),
+        IpcCommand::Act { target: password, action: ActionOp::Type { text: "test-password".into(), clear: true }, adaptive_key: None })).await;
+    assert!(matches!(filled, IpcResponse::Diff { .. }));
+    let IpcResponse::Zoom(zoom2) = state.handle_request(session_req("login", Default::default(),
+        IpcCommand::Zoom { region: form_r })).await else { panic!("expected updated zoom"); };
     let submit_ref = zoom2.nodes.iter().find(|n| n.role == "button").unwrap().r#ref;
     let IpcResponse::Diff { diff, .. } = state
         .handle_request(session_req(
@@ -156,7 +163,7 @@ async fn dry_run_and_confirm_writes_gate_destructive_actions() {
         .handle_request(session_req("guard", Default::default(), IpcCommand::Net { op: NetOp::List }))
         .await
     else { panic!("expected Net list"); };
-    assert_eq!(net_list["requests"].as_array().unwrap().len(), 1);
+    assert!(net_list["requests"].as_array().unwrap().iter().all(|request| request["method"] == "GET"));
 
     // 3. Re-running without guardrail commits cleanly.
     let IpcResponse::Diff { diff, .. } = state

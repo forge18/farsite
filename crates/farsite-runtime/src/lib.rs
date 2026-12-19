@@ -1,6 +1,6 @@
 //! Shared browser-side JS runtime, multi-frame snapshot stitching, storage/checkpoint IR,
 //! HAR serialization, emulation JS builders, multiplexed JSON-RPC WebSocket transport,
-//! frame-ID packing, key dispatch metadata, and profile locks shared across Native (`farsite-js`),
+//! frame-ID packing, key dispatch metadata, and profile locks shared across
 //! Chrome (`farsite-cdp`), Firefox (`farsite-bidi`), and WebKit (`farsite-webkit`).
 
 pub mod js_eval;
@@ -25,7 +25,7 @@ pub use ws_rpc::{JsonRpcEvent, JsonRpcWsClient, JsonRpcWsError, RpcDialect};
 
 use std::path::{Path, PathBuf};
 
-/// Pure ES2020 helper shims injected into BOTH Native QuickJS and real browsers (Chrome/Firefox/WebKit).
+/// Pure ES2020 helper shims injected into real browsers (Chrome/Firefox/WebKit).
 pub const COMMON_SHIMS_JS: &str = include_str!("js/shims_common.js");
 
 /// Full browser preload script combining shared ES2020 helpers and DOM/Shadow/Vitals/Network observers.

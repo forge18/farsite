@@ -1,5 +1,5 @@
 //! Web-first assertions (`assert`), single-value getters (`get`), boolean state checks (`is`),
-//! and PDF margin parsing shared across all four browser engines.
+//! and PDF margin parsing shared across all three browser engines.
 
 use crate::wait::url_matches_glob;
 use farsite_proto::{
@@ -430,13 +430,9 @@ pub fn evaluate_get_prop(
             let is_pw = n.tag.eq_ignore_ascii_case("input")
                 && n.attr("type")
                     .is_some_and(|t| t.eq_ignore_ascii_case("password"));
-            let attr_val = n.attr(name).map(|v| {
-                if is_pw && name.eq_ignore_ascii_case("value") && !v.is_empty() {
-                    "[REDACTED]"
-                } else {
-                    v
-                }
-            });
+            let attr_val = if is_pw && name.eq_ignore_ascii_case("value")
+                && (n.value.as_deref().is_some_and(|v| !v.is_empty()) || n.attr(name).is_some_and(|v| !v.is_empty()))
+            { Some("[REDACTED]") } else { n.attr(name) };
             Ok(json!({ "prop": "attr", "name": name, "target": target, "value": attr_val }))
         }
         GetProp::Box => {
@@ -672,7 +668,7 @@ mod tests {
         };
         let snap = PageSnapshot {
             url: "https://app.test/items/42".into(), title: "Item 42".into(), generation: 1,
-            engine: EngineKind::Native, viewport: (800, 600), frames: Vec::new(),
+            engine: EngineKind::Chrome, viewport: (800, 600), frames: Vec::new(),
             nodes: vec![node], dirty_ids: Vec::new(), removed_refs: Vec::new(), active_dialog: None,
         };
         let graph = SemanticGraph::from_snapshot(&snap, Default::default());

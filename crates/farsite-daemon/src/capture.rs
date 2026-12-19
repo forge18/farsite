@@ -1,5 +1,5 @@
 //! Bounded inline screenshot and timed filmstrip capture helpers shared across
-//! `native`, `chrome`, and `firefox` engines.
+//! `chrome`, `firefox`, and `webkit` engines.
 
 use farsite_paint::{RenderedFrame, compose_filmstrip, optimize_frame};
 use farsite_proto::{

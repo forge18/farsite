@@ -4,10 +4,7 @@ members = [
     "crates/farsite-proto",
     "crates/farsite-runtime",
     "crates/farsite-net",
-    "crates/farsite-dom",
-    "crates/farsite-layout",
     "crates/farsite-paint",
-    "crates/farsite-js",
     "crates/farsite-semantic",
     "crates/farsite-cache",
     "crates/farsite-scan",
@@ -17,7 +14,6 @@ members = [
     "crates/farsite-daemon",
     "crates/farsite-cli",
     "crates/farsite-testkit",
-    "tools/wpt-runner",
     "tools/bench-runner",
 ]
 
@@ -38,10 +34,7 @@ all = { level = "warn", priority = -1 }
 farsite-proto = { path = "crates/farsite-proto" }
 farsite-runtime = { path = "crates/farsite-runtime" }
 farsite-net = { path = "crates/farsite-net" }
-farsite-dom = { path = "crates/farsite-dom" }
-farsite-layout = { path = "crates/farsite-layout" }
 farsite-paint = { path = "crates/farsite-paint" }
-farsite-js = { path = "crates/farsite-js" }
 farsite-semantic = { path = "crates/farsite-semantic" }
 farsite-cache = { path = "crates/farsite-cache" }
 farsite-scan = { path = "crates/farsite-scan" }
@@ -58,6 +51,7 @@ futures-util = "0.3"
 getrandom = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 png = "0.18"
+scraper = { version = "0.29", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
@@ -68,17 +62,7 @@ url = { version = "2.5", features = ["serde"] }
 # Networking (HTTP/1.1 + HTTP/2 over rustls)
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "charset", "system-proxy", "cookies", "gzip", "brotli", "deflate"] }
 
-# Verified engine stack (Section 2.5 of PLAN.md)
-accesskit = "0.25"
-blitz-dom = "0.3.0-beta.8"
-blitz-html = "0.3.0-beta.8"
-blitz-paint = "0.3.0-beta.8"
-blitz-traits = "0.3.0-beta.8"
-anyrender = "0.16.0"
-anyrender_vello = "0.17.0"
-anyrender_vello_cpu = "0.20.0"
-winit = "0.30.13"
-rquickjs = { version = "0.15.0", features = ["futures", "loader", "rust-alloc", "classes", "macro", "array-buffer", "properties"] }
+# JavaScript static analysis
 oxc_allocator = "0.158"
 oxc_ast = "0.158"
 oxc_ast_visit = "0.158"

@@ -462,6 +462,7 @@ impl WebKitTab {
             ))
             .await?;
         self.install_runtime().await;
+        self.generation += 1;
         self.refresh_snapshot(sem_opts).await?;
         Ok(())
     }

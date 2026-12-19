@@ -62,14 +62,14 @@ fn req(session: &str, opts: RequestOptions, command: IpcCommand) -> IpcRequest {
 }
 
 #[tokio::test]
-async fn tablet_landscape_dark_mode_and_touch_gestures_work_on_native() {
+async fn tablet_landscape_dark_mode_and_touch_gestures_work_on_chrome() {
     let base = spawn_touch_page().await;
     let mut state = DaemonState::new(DaemonConfig::default());
 
-    // 1. Native engine: iPad Pro in landscape (1366x1024) + dark mode + reduced motion + tap/swipe
+    // 1. Chrome: iPad Pro in landscape (1366x1024) + dark mode + reduced motion + tap/swipe
     let open = state
         .handle_request(req(
-            "ipad-native",
+            "ipad-chrome",
             RequestOptions {
                 device: Some("ipad-pro".into()),
                 landscape: true,
@@ -85,7 +85,7 @@ async fn tablet_landscape_dark_mode_and_touch_gestures_work_on_native() {
 
     let IpcResponse::Text { content: info } = state
         .handle_request(req(
-            "ipad-native",
+            "ipad-chrome",
             RequestOptions::default(),
             IpcCommand::Eval {
                 expression: "window.innerWidth + 'x' + window.innerHeight + '|' + screen.orientation.type + '|' + matchMedia('(orientation: landscape)').matches + '|' + matchMedia('(pointer: coarse)').matches".into(),
@@ -99,7 +99,7 @@ async fn tablet_landscape_dark_mode_and_touch_gestures_work_on_native() {
 
     let _ = state
         .handle_request(req(
-            "ipad-native",
+            "ipad-chrome",
             RequestOptions::default(),
             IpcCommand::Emulate(EmulateConfig {
                 color_scheme: Some("dark".into()),
@@ -110,7 +110,7 @@ async fn tablet_landscape_dark_mode_and_touch_gestures_work_on_native() {
         .await;
     let IpcResponse::Text { content: media } = state
         .handle_request(req(
-            "ipad-native",
+            "ipad-chrome",
             RequestOptions::default(),
             IpcCommand::Eval {
                 expression: "matchMedia('(prefers-color-scheme: dark)').matches + '|' + matchMedia('(prefers-reduced-motion: reduce)').matches".into(),
@@ -124,7 +124,7 @@ async fn tablet_landscape_dark_mode_and_touch_gestures_work_on_native() {
 
     let IpcResponse::Json { value: f } = state
         .handle_request(req(
-            "ipad-native",
+            "ipad-chrome",
             RequestOptions::default(),
             IpcCommand::Find(FindQuery {
                 query: "swipe card".into(),
@@ -140,7 +140,7 @@ async fn tablet_landscape_dark_mode_and_touch_gestures_work_on_native() {
 
     let _ = state
         .handle_request(req(
-            "ipad-native",
+            "ipad-chrome",
             RequestOptions::default(),
             IpcCommand::Act {
                 target: card_ref,
@@ -156,7 +156,7 @@ async fn tablet_landscape_dark_mode_and_touch_gestures_work_on_native() {
 
     let IpcResponse::Text { content: log } = state
         .handle_request(req(
-            "ipad-native",
+            "ipad-chrome",
             RequestOptions::default(),
             IpcCommand::Eval {
                 expression: "document.getElementById('log').textContent".into(),
@@ -166,7 +166,11 @@ async fn tablet_landscape_dark_mode_and_touch_gestures_work_on_native() {
     else {
         panic!("expected Text");
     };
-    assert_eq!(log, "touchstart:true,touchmove:true,touchend:true");
+    let events: Vec<_> = log.split(',').collect();
+    assert_eq!(events.first(), Some(&"touchstart:true"));
+    assert_eq!(events.last(), Some(&"touchend:true"));
+    assert!(events[1..events.len()-1].iter().all(|e| *e == "touchmove:true"));
+    assert!(events.len() >= 3);
 }
 
 #[cfg(feature = "live-chrome")]

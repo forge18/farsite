@@ -19,6 +19,8 @@ use farsite_scan::{
 use farsite_semantic::SemanticOptions;
 use serde_json::{Value, json};
 
+const HTTP_REQUEST_ID_BASE: u64 = 1 << 40;
+
 pub(super) async fn dispatch_net_cmd(
     session: &mut Session,
     engine: EngineKind,
@@ -29,11 +31,8 @@ pub(super) async fn dispatch_net_cmd(
             let net = session.net.clone();
             let eng = engine_label(engine);
             let mut har = match EngineTab::from_session(session, engine) {
-                Ok(mut tab) => tab.har_json(&net).await,
-                Err(_) if matches!(engine, EngineKind::Native | EngineKind::Auto) => {
-                    crate::engine_tab::native_har_json(&net)
-                }
-                Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
+                Ok(mut tab) => tab.har_json().await,
+                Err(_) => crate::engine_tab::http_har_json(&net),
             };
             sanitize_har_json(&mut har, *scrub_pii);
             let count = har["log"]["entries"].as_array().map_or(0, Vec::len);
@@ -42,8 +41,10 @@ pub(super) async fn dispatch_net_cmd(
                 let _ = std::fs::create_dir_all(parent);
             }
             Some(
-                match std::fs::write(&norm, serde_json::to_string_pretty(&har).unwrap_or_default())
-                {
+                match std::fs::write(
+                    &norm,
+                    serde_json::to_string_pretty(&har).unwrap_or_default(),
+                ) {
                     Ok(()) => IpcResponse::Json {
                         value: json!({
                             "path": farsite_proto::format_display_path(&norm),
@@ -53,7 +54,10 @@ pub(super) async fn dispatch_net_cmd(
                         }),
                     },
                     Err(e) => IpcResponse::Error {
-                        diagnostic: diag(DiagnosticCode::Detached, format!("failed to write HAR: {e}")),
+                        diagnostic: diag(
+                            DiagnosticCode::Detached,
+                            format!("failed to write HAR: {e}"),
+                        ),
                     },
                 },
             )
@@ -79,10 +83,8 @@ pub(super) async fn dispatch_net_cmd(
                 Ok(mut tab) => {
                     let base_url = tab.url();
                     let inline = tab.inline_scripts().await;
-                    if tab.engine_kind() == EngineKind::Native {
-                        synthesize_api_actions(&base_url, &inline, &net)
-                    } else {
-                        let exs = tab.captured_api_exchanges(&net).await;
+                    {
+                        let exs = tab.captured_api_exchanges().await;
                         synthesize_api_actions_from_exchanges(&base_url, &inline, &exs)
                     }
                 }
@@ -102,10 +104,8 @@ pub(super) async fn dispatch_net_cmd(
                 Ok(mut tab) => {
                     let base_url = tab.url();
                     let inline = tab.inline_scripts().await;
-                    if tab.engine_kind() == EngineKind::Native {
-                        synthesize_api_actions(&base_url, &inline, &net)
-                    } else {
-                        let exs = tab.captured_api_exchanges(&net).await;
+                    {
+                        let exs = tab.captured_api_exchanges().await;
                         synthesize_api_actions_from_exchanges(&base_url, &inline, &exs)
                     }
                 }
@@ -129,6 +129,7 @@ pub(super) async fn dispatch_net_cmd(
             if let Some((ck, cv)) = action.csrf_header {
                 hdrs.push((ck, cv));
             }
+            inherit_browser_cookies(session, engine, &action.sample_url).await;
             Some(
                 match session
                     .net
@@ -137,12 +138,8 @@ pub(super) async fn dispatch_net_cmd(
                 {
                     Ok(resp) => {
                         let body_text = resp.text();
-                        let results = evaluate_assertions(
-                            resp.status,
-                            &resp.headers,
-                            &body_text,
-                            assertions,
-                        );
+                        let results =
+                            evaluate_assertions(resp.status, &resp.headers, &body_text, assertions);
                         let failed: Vec<&str> = results
                             .iter()
                             .filter(|r| !r.passed)
@@ -158,7 +155,7 @@ pub(super) async fn dispatch_net_cmd(
                         }
                         IpcResponse::Json {
                             value: json!({
-                                "id": resp.id,
+                                "id": HTTP_REQUEST_ID_BASE + resp.id,
                                 "method": action.method,
                                 "url": resp.final_url,
                                 "status": resp.status,
@@ -207,24 +204,28 @@ pub(super) async fn dispatch_net_cmd(
                 return Some(IpcResponse::Error {
                     diagnostic: diag(
                         DiagnosticCode::BlockedByGuardrail,
-                        format!("CONFIRM_WRITES: {upper_method} {resolved_url} requires explicit confirmation"),
+                        format!(
+                            "CONFIRM_WRITES: {upper_method} {resolved_url} requires explicit confirmation"
+                        ),
                     ),
                 });
             }
+            inherit_browser_cookies(session, engine, &resolved_url).await;
             Some(
                 match session
                     .net
-                    .fetch(&upper_method, &resolved_url, &resolved_headers, resolved_body)
+                    .fetch(
+                        &upper_method,
+                        &resolved_url,
+                        &resolved_headers,
+                        resolved_body,
+                    )
                     .await
                 {
                     Ok(resp) => {
                         let body_text = resp.text();
-                        let results = evaluate_assertions(
-                            resp.status,
-                            &resp.headers,
-                            &body_text,
-                            assertions,
-                        );
+                        let results =
+                            evaluate_assertions(resp.status, &resp.headers, &body_text, assertions);
                         let failed: Vec<&str> = results
                             .iter()
                             .filter(|r| !r.passed)
@@ -240,7 +241,7 @@ pub(super) async fn dispatch_net_cmd(
                         }
                         IpcResponse::Json {
                             value: json!({
-                                "id": resp.id,
+                                "id": HTTP_REQUEST_ID_BASE + resp.id,
                                 "method": upper_method,
                                 "url": resp.final_url,
                                 "status": resp.status,
@@ -319,20 +320,50 @@ pub(super) async fn dispatch_net(
     let eng = engine_label(engine);
     match op {
         NetOp::List => match EngineTab::from_session(session, engine) {
-            Ok(mut tab) => IpcResponse::Json {
-                value: json!({ "requests": tab.network_history_json(&net, false).await }),
-            },
-            Err(_) if matches!(engine, EngineKind::Native | EngineKind::Auto) => {
+            Ok(mut tab) => {
+                let mut entries = tab.network_history_json(false).await;
+                entries.extend(http_history(&net));
                 IpcResponse::Json {
-                    value: json!({
-                        "requests": crate::engine_tab::native_network_history_json(&net, false),
-                    }),
+                    value: json!({ "requests": entries }),
                 }
             }
-            Err(d) => IpcResponse::Error { diagnostic: d },
+            Err(_) => IpcResponse::Json {
+                value: json!({
+                    "requests": http_history(&net),
+                }),
+            },
+        },
+        NetOp::Inspect { request_id } if *request_id >= HTTP_REQUEST_ID_BASE => {
+            match crate::engine_tab::http_network_inspect(&net, *request_id - HTTP_REQUEST_ID_BASE)
+            {
+                Some(mut value) => {
+                    value["id"] = json!(request_id);
+                    IpcResponse::Json { value }
+                }
+                None => IpcResponse::Error {
+                    diagnostic: diag(DiagnosticCode::Detached, "HTTP request not found"),
+                },
+            }
+        }
+        NetOp::Body { request_id } if *request_id >= HTTP_REQUEST_ID_BASE => {
+            match crate::engine_tab::http_response_body(&net, *request_id - HTTP_REQUEST_ID_BASE) {
+                Ok(content) => IpcResponse::Text { content },
+                Err(diagnostic) => IpcResponse::Error { diagnostic },
+            }
+        }
+        NetOp::Curl {
+            request_id,
+            include_auth,
+        } if *request_id >= HTTP_REQUEST_ID_BASE => match crate::engine_tab::http_curl_for_request(
+            &net,
+            *request_id - HTTP_REQUEST_ID_BASE,
+            *include_auth,
+        ) {
+            Ok(content) => IpcResponse::Text { content },
+            Err(diagnostic) => IpcResponse::Error { diagnostic },
         },
         NetOp::Inspect { request_id } => match EngineTab::from_session(session, engine) {
-            Ok(mut tab) => match tab.network_inspect(&net, *request_id).await {
+            Ok(mut tab) => match tab.network_inspect(*request_id).await {
                 Some(value) => IpcResponse::Json { value },
                 None => IpcResponse::Error {
                     diagnostic: diag(
@@ -341,47 +372,40 @@ pub(super) async fn dispatch_net(
                     ),
                 },
             },
-            Err(_) if matches!(engine, EngineKind::Native | EngineKind::Auto) => {
-                match crate::engine_tab::native_network_inspect(&net, *request_id) {
-                    Some(value) => IpcResponse::Json { value },
-                    None => IpcResponse::Error {
-                        diagnostic: diag(
-                            DiagnosticCode::Detached,
-                            format!("request id {request_id} not found"),
-                        ),
-                    },
-                }
-            }
-            Err(d) => IpcResponse::Error { diagnostic: d },
+            Err(_) => match crate::engine_tab::http_network_inspect(&net, *request_id) {
+                Some(value) => IpcResponse::Json { value },
+                None => IpcResponse::Error {
+                    diagnostic: diag(
+                        DiagnosticCode::Detached,
+                        format!("request id {request_id} not found"),
+                    ),
+                },
+            },
         },
         NetOp::Body { request_id } => match EngineTab::from_session(session, engine) {
-            Ok(mut tab) => match tab.response_body(&net, *request_id).await {
+            Ok(mut tab) => match tab.response_body(*request_id).await {
                 Ok(content) => IpcResponse::Text { content },
                 Err(d) => IpcResponse::Error { diagnostic: d },
             },
-            Err(_) if matches!(engine, EngineKind::Native | EngineKind::Auto) => {
-                match crate::engine_tab::native_response_body(&net, *request_id) {
-                    Ok(content) => IpcResponse::Text { content },
-                    Err(d) => IpcResponse::Error { diagnostic: d },
-                }
-            }
-            Err(d) => IpcResponse::Error { diagnostic: d },
+            Err(_) => match crate::engine_tab::http_response_body(&net, *request_id) {
+                Ok(content) => IpcResponse::Text { content },
+                Err(d) => IpcResponse::Error { diagnostic: d },
+            },
         },
         NetOp::Curl {
             request_id,
             include_auth,
         } => match EngineTab::from_session(session, engine) {
-            Ok(mut tab) => match tab.curl_for_request(&net, *request_id, *include_auth).await {
+            Ok(mut tab) => match tab.curl_for_request(*request_id).await {
                 Ok(content) => IpcResponse::Text { content },
                 Err(d) => IpcResponse::Error { diagnostic: d },
             },
-            Err(_) if matches!(engine, EngineKind::Native | EngineKind::Auto) => {
-                match crate::engine_tab::native_curl_for_request(&net, *request_id, *include_auth) {
+            Err(_) => {
+                match crate::engine_tab::http_curl_for_request(&net, *request_id, *include_auth) {
                     Ok(content) => IpcResponse::Text { content },
                     Err(d) => IpcResponse::Error { diagnostic: d },
                 }
             }
-            Err(d) => IpcResponse::Error { diagnostic: d },
         },
         NetOp::Mock {
             url_pattern,
@@ -448,7 +472,10 @@ pub(super) async fn dispatch_net(
         }
         NetOp::RouteHits { url_pattern } => {
             let (label, hits) = match EngineTab::from_session(session, engine) {
-                Ok(mut tab) => (tab.engine_name(), tab.route_hits(&net, url_pattern.as_deref()).await),
+                Ok(mut tab) => (
+                    tab.engine_name(),
+                    tab.route_hits(url_pattern.as_deref()).await,
+                ),
                 Err(_) => (eng, net.route_hits(url_pattern.as_deref())),
             };
             let total: usize = hits.values().sum();
@@ -544,14 +571,13 @@ pub(super) async fn dispatch_net(
                 for rule in rules {
                     let _ = tab.add_mock(rule).await;
                 }
-                if *strict && !matches!(engine, EngineKind::Native | EngineKind::Auto) {
+                if *strict {
                     let _ = tab
                         .emulate(
                             &EmulateConfig {
                                 offline: Some(true),
                                 ..EmulateConfig::default()
                             },
-                            &net,
                             SemanticOptions::default(),
                         )
                         .await;
@@ -659,4 +685,68 @@ pub(super) async fn dispatch_download(
             }
         }
     }
+}
+
+// Only import cookies valid for the requested host. The HTTP cookie jar enforces
+// path, secure transport, and domain rules again when following redirects.
+async fn inherit_browser_cookies(session: &mut Session, engine: EngineKind, url: &str) {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return;
+    };
+    let Some(host) = parsed.host_str() else {
+        return;
+    };
+    let Ok(mut tab) = EngineTab::from_session(session, engine) else {
+        return;
+    };
+    let Ok(cookies) = tab.get_cookies_raw().await else {
+        return;
+    };
+    for cookie in cookies {
+        if cookie.get("partitionKey").is_some() {
+            continue;
+        }
+        let (Some(name), Some(value), Some(domain), Some(path)) = (
+            cookie["name"].as_str(),
+            cookie["value"]
+                .as_str()
+                .or_else(|| cookie["value"]["value"].as_str()),
+            cookie["domain"].as_str(),
+            cookie["path"].as_str(),
+        ) else {
+            continue;
+        };
+        let domain_name = domain.trim_start_matches('.');
+        let is_domain_cookie = domain.starts_with('.');
+        if host != domain_name && (!is_domain_cookie || !host.ends_with(domain)) {
+            continue;
+        }
+        if [name, value, path, domain]
+            .iter()
+            .any(|part| part.contains([';', '\r', '\n']))
+        {
+            continue;
+        }
+        let mut scoped = format!("{name}={value}; Path={path}");
+        if is_domain_cookie {
+            scoped.push_str(&format!("; Domain={domain}"));
+        }
+        if cookie["secure"] == true {
+            scoped.push_str("; Secure");
+        }
+        if cookie["httpOnly"] == true {
+            scoped.push_str("; HttpOnly");
+        }
+        session.net.import_scoped_cookie(url, &scoped);
+    }
+}
+
+fn http_history(net: &farsite_net::NetClient) -> Vec<Value> {
+    let mut history = crate::engine_tab::http_network_history_json(net, false);
+    for exchange in &mut history {
+        if let Some(id) = exchange["id"].as_u64() {
+            exchange["id"] = json!(HTTP_REQUEST_ID_BASE + id);
+        }
+    }
+    history
 }

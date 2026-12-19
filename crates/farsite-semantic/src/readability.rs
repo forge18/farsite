@@ -1,9 +1,8 @@
 //! Mozilla-Readability-style full-page content extraction (`farsite read`) and link inventory (`farsite links`).
 //! Strips navigation/chrome/ads/boilerplate and converts main article content to clean GitHub-Flavored Markdown.
 
-use farsite_dom::SimDocument;
-use farsite_layout::to_page_snapshot;
 use farsite_proto::{NodeState, PageSnapshot, RawNode, ReadFormat};
+use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -49,7 +48,7 @@ const BOILERPLATE_TOKENS: &[&str] = &[
     "modal",
 ];
 
-/// Extract clean Readability content from a `PageSnapshot` (works identically across all 4 engines).
+/// Extract clean Readability content from a `PageSnapshot` (works identically across all three engines).
 pub fn extract_readability(snapshot: &PageSnapshot, format: ReadFormat) -> ReadabilityReport {
     let by_id: HashMap<u64, &RawNode> = snapshot.nodes.iter().map(|n| (n.id, n)).collect();
     let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
@@ -111,7 +110,10 @@ pub fn extract_readability(snapshot: &PageSnapshot, format: ReadFormat) -> Reada
 }
 
 /// Extract all `<a href>` links from a `PageSnapshot`, resolving relative URLs against `snapshot.url`.
-pub fn extract_links_from_snapshot(snapshot: &PageSnapshot, same_origin: bool) -> Vec<ExtractedLink> {
+pub fn extract_links_from_snapshot(
+    snapshot: &PageSnapshot,
+    same_origin: bool,
+) -> Vec<ExtractedLink> {
     let base_origin = url_origin(&snapshot.url);
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
@@ -166,12 +168,76 @@ pub fn extract_html_readability_and_links(
     format: ReadFormat,
     same_origin_links: bool,
 ) -> (ReadabilityReport, Vec<ExtractedLink>) {
-    let mut doc = SimDocument::from_html(html, url, 1280, 720);
-    doc.resolve();
-    let snap = to_page_snapshot(&doc);
+    let snap = static_html_snapshot(url, html);
     let report = extract_readability(&snap, format);
     let links = extract_links_from_snapshot(&snap, same_origin_links);
     (report, links)
+}
+
+// Crawl operates on HTTP responses without executing scripts or launching a browser.
+fn static_html_snapshot(url: &str, html: &str) -> PageSnapshot {
+    let document = Html::parse_document(html);
+    let title = document
+        .select(&Selector::parse("title").expect("valid selector"))
+        .next()
+        .map(|node| node.text().collect::<String>())
+        .unwrap_or_default();
+    let elements = document
+        .select(&Selector::parse("*").expect("valid selector"))
+        .collect::<Vec<_>>();
+    let ids: HashMap<_, _> = elements
+        .iter()
+        .enumerate()
+        .map(|(index, element)| (element.id(), index as u64 + 1))
+        .collect();
+    let nodes = elements
+        .iter()
+        .map(|element| {
+            let value = element.value();
+            let attrs = value
+                .attrs()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            let hidden =
+                value.attr("hidden").is_some() || value.attr("aria-hidden") == Some("true");
+            RawNode {
+                id: ids[&element.id()],
+                parent_id: element
+                    .parent()
+                    .and_then(|parent| ids.get(&parent.id()).copied()),
+                frame_id: 0,
+                tag: value.name().into(),
+                role: value.attr("role").unwrap_or_default().into(),
+                name: value.attr("aria-label").map(str::to_string),
+                value: None,
+                attrs,
+                text: element.text().collect::<Vec<_>>().join(" "),
+                states: if hidden {
+                    vec![NodeState::Hidden]
+                } else {
+                    Vec::new()
+                },
+                rect: None,
+                occluded_by: None,
+                listeners: Vec::new(),
+                opacity: 1.0,
+                offscreen: false,
+                untrusted_content: false,
+            }
+        })
+        .collect();
+    PageSnapshot {
+        url: url.into(),
+        title,
+        generation: 1,
+        engine: farsite_proto::EngineKind::Chrome,
+        viewport: (0, 0),
+        frames: Vec::new(),
+        nodes,
+        dirty_ids: Vec::new(),
+        removed_refs: Vec::new(),
+        active_dialog: None,
+    }
 }
 
 fn is_boilerplate_snapshot(node: &RawNode) -> bool {
@@ -212,9 +278,11 @@ fn pick_best_snapshot_root(
             return Some(n.id);
         }
     }
-    if let Some(n) = snapshot.nodes.iter().find(|n| {
-        n.role.eq_ignore_ascii_case("main") && !n.states.contains(&NodeState::Hidden)
-    }) {
+    if let Some(n) = snapshot
+        .nodes
+        .iter()
+        .find(|n| n.role.eq_ignore_ascii_case("main") && !n.states.contains(&NodeState::Hidden))
+    {
         return Some(n.id);
     }
     // Score containers by non-link text length.
@@ -392,7 +460,9 @@ fn render_snapshot_node(
         && !kids.is_empty()
     {
         for &k in kids {
-            render_snapshot_node(k, by_id, children, base_url, format, blocks, seen_text, visited);
+            render_snapshot_node(
+                k, by_id, children, base_url, format, blocks, seen_text, visited,
+            );
         }
         return;
     }
@@ -414,7 +484,8 @@ fn render_snapshot_inline(
     let kids = children.get(&id);
     if kids.is_none_or(|k| k.is_empty()) {
         let t = collapse_ws(&node.text);
-        if md && node.tag.eq_ignore_ascii_case("a")
+        if md
+            && node.tag.eq_ignore_ascii_case("a")
             && let Some(href) = node.attr("href")
             && !t.is_empty()
         {

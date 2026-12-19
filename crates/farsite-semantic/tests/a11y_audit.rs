@@ -38,7 +38,7 @@ fn mk_node(
 #[test]
 fn a11y_audit_catches_wcag_violations_and_diffs_fixes() {
     let broken = PageSnapshot {
-        engine: EngineKind::Native,
+        engine: EngineKind::Chrome,
         url: "https://a11y.test/broken".into(),
         title: String::new(),
         generation: 1,
@@ -92,7 +92,7 @@ fn a11y_audit_catches_wcag_violations_and_diffs_fixes() {
 #[test]
 fn aria_snapshot_diff_and_zero_llm_schema_extraction() {
     let snap = PageSnapshot {
-        engine: EngineKind::Native,
+        engine: EngineKind::Chrome,
         url: "https://shop.test/product".into(),
         title: "Widget".into(),
         generation: 1,

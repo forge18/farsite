@@ -1,8 +1,6 @@
 //! Annotated screenshot overlay stamping bounding boxes and `@g<gen>:e<id>` ref badges.
 
 use crate::offscreen::RenderedFrame;
-use farsite_dom::SimDocument;
-use farsite_layout::{OcclusionStatus, bounding_rect, check_occlusion};
 use farsite_proto::{Rect, SnapshotRef};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -10,45 +8,6 @@ pub struct AnnotationTarget {
     pub r#ref: SnapshotRef,
     pub rect: Rect,
     pub occluded: bool,
-}
-
-const INTERACTIVE_ROLES: &[&str] = &[
-    "button",
-    "link",
-    "textbox",
-    "searchbox",
-    "checkbox",
-    "radio",
-    "combobox",
-    "tab",
-    "option",
-    "menuitem",
-];
-
-/// Collect visible interactive targets from a `SimDocument` using the same `@g:e` ref namespace.
-pub fn collect_annotation_targets(doc: &SimDocument) -> Vec<AnnotationTarget> {
-    let mut out = Vec::new();
-    for id in doc.all_element_ids() {
-        let Some((role, _)) = doc.semantic_role_and_name(id) else {
-            continue;
-        };
-        if !INTERACTIVE_ROLES.contains(&role.as_str()) && doc.listeners(id).is_empty() {
-            continue;
-        }
-        let Some(rect) = bounding_rect(doc, id) else {
-            continue;
-        };
-        if rect.width <= 0.0 || rect.height <= 0.0 {
-            continue;
-        }
-        let occluded = matches!(check_occlusion(doc, id), OcclusionStatus::Occluded { .. });
-        out.push(AnnotationTarget {
-            r#ref: doc.snapshot_ref(id),
-            rect,
-            occluded,
-        });
-    }
-    out
 }
 
 /// Paint solid opaque mask rectangles over sensitive/dynamic regions (Playwright `screenshot({ mask })`).

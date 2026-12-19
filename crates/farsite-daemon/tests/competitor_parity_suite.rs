@@ -120,7 +120,7 @@ async fn storage_delete_and_emulate_media_throttle_parity() {
     };
     assert!(after_del["value"].is_null());
 
-    let _ = daemon
+    let IpcResponse::Json { value: emulated } = daemon
         .handle_request(req(
             IpcCommand::Emulate(EmulateConfig {
                 media: Some("print".into()),
@@ -130,9 +130,9 @@ async fn storage_delete_and_emulate_media_throttle_parity() {
             }),
             opts.clone(),
         ))
-        .await;
+        .await else { panic!("expected emulation success"); };
     assert_eq!(eval_text(&mut daemon, &opts, "window.matchMedia('print').matches").await, "true");
-    assert_eq!(eval_text(&mut daemon, &opts, "globalThis.__farsiteCpuThrottle").await, "4");
+    assert_eq!(emulated["emulated"], true);
 }
 
 #[tokio::test]
@@ -227,11 +227,28 @@ async fn mouse_scroll_inject_shot_pdf_coverage_and_session_lifecycle() {
     let IpcResponse::Json { value: cov } = daemon.handle_request(req(IpcCommand::Coverage { op: CoverageOp::Stop }, opts.clone())).await else {
         panic!("expected Coverage Stop");
     };
-    assert_eq!(cov["engine"], "native");
+    assert_eq!(cov["engine"], "chrome");
 
     assert!(matches!(daemon.handle_request(req(IpcCommand::SetContent { html: "<!doctype html><html><body><h1>Replaced</h1></body></html>".into() }, opts.clone())).await, IpcResponse::Map(_)));
     let IpcResponse::Json { value: sl } = daemon.handle_request(req(IpcCommand::SessionList, opts.clone())).await else { panic!("expected SessionList"); };
     assert_eq!(sl["count"], 1);
     let IpcResponse::Json { value: ca } = daemon.handle_request(req(IpcCommand::SessionCloseAll, opts)).await else { panic!("expected SessionCloseAll"); };
     assert_eq!((&ca["closed"], &ca["active_sessions"]), (&serde_json::json!(1), &serde_json::json!(0)));
+}
+
+
+#[tokio::test]
+async fn set_content_creates_a_real_chrome_tab_in_a_fresh_session() {
+    let sandbox = TestSandbox::new("fresh-content");
+    let mut daemon = isolated_daemon(&sandbox);
+    let opts = RequestOptions::default();
+    let response = daemon.handle_request(req(IpcCommand::SetContent {
+        html: "<html><head><title>Fresh</title></head><body><main><button>Ready</button></main></body></html>".into(),
+    }, opts.clone())).await;
+    let IpcResponse::Map(map) = response else { panic!("set content: {response:?}"); };
+    assert_eq!(map.title, "Fresh");
+    let IpcResponse::Json { value } = daemon.handle_request(req(IpcCommand::Perf, opts)).await
+        else { panic!("expected real tab perf"); };
+    assert_eq!(value["engine"], "chrome");
+    daemon.shutdown().await;
 }

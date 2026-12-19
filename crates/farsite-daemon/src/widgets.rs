@@ -1,9 +1,8 @@
 //! Unified engine-agnostic composite widget primitives (`fill`, `pick`, `set-date`, `collect`,
-//! `--clear-overlays`) operating strictly through the [`EngineTab`] seam across Native, Chrome,
+//! `--clear-overlays`) operating strictly through the [`EngineTab`] seam across Chrome,
 //! Firefox, and WebKit.
 
 use crate::engine_tab::EngineTab;
-use farsite_paint::PaintBackend;
 use farsite_proto::{
     ActionDiagnostic, ActionOp, DiagnosticCode, FindQuery, NodeState, PageSnapshot, RegionId,
     RegionKind, SemanticDiff, SnapshotRef,
@@ -20,7 +19,6 @@ pub async fn clear_blocking_overlays(
     tab: &mut EngineTab<'_>,
     settle_timeout: Duration,
     sem_opts: SemanticOptions,
-    paint_backend: PaintBackend,
 ) -> usize {
     let mut dismissed = 0;
     for _ in 0..4 {
@@ -33,7 +31,6 @@ pub async fn clear_blocking_overlays(
                 &ActionOp::Click,
                 settle_timeout,
                 sem_opts,
-                paint_backend,
             )
             .await
             .is_err()
@@ -52,7 +49,6 @@ pub async fn execute_fill(
     fields: &[(String, String)],
     settle_timeout: Duration,
     sem_opts: SemanticOptions,
-    paint_backend: PaintBackend,
 ) -> Result<SemanticDiff, ActionDiagnostic> {
     if fields.is_empty() {
         return Err(ActionDiagnostic {
@@ -78,7 +74,7 @@ pub async fn execute_fill(
             })?;
         if let Some(action) = op {
             let _ = tab
-                .act(target_ref, &action, settle_timeout, sem_opts, paint_backend)
+                .act(target_ref, &action, settle_timeout, sem_opts)
                 .await?;
         }
     }
@@ -179,7 +175,6 @@ pub async fn execute_pick(
     value: &str,
     settle_timeout: Duration,
     sem_opts: SemanticOptions,
-    paint_backend: PaintBackend,
 ) -> Result<SemanticDiff, ActionDiagnostic> {
     let before_graph = tab.graph().clone();
     let prev_url = tab.url();
@@ -192,7 +187,6 @@ pub async fn execute_pick(
             },
             settle_timeout,
             sem_opts,
-            paint_backend,
         )
         .await?;
 
@@ -211,7 +205,6 @@ pub async fn execute_pick(
             &ActionOp::Click,
             settle_timeout,
             sem_opts,
-            paint_backend,
         )
         .await?;
     let after_snap = tab.snapshot();
@@ -230,7 +223,6 @@ pub async fn execute_set_date(
     iso_date: &str,
     settle_timeout: Duration,
     sem_opts: SemanticOptions,
-    paint_backend: PaintBackend,
 ) -> Result<SemanticDiff, ActionDiagnostic> {
     let snap = tab.snapshot();
     match find_date_target(&snap, target, iso_date)? {
@@ -243,7 +235,6 @@ pub async fn execute_set_date(
                 },
                 settle_timeout,
                 sem_opts,
-                paint_backend,
             )
             .await?
             .diff),
@@ -253,7 +244,6 @@ pub async fn execute_set_date(
                 &ActionOp::Click,
                 settle_timeout,
                 sem_opts,
-                paint_backend,
             )
             .await?
             .diff),
@@ -268,7 +258,6 @@ pub async fn execute_collect(
     limit: Option<usize>,
     settle_timeout: Duration,
     sem_opts: SemanticOptions,
-    paint_backend: PaintBackend,
 ) -> Result<(Vec<String>, usize), ActionDiagnostic> {
     let max_items = limit.unwrap_or(50);
     let mut seen = HashSet::new();
@@ -300,7 +289,6 @@ pub async fn execute_collect(
                 &ActionOp::Click,
                 settle_timeout,
                 sem_opts,
-                paint_backend,
             )
             .await
             .is_err()

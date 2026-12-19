@@ -38,6 +38,8 @@ async fn start_enterprise_server() -> String {
                     } else {
                         ("401 Unauthorized", "text/plain", "denied")
                     }
+                } else if path == "/sw.js" {
+                    ("200 OK", "application/javascript", "self.addEventListener('install', () => self.skipWaiting());")
                 } else {
                     ("200 OK", "text/html; charset=utf-8", WS_SW_HTML)
                 };
@@ -72,8 +74,8 @@ const WS_SW_HTML: &str = r#"<!doctype html>
 </html>"#;
 
 #[tokio::test]
-async fn native_ws_and_sse_coalesce_heartbeats_mock_and_wait() {
-    let sb = TestSandbox::new("phase10_ws_native");
+async fn chrome_ws_and_sse_coalesce_heartbeats_mock_and_wait() {
+    let sb = TestSandbox::new("phase10_ws_chrome");
     let base = start_enterprise_server().await;
     let mut daemon = isolated_daemon(&sb);
     let opts = RequestOptions::default();
@@ -173,8 +175,8 @@ async fn native_ws_and_sse_coalesce_heartbeats_mock_and_wait() {
 }
 
 #[tokio::test]
-async fn native_enterprise_http_auth_redaction_state_preload_and_sw_block() {
-    let sb = TestSandbox::new("phase10_enterprise_native");
+async fn chrome_enterprise_http_auth_redaction_state_preload_and_sw_block() {
+    let sb = TestSandbox::new("phase10_enterprise_chrome");
     let base = start_enterprise_server().await;
     let mut daemon = isolated_daemon(&sb);
 
@@ -253,14 +255,15 @@ async fn native_enterprise_http_auth_redaction_state_preload_and_sw_block() {
     assert!(!curl_cmd.contains("YWxpY2U6dG9wc2VjcmV0cHc="));
 
     // Service worker register -> list -> clear -> block.
-    let _ = daemon
+    let registration = daemon
         .handle_request(IpcRequest {
             command: IpcCommand::Eval {
-                expression: "navigator.serviceWorker.register('/sw.js')".into(),
+                expression: "navigator.serviceWorker.register('/sw.js').then(r => r.scope)".into(),
             },
             options: opts.clone(),
         })
         .await;
+    assert!(matches!(registration, IpcResponse::Text { .. }), "{registration:?}");
     let IpcResponse::Json { value } = daemon
         .handle_request(IpcRequest {
             command: IpcCommand::Sw { op: SwOp::List },

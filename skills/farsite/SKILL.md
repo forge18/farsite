@@ -1,12 +1,12 @@
 ---
 name: farsite
-description: Drive headless or chromeless web browsers (native Rust engine, real Chrome via CDP, real Firefox via WebDriver BiDi, real WebKit/Safari via W3C WebDriver) purely through the `farsite` CLI with zero MCP, Playwright, or Node.js overhead.
+description: Drive headless or chromeless web browsers (real Chrome via CDP (default), real Firefox via WebDriver BiDi, real WebKit/Safari via W3C WebDriver) purely through the `farsite` CLI with zero MCP, Playwright, or Node.js overhead.
 ---
 
 # `farsite` — Agent-First Browser CLI Skill
 
 `farsite` is a standalone Rust browser automation CLI + local daemon designed for coding agents.
-Default execution uses the fast built-in **native Rust engine** (`--engine native`); switch to `--engine chrome`, `--engine firefox`, `--engine webkit`, or `--engine auto` when real Chromium/Gecko/WebKit rendering, WebGL, WebAuthn, or browser extensions are needed.
+Default execution uses **real Chrome** through CDP. Use `--engine firefox` or `--engine webkit` to drive Gecko or WebKit.
 
 ## Core Agent Loop (Minimal Tokens)
 
@@ -72,7 +72,7 @@ Default execution uses the fast built-in **native Rust engine** (`--engine nativ
 
 ## Agent Best Practices
 
-- **Prefer `native` first** (sub-millisecond startup, <1 MB/session); escalate to `--engine chrome` or `--engine firefox` only when needed.
+- **Chrome is the default.** Use `--engine firefox` or `--engine webkit` for browser-specific behavior.
 - **Always pass `--session <name>`** when running parallel agent tasks so cookies, storage, clipboard, and tabs stay strictly isolated.
 - **Use `--fields` with `--json`** (e.g. `farsite --json --fields hits,url find "Checkout"`) to keep responses compact.
 - **Never ignore `StaleRef`:** after any mutation or navigation, use the new `@g<next>:e<id>` refs from the causal diff or run `find`/`zoom`.

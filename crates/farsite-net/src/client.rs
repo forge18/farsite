@@ -535,6 +535,13 @@ impl NetClient {
         }
     }
 
+    /// Import a browser cookie with its original scope, for HTTP commands in the same session.
+    pub fn import_scoped_cookie(&self, url: &str, cookie: &str) {
+        if let Ok(parsed) = Url::parse(url) {
+            self.cookie_jar.add_cookie_str(cookie, &parsed);
+        }
+    }
+
     pub async fn get(&self, url: &str) -> Result<NetResponse, NetError> {
         self.fetch("GET", url, &[], None).await
     }

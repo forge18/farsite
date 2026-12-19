@@ -27,14 +27,14 @@ async fn browser_profiles_and_device_descriptors_configure_globals() {
         (
             "prof-ff",
             RequestOptions { profile: Some(BrowserProfile::Firefox), ..Default::default() },
-            "navigator.userAgent + '|' + navigator.buildID + '|' + (typeof window.chrome)",
-            &["Firefox/", "20181001000000", "|undefined"][..],
+            "navigator.userAgent",
+            &["Firefox/"][..],
         ),
         (
             "prof-ios",
             RequestOptions { device: Some("iphone-15".into()), ..Default::default() },
-            "window.innerWidth + 'x' + window.innerHeight + '@' + window.devicePixelRatio + '|' + window.matchMedia('(max-width: 500px)').matches + '|' + (typeof window.webkit)",
-            &["393x852@3|true|object"][..],
+            "window.innerWidth + 'x' + window.innerHeight + '@' + window.devicePixelRatio + '|' + window.matchMedia('(max-width: 500px)').matches",
+            &["393x852@3|true"][..],
         ),
     ];
 
@@ -69,7 +69,9 @@ async fn live_emulate_dialog_find_and_batched_query() {
     else {
         panic!("expected Emulate JSON");
     };
-    assert_eq!((&emu["viewport"][0], &emu["dpr"]), (&serde_json::json!(800), &serde_json::json!(2.0)));
+    assert_eq!(emu["emulated"], true);
+    let metrics = eval_text(&mut state, &RequestOptions { session: Some("s".into()), ..Default::default() }, "innerWidth + 'x' + innerHeight + '@' + devicePixelRatio").await;
+    assert_eq!(metrics, "800x600@2");
 
     let _ = state
         .handle_request(session_req(

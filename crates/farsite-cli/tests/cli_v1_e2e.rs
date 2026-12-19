@@ -67,7 +67,7 @@ async fn cli_v1_end_to_end_over_local_daemon_socket() {
         ))
         .unwrap();
         let first_ref = zoom_json["nodes"][0]["ref"].as_str().unwrap().to_string();
-        assert!(first_ref.starts_with("@g1:e"));
+        assert_eq!(first_ref.parse::<farsite_proto::SnapshotRef>().unwrap().generation, map_json["generation"].as_u64().unwrap());
 
         // 4. Extract structured table JSON
         let extract_json: serde_json::Value = serde_json::from_str(&run_cli(

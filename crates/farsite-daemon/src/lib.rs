@@ -4,7 +4,6 @@
 pub mod api_tools;
 pub mod assertions;
 pub mod capture;
-pub mod checkpoint;
 pub mod chrome_bridge;
 pub mod crawl;
 pub mod crypto;
@@ -20,8 +19,6 @@ pub mod ipc;
 pub mod js_shims;
 pub mod listen;
 pub mod middleware;
-pub mod native_bridge;
-pub mod native_tab;
 pub mod page_audit;
 pub mod profiles;
 pub mod resources;

@@ -294,12 +294,13 @@ impl ChromeTab {
             // in `in_flight` / `document.readyState` before the settle check runs.
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
-        let _ = self.settle(settle_timeout).await;
+        let settle_result = self.settle(settle_timeout).await;
         self.generation += 1;
         self.refresh_snapshot(options)
             .await
             .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
 
+        settle_result?;
         let diff = compute_diff_from_snapshot(
             &self.last_snapshot,
             &before_graph,
@@ -545,6 +546,16 @@ impl ChromeTab {
     }
 
     async fn dispatch_mouse_drag(
+        &self, from_x: f64, from_y: f64, to_x: f64, to_y: f64, steps: u8,
+    ) -> Result<(), ActionDiagnostic> {
+        self.cdp.send(Some(&self.session_id), "Input.setInterceptDrags", json!({ "enabled": true }))
+            .await.map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+        let result = self.dispatch_intercepted_drag(from_x, from_y, to_x, to_y, steps).await;
+        let _ = self.cdp.send(Some(&self.session_id), "Input.setInterceptDrags", json!({ "enabled": false })).await;
+        result
+    }
+
+    async fn dispatch_intercepted_drag(
         &self,
         from_x: f64,
         from_y: f64,
@@ -552,6 +563,7 @@ impl ChromeTab {
         to_y: f64,
         steps: u8,
     ) -> Result<(), ActionDiagnostic> {
+        let mut events = self.cdp.subscribe();
         self.cdp
             .send(
                 Some(&self.session_id),
@@ -569,6 +581,7 @@ impl ChromeTab {
                     "x": from_x,
                     "y": from_y,
                     "button": "left",
+                    "buttons": 1,
                     "clickCount": 1
                 }),
             )
@@ -576,6 +589,7 @@ impl ChromeTab {
             .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
 
         let n = steps.max(2) as usize;
+        let mut drag_data = None;
         for i in 1..=n {
             let f = i as f64 / n as f64;
             let x = from_x + (to_x - from_x) * f;
@@ -584,10 +598,28 @@ impl ChromeTab {
                 .send(
                     Some(&self.session_id),
                     "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseMoved", "x": x, "y": y, "buttons": 1 }),
+                    json!({ "type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1 }),
                 )
                 .await
                 .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+            while let Ok(event) = events.try_recv() {
+                if event.session_id.as_deref() == Some(&self.session_id)
+                    && event.method == "Input.dragIntercepted"
+                {
+                    drag_data = Some(event.params["data"].clone());
+                    break;
+                }
+            }
+            if drag_data.is_some() {
+                break;
+            }
+        }
+        if let Some(data) = drag_data {
+            for kind in ["dragEnter", "dragOver", "drop"] {
+                self.cdp.send(Some(&self.session_id), "Input.dispatchDragEvent",
+                    json!({ "type": kind, "x": to_x, "y": to_y, "data": data }))
+                    .await.map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+            }
         }
 
         self.cdp

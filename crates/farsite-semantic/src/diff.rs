@@ -1,13 +1,11 @@
 //! `O(changed)` causal semantic diff builder and dead-action / loop detector.
 
 use crate::graph::SemanticGraph;
-use farsite_dom::{DomNodeId, SimDocument};
-use farsite_layout::to_page_snapshot;
 use farsite_proto::{
-    ActionDiagnostic, DiagnosticCode, FocusedSummary, NodeState, PageSnapshot, RegionKind,
+    FocusedSummary, NodeState, PageSnapshot, RegionKind,
     RegionSummary, SemanticDiff, SemanticNode, SnapshotRef,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 /// Compute a minimal causal [`SemanticDiff`] directly from an engine-agnostic [`PageSnapshot`]
 /// plus before/after [`SemanticGraph`] views.
@@ -133,111 +131,4 @@ pub fn compute_diff_from_snapshot(
         expectations: Vec::new(),
         no_effect,
     }
-}
-
-/// Compute a minimal causal [`SemanticDiff`] from `SimDocument`'s dirty-bit deltas
-/// plus before/after [`SemanticGraph`] views.
-pub fn compute_causal_diff(
-    doc: &SimDocument,
-    before: &SemanticGraph,
-    after: &SemanticGraph,
-    prev_url: &str,
-) -> SemanticDiff {
-    let snapshot = to_page_snapshot(doc);
-    compute_diff_from_snapshot(&snapshot, before, after, prev_url)
-}
-
-#[derive(Debug, Clone)]
-struct ActionAttempt {
-    action_key: String,
-    target_node_id: u64,
-    no_effect: bool,
-}
-
-/// Per-tab detector that catches repeated dead clicks / oscillations and suggests actionable ancestors.
-#[derive(Debug, Default)]
-pub struct LoopDetector {
-    recent: VecDeque<ActionAttempt>,
-}
-
-impl LoopDetector {
-    pub fn record_and_diagnose(
-        &mut self,
-        doc: &SimDocument,
-        action_key: &str,
-        target_id: DomNodeId,
-        target_ref: SnapshotRef,
-        diff: &SemanticDiff,
-    ) -> Option<ActionDiagnostic> {
-        let nid = target_id.as_u64();
-        let repeated_no_effect = diff.no_effect
-            && self
-                .recent
-                .iter()
-                .any(|a| a.no_effect && a.action_key == action_key && a.target_node_id == nid);
-
-        if self.recent.len() >= 8 {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(ActionAttempt {
-            action_key: action_key.to_string(),
-            target_node_id: nid,
-            no_effect: diff.no_effect,
-        });
-
-        if !diff.no_effect {
-            return None;
-        }
-
-        let suggested_ancestor = find_clickable_ancestor(doc, target_id);
-        let has_listeners = !doc.listeners(target_id).is_empty();
-
-        if repeated_no_effect {
-            return Some(ActionDiagnostic {
-                code: DiagnosticCode::LoopDetected,
-                message: format!(
-                    "repeated '{action_key}' on {target_ref} produced zero DOM/URL change"
-                ),
-                target: Some(target_ref),
-                blocking_ref: None,
-                suggested_ref: suggested_ancestor,
-            });
-        }
-
-        if !has_listeners {
-            let msg = match suggested_ancestor {
-                Some(anc) => format!(
-                    "'{action_key}' on {target_ref} had no effect (no listener); nearest clickable ancestor is {anc}"
-                ),
-                None => format!(
-                    "'{action_key}' on {target_ref} had no effect and target has no attached listener"
-                ),
-            };
-            return Some(ActionDiagnostic {
-                code: DiagnosticCode::NoListener,
-                message: msg,
-                target: Some(target_ref),
-                blocking_ref: None,
-                suggested_ref: suggested_ancestor,
-            });
-        }
-
-        None
-    }
-}
-
-fn find_clickable_ancestor(doc: &SimDocument, start: DomNodeId) -> Option<SnapshotRef> {
-    let mut cur = doc.parent_id(start);
-    while let Some(id) = cur {
-        if !doc.listeners(id).is_empty() {
-            return Some(doc.snapshot_ref(id));
-        }
-        if let Some(tag) = doc.tag_name(id)
-            && matches!(tag.as_str(), "button" | "a" | "label")
-        {
-            return Some(doc.snapshot_ref(id));
-        }
-        cur = doc.parent_id(id);
-    }
-    None
 }

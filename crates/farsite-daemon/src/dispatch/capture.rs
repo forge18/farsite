@@ -4,12 +4,12 @@ use super::diag;
 use crate::capture::encode_query_shot;
 use crate::engine_tab::EngineTab;
 use crate::session_state::Session;
-use farsite_paint::{PaintBackend, decode_image_to_frame, diff_frames, optimize_frame};
+use farsite_paint::{decode_image_to_frame, diff_frames, optimize_frame};
 use farsite_proto::{
-    DiagnosticCode, EngineKind, IpcCommand, IpcRequest, IpcResponse, Rect, ShotFormat,
-    ShotOptions, SnapshotRef,
+    DiagnosticCode, EngineKind, IpcCommand, IpcRequest, IpcResponse, Rect, ShotFormat, ShotOptions,
+    SnapshotRef,
 };
-use farsite_scan::{synthesize_api_actions, synthesize_api_actions_from_exchanges};
+use farsite_scan::synthesize_api_actions_from_exchanges;
 use farsite_semantic::SemanticOptions;
 use serde_json::{Value, json};
 
@@ -17,7 +17,6 @@ pub(super) async fn dispatch_capture_cmd(
     session: &mut Session,
     engine: EngineKind,
     req: &IpcRequest,
-    paint_backend: PaintBackend,
 ) -> Option<IpcResponse> {
     match &req.command {
         IpcCommand::Pdf(pdf_opts) => {
@@ -26,7 +25,7 @@ pub(super) async fn dispatch_capture_cmd(
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
             let eng = tab.engine_name();
-            Some(match tab.print_pdf(pdf_opts, paint_backend).await {
+            Some(match tab.print_pdf(pdf_opts).await {
                 Ok(bytes) => {
                     let norm = farsite_proto::normalize_os_path(&pdf_opts.path);
                     if let Some(parent) = norm.parent() {
@@ -78,7 +77,7 @@ pub(super) async fn dispatch_capture_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            let cur_frame = match tab.capture_frame(paint_backend, false, None).await {
+            let cur_frame = match tab.capture_frame(false, None).await {
                 Ok(f) => f,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
@@ -144,7 +143,7 @@ pub(super) async fn dispatch_capture_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            Some(match tab.probe(op, paint_backend).await {
+            Some(match tab.probe(op).await {
                 Ok(value) => IpcResponse::Json { value },
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
@@ -157,7 +156,6 @@ pub(super) async fn dispatch_shot(
     session: &mut Session,
     engine: EngineKind,
     opts: &ShotOptions,
-    paint_backend: PaintBackend,
 ) -> IpcResponse {
     let session_name = session.id.clone();
     let mut tab = match EngineTab::from_session(session, engine) {
@@ -165,7 +163,7 @@ pub(super) async fn dispatch_shot(
         Err(d) => return IpcResponse::Error { diagnostic: d },
     };
     let eng = tab.engine_name();
-    let shot = match tab.capture_shot(opts, paint_backend).await {
+    let shot = match tab.capture_shot(opts).await {
         Ok(s) => s,
         Err(d) => return IpcResponse::Error { diagnostic: d },
     };
@@ -181,20 +179,18 @@ pub(super) async fn dispatch_shot(
     } else {
         opts.format
     };
-    let optimized = match optimize_frame(
-        &shot.frame,
-        format,
-        opts.quality,
-        max_width,
-        shot.crop_rect,
-    ) {
-        Ok(o) => o,
-        Err(e) => {
-            return IpcResponse::Error {
-                diagnostic: diag(DiagnosticCode::Detached, format!("image encode failed: {e}")),
-            };
-        }
-    };
+    let optimized =
+        match optimize_frame(&shot.frame, format, opts.quality, max_width, shot.crop_rect) {
+            Ok(o) => o,
+            Err(e) => {
+                return IpcResponse::Error {
+                    diagnostic: diag(
+                        DiagnosticCode::Detached,
+                        format!("image encode failed: {e}"),
+                    ),
+                };
+            }
+        };
     let ext = match optimized.format {
         ShotFormat::Png => "png",
         ShotFormat::Jpeg => "jpg",
@@ -252,7 +248,6 @@ pub(super) async fn dispatch_query(
     engine: EngineKind,
     include: &[String],
     sem_opts: SemanticOptions,
-    paint_backend: PaintBackend,
 ) -> IpcResponse {
     let mut result = serde_json::Map::new();
     let slices: Vec<String> = if include.is_empty() {
@@ -260,7 +255,7 @@ pub(super) async fn dispatch_query(
     } else {
         include.to_vec()
     };
-    let net = session.net.clone();
+
     let sid = session.id.clone();
     let est_mem = session.estimated_mem_bytes();
     if let Ok(mut tab) = EngineTab::from_session(session, engine) {
@@ -269,29 +264,25 @@ pub(super) async fn dispatch_query(
             let s = slice.trim().to_ascii_lowercase();
             match s.as_str() {
                 "map" => {
-                    if sem_opts.mask_untrusted || tab.engine_kind() != EngineKind::Native {
-                        tab.refresh_snapshot(sem_opts).await;
-                    }
+                    tab.refresh_snapshot(sem_opts).await;
                     result.insert(
                         "map".into(),
                         serde_json::to_value(tab.graph().region_map()).unwrap_or_default(),
                     );
                 }
                 "health" => {
-                    if tab.engine_kind() != EngineKind::Native {
-                        tab.refresh_snapshot(sem_opts).await;
-                    }
+                    tab.refresh_snapshot(sem_opts).await;
                     result.insert(
                         "health".into(),
                         serde_json::to_value(tab.graph().page_health()).unwrap_or_default(),
                     );
                 }
                 "net" | "net:failed" => {
-                    let entries = tab.network_history_json(&net, s == "net:failed").await;
+                    let entries = tab.network_history_json(s == "net:failed").await;
                     result.insert(s, Value::Array(entries));
                 }
                 "console" | "console:error" => {
-                    let diag_val = tab.diagnostics(&net).await;
+                    let diag_val = tab.diagnostics().await;
                     let logs: Vec<Value> = diag_val["console"]
                         .as_array()
                         .cloned()
@@ -315,20 +306,18 @@ pub(super) async fn dispatch_query(
                     }
                 }
                 "perf" => {
-                    result.insert("perf".into(), tab.perf_metrics(&sid, est_mem, &net));
+                    result.insert("perf".into(), tab.perf_metrics(&sid, est_mem));
                 }
                 "vitals" => {
-                    if let Ok(v) = tab.vitals(&net).await {
+                    if let Ok(v) = tab.vitals().await {
                         result.insert("vitals".into(), v);
                     }
                 }
                 "api" => {
                     let base_url = tab.url();
                     let inline = tab.inline_scripts().await;
-                    let apis = if tab.engine_kind() == EngineKind::Native {
-                        synthesize_api_actions(&base_url, &inline, &net)
-                    } else {
-                        let exs = tab.captured_api_exchanges(&net).await;
+                    let apis = {
+                        let exs = tab.captured_api_exchanges().await;
                         synthesize_api_actions_from_exchanges(&base_url, &inline, &exs)
                     };
                     result.insert("api".into(), serde_json::to_value(apis).unwrap_or_default());
@@ -341,7 +330,7 @@ pub(super) async fn dispatch_query(
                     );
                 }
                 "shot" => {
-                    if let Ok(frame) = tab.capture_frame(paint_backend, false, None).await
+                    if let Ok(frame) = tab.capture_frame(false, None).await
                         && let Ok(shot_val) = encode_query_shot(eng, &frame)
                     {
                         result.insert("shot".into(), shot_val);

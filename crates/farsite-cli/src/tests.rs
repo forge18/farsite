@@ -38,10 +38,21 @@ fn parse_act_click_with_global_flags() {
         "--session", "s1", "--confirm-writes", "--mask-untrusted", "--read-only-http",
         "--allow-origin", "https://example.com", "act", "@g4:e12", "click",
     ]);
+    assert_eq!(req.options.engine, EngineKind::Chrome);
     assert_eq!(req.options.session.as_deref(), Some("s1"));
     assert!(req.options.confirm_writes && req.options.mask_untrusted && req.options.http_policy.read_only_http);
     assert_eq!(req.options.http_policy.allow_origins, vec!["https://example.com".to_string()]);
     assert_eq!(req.command, IpcCommand::Act { target: SnapshotRef::new(4, 12), action: ActionOp::Click, adaptive_key: None, });
+}
+
+#[test]
+fn only_real_browser_engines_are_accepted() {
+    for (name, kind) in [("chrome", EngineKind::Chrome), ("firefox", EngineKind::Firefox), ("webkit", EngineKind::Webkit)] {
+        assert_eq!(parse_req(&["--engine", name, "map"]).options.engine, kind);
+    }
+    for removed in ["native", "auto"] {
+        assert!(Cli::try_parse_from(["farsite", "--engine", removed, "map"]).is_err());
+    }
 }
 
 #[test]

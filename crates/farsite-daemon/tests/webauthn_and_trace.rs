@@ -26,7 +26,7 @@ const P11_HTML: &str = r#"<!doctype html>
 </html>"#;
 
 #[tokio::test]
-async fn native_a11y_and_zero_llm_schema_extraction() {
+async fn chrome_a11y_and_zero_llm_schema_extraction() {
     let sb = TestSandbox::new("phase11_a11y_schema");
     let base = start_html_server(P11_HTML).await;
     let mut daemon = isolated_daemon(&sb);
@@ -66,7 +66,7 @@ async fn native_a11y_and_zero_llm_schema_extraction() {
 }
 
 #[tokio::test]
-async fn native_assertions_aria_snapshot_and_compact_trace_digest() {
+async fn chrome_assertions_aria_snapshot_and_compact_trace_digest() {
     let sb = TestSandbox::new("phase11_assert_trace");
     let base = start_html_server(P11_HTML).await;
     let mut daemon = isolated_daemon(&sb);

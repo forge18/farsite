@@ -9,7 +9,7 @@ use farsite_proto::{IpcCommand, IpcResponse, RequestOptions};
 use farsite_testkit::{TestSandbox, start_html_server};
 
 #[tokio::test]
-async fn install_list_reports_native_chrome_firefox_and_webkit() {
+async fn install_list_reports_chrome_firefox_and_webkit() {
     let sandbox = TestSandbox::new("p12-install-list");
     let mut daemon = isolated_daemon(&sandbox);
 
@@ -20,13 +20,10 @@ async fn install_list_reports_native_chrome_firefox_and_webkit() {
         panic!("expected Json response, got {resp:?}");
     };
     let browsers = value["browsers"].as_array().expect("browsers array");
-    assert_eq!(browsers.len(), 4);
-    assert_eq!(browsers[0]["engine"], "native");
-    assert_eq!(browsers[0]["installed"], true);
-    assert_eq!(browsers[0]["source"], "built_in");
-    assert_eq!(browsers[1]["engine"], "chrome");
-    assert_eq!(browsers[2]["engine"], "firefox");
-    assert_eq!(browsers[3]["engine"], "webkit");
+    assert_eq!(browsers.len(), 3);
+    assert_eq!(browsers[0]["engine"], "chrome");
+    assert_eq!(browsers[1]["engine"], "firefox");
+    assert_eq!(browsers[2]["engine"], "webkit");
 }
 
 #[test]
@@ -52,7 +49,7 @@ fn profile_lock_blocks_concurrent_use_and_releases_on_drop() {
 
 #[tokio::test]
 async fn session_detach_removes_session_cleanly() {
-    let sandbox = TestSandbox::new("p12-detach-native");
+    let sandbox = TestSandbox::new("p12-detach-chrome");
     let mut daemon = isolated_daemon(&sandbox);
     let base = start_html_server("<html><head><title>Detach</title></head><body>Hi</body></html>").await;
 

@@ -35,7 +35,7 @@ async fn start_frames_server() -> String {
 
 #[tokio::test]
 async fn batch_pipelines_commands_and_short_circuits_on_error() {
-    let sandbox = TestSandbox::new("p12-batch-native");
+    let sandbox = TestSandbox::new("p12-batch-chrome");
     let mut daemon = isolated_daemon(&sandbox);
     let base = start_frames_server().await;
 

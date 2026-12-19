@@ -1,7 +1,7 @@
 use base64::Engine as _;
 use farsite_bidi::{BidiConnection, FirefoxTab};
 use farsite_net::MockRule;
-use farsite_paint::{ActiveBackend, RenderedFrame, encode_png};
+use farsite_paint::{RenderedFrame, encode_png};
 use farsite_proto::{ActionOp, DialogAction, EmulateConfig, HttpPolicy};
 use farsite_semantic::SemanticOptions;
 use futures_util::{SinkExt, StreamExt};
@@ -26,7 +26,6 @@ async fn spawn_full_parity_bidi_server()
         width: 8,
         height: 8,
         rgba: vec![200u8; 8 * 8 * 4],
-        backend: ActiveBackend::Cpu,
     };
     let png_b64 = base64::engine::general_purpose::STANDARD.encode(encode_png(&tiny_frame).unwrap());
     let pdf_b64 = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.7\n%%EOF\n");

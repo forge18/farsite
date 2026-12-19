@@ -16,7 +16,6 @@ use crate::resources::current_process_rss_bytes;
 use crate::session_state::Session;
 use crate::trace_bundle::TraceRecorder;
 use crate::webkit_bridge::{WebKitHost, handle_webkit_request};
-use farsite_paint::PaintBackend;
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, EngineKind, FilmstripStart, IpcCommand, IpcRequest,
     IpcResponse, TraceOp,
@@ -33,7 +32,6 @@ pub struct DaemonConfig {
     pub max_tabs_per_session: usize,
     pub max_session_mem_bytes: usize,
     pub default_viewport: (u32, u32),
-    pub paint_backend: PaintBackend,
     pub settle_timeout: Duration,
     pub reaper_interval: Duration,
     pub daemon_idle_timeout: Option<Duration>,
@@ -49,9 +47,8 @@ impl Default for DaemonConfig {
             session_ttl: Duration::from_secs(600),
             max_sessions: 64,
             max_tabs_per_session: 8,
-            max_session_mem_bytes: 128 * 1024 * 1024,
+            max_session_mem_bytes: 256 * 1024 * 1024,
             default_viewport: (1280, 720),
-            paint_backend: PaintBackend::Cpu,
             settle_timeout: Duration::from_millis(2000),
             reaper_interval: Duration::from_secs(30),
             daemon_idle_timeout: Some(Duration::from_secs(900)),
@@ -60,7 +57,6 @@ impl Default for DaemonConfig {
         }
     }
 }
-
 
 pub struct DaemonState {
     config: DaemonConfig,
@@ -130,43 +126,23 @@ impl DaemonState {
     }
 
     /// Reap all sessions whose idle time exceeds `config.session_ttl`.
-    pub fn reap_expired(&mut self) -> usize {
-        self.reap_expired_at(Instant::now())
-    }
-
-    pub fn reap_expired_at(&mut self, now: Instant) -> usize {
+    pub async fn reap_expired_at(&mut self, now: Instant) -> usize {
         let ttl = self.config.session_ttl;
-        let before = self.sessions.len();
-        self.sessions
-            .retain(|_, s| now.saturating_duration_since(s.last_active) < ttl);
-        before - self.sessions.len()
-    }
-
-    /// Async background reaper: cleanly disposes expired sessions (and their Chrome contexts)
-    /// and shuts down idle Chrome processes when zero Chrome tabs remain.
-    pub async fn reap_expired_and_idle(&mut self) -> (usize, bool) {
-        let ttl = self.config.session_ttl;
-        let now = Instant::now();
-        let expired_ids: Vec<String> = self
+        let expired: Vec<_> = self
             .sessions
             .iter()
-            .filter(|(_, s)| now.duration_since(s.last_active) >= ttl)
-            .map(|(k, _)| k.clone())
+            .filter(|(_, session)| now.saturating_duration_since(session.last_active) >= ttl)
+            .map(|(id, _)| id.clone())
             .collect();
-        let reaped = expired_ids.len();
-        for id in expired_ids {
-            if let Some(sess) = self.sessions.remove(&id) {
-                for (_, tab) in sess.chrome_tabs {
-                    tab.close().await;
-                }
-                for (_, tab) in sess.firefox_tabs {
-                    tab.close().await;
-                }
-                for (_, tab) in sess.webkit_tabs {
-                    tab.close().await;
-                }
-            }
+        for id in &expired {
+            self.close_session(id).await;
         }
+        expired.len()
+    }
+
+    /// Cleanly dispose expired sessions and shut down idle browser processes.
+    pub async fn reap_expired_and_idle(&mut self) -> (usize, bool) {
+        let reaped = self.reap_expired_at(Instant::now()).await;
         let chrome_tabs: usize = self.sessions.values().map(|s| s.chrome_tabs.len()).sum();
         let chrome_closed = if chrome_tabs == 0 && self.chrome_host.is_running() {
             self.chrome_host.shutdown().await
@@ -238,7 +214,6 @@ impl DaemonState {
     }
 
     pub fn status_json(&self) -> serde_json::Value {
-        let native_tabs: usize = self.sessions.values().map(|s| s.tabs.len()).sum();
         let chrome_tabs: usize = self.sessions.values().map(|s| s.chrome_tabs.len()).sum();
         let firefox_tabs: usize = self.sessions.values().map(|s| s.firefox_tabs.len()).sum();
         let webkit_tabs: usize = self.sessions.values().map(|s| s.webkit_tabs.len()).sum();
@@ -249,7 +224,6 @@ impl DaemonState {
             "rss_bytes": current_process_rss_bytes(),
             "active_sessions": self.sessions.len(),
             "sessions": session_ids,
-            "native_tabs": native_tabs,
             "chrome_tabs": chrome_tabs,
             "firefox_tabs": firefox_tabs,
             "webkit_tabs": webkit_tabs,
@@ -263,9 +237,10 @@ impl DaemonState {
         })
     }
 
-    fn get_or_create_session(&mut self, session_id: &str) -> Result<&mut Session, ActionDiagnostic> {
-        self.reap_expired();
-
+    fn get_or_create_session(
+        &mut self,
+        session_id: &str,
+    ) -> Result<&mut Session, ActionDiagnostic> {
         if !self.sessions.contains_key(session_id) {
             if self.sessions.len() >= self.config.max_sessions {
                 return Err(diag_err(
@@ -336,10 +311,7 @@ impl DaemonState {
                 };
             }
             return IpcResponse::Error {
-                diagnostic: diag_err(
-                    DiagnosticCode::Detached,
-                    "no active session to listen to",
-                ),
+                diagnostic: diag_err(DiagnosticCode::Detached, "no active session to listen to"),
             };
         }
 
@@ -415,13 +387,12 @@ impl DaemonState {
             req.options.listen.clone()
         };
 
-        let paint_backend = self.config.paint_backend;
         let pre_frame = if let Some(ref cap) = capture_opts
             && cap.filmstrip
             && matches!(cap.start, FilmstripStart::Before)
             && let Some(session) = self.sessions.get_mut(&session_id)
         {
-            capture_active_frame(session, preferred_engine, paint_backend).await
+            capture_active_frame(session, preferred_engine).await
         } else {
             None
         };
@@ -467,8 +438,7 @@ impl DaemonState {
         if let Some(ref cap) = capture_opts {
             let cap_res = match self.sessions.get_mut(&session_id) {
                 Some(session) => {
-                    run_inline_capture(session, preferred_engine, paint_backend, pre_frame, cap)
-                        .await
+                    run_inline_capture(session, preferred_engine, pre_frame, cap).await
                 }
                 None => Err("no active session for inline capture".to_string()),
             };
@@ -488,15 +458,14 @@ impl DaemonState {
 
     async fn handle_request_inner(&mut self, req: IpcRequest) -> IpcResponse {
         self.last_activity = Instant::now();
+        self.reap_expired_at(self.last_activity).await;
         let session_id = req
             .options
             .session
             .clone()
             .unwrap_or_else(|| "default".to_string());
         let (vp_w, vp_h) = self.config.default_viewport;
-        let max_mem = self.config.max_session_mem_bytes;
         let max_tabs = self.config.max_tabs_per_session;
-        let paint_backend = self.config.paint_backend;
         let settle_timeout = self.config.settle_timeout;
 
         match &req.command {
@@ -519,7 +488,6 @@ impl DaemonState {
                     .map(|(id, s)| {
                         serde_json::json!({
                             "session": id,
-                            "native_tabs": s.tabs.len(),
                             "chrome_tabs": s.chrome_tabs.len(),
                             "firefox_tabs": s.firefox_tabs.len(),
                             "webkit_tabs": s.webkit_tabs.len(),
@@ -636,12 +604,6 @@ impl DaemonState {
                     value: serde_json::json!({
                         "browsers": [
                             {
-                                "engine": "native",
-                                "installed": true,
-                                "source": "built_in",
-                                "path": null,
-                            },
-                            {
                                 "engine": "chrome",
                                 "installed": chrome_sys.is_some() || chrome_cached.is_some(),
                                 "source": if chrome_cached.is_some() { "farsite_cache" } else if chrome_sys.is_some() { "system" } else { "missing" },
@@ -663,38 +625,33 @@ impl DaemonState {
                     }),
                 };
             }
-            IpcCommand::Install { browser } => return match browser {
-                EngineKind::Chrome => match farsite_cdp::ensure_chrome(false).await {
-                    Ok(info) => IpcResponse::Json {
-                        value: serde_json::to_value(info).unwrap_or_default(),
+            IpcCommand::Install { browser } => {
+                return match browser {
+                    EngineKind::Chrome => match farsite_cdp::ensure_chrome(false).await {
+                        Ok(info) => IpcResponse::Json {
+                            value: serde_json::to_value(info).unwrap_or_default(),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                        },
                     },
-                    Err(e) => IpcResponse::Error {
-                        diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                    EngineKind::Firefox => match farsite_bidi::ensure_firefox(false).await {
+                        Ok(info) => IpcResponse::Json {
+                            value: serde_json::to_value(info).unwrap_or_default(),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                        },
                     },
-                },
-                EngineKind::Native | EngineKind::Auto => IpcResponse::Json {
-                    value: serde_json::json!({
-                        "browser": browser,
-                        "status": "built_in",
-                        "message": "Native Rust engine is built-in (zero downloads).",
-                    }),
-                },
-                EngineKind::Firefox => match farsite_bidi::ensure_firefox(false).await {
-                    Ok(info) => IpcResponse::Json {
-                        value: serde_json::to_value(info).unwrap_or_default(),
+                    EngineKind::Webkit => IpcResponse::Json {
+                        value: serde_json::json!({
+                            "browser": "webkit",
+                            "status": "system_webdriver",
+                            "message": "WebKit uses safaridriver (macOS) or WebKitWebDriver (Linux/Windows).",
+                        }),
                     },
-                    Err(e) => IpcResponse::Error {
-                        diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
-                    },
-                },
-                EngineKind::Webkit => IpcResponse::Json {
-                    value: serde_json::json!({
-                        "browser": "webkit",
-                        "status": "system_webdriver",
-                        "message": "WebKit uses safaridriver (macOS) or WebKitWebDriver (Linux/Windows).",
-                    }),
-                },
-            },
+                };
+            }
             _ => {}
         }
 
@@ -706,63 +663,11 @@ impl DaemonState {
             req.options.frame = s.active_frame;
         }
 
-        // Resolve active engine once across all four adapters, then run the single unified
+        // Resolve active engine once across all three adapters, then run the single unified
         // cross-engine dispatcher before falling back to engine-specific host/lifecycle handlers.
-        let use_webkit = !matches!(
-            req.command,
-            IpcCommand::Install { .. }
-                | IpcCommand::InstallList
-                | IpcCommand::Env { .. }
-                | IpcCommand::Req { .. }
-        ) && (req.options.engine == EngineKind::Webkit
-            || self.sessions.get(&session_id).is_some_and(|s| {
-                s.active_webkit_tab.is_some()
-                    && s.active_tab.is_none()
-                    && s.active_chrome_tab.is_none()
-                    && s.active_firefox_tab.is_none()
-            }));
-        let use_firefox = !use_webkit
-            && !matches!(
-                req.command,
-                IpcCommand::Install { .. }
-                    | IpcCommand::InstallList
-                    | IpcCommand::Env { .. }
-                    | IpcCommand::Req { .. }
-            )
-            && (req.options.engine == EngineKind::Firefox
-                || self.sessions.get(&session_id).is_some_and(|s| {
-                    s.active_firefox_tab.is_some()
-                        && s.active_tab.is_none()
-                        && s.active_chrome_tab.is_none()
-                        && s.active_webkit_tab.is_none()
-                }));
-        let use_chrome = !use_webkit
-            && !use_firefox
-            && !matches!(
-                req.command,
-                IpcCommand::Install { .. }
-                    | IpcCommand::InstallList
-                    | IpcCommand::Env { .. }
-                    | IpcCommand::Req { .. }
-            )
-            && (req.options.engine == EngineKind::Chrome
-                || req.options.connect.is_some()
-                || self.sessions.get(&session_id).is_some_and(|s| {
-                    s.active_chrome_tab.is_some()
-                        && s.active_tab.is_none()
-                        && s.active_firefox_tab.is_none()
-                        && s.active_webkit_tab.is_none()
-                }));
-
-        let resolved_engine = if use_webkit {
-            EngineKind::Webkit
-        } else if use_firefox {
-            EngineKind::Firefox
-        } else if use_chrome {
-            EngineKind::Chrome
-        } else {
-            EngineKind::Native
-        };
+        let resolved_engine = req.options.engine;
+        let use_webkit = resolved_engine == EngineKind::Webkit;
+        let use_firefox = resolved_engine == EngineKind::Firefox;
 
         // Apply per-request ceLLMate HTTP policy & enterprise transport config ONCE before
         // unified dispatch and engine bridges so every engine enforces policy identically.
@@ -787,6 +692,45 @@ impl DaemonState {
             };
         }
 
+        if matches!(req.command, IpcCommand::Open { .. }) {
+            let current = self
+                .sessions
+                .get(&session_id)
+                .map_or(0, Session::estimated_mem_bytes);
+            if current.saturating_add(24 * 1024 * 1024) > self.config.max_session_mem_bytes {
+                return IpcResponse::Error {
+                    diagnostic: diag_err(
+                        DiagnosticCode::BlockedByGuardrail,
+                        "session memory cap exceeded",
+                    ),
+                };
+            }
+        }
+
+        if matches!(req.command, IpcCommand::SetContent { .. }) {
+            let has_tab =
+                self.sessions
+                    .get(&session_id)
+                    .is_some_and(|session| match resolved_engine {
+                        EngineKind::Chrome => session.active_chrome_tab.is_some(),
+                        EngineKind::Firefox => session.active_firefox_tab.is_some(),
+                        EngineKind::Webkit => session.active_webkit_tab.is_some(),
+                    });
+            if !has_tab {
+                let opened = Box::pin(self.handle_request_inner(IpcRequest {
+                    command: IpcCommand::Open {
+                        url: "about:blank".into(),
+                        headed: false,
+                    },
+                    options: req.options.clone(),
+                }))
+                .await;
+                if matches!(opened, IpcResponse::Error { .. }) {
+                    return opened;
+                }
+            }
+        }
+
         let unified_sem_opts = SemanticOptions {
             mask_untrusted: req.options.mask_untrusted,
             scope_active_modal: false,
@@ -798,7 +742,6 @@ impl DaemonState {
                 resolved_engine,
                 &req,
                 unified_sem_opts,
-                paint_backend,
                 settle_timeout,
                 max_tabs,
                 (vp_w, vp_h),
@@ -840,37 +783,17 @@ impl DaemonState {
             .await;
         }
 
-        if use_chrome
-            || matches!(req.command, IpcCommand::Targets | IpcCommand::AttachTarget { .. })
-        {
-            if let Err(d) = self.get_or_create_session(&session_id) {
-                return IpcResponse::Error { diagnostic: d };
-            }
-            let session = self.sessions.get_mut(&session_id).expect("session exists");
-            return Box::pin(handle_chrome_request(
-                &mut self.chrome_host,
-                session,
-                req,
-                (vp_w, vp_h),
-                settle_timeout,
-                max_tabs,
-            ))
-            .await;
-        }
-
         if let Err(d) = self.get_or_create_session(&session_id) {
             return IpcResponse::Error { diagnostic: d };
         }
         let session = self.sessions.get_mut(&session_id).expect("session exists");
-        Box::pin(crate::native_bridge::handle_native_request(
+        Box::pin(handle_chrome_request(
             &mut self.chrome_host,
             session,
             req,
             (vp_w, vp_h),
             settle_timeout,
-            paint_backend,
             max_tabs,
-            max_mem,
         ))
         .await
     }
