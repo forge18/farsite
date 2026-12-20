@@ -1,18 +1,20 @@
 //! W3C WebDriver HTTP JSON transport for WebKit (`safaridriver` / `WebKitWebDriver`).
 
+use crate::inspector::{self, Browser, Page, PageSettings};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum WebKitError {
-    #[error("WebKit WebDriver binary not found ({0})")]
+    #[error("WebKit binary not found ({0})")]
     DriverNotFound(String),
     #[error("WebKit launch failed: {0}")]
     Launch(String),
-    #[error("WebDriver HTTP transport error: {0}")]
+    #[error("WebKit transport error: {0}")]
     Transport(String),
-    #[error("WebDriver protocol error ({error}): {message}")]
+    #[error("WebKit protocol error ({error}): {message}")]
     Protocol { error: String, message: String },
 }
 
@@ -20,6 +22,8 @@ pub enum WebKitError {
 pub struct WebDriverClient {
     base_url: String,
     http: reqwest::Client,
+    pub(crate) inspector: Option<Arc<Browser>>,
+    context: Arc<tokio::sync::Mutex<Option<String>>>,
 }
 
 impl WebDriverClient {
@@ -28,9 +32,20 @@ impl WebDriverClient {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| WebKitError::Transport(e.to_string()))?;
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let inspector =
+            if base_url.starts_with("inspector-pipe://") {
+                Some(inspector::lookup(&base_url).ok_or_else(|| {
+                    WebKitError::Transport("inspector process is not running".into())
+                })?)
+            } else {
+                None
+            };
         Ok(Self {
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            base_url,
             http,
+            inspector,
+            context: Arc::default(),
         })
     }
 
@@ -38,7 +53,51 @@ impl WebDriverClient {
         &self.base_url
     }
 
+    pub(crate) async fn open_page(
+        &self,
+        settings: PageSettings,
+        ignore: bool,
+        proxy: Option<&str>,
+    ) -> Result<Arc<Page>, WebKitError> {
+        let browser = self
+            .inspector
+            .as_ref()
+            .ok_or_else(|| WebKitError::Transport("inspector unavailable".into()))?;
+        let mut context = self.context.lock().await;
+        if context.is_none() {
+            *context = Some(browser.create_context(ignore, proxy).await?);
+        }
+        browser
+            .create_page(context.as_deref().unwrap(), settings)
+            .await
+    }
+
+    /// A separate browser context for isolated storage and cookies.
+    pub fn isolated(&self) -> Self {
+        let mut client = self.clone();
+        client.context = Arc::default();
+        client
+    }
+
+    /// Close the context owned by this client and all pages in it.
+    pub async fn close_context(&self) -> Result<(), WebKitError> {
+        if let Some(browser) = &self.inspector {
+            let mut context = self.context.lock().await;
+            if let Some(id) = context.as_ref() {
+                browser
+                    .pipe
+                    .root("Playwright.deleteContext", json!({"browserContextId":id}))
+                    .await?;
+                *context = None;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn status(&self) -> Result<Value, WebKitError> {
+        if let Some(browser) = &self.inspector {
+            return browser.pipe.root("Playwright.getInfo", json!({})).await;
+        }
         self.request(reqwest::Method::GET, "/status", None).await
     }
 
@@ -157,17 +216,15 @@ impl WebDriverClient {
             .text()
             .await
             .map_err(|e| WebKitError::Transport(e.to_string()))?;
-        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "value": text }));
+        let parsed: Value =
+            serde_json::from_str(&text).unwrap_or_else(|_| json!({ "value": text }));
         let value = parsed.get("value").cloned().unwrap_or(parsed);
         if !status.is_success() || value.get("error").is_some() {
             let err = value["error"]
                 .as_str()
                 .unwrap_or_else(|| status.canonical_reason().unwrap_or("webdriver_error"))
                 .to_string();
-            let msg = value["message"]
-                .as_str()
-                .unwrap_or(&text)
-                .to_string();
+            let msg = value["message"].as_str().unwrap_or(&text).to_string();
             return Err(WebKitError::Protocol {
                 error: err,
                 message: msg,

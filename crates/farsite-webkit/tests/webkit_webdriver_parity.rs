@@ -3,9 +3,7 @@
 
 use base64::Engine as _;
 use farsite_net::MockRule;
-use farsite_proto::{
-    ActionOp, EmulateConfig, HttpPolicy, MouseOp, PdfOptions, SnapshotRef,
-};
+use farsite_proto::{ActionOp, EmulateConfig, HttpPolicy, MouseOp, PdfOptions};
 use farsite_semantic::SemanticOptions;
 use farsite_webkit::{WebDriverClient, WebKitTab};
 use serde_json::{Value, json};
@@ -67,14 +65,19 @@ async fn start_mock_webdriver() -> (String, Arc<Mutex<MockWdState>>) {
                     ("GET", "/status") => json!({ "ready": true }),
                     ("POST", "/session") => json!({ "sessionId": "wk-sess-1", "capabilities": {} }),
                     ("DELETE", p) if p.starts_with("/session/") && !p[9..].contains('/') => {
-                        st_c.lock().unwrap().closed_sessions.push(p[9..].to_string());
+                        st_c.lock()
+                            .unwrap()
+                            .closed_sessions
+                            .push(p[9..].to_string());
                         json!(null)
                     }
                     ("POST", "/session/wk-sess-1/url") => {
                         st_c.lock().unwrap().url = body["url"].as_str().unwrap_or("").to_string();
                         json!(null)
                     }
-                    ("POST", "/session/wk-sess-1/window/rect") => json!({ "width": 1280, "height": 720 }),
+                    ("POST", "/session/wk-sess-1/window/rect") => {
+                        json!({ "width": 1280, "height": 720 })
+                    }
                     ("POST", "/session/wk-sess-1/actions") => {
                         st_c.lock().unwrap().actions_log.push(body);
                         json!(null)
@@ -112,7 +115,9 @@ async fn start_mock_webdriver() -> (String, Arc<Mutex<MockWdState>>) {
                     ("POST", "/session/wk-sess-1/execute/sync") => {
                         let script = body["script"].as_str().unwrap_or("");
                         let cur_url = st_c.lock().unwrap().url.clone();
-                        if script.contains("__farsiteCollectSnapshot(") && script.starts_with("return ") {
+                        if script.contains("__farsiteCollectSnapshot(")
+                            && script.starts_with("return ")
+                        {
                             json!(serde_json::to_string(&json!({
                                 "url": cur_url,
                                 "title": "WebKit Test",
@@ -142,9 +147,13 @@ async fn start_mock_webdriver() -> (String, Arc<Mutex<MockWdState>>) {
                         } else if script.contains("document.readyState") {
                             json!(r#"{"rs":"complete","pending":false,"tok":false}"#)
                         } else if script.contains("document.styleSheets") {
-                            json!(r#"{"engine":"webkit","js_files":1,"js_used_bytes":42,"js_total_bytes":42,"js_pct":100.0,"css_rules_used":2,"css_rules_total":4,"css_pct":50.0}"#)
+                            json!(
+                                r#"{"engine":"webkit","js_files":1,"js_used_bytes":42,"js_total_bytes":42,"js_pct":100.0,"css_rules_used":2,"css_rules_total":4,"css_pct":50.0}"#
+                            )
                         } else if script.contains("__farsiteWkNet") {
-                            json!(r#"[{"id":1,"method":"GET","url":"https://wk.test/api","status":200,"mime_type":"application/json","request_headers":[],"request_body":null,"response_headers":[],"failed":false,"body":"{\"ok\":true}"}]"#)
+                            json!(
+                                r#"[{"id":1,"method":"GET","url":"https://wk.test/api","status":200,"mime_type":"application/json","request_headers":[],"request_body":null,"response_headers":[],"failed":false,"body":"{\"ok\":true}"}]"#
+                            )
                         } else {
                             json!("ok")
                         }
@@ -180,7 +189,12 @@ async fn webkit_tab_drives_webdriver_actions_cookies_pdf_routes_and_coverage() {
         false,
         None,
         HttpPolicy::default(),
-        vec![MockRule::new("*/api/mock", 200, "application/json", b"{\"m\":1}".to_vec())],
+        vec![MockRule::new(
+            "*/api/mock",
+            200,
+            "application/json",
+            b"{\"m\":1}".to_vec(),
+        )],
         None,
         &["window.__wkInit = true;".into()],
         &[("X-Test".into(), "1".into())],
@@ -195,12 +209,25 @@ async fn webkit_tab_drives_webdriver_actions_cookies_pdf_routes_and_coverage() {
     assert!(tab.list_mocks().is_empty());
 
     // Actions & ref-less mouse + keyboard
-    let target = SnapshotRef::new(tab.generation(), 10);
+    let target = tab.snapshot().node_ref(10);
     let _diff = tab
-        .act(target, &ActionOp::Click, Duration::from_secs(1), SemanticOptions::default())
+        .act(
+            target,
+            &ActionOp::Click {
+                modifiers: Vec::new(),
+                force: false,
+                trial: false,
+                button: None,
+                click_count: None,
+            },
+            Duration::from_secs(1),
+            SemanticOptions::default(),
+        )
         .await
         .expect("click");
-    tab.mouse(&MouseOp::Move { x: 50.0, y: 60.0 }).await.expect("mouse move");
+    tab.mouse(&MouseOp::Move { x: 50.0, y: 60.0 })
+        .await
+        .expect("mouse move");
     tab.type_focused("hello").await.expect("type focused");
     assert!(state.lock().unwrap().actions_log.len() >= 3);
 
@@ -222,7 +249,10 @@ async fn webkit_tab_drives_webdriver_actions_cookies_pdf_routes_and_coverage() {
     pdf_opts.landscape = true;
     let pdf = tab.print_pdf_with_options(&pdf_opts).await.expect("pdf");
     assert!(pdf.starts_with(b"%PDF-1.4"));
-    assert_eq!(state.lock().unwrap().pdf_requests[0]["orientation"], "landscape");
+    assert_eq!(
+        state.lock().unwrap().pdf_requests[0]["orientation"],
+        "landscape"
+    );
 
     let body = tab.get_response_body(1).await.expect("net body");
     assert!(body.contains("\"ok\":true"));

@@ -1,4 +1,4 @@
-//! W3C WebDriver networking, cookies, storage, emulation, screenshots, PDF, and diagnostics.
+//! WebKit networking, cookies, storage, emulation, screenshots, PDF, and diagnostics.
 
 use super::{WebKitNetworkEntry, WebKitStorageState, WebKitTab, diag_err};
 use crate::transport::WebKitError;
@@ -20,22 +20,53 @@ impl WebKitTab {
         html: bool,
         _listeners: bool,
     ) -> Result<Value, ActionDiagnostic> {
-        let expr = farsite_runtime::inspect_node_js(target.node_id, styles, html);
+        farsite_semantic::validate_target_in_snapshot(&self.snapshot, target)?;
+        let (_, local) = farsite_runtime::split_frame_node_id(target.node_id);
+        let expr = farsite_runtime::inspect_node_js(local, styles, html);
         let raw = self
-            .eval(&expr)
+            .eval_node(target.node_id, &expr)
             .await
             .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
         Ok(serde_json::from_str(&raw).unwrap_or_else(|_| json!({})))
     }
 
     pub async fn capture_frame(&self) -> Result<RenderedFrame, WebKitError> {
-        let val = self.client.get(&self.session_id, "/screenshot").await?;
+        self.capture_frame_with_options(false, None).await
+    }
+
+    pub async fn capture_frame_with_options(
+        &self,
+        full_page: bool,
+        clip: Option<farsite_proto::Rect>,
+    ) -> Result<RenderedFrame, WebKitError> {
+        let val = if let Some(page) = &self.page {
+            let (w, h) = if full_page {
+                let size = page.evaluate("JSON.stringify([Math.max(document.documentElement.scrollWidth,innerWidth),Math.max(document.documentElement.scrollHeight,innerHeight)])",None,true).await?;
+                serde_json::from_str::<(u32, u32)>(
+                    size.as_str()
+                        .ok_or_else(|| crate::pipe::transport("invalid document size"))?,
+                )
+                .map_err(|e| crate::pipe::transport(e.to_string()))?
+            } else {
+                self.viewport
+            };
+            let rect = clip.unwrap_or(farsite_proto::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: w as f32,
+                height: h as f32,
+            });
+            let screenshot = page.target("Page.snapshotRect",json!({"x":rect.x.round() as i32,"y":rect.y.round() as i32,"width":rect.width.ceil().max(1.0) as u32,"height":rect.height.ceil().max(1.0) as u32,"coordinateSystem":if full_page {"Page"}else{"Viewport"},"format":"png"})).await?;
+            screenshot["dataURL"].clone()
+        } else {
+            self.client.get(&self.session_id, "/screenshot").await?
+        };
         let b64 = val.as_str().ok_or_else(|| WebKitError::Protocol {
             error: "missing_data".into(),
             message: "WebDriver /screenshot returned non-string".into(),
         })?;
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64)
+            .decode(b64.strip_prefix("data:image/png;base64,").unwrap_or(b64))
             .map_err(|e| WebKitError::Protocol {
                 error: "base64_error".into(),
                 message: e.to_string(),
@@ -60,14 +91,17 @@ impl WebKitTab {
             };
             params["page"] = json!({ "width": w, "height": h });
         }
-        if let Ok(val) = self.client.post(&self.session_id, "/print", params).await
+        if self.page.is_none()
+            && let Ok(val) = self.client.post(&self.session_id, "/print", params).await
             && let Some(b64) = val.as_str()
             && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
         {
             return Ok(bytes);
         }
         // Fallback: rasterize screenshot and wrap as pure-Rust PDF 1.4 when driver lacks /print.
-        let frame = self.capture_frame().await?;
+        let frame = self
+            .capture_frame_with_options(self.page.is_some(), None)
+            .await?;
         encode_frame_as_pdf_with_options(&frame, opts.format.as_deref(), opts.landscape, 0.0)
             .map_err(|e| WebKitError::Protocol {
                 error: "pdf_error".into(),
@@ -80,80 +114,107 @@ impl WebKitTab {
         if let Some(host) = url_host(&self.url) {
             cookie["domain"] = json!(host);
         }
-        let _ = self
-            .client
-            .post(&self.session_id, "/cookie", json!({ "cookie": cookie }))
-            .await?;
-        let stored = self
-            .get_cookies()
-            .await
-            .is_ok_and(|list| list.iter().any(|c| c["name"].as_str() == Some(name)));
-        if !stored {
-            let line = serde_json::to_string(&format!("{name}={value}; path=/"))
-                .unwrap_or_else(|_| "\"\"".into());
-            let _ = self
-                .execute_sync(&format!("document.cookie = {line}; return true;"))
-                .await;
-        }
-        Ok(())
+        self.set_cookie_raw(&cookie).await
     }
 
-    async fn set_cookie_raw(&self, c: &Value) -> Result<(), WebKitError> {
+    pub(super) async fn set_cookie_raw(&self, c: &Value) -> Result<(), WebKitError> {
         let (Some(name), Some(value)) = (c["name"].as_str(), c["value"].as_str()) else {
-            return Ok(());
+            return Err(crate::pipe::transport(
+                "cookie requires a name and string value",
+            ));
         };
-        let path = c["path"].as_str().unwrap_or("/");
-        let mut obj = serde_json::Map::new();
-        obj.insert("name".into(), json!(name));
-        obj.insert("value".into(), json!(value));
-        obj.insert("path".into(), json!(path));
-        if let Some(dom) = c["domain"].as_str().filter(|d| !d.is_empty()) {
-            obj.insert("domain".into(), json!(dom));
-        } else if let Some(host) = url_host(&self.url) {
-            obj.insert("domain".into(), json!(host));
+        let domain = c["domain"]
+            .as_str()
+            .filter(|d| !d.is_empty())
+            .map(str::to_string)
+            .or_else(|| url_host(&self.url));
+        let mut cookie =
+            json!({"name":name,"value":value,"path":c["path"].as_str().unwrap_or("/")});
+        if let Some(domain) = domain {
+            cookie["domain"] = json!(domain);
         }
-        if let Some(s) = c["secure"].as_bool() {
-            obj.insert("secure".into(), json!(s));
+        for field in ["secure", "httpOnly", "sameSite", "partitionKey", "session"] {
+            if let Some(v) = c.get(field) {
+                cookie[field] = v.clone();
+            }
         }
-        if let Some(h) = c["httpOnly"].as_bool() {
-            obj.insert("httpOnly".into(), json!(h));
-        }
-        if let Some(exp) = c["expiry"].as_u64() {
-            obj.insert("expiry".into(), json!(exp));
-        }
-        let _ = self
-            .client
-            .post(
-                &self.session_id,
-                "/cookie",
-                json!({ "cookie": Value::Object(obj) }),
-            )
-            .await?;
-        let stored = self
-            .get_cookies()
-            .await
-            .is_ok_and(|list| list.iter().any(|item| item["name"].as_str() == Some(name)));
-        if !stored {
-            let sec_flag = if c["secure"].as_bool() == Some(true) {
-                "; secure"
-            } else {
-                ""
-            };
-            let line = serde_json::to_string(&format!("{name}={value}; path={path}{sec_flag}"))
-                .unwrap_or_else(|_| "\"\"".into());
-            let _ = self
-                .execute_sync(&format!("document.cookie = {line}; return true;"))
-                .await;
+        let expiry = c["expiry"]
+            .as_f64()
+            .or_else(|| c["expires"].as_f64())
+            .filter(|e| *e > 0.0);
+        if let Some(page) = &self.page {
+            if cookie["domain"].is_null() {
+                return Err(crate::pipe::transport("cookie requires a domain"));
+            }
+            if let Some(expiry) = expiry {
+                cookie["expires"] = json!(expiry * 1000.0);
+            }
+            if c["session"].is_null() {
+                cookie["session"] = json!(expiry.is_none());
+            }
+            if let Some(site) = cookie["sameSite"].as_str() {
+                cookie["sameSite"] = json!(match site.to_ascii_lowercase().as_str() {
+                    "strict" => "Strict",
+                    "lax" => "Lax",
+                    _ => "None",
+                });
+            }
+            page.context_call("Playwright.setCookies", json!({"cookies":[cookie]}))
+                .await?;
+        } else {
+            if let Some(expiry) = expiry {
+                cookie["expiry"] = json!(expiry as u64);
+            }
+            self.client
+                .post(&self.session_id, "/cookie", json!({"cookie":cookie}))
+                .await?;
         }
         Ok(())
     }
 
     pub async fn get_cookies(&self) -> Result<Vec<Value>, WebKitError> {
+        if let Some(page) = &self.page {
+            let result = page
+                .context_call("Playwright.getAllCookies", json!({}))
+                .await?;
+            let mut cookies = result["cookies"]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| crate::pipe::transport("missing cookies"))?;
+            for cookie in &mut cookies {
+                if let Some(ms) = cookie["expires"].as_f64() {
+                    cookie["expires"] = json!(if cookie["session"] == true {
+                        -1.0
+                    } else {
+                        ms / 1000.0
+                    });
+                }
+            }
+            return Ok(cookies);
+        }
         let val = self.client.get(&self.session_id, "/cookie").await?;
         Ok(val.as_array().cloned().unwrap_or_default())
     }
 
     pub async fn delete_cookie(&self, name: &str) -> Result<(), WebKitError> {
+        if let Some(page) = &self.page {
+            let cookies = page
+                .context_call("Playwright.getAllCookies", json!({}))
+                .await?;
+            let mut expired = Vec::new();
+            for mut cookie in cookies["cookies"].as_array().cloned().unwrap_or_default() {
+                if cookie["name"] == name {
+                    cookie["expires"] = json!(1);
+                    cookie["session"] = json!(false);
+                    expired.push(cookie);
+                }
+            }
+            if !expired.is_empty() {
+                page.context_call("Playwright.setCookies", json!({"cookies":expired}))
+                    .await?;
+            }
+            return Ok(());
+        }
         let _ = self
             .client
             .delete(&self.session_id, &format!("/cookie/{name}"))
@@ -162,12 +223,17 @@ impl WebKitTab {
     }
 
     pub async fn clear_cookies(&self) -> Result<(), WebKitError> {
+        if let Some(page) = &self.page {
+            page.context_call("Playwright.deleteAllCookies", json!({}))
+                .await?;
+            return Ok(());
+        }
         let _ = self.client.delete(&self.session_id, "/cookie").await?;
         Ok(())
     }
 
     pub async fn export_storage_state(&mut self) -> Result<WebKitStorageState, WebKitError> {
-        let cookies = self.get_cookies().await.unwrap_or_default();
+        let cookies = self.get_cookies().await?;
         let raw = self
             .eval("JSON.stringify({ origin: location.origin, local: Object.assign({}, localStorage), session: Object.assign({}, sessionStorage) })")
             .await
@@ -190,25 +256,78 @@ impl WebKitTab {
         })
     }
 
-    pub(super) async fn apply_storage_state(&mut self, st: &WebKitStorageState) {
+    pub(super) async fn apply_storage_state(
+        &mut self,
+        st: &WebKitStorageState,
+    ) -> Result<(), WebKitError> {
         for c in &st.cookies {
-            let _ = self.set_cookie_raw(c).await;
+            self.set_cookie_raw(c).await?;
+        }
+        if !st.origin.is_empty() && self.eval("location.origin").await? != st.origin {
+            return Err(crate::pipe::transport(
+                "storage state origin does not match current page",
+            ));
         }
         for (k, v) in &st.local_storage {
             let kj = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into());
             let vj = serde_json::to_string(v).unwrap_or_else(|_| "\"\"".into());
-            let _ = self.eval(&format!("localStorage.setItem({kj}, {vj})")).await;
+            self.eval(&format!("localStorage.setItem({kj}, {vj})"))
+                .await?;
         }
         for (k, v) in &st.session_storage {
             let kj = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into());
             let vj = serde_json::to_string(v).unwrap_or_else(|_| "\"\"".into());
-            let _ = self
-                .eval(&format!("sessionStorage.setItem({kj}, {vj})"))
-                .await;
+            self.eval(&format!("sessionStorage.setItem({kj}, {vj})"))
+                .await?;
         }
+        Ok(())
     }
 
     pub async fn emulate(&mut self, cfg: &EmulateConfig) -> Result<(), WebKitError> {
+        if let Some(page) = &self.page {
+            if let Some(viewport) = cfg.viewport {
+                self.viewport = viewport;
+            }
+            let settings = {
+                let mut state = page.state.lock().unwrap();
+                merge_emulation(&mut state.settings.emulation, cfg);
+                state.settings.viewport = self.viewport;
+                state.settings.clone()
+            };
+            page.set_metrics(&settings).await?;
+            let target = page.state.lock().unwrap().target.clone();
+            page.apply_target_emulation(&target, &settings.emulation)
+                .await?;
+            if let Some(locale) = &cfg.locale {
+                page.context_call("Playwright.setLanguages", json!({"languages":[locale]}))
+                    .await?;
+            }
+            if let Some((latitude, longitude)) = cfg.geolocation {
+                page.context_call("Playwright.setGeolocationOverride",json!({"geolocation":{"timestamp":0,"latitude":latitude,"longitude":longitude,"accuracy":0}})).await?;
+            }
+            if let Some(landscape) = cfg.landscape {
+                page.proxy(
+                    "Emulation.setOrientationOverride",
+                    json!({"angle":if landscape {90}else{0}}),
+                )
+                .await?;
+            }
+            if cfg.clear_permissions {
+                page.proxy("Emulation.resetPermissions", json!({})).await?;
+            }
+            if !cfg.grant_permissions.is_empty() {
+                let origin = reqwest::Url::parse(&self.url)
+                    .map_err(|e| crate::pipe::transport(e.to_string()))?
+                    .origin()
+                    .ascii_serialization();
+                page.proxy(
+                    "Emulation.grantPermissions",
+                    json!({"origin":origin,"permissions":cfg.grant_permissions}),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
         if let Some((w, h)) = cfg.viewport {
             self.viewport = (w, h);
             let _ = self
@@ -229,6 +348,9 @@ impl WebKitTab {
 
     pub fn set_dialog_policy(&mut self, action: DialogAction, prompt: Option<String>) {
         self.dialog_policy = (action, prompt);
+        if let Some(page) = &self.page {
+            page.state.lock().unwrap().settings.dialog = self.dialog_policy.clone();
+        }
     }
 
     pub async fn set_http_policy(&mut self, policy: HttpPolicy) {
@@ -237,6 +359,18 @@ impl WebKitTab {
     }
 
     pub async fn add_mock(&mut self, rule: MockRule) -> Result<(), WebKitError> {
+        if let Some(page) = &self.page {
+            let (before, after) = {
+                let mut state = page.state.lock().unwrap();
+                let before = state.settings.routes.clone();
+                state.settings.routes.add_rule(rule.clone());
+                (before, state.settings.routes.clone())
+            };
+            if let Err(e) = page.change_response_patterns(&before, &after).await {
+                page.state.lock().unwrap().settings.routes = before;
+                return Err(e);
+            }
+        }
         self.mocks.push(rule);
         self.apply_network_shims().await
     }
@@ -246,6 +380,15 @@ impl WebKitTab {
     }
 
     pub async fn route_hits(&mut self, url_pattern: Option<&str>) -> BTreeMap<String, usize> {
+        if let Some(page) = &self.page {
+            return page
+                .state
+                .lock()
+                .unwrap()
+                .settings
+                .routes
+                .route_hits(url_pattern);
+        }
         let raw = self
             .eval(farsite_runtime::ROUTE_HITS_EVAL_JS)
             .await
@@ -262,6 +405,24 @@ impl WebKitTab {
     }
 
     pub async fn unroute(&mut self, url_pattern: Option<&str>) -> usize {
+        if let Some(page) = &self.page {
+            let (before, after, count) = {
+                let mut state = page.state.lock().unwrap();
+                let before = state.settings.routes.clone();
+                let count = state.settings.routes.unroute(url_pattern);
+                (before, state.settings.routes.clone(), count)
+            };
+            if page
+                .change_response_patterns(&before, &after)
+                .await
+                .is_err()
+            {
+                page.state.lock().unwrap().settings.routes = before;
+                return 0;
+            }
+            self.mocks = after.rules().to_vec();
+            return count;
+        }
         let before = self.mocks.len();
         match url_pattern {
             Some(pat) if !pat.is_empty() => {
@@ -297,6 +458,31 @@ impl WebKitTab {
     }
 
     pub async fn window_op(&mut self, op: &WindowOp) -> Result<Value, WebKitError> {
+        if let Some(page) = &self.page {
+            match op {
+                WindowOp::SetRect { width, height, .. } => {
+                    self.viewport = (
+                        width.unwrap_or(self.viewport.0),
+                        height.unwrap_or(self.viewport.1),
+                    );
+                    let settings = {
+                        let mut state = page.state.lock().unwrap();
+                        state.settings.viewport = self.viewport;
+                        state.settings.clone()
+                    };
+                    page.set_metrics(&settings).await?;
+                }
+                WindowOp::Get | WindowOp::Restore => {}
+                _ => {
+                    return Err(crate::pipe::transport(
+                        "window state is unavailable in inspector mode",
+                    ));
+                }
+            }
+            return Ok(
+                json!({"engine":"webkit","state":"normal","x":0,"y":0,"width":self.viewport.0,"height":self.viewport.1}),
+            );
+        }
         let (state, rect_val) = match op {
             WindowOp::Get => (
                 "normal",
@@ -360,7 +546,9 @@ impl WebKitTab {
             }
         };
         let w = rect_val["width"].as_u64().unwrap_or(self.viewport.0 as u64);
-        let h = rect_val["height"].as_u64().unwrap_or(self.viewport.1 as u64);
+        let h = rect_val["height"]
+            .as_u64()
+            .unwrap_or(self.viewport.1 as u64);
         self.viewport = (w as u32, h as u32);
         Ok(json!({
             "engine": "webkit",
@@ -372,21 +560,54 @@ impl WebKitTab {
         }))
     }
 
-    pub async fn set_extra_headers(&mut self, headers: Vec<(String, String)>) -> Result<(), WebKitError> {
+    pub async fn set_extra_headers(
+        &mut self,
+        headers: Vec<(String, String)>,
+    ) -> Result<(), WebKitError> {
         self.extra_headers = headers;
+        if let Some(page) = &self.page {
+            page.state.lock().unwrap().settings.auth_origin = reqwest::Url::parse(&self.url)
+                .ok()
+                .map(|u| u.origin().ascii_serialization());
+        }
         self.apply_network_shims().await
     }
 
     pub async fn add_init_script(&mut self, script: String) {
         self.init_scripts.push(script.clone());
-        let _ = self.execute_sync(&script).await;
+        if self.page.is_some() {
+            let _ = self.update_bootstrap().await;
+        } else {
+            let _ = self.execute_sync(&script).await;
+        }
     }
 
     pub fn clear_init_scripts(&mut self) {
         self.init_scripts.clear();
+        if let Some(page) = &self.page {
+            let source = super::bootstrap_script(&[]);
+            let mut state = page.state.lock().unwrap();
+            state.settings.bootstrap = source.clone();
+            page.pipe.notify_target(
+                &page.id,
+                &state.target,
+                "Page.setBootstrapScript",
+                json!({"source":source}),
+            );
+        }
     }
 
     pub async fn network_history(&mut self) -> Vec<WebKitNetworkEntry> {
+        if let Some(page) = &self.page {
+            return page
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .values()
+                .cloned()
+                .collect();
+        }
         let raw = self
             .eval("JSON.stringify(globalThis.__farsiteWkNet || [])")
             .await
@@ -404,6 +625,29 @@ impl WebKitTab {
         };
         if let Some(body) = entry.body {
             return Ok(body);
+        }
+        if let Some(page) = &self.page {
+            let key = page
+                .state
+                .lock()
+                .unwrap()
+                .request_ids
+                .iter()
+                .find(|(_, entry_id)| **entry_id == id)
+                .map(|(key, _)| key.clone())
+                .ok_or_else(|| crate::pipe::transport(format!("request {id} is unavailable")))?;
+            let result = page
+                .pipe
+                .target(
+                    &page.id,
+                    &key.0,
+                    "Network.getResponseBody",
+                    json!({"requestId":key.1}),
+                )
+                .await?;
+            return result["body"].as_str().map(str::to_string).ok_or_else(|| {
+                crate::pipe::transport(format!("response body for {id} is unavailable"))
+            });
         }
         let u_json = serde_json::to_string(&entry.url).unwrap_or_else(|_| "\"\"".into());
         let m_json = serde_json::to_string(&entry.method).unwrap_or_else(|_| "\"GET\"".into());
@@ -482,4 +726,19 @@ fn url_host(url: &str) -> Option<String> {
     } else {
         Some(host.to_ascii_lowercase())
     }
+}
+
+fn merge_emulation(base: &mut EmulateConfig, update: &EmulateConfig) {
+    let mut merged = serde_json::to_value(&*base).expect("emulation serializes");
+    if let Some(fields) = serde_json::to_value(update)
+        .expect("emulation serializes")
+        .as_object()
+    {
+        for (key, value) in fields {
+            if !value.is_null() {
+                merged[key] = value.clone();
+            }
+        }
+    }
+    *base = serde_json::from_value(merged).expect("valid emulation configuration");
 }
