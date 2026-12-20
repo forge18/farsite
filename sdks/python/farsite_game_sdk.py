@@ -27,6 +27,7 @@ class FarsiteGameSdk:
         self.ui: list[dict[str, Any]] = []
         self.logs: list[dict[str, Any]] = []
         self.perf: dict[str, Any] = {"fps": 60.0, "frame_time_ms": 16.6}
+        self.audio: dict[str, Any] | None = None
         self.on_ui_action: Callable[[int, dict[str, Any]], None] | None = None
         self.on_set_prop: Callable[[int, str, Any], None] | None = None
         self.on_invoke: Callable[[str, str, list[Any]], Any] | None = None
@@ -127,6 +128,10 @@ class FarsiteGameSdk:
                 self.perf["fps"] = float(fps)
             if math.isfinite(frame_time_ms):
                 self.perf["frame_time_ms"] = float(frame_time_ms)
+
+    def set_audio(self, audio: dict[str, Any] | None) -> None:
+        with self._lock:
+            self.audio = dict(audio) if audio is not None else None
 
     def _accept_loop(self) -> None:
         while self._running:
@@ -257,22 +262,31 @@ class FarsiteGameSdk:
                 }, 0
             if method == "snapshot":
                 logs = list(self.logs)
-                return {
-                    "id": req_id,
-                    "result": {
-                        "scene": self.scene,
-                        "clock": {
-                            "tick": self.tick,
-                            "sim_time_secs": self.sim_time_secs,
-                            "paused": self.paused,
-                            "time_scale": self.time_scale,
-                        },
-                        "entities": list(self.entities),
-                        "ui": list(self.ui),
-                        "perf": dict(self.perf),
-                        "logs": logs,
+                res: dict[str, Any] = {
+                    "scene": self.scene,
+                    "clock": {
+                        "tick": self.tick,
+                        "sim_time_secs": self.sim_time_secs,
+                        "paused": self.paused,
+                        "time_scale": self.time_scale,
                     },
-                }, len(logs)
+                    "entities": list(self.entities),
+                    "ui": list(self.ui),
+                    "perf": dict(self.perf),
+                    "logs": logs,
+                }
+                if self.audio is not None:
+                    res["audio"] = dict(self.audio)
+                return {"id": req_id, "result": res}, len(logs)
+            if method == "audio_set_muted":
+                muted = bool(params.get("muted", False))
+                if self.audio is None:
+                    self.audio = {"active_sources": [], "silent": muted, "clipping": False, "muted": muted, "source": "sdk"}
+                else:
+                    self.audio["muted"] = muted
+                    if muted:
+                        self.audio["silent"] = True
+                return {"id": req_id, "result": {"muted": muted}}, 0
             if method == "get_props":
                 eid = int(params.get("id", 0))
                 for ent in self.entities:

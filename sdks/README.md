@@ -23,3 +23,6 @@ Zero-injection, dev-only SDK for any custom engine or non-engine game loop. Ever
 ## Optional UI Middleware Modules
 - **Dear ImGui:** [c/farsite_game_imgui.h](c/farsite_game_imgui.h) (`IMGUI_ENABLE_TEST_ENGINE` hooks — zero per-widget code)
 - **RmlUi:** [c/farsite_game_rmlui.h](c/farsite_game_rmlui.h) (`Rml::Context` DOM traversal + `DispatchEvent`)
+
+## Optional Audio Telemetry
+Every binding supports attaching an optional `audio` JSON payload (`AudioSnapshot` schema: `active_sources`, `rms_db`, `peak_db`, `silent`, `clipping`, `muted`, `latency_ms`, `source`) via `set_audio` / `SetAudio` / `fg_set_audio`. If omitted, `farsite-game audio` and `audio capture` automatically fall back to zero-injection OS per-process audio loopback.

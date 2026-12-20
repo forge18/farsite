@@ -13,6 +13,7 @@ local M = {
   pending_steps = 0,
   fps = 60.0,
   frame_time_ms = 16.6,
+  audio_json = nil,
   entities = {},
   entity_props = {},
   ui = {},
@@ -247,6 +248,10 @@ function M.set_perf(fps, frame_time_ms)
   M.frame_time_ms = frame_time_ms or M.frame_time_ms
 end
 
+function M.set_audio(audio_json)
+  M.audio_json = (audio_json and audio_json ~= "") and audio_json or nil
+end
+
 function M.consume_step()
   if M.pending_steps <= 0 then return false end
   M.pending_steps = M.pending_steps - 1
@@ -266,12 +271,13 @@ local function dispatch_line(line)
     ), false
   elseif method == "snapshot" then
     local log_arr = table.concat(M.logs, ",")
+    local audio_field = M.audio_json and (',"audio":' .. M.audio_json) or ""
     return string.format(
-      '{"id":%s,"result":{"scene":%s,"clock":{"tick":%s,"sim_time_secs":%.3f,"paused":%s,"time_scale":%.3f},"perf":{"fps":%.2f,"frame_time_ms":%.2f},"entities":[%s],"ui":[%s],"logs":[%s]}}\n',
+      '{"id":%s,"result":{"scene":%s,"clock":{"tick":%s,"sim_time_secs":%.3f,"paused":%s,"time_scale":%.3f},"perf":{"fps":%.2f,"frame_time_ms":%.2f},"entities":[%s],"ui":[%s],"logs":[%s]%s}}\n',
       req_id, json_str(M.scene), fmt_id(M.tick), finite_or(M.sim_time_secs, 0),
       M.paused and "true" or "false", finite_or(M.time_scale, 1.0),
       finite_or(M.fps, 60.0), finite_or(M.frame_time_ms, 16.6),
-      table.concat(M.entities, ","), table.concat(M.ui, ","), log_arr
+      table.concat(M.entities, ","), table.concat(M.ui, ","), log_arr, audio_field
     ), true
   elseif method == "get_props" then
     local eid_str = fmt_id(extract_top_field(params, "id") or "0")

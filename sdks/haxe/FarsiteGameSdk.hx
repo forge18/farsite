@@ -41,6 +41,7 @@ class FarsiteGameSdk {
     var entities:Array<Dynamic> = [];
     var uiNodes:Array<Dynamic> = [];
     var logs:Array<Dynamic> = [];
+    var audio:Dynamic = null;
     var rxBytes:Bytes = Bytes.alloc(0);
 
     #if sys
@@ -109,6 +110,12 @@ class FarsiteGameSdk {
         #if (sys && debug)
         if (Math.isFinite(fps)) this.fps = fps;
         if (Math.isFinite(frameTimeMs)) this.frameTimeMs = frameTimeMs;
+        #end
+    }
+
+    public function setAudio(audio:Dynamic):Void {
+        #if (sys && debug)
+        this.audio = audio;
         #end
     }
 
@@ -260,20 +267,26 @@ class FarsiteGameSdk {
         }
         if (method == "snapshot") {
             var snapLogs = logs.copy();
-            return {
-                drainLogs: snapLogs.length,
-                resp: {
-                    id: id,
-                    result: {
-                        scene: scene,
-                        clock: { tick: tick, sim_time_secs: simTimeSecs, paused: paused, time_scale: timeScale },
-                        perf: { fps: fps, frame_time_ms: frameTimeMs },
-                        entities: entities,
-                        ui: uiNodes,
-                        logs: snapLogs
-                    }
-                }
+            var res:Dynamic = {
+                scene: scene,
+                clock: { tick: tick, sim_time_secs: simTimeSecs, paused: paused, time_scale: timeScale },
+                perf: { fps: fps, frame_time_ms: frameTimeMs },
+                entities: entities,
+                ui: uiNodes,
+                logs: snapLogs
             };
+            if (audio != null) Reflect.setField(res, "audio", audio);
+            return { drainLogs: snapLogs.length, resp: { id: id, result: res } };
+        }
+        if (method == "audio_set_muted") {
+            var muted:Bool = params.muted == true;
+            if (audio == null) {
+                audio = { active_sources: [], silent: muted, clipping: false, muted: muted, source: "sdk" };
+            } else {
+                Reflect.setField(audio, "muted", muted);
+                if (muted) Reflect.setField(audio, "silent", true);
+            }
+            return { drainLogs: 0, resp: { id: id, result: { muted: muted } } };
         }
         if (method == "clock_op" && params.op != null) {
             var opName:String = params.op.op;

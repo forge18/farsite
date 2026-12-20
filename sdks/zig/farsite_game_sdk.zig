@@ -56,6 +56,7 @@ pub const Sdk = struct {
     pending_steps: u32 = 0,
     fps: f32 = 60.0,
     frame_time_ms: f32 = 16.6,
+    audio_json: ?[]const u8 = null,
     server: ?std.Io.net.Server = null,
     client_fd: ?std.Io.net.Socket.Handle = null,
     rx_buf: std.ArrayListUnmanaged(u8) = .empty,
@@ -117,6 +118,10 @@ pub const Sdk = struct {
     pub fn setPerf(self: *Sdk, fps: f32, frame_time_ms: f32) void {
         self.fps = fps;
         self.frame_time_ms = frame_time_ms;
+    }
+
+    pub fn setAudio(self: *Sdk, audio_json: ?[]const u8) void {
+        self.audio_json = audio_json;
     }
 
     pub fn isPaused(self: *const Sdk) bool {
@@ -290,6 +295,14 @@ pub const Sdk = struct {
                 try writer.writeAll(",\"message\":");
                 try writeJsonString(writer, l.message);
                 try writer.writeByte('}');
+            }
+            if (self.audio_json) |aj| {
+                if (aj.len > 0) {
+                    try writer.writeAll("],\"audio\":");
+                    try writer.writeAll(aj);
+                    try writer.writeAll("}}\n");
+                    return true;
+                }
             }
             try writer.writeAll("]}}\n");
             return true;

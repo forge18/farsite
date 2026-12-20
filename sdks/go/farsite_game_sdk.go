@@ -44,6 +44,7 @@ type Sdk struct {
 	pendingSteps uint32
 	fps          float32
 	frameTimeMs  float32
+	audio        map[string]any
 	entities     []map[string]any
 	ui           []map[string]any
 	logs         []map[string]any
@@ -205,6 +206,20 @@ func (s *Sdk) SetPerf(fps, frameTimeMs float32) {
 	defer s.mu.Unlock()
 	s.fps = fps
 	s.frameTimeMs = frameTimeMs
+}
+
+func (s *Sdk) SetAudio(audio map[string]any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if audio == nil {
+		s.audio = nil
+		return
+	}
+	copied := make(map[string]any, len(audio))
+	for k, v := range audio {
+		copied[k] = v
+	}
+	s.audio = copied
 }
 
 func (s *Sdk) acceptLoop() {
@@ -405,21 +420,36 @@ func (s *Sdk) dispatchAndMarshal(id uint64, method string, params map[string]any
 		return b, 0, err
 	case "snapshot":
 		logCount := len(s.logs)
-		b, err := json.Marshal(map[string]any{
-			"id": id,
-			"result": map[string]any{
-				"scene": s.scene,
-				"clock": map[string]any{
-					"tick": s.tick, "sim_time_secs": s.simTimeSecs,
-					"paused": s.paused, "time_scale": s.timeScale,
-				},
-				"perf":     map[string]any{"fps": s.fps, "frame_time_ms": s.frameTimeMs},
-				"entities": s.entities,
-				"ui":       s.ui,
-				"logs":     s.logs,
+		res := map[string]any{
+			"scene": s.scene,
+			"clock": map[string]any{
+				"tick": s.tick, "sim_time_secs": s.simTimeSecs,
+				"paused": s.paused, "time_scale": s.timeScale,
 			},
-		})
+			"perf":     map[string]any{"fps": s.fps, "frame_time_ms": s.frameTimeMs},
+			"entities": s.entities,
+			"ui":       s.ui,
+			"logs":     s.logs,
+		}
+		if s.audio != nil {
+			res["audio"] = s.audio
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "result": res})
 		return b, logCount, err
+	case "audio_set_muted":
+		muted, _ := params["muted"].(bool)
+		if s.audio == nil {
+			s.audio = map[string]any{
+				"active_sources": []any{}, "silent": muted, "clipping": false, "muted": muted, "source": "sdk",
+			}
+		} else {
+			s.audio["muted"] = muted
+			if muted {
+				s.audio["silent"] = true
+			}
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "result": map[string]any{"muted": muted}})
+		return b, 0, err
 	case "get_props":
 		gid := decodeU64(params["id"])
 		for _, ent := range s.entities {

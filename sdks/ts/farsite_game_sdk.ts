@@ -54,6 +54,7 @@ export class FarsiteGameSdk {
   private pendingSteps = 0;
   private fps = 60.0;
   private frameTimeMs = 16.6;
+  private audio: Record<string, unknown> | null = null;
   private entities: Record<string, unknown>[] = [];
   private ui: Record<string, unknown>[] = [];
   private logs: Record<string, unknown>[] = [];
@@ -179,6 +180,10 @@ export class FarsiteGameSdk {
     this.frameTimeMs = finiteOr(frameTimeMs, this.frameTimeMs);
   }
 
+  setAudio(audio: Record<string, unknown> | null): void {
+    this.audio = audio ? { ...audio } : null;
+  }
+
   close(): void {
     for (const sock of this.sockets) {
       sock.destroy();
@@ -267,25 +272,31 @@ export class FarsiteGameSdk {
     }
     if (method === "snapshot") {
       const logSnapshot = this.logs.slice();
-      return {
-        drainLogs: logSnapshot.length,
-        resp: {
-          id,
-          result: {
-            scene: this.scene,
-            clock: {
-              tick: this.tick,
-              sim_time_secs: this.simTimeSecs,
-              paused: this.paused,
-              time_scale: this.timeScale,
-            },
-            perf: { fps: this.fps, frame_time_ms: this.frameTimeMs },
-            entities: this.entities,
-            ui: this.ui,
-            logs: logSnapshot,
-          },
+      const result: Record<string, unknown> = {
+        scene: this.scene,
+        clock: {
+          tick: this.tick,
+          sim_time_secs: this.simTimeSecs,
+          paused: this.paused,
+          time_scale: this.timeScale,
         },
+        perf: { fps: this.fps, frame_time_ms: this.frameTimeMs },
+        entities: this.entities,
+        ui: this.ui,
+        logs: logSnapshot,
       };
+      if (this.audio !== null) result.audio = this.audio;
+      return { drainLogs: logSnapshot.length, resp: { id, result } };
+    }
+    if (method === "audio_set_muted") {
+      const muted = Boolean(params.muted);
+      if (this.audio === null) {
+        this.audio = { active_sources: [], silent: muted, clipping: false, muted, source: "sdk" };
+      } else {
+        this.audio.muted = muted;
+        if (muted) this.audio.silent = true;
+      }
+      return { drainLogs: 0, resp: { id, result: { muted } } };
     }
     if (method === "clock_op") {
       const opObj = (params.op as Record<string, unknown>) ?? {};

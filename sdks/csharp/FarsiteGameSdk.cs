@@ -32,6 +32,7 @@ namespace FarsiteGame
         private uint _pendingSteps;
         private float _fps = 60.0f;
         private float _frameTimeMs = 16.6f;
+        private Dictionary<string, object?>? _audio;
 
         private readonly List<Dictionary<string, object?>> _entities = new();
         private readonly List<Dictionary<string, object?>> _ui = new();
@@ -149,6 +150,11 @@ namespace FarsiteGame
         public void SetPerf(float fps, float frameTimeMs)
         {
             lock (_gate) { _fps = fps; _frameTimeMs = frameTimeMs; }
+        }
+
+        public void SetAudio(Dictionary<string, object?>? audio)
+        {
+            lock (_gate) { _audio = audio != null ? new Dictionary<string, object?>(audio) : null; }
         }
 
         private void AcceptLoop()
@@ -343,24 +349,39 @@ namespace FarsiteGame
                         }), 0);
                     case "snapshot":
                         var logCount = _logs.Count;
+                        var snapResult = new Dictionary<string, object?>
+                        {
+                            ["scene"] = _scene,
+                            ["clock"] = new Dictionary<string, object?>
+                            {
+                                ["tick"] = _tick, ["sim_time_secs"] = _simTimeSecs,
+                                ["paused"] = _paused, ["time_scale"] = _timeScale
+                            },
+                            ["entities"] = _entities,
+                            ["ui"] = _ui,
+                            ["perf"] = new Dictionary<string, object?> { ["fps"] = _fps, ["frame_time_ms"] = _frameTimeMs },
+                            ["logs"] = _logs
+                        };
+                        if (_audio != null) snapResult["audio"] = _audio;
                         var snapJson = JsonSerializer.Serialize(new Dictionary<string, object?>
                         {
                             ["id"] = id,
-                            ["result"] = new Dictionary<string, object?>
-                            {
-                                ["scene"] = _scene,
-                                ["clock"] = new Dictionary<string, object?>
-                                {
-                                    ["tick"] = _tick, ["sim_time_secs"] = _simTimeSecs,
-                                    ["paused"] = _paused, ["time_scale"] = _timeScale
-                                },
-                                ["entities"] = _entities,
-                                ["ui"] = _ui,
-                                ["perf"] = new Dictionary<string, object?> { ["fps"] = _fps, ["frame_time_ms"] = _frameTimeMs },
-                                ["logs"] = _logs
-                            }
+                            ["result"] = snapResult
                         });
                         return (snapJson, logCount);
+                    case "audio_set_muted":
+                        var muted = prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("muted", out var mVal) && mVal.ValueKind == JsonValueKind.True;
+                        _audio ??= new Dictionary<string, object?>
+                        {
+                            ["active_sources"] = Array.Empty<object>(), ["silent"] = muted, ["clipping"] = false, ["muted"] = muted, ["source"] = "sdk"
+                        };
+                        _audio["muted"] = muted;
+                        if (muted) _audio["silent"] = true;
+                        return (JsonSerializer.Serialize(new Dictionary<string, object?>
+                        {
+                            ["id"] = id,
+                            ["result"] = new Dictionary<string, object?> { ["muted"] = muted }
+                        }), 0);
                     case "clock_op":
                         if (prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("op", out var opObj) && opObj.ValueKind == JsonValueKind.Object)
                         {

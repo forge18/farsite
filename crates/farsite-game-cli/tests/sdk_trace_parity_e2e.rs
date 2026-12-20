@@ -9,8 +9,8 @@ use farsite_game_cli::{GameCli, GameSocketTransport, run_with_transport};
 use farsite_game_daemon::{AdapterRegistry, CoreProviders, GameDaemonServer, GameDaemonState};
 use farsite_game_platform::CompositorCaptureProvider;
 use farsite_game_proto::{
-    GameDiagnostic, GameEngineKind, LogLevel, PerfMetrics, Rect, Transform3D, UiNode, UiState,
-    Vec3, WorldEntity,
+    AudioSnapshot, AudioSourceState, GameDiagnostic, GameEngineKind, LogLevel, PerfMetrics, Rect,
+    Transform3D, UiNode, UiState, Vec3, WorldEntity,
 };
 use farsite_game_sdk::{SdkServer, SdkWorldState};
 use farsite_game_testkit::{GameSandbox, MockEngineAdapter, solid_frame};
@@ -63,6 +63,23 @@ fn build_sdk_state() -> SdkWorldState {
         actions: vec!["click".into()],
     });
     st.push_log(LogLevel::Info, "sdk ready");
+    st.audio = Some(AudioSnapshot {
+        active_sources: vec![AudioSourceState {
+            name: "Theme".into(),
+            entity_id: None,
+            clip: Some("theme.ogg".into()),
+            playing: true,
+            volume: Some(-6.0),
+            bus: Some("Music".into()),
+        }],
+        rms_db: Some(-14.0),
+        peak_db: Some(-6.0),
+        silent: false,
+        clipping: false,
+        muted: false,
+        latency_ms: Some(12.0),
+        source: Some("sdk".into()),
+    });
     st
 }
 
@@ -114,6 +131,13 @@ async fn sdk_adapter_and_trace_bundles_work_end_to_end() {
         let (c, insp) = run_cmd(&tx, &["--json", "trace", "inspect", &trace_str, "--failures"]);
         assert_eq!(c, 0);
         assert!(insp.contains("\"command\": \"assert\""));
+
+        assert_eq!(run_cmd(&tx, &["assert", "audio", "playing"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["assert", "audio", "source", "Theme"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["assert", "audio", "no-clipping"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["audio", "mute"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["assert", "audio", "silent"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["audio", "unmute"]).0, 0);
     })
     .await
     .unwrap();

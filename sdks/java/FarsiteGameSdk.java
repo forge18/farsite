@@ -62,6 +62,7 @@ public final class FarsiteGameSdk implements Closeable {
     private long pendingSteps = 0;
     private float fps = 60.0f;
     private float frameTimeMs = 16.6f;
+    private String audioJson = null;
 
     private final List<String> entities = new ArrayList<>();
     private final Map<Long, String> entityProps = new HashMap<>();
@@ -142,6 +143,10 @@ public final class FarsiteGameSdk implements Closeable {
 
     public void setPerf(float fps, float frameTimeMs) {
         synchronized (lock) { this.fps = fps; this.frameTimeMs = frameTimeMs; }
+    }
+
+    public void setAudio(String audioJson) {
+        synchronized (lock) { this.audioJson = (audioJson == null || audioJson.isBlank()) ? null : audioJson; }
     }
 
     private void acceptLoop() {
@@ -274,12 +279,13 @@ public final class FarsiteGameSdk implements Closeable {
             if ("snapshot".equals(method)) {
                 int logCount = logs.size();
                 String logArr = String.join(",", logs);
+                String audioField = audioJson != null ? ",\"audio\":" + audioJson : "";
                 String json = String.format(
                     Locale.ROOT,
-                    "{\"id\":%s,\"result\":{\"scene\":%s,\"clock\":{\"tick\":%s,\"sim_time_secs\":%.3f,\"paused\":%b,\"time_scale\":%.3f},\"perf\":{\"fps\":%.2f,\"frame_time_ms\":%.2f},\"entities\":[%s],\"ui\":[%s],\"logs\":[%s]}}",
+                    "{\"id\":%s,\"result\":{\"scene\":%s,\"clock\":{\"tick\":%s,\"sim_time_secs\":%.3f,\"paused\":%b,\"time_scale\":%.3f},\"perf\":{\"fps\":%.2f,\"frame_time_ms\":%.2f},\"entities\":[%s],\"ui\":[%s],\"logs\":[%s]%s}}",
                     reqIdStr, q(scene), Long.toUnsignedString(tick), finiteD(simTimeSecs, 0.0), paused, finiteF(timeScale, 1.0f),
                     finiteF(fps, 60.0f), finiteF(frameTimeMs, 16.6f),
-                    String.join(",", entities), String.join(",", uiNodes), logArr
+                    String.join(",", entities), String.join(",", uiNodes), logArr, audioField
                 );
                 return new DispatchResult(json, logCount);
             }

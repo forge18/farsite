@@ -23,6 +23,7 @@ module FarsiteGame
       @pending_steps = 0
       @fps = 60.0
       @frame_time_ms = 16.6
+      @audio = nil
       @entities = []
       @ui = []
       @logs = []
@@ -100,6 +101,10 @@ module FarsiteGame
         @fps = fps
         @frame_time_ms = frame_time_ms
       end
+    end
+
+    def set_audio(audio)
+      @mutex.synchronize { @audio = audio.is_a?(Hash) ? audio.dup : nil }
     end
 
     def close
@@ -217,17 +222,22 @@ module FarsiteGame
           }
         when "snapshot"
           drain_logs = @logs.length
-          {
-            id: req_id,
-            result: {
-              scene: @scene,
-              clock: { tick: @tick, sim_time_secs: @sim_time_secs, paused: @paused, time_scale: @time_scale },
-              perf: { fps: @fps, frame_time_ms: @frame_time_ms },
-              entities: @entities,
-              ui: @ui,
-              logs: @logs.dup
-            }
+          res = {
+            scene: @scene,
+            clock: { tick: @tick, sim_time_secs: @sim_time_secs, paused: @paused, time_scale: @time_scale },
+            perf: { fps: @fps, frame_time_ms: @frame_time_ms },
+            entities: @entities,
+            ui: @ui,
+            logs: @logs.dup
           }
+          res[:audio] = @audio if @audio
+          { id: req_id, result: res }
+        when "audio_set_muted"
+          muted = !!params["muted"]
+          @audio ||= { "active_sources" => [], "silent" => muted, "clipping" => false, "muted" => muted, "source" => "sdk" }
+          @audio["muted"] = muted
+          @audio["silent"] = true if muted
+          { id: req_id, result: { muted: muted } }
         when "clock_op"
           op = params["op"].is_a?(Hash) ? params["op"] : {}
           case op["op"]
