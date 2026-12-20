@@ -384,21 +384,7 @@ fn platform_archive() -> Result<(u32, String), WebKitError> {
     {
         let release =
             std::fs::read_to_string("/etc/os-release").map_err(|e| transport(e.to_string()))?;
-        let field = |key: &str| {
-            release
-                .lines()
-                .find_map(|line| line.strip_prefix(key))
-                .unwrap_or("")
-                .trim_matches('"')
-        };
-        let platform = match (field("ID="), field("VERSION_ID=")) {
-            ("ubuntu", "22.04") => "ubuntu-22.04",
-            ("ubuntu", "24.04") => "ubuntu-24.04",
-            ("ubuntu", "26.04") => "ubuntu-26.04",
-            ("debian", "12") => "debian-12",
-            ("debian", "13") => "debian-13",
-            _ => return Err(transport("unsupported Linux WebKit distribution")),
-        };
+        let platform = resolve_linux_webkit_platform(&release)?;
         Ok((2414, format!("{platform}{suffix}")))
     }
     #[cfg(target_os = "windows")]
@@ -415,6 +401,130 @@ fn platform_archive() -> Result<(u32, String), WebKitError> {
         let _ = suffix;
         Err(transport("unsupported WebKit platform"))
     }
+}
+
+pub fn resolve_linux_webkit_platform(os_release: &str) -> Result<&'static str, WebKitError> {
+    let field = |key: &str| {
+        os_release
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once('=')?;
+                (name == key).then(|| value.trim().trim_matches(['"', '\'']).to_string())
+            })
+            .unwrap_or_default()
+    };
+    let id = field("ID").to_ascii_lowercase();
+    let version = field("VERSION_ID");
+    let like = field("ID_LIKE").to_ascii_lowercase();
+    let codename = field("UBUNTU_CODENAME").to_ascii_lowercase();
+    if id == "ubuntu" {
+        return match version.as_str() {
+            "22.04" => Ok("ubuntu-22.04"),
+            "24.04" => Ok("ubuntu-24.04"),
+            "26.04" => Ok("ubuntu-26.04"),
+            _ => Err(transport(unsupported_linux_webkit_message(&id, &version))),
+        };
+    }
+    match codename.as_str() {
+        "jammy" => return Ok("ubuntu-22.04"),
+        "noble" => return Ok("ubuntu-24.04"),
+        "resolute" => return Ok("ubuntu-26.04"),
+        _ => {}
+    }
+    if like.split_whitespace().any(|base| base == "ubuntu") {
+        return Ok("ubuntu-24.04");
+    }
+    if id == "debian" || like.split_whitespace().any(|base| base == "debian") {
+        let major = version.split('.').next().unwrap_or("");
+        return match major {
+            "13" => Ok("debian-13"),
+            "12" => Ok("debian-12"),
+            _ if id != "debian" => Ok("debian-12"),
+            _ => Err(transport(unsupported_linux_webkit_message(&id, &version))),
+        };
+    }
+    Err(transport(unsupported_linux_webkit_message(&id, &version)))
+}
+
+fn unsupported_linux_webkit_message(id: &str, version: &str) -> String {
+    format!(
+        "unsupported Linux WebKit distribution '{id} {version}'; set FARSITE_WEBKIT_BIN or opt in to FARSITE_WEBKIT_WEBDRIVER=1"
+    )
+}
+
+fn verify_sha256(bytes: &[u8], expected: &str) -> Result<(), WebKitError> {
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(transport("invalid expected WebKit SHA-256 checksum"));
+    }
+    let actual = sha256_hex(bytes);
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(transport(format!(
+            "WebKit archive SHA-256 mismatch: expected {expected}, got {actual}"
+        )));
+    }
+    Ok(())
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h = [
+        0x6a09e667u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut padded = data.to_vec();
+    let bit_len = (padded.len() as u64).wrapping_mul(8);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, bytes) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes(bytes.try_into().expect("four-byte word"));
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut z] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let t1 = z
+                .wrapping_add(s1)
+                .wrapping_add((e & f) ^ (!e & g))
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            [a, b, c, d, e, f, g, z] = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
+        }
+        for (slot, value) in h.iter_mut().zip([a, b, c, d, e, f, g, z]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    h.iter().map(|word| format!("{word:08x}")).collect()
 }
 
 pub(crate) fn validate_webkit_download_url(url: &str) -> Result<(), WebKitError> {
@@ -538,10 +648,17 @@ fn zip_u32(bytes: &[u8], offset: usize) -> Result<u32, WebKitError> {
 
 /// Download and extract the published Playwright browser distribution.
 pub async fn install_webkit_binary() -> Result<PathBuf, WebKitError> {
+    install_webkit_binary_inner(false).await
+}
+
+async fn install_webkit_binary_inner(force: bool) -> Result<PathBuf, WebKitError> {
     let (revision, platform) = platform_archive()?;
     let cache = farsite_proto::farsite_cache_dir();
     let destination = cache.join(format!("webkit-{revision}"));
-    if executable(&destination, false).is_file() && executable(&destination, true).is_file() {
+    if !force
+        && executable(&destination, false).is_file()
+        && executable(&destination, true).is_file()
+    {
         return Ok(executable(&destination, false));
     }
     let staging = cache.join(format!(".webkit-{revision}-{}", std::process::id()));
@@ -579,6 +696,10 @@ pub async fn install_webkit_binary() -> Result<PathBuf, WebKitError> {
         }
         file.flush().await.map_err(|e| transport(e.to_string()))?;
         drop(file);
+        if let Ok(expected) = std::env::var("FARSITE_WEBKIT_SHA256") {
+            let bytes = std::fs::read(&archive).map_err(|e| transport(format!("read WebKit archive for checksum: {e}")))?;
+            verify_sha256(&bytes, &expected)?;
+        }
         validate_zip_entries(&archive)?;
         #[cfg(unix)]
         let status = Command::new("unzip")
@@ -615,6 +736,9 @@ pub async fn install_webkit_binary() -> Result<PathBuf, WebKitError> {
                     .map_err(|e| transport(e.to_string()))?;
             }
         }
+        if destination.exists() {
+            std::fs::remove_dir_all(&destination).map_err(|e| transport(format!("remove old WebKit cache: {e}")))?;
+        }
         std::fs::rename(&extracted, &destination).map_err(|e| transport(e.to_string()))?;
         Ok(executable(&destination, false))
     }
@@ -623,9 +747,68 @@ pub async fn install_webkit_binary() -> Result<PathBuf, WebKitError> {
     result
 }
 
+/// Force a fresh Playwright WebKit install, then remove older cached revisions.
+pub async fn update_webkit_binary() -> Result<PathBuf, WebKitError> {
+    let binary = install_webkit_binary_inner(true).await?;
+    let keep = binary.parent().map(Path::to_path_buf);
+    for path in webkit_cache_dirs()? {
+        if Some(&path) != keep.as_ref() {
+            std::fs::remove_dir_all(&path).map_err(|e| {
+                transport(format!("remove old WebKit cache {}: {e}", path.display()))
+            })?;
+        }
+    }
+    Ok(binary)
+}
+
+/// Remove cached numeric WebKit revision directories under the farsite cache dir.
+pub fn clean_webkit_cache() -> Result<Vec<String>, WebKitError> {
+    let paths = webkit_cache_dirs()?;
+    for path in &paths {
+        std::fs::remove_dir_all(path)
+            .map_err(|e| transport(format!("remove WebKit cache {}: {e}", path.display())))?;
+    }
+    Ok(paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect())
+}
+
+fn webkit_cache_dirs() -> Result<Vec<PathBuf>, WebKitError> {
+    let root = farsite_proto::farsite_cache_dir();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(transport(format!("read WebKit cache: {error}"))),
+    };
+    entries
+        .map(|entry| {
+            entry
+                .map(|entry| entry.path())
+                .map_err(|error| transport(format!("read WebKit cache entry: {error}")))
+        })
+        .filter_map(|entry| match entry {
+            Ok(path)
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix("webkit-"))
+                    .is_some_and(|revision| revision.parse::<u32>().is_ok())
+                    && path.is_dir() =>
+            {
+                Some(Ok(path))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod security_tests {
-    use super::{validate_webkit_download_url, validate_zip_entries};
+    use super::{
+        resolve_linux_webkit_platform, validate_webkit_download_url, validate_zip_entries,
+    };
 
     fn zip_with_entry(name: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0; 30];
@@ -651,6 +834,7 @@ mod security_tests {
 
     #[test]
     fn webkit_download_url_requires_allowlisted_https_host() {
+        let _sandbox = farsite_testkit::TestSandbox::new("webkit-download-url");
         assert!(
             validate_webkit_download_url("https://cdn.playwright.dev/builds/webkit.zip").is_ok()
         );
@@ -671,5 +855,61 @@ mod security_tests {
         let path = sandbox.path().join("valid.zip");
         std::fs::write(&path, zip_with_entry(b"nested/browser.bin")).unwrap();
         assert!(validate_zip_entries(&path).is_ok());
+    }
+
+    #[test]
+    fn linux_platform_resolution_covers_supported_families() {
+        let _sandbox = farsite_testkit::TestSandbox::new("webkit-linux-platform");
+        assert_eq!(
+            resolve_linux_webkit_platform("ID=ubuntu\nVERSION_ID=22.04").unwrap(),
+            "ubuntu-22.04"
+        );
+        assert_eq!(
+            resolve_linux_webkit_platform("ID=debian\nVERSION_ID=13").unwrap(),
+            "debian-13"
+        );
+        assert_eq!(
+            resolve_linux_webkit_platform("ID=linuxmint\nUBUNTU_CODENAME=noble").unwrap(),
+            "ubuntu-24.04"
+        );
+        assert_eq!(
+            resolve_linux_webkit_platform("ID=pop\nID_LIKE=ubuntu\nVERSION_ID=22.04").unwrap(),
+            "ubuntu-24.04"
+        );
+        assert!(
+            resolve_linux_webkit_platform("ID=fedora\nVERSION_ID=42")
+                .unwrap_err()
+                .to_string()
+                .contains("FARSITE_WEBKIT_BIN")
+        );
+    }
+
+    #[test]
+    fn linux_platform_resolution_maps_supported_ubuntu_debian_versions() {
+        let _sandbox = farsite_testkit::TestSandbox::new("webkit-linux-versions");
+        assert_eq!(
+            resolve_linux_webkit_platform("ID=ubuntu\nVERSION_ID=24.04").unwrap(),
+            "ubuntu-24.04"
+        );
+        assert_eq!(
+            resolve_linux_webkit_platform("ID=ubuntu\nVERSION_ID=26.04").unwrap(),
+            "ubuntu-26.04"
+        );
+        assert_eq!(
+            resolve_linux_webkit_platform("ID=debian\nVERSION_ID=12.5").unwrap(),
+            "debian-12"
+        );
+        assert_eq!(
+            resolve_linux_webkit_platform("ID=kali\nID_LIKE=debian\nVERSION_ID=2025.1").unwrap(),
+            "debian-12"
+        );
+    }
+
+    #[test]
+    fn webkit_archive_checksum_uses_sha256() {
+        let _sandbox = farsite_testkit::TestSandbox::new("webkit-sha256");
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(super::verify_sha256(b"abc", expected).is_ok());
+        assert!(super::verify_sha256(b"abc", &"0".repeat(64)).is_err());
     }
 }
