@@ -3,7 +3,7 @@
 use crate::asset_cache::PublicAssetCache;
 use crate::intercept::RouteInterceptor;
 use base64::Engine as _;
-use farsite_proto::{HttpPolicy, InterceptAction, InterceptStage};
+use farsite_proto::{ClientCertificate, HttpPolicy, InterceptAction, InterceptStage};
 use reqwest::Method;
 use reqwest::cookie::CookieStore as _;
 use std::collections::BTreeMap;
@@ -25,15 +25,28 @@ pub enum NetError {
     Offline(String),
     #[error("HTTP transport error: {0}")]
     Transport(#[from] reqwest::Error),
+    #[error("client certificate configuration: {0}")]
+    ClientCertificate(String),
+    #[error("HTTP redirect error: {0}")]
+    Redirect(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockRule {
     pub url_pattern: String,
     pub status: u16,
+    pub status_override: Option<u16>,
+    pub times: Option<usize>,
+    pub remaining_times: Option<usize>,
     pub content_type: String,
     pub body: Vec<u8>,
     pub method: Option<String>,
+    pub body_contains: Option<String>,
+    pub rewrite_url: Option<String>,
+    pub rewrite_method: Option<String>,
+    pub rewrite_post_data: Option<String>,
+    pub fallback: bool,
+    pub strict_unmatched_abort: bool,
     pub ignore_params: Vec<String>,
     pub action: InterceptAction,
     pub stage: InterceptStage,
@@ -53,9 +66,18 @@ impl MockRule {
         Self {
             url_pattern: url_pattern.into(),
             status,
+            status_override: (status != 200 && status != 0).then_some(status),
+            times: None,
+            remaining_times: None,
             content_type: content_type.into(),
             body: body.into(),
             method: None,
+            body_contains: None,
+            rewrite_url: None,
+            rewrite_method: None,
+            rewrite_post_data: None,
+            fallback: false,
+            strict_unmatched_abort: false,
             ignore_params: Vec::new(),
             action: InterceptAction::Fulfill,
             stage: InterceptStage::Request,
@@ -107,16 +129,33 @@ impl MockRule {
     }
 
     pub fn matches(&self, url: &str) -> bool {
-        self.matches_request("", url)
+        self.matches_url(url)
     }
 
     pub fn matches_request(&self, method: &str, url: &str) -> bool {
+        self.matches_request_with_body(method, url, None)
+    }
+
+    pub fn matches_request_with_body(&self, method: &str, url: &str, body: Option<&[u8]>) -> bool {
         if let Some(ref want_m) = self.method
             && !method.is_empty()
             && !want_m.eq_ignore_ascii_case(method)
         {
             return false;
         }
+        if let Some(needle) = &self.body_contains
+            && !body.is_some_and(|b| {
+                needle.is_empty()
+                    || b.windows(needle.len())
+                        .any(|part| part == needle.as_bytes())
+            })
+        {
+            return false;
+        }
+        self.matches_url(url)
+    }
+
+    fn matches_url(&self, url: &str) -> bool {
         let norm_url = if self.ignore_params.is_empty() {
             url.to_string()
         } else {
@@ -219,6 +258,7 @@ pub struct NetTransportConfig {
     pub http_auth: Option<String>,
     pub http_auth_origin: Option<String>,
     pub ignore_https_errors: bool,
+    pub client_certificates: Vec<ClientCertificate>,
 }
 
 #[derive(Debug, Clone)]
@@ -275,9 +315,8 @@ impl NetResponse {
 /// Isolated per-session HTTP client with cookie jar, request log, HTTP policy, and mock interception.
 #[derive(Clone)]
 pub struct NetClient {
-    http: Arc<RwLock<reqwest::Client>>,
+    http: Arc<RwLock<TransportClients>>,
     cookie_jar: Arc<reqwest::cookie::Jar>,
-    transport: Arc<RwLock<NetTransportConfig>>,
     next_id: Arc<AtomicU64>,
     in_flight: Arc<AtomicUsize>,
     history: Arc<RwLock<Vec<CapturedExchange>>>,
@@ -286,7 +325,7 @@ pub struct NetClient {
     default_headers: Arc<RwLock<Vec<(String, String)>>>,
     extra_headers: Arc<RwLock<Vec<(String, String)>>>,
     offline: Arc<AtomicBool>,
-    asset_cache: Option<Arc<PublicAssetCache>>,
+    asset_cache: Arc<PublicAssetCache>,
 }
 
 impl NetClient {
@@ -297,11 +336,10 @@ impl NetClient {
     pub fn with_config(cfg: NetTransportConfig) -> Result<Self, NetError> {
         let policy = Arc::new(RwLock::new(HttpPolicy::default()));
         let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
-        let http = build_reqwest_client(&cfg, Arc::clone(&policy), Arc::clone(&cookie_jar))?;
+        let http = build_transport_clients(&cfg, Arc::clone(&cookie_jar))?;
         Ok(Self {
             http: Arc::new(RwLock::new(http)),
             cookie_jar,
-            transport: Arc::new(RwLock::new(cfg)),
             next_id: Arc::new(AtomicU64::new(1)),
             in_flight: Arc::new(AtomicUsize::new(0)),
             history: Arc::new(RwLock::new(Vec::new())),
@@ -310,21 +348,18 @@ impl NetClient {
             default_headers: Arc::new(RwLock::new(Vec::new())),
             extra_headers: Arc::new(RwLock::new(Vec::new())),
             offline: Arc::new(AtomicBool::new(false)),
-            asset_cache: None,
+            asset_cache: Arc::new(PublicAssetCache::new()),
         })
     }
 
     /// Attach a dedicated [`PublicAssetCache`] instance (e.g. for isolated tests without mutating the process global).
     pub fn with_asset_cache(mut self, cache: Arc<PublicAssetCache>) -> Self {
-        self.asset_cache = Some(cache);
+        self.asset_cache = cache;
         self
     }
 
     fn asset_cache(&self) -> &PublicAssetCache {
-        match &self.asset_cache {
-            Some(c) => c.as_ref(),
-            None => PublicAssetCache::global(),
-        }
+        self.asset_cache.as_ref()
     }
 
     pub fn set_extra_headers(&self, headers: Vec<(String, String)>) {
@@ -350,25 +385,21 @@ impl NetClient {
     }
 
     pub fn reconfigure(&self, cfg: NetTransportConfig) -> Result<(), NetError> {
-        let current = self.transport.read().ok().map(|t| t.clone());
-        if current.as_ref() == Some(&cfg) {
+        if self.transport_config() == cfg {
             return Ok(());
         }
-        let client =
-            build_reqwest_client(&cfg, Arc::clone(&self.policy), Arc::clone(&self.cookie_jar))?;
+        let client = build_transport_clients(&cfg, Arc::clone(&self.cookie_jar))?;
         if let Ok(mut h) = self.http.write() {
             *h = client;
-        }
-        if let Ok(mut t) = self.transport.write() {
-            *t = cfg;
+            self.asset_cache().clear();
         }
         Ok(())
     }
 
     pub fn transport_config(&self) -> NetTransportConfig {
-        self.transport
+        self.http
             .read()
-            .map(|t| t.clone())
+            .map(|t| t.config.clone())
             .unwrap_or_default()
     }
 
@@ -553,10 +584,13 @@ impl NetClient {
         headers: &[(String, String)],
         body: Option<Vec<u8>>,
     ) -> Result<NetResponse, NetError> {
-        let parsed = Url::parse(url).map_err(|e| NetError::InvalidUrl(url.to_string(), e))?;
-        let req_method = Method::from_bytes(method.as_bytes())
+        let mut parsed = Url::parse(url).map_err(|e| NetError::InvalidUrl(url.to_string(), e))?;
+        let mut req_method = Method::from_bytes(method.as_bytes())
             .map_err(|_| NetError::InvalidMethod(method.to_string()))?;
 
+        let mut body = body;
+        let original_url = parsed.clone();
+        let original_method = req_method.clone();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let start = Instant::now();
 
@@ -572,41 +606,52 @@ impl NetClient {
         }
         // Inject configured HTTP Basic auth ONLY for the pinned target origin so credentials
         // never leak to third-party subresources or cross-origin endpoints.
-        let tcfg = self.transport_config();
-        let configured_auth = tcfg.http_auth;
-        if let Some(ref creds) = configured_auth
-            && !merged_req_headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-        {
-            let req_origin = parsed.origin().ascii_serialization();
-            let allowed_origin = match tcfg.http_auth_origin {
-                Some(ref orig) if !orig.is_empty() => orig.clone(),
-                _ => {
-                    if let Ok(mut guard) = self.transport.write() {
-                        guard.http_auth_origin = Some(req_origin.clone());
-                    }
-                    req_origin.clone()
-                }
-            };
-            if req_origin.eq_ignore_ascii_case(&allowed_origin) {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
-                merged_req_headers.push(("Authorization".to_string(), format!("Basic {b64}")));
+        let req_origin = parsed.origin().ascii_serialization();
+        let has_auth_header = merged_req_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+        let clients = {
+            let mut clients = self.http.write().expect("http client lock");
+            if clients.config.http_auth.is_some()
+                && !has_auth_header
+                && clients
+                    .config
+                    .http_auth_origin
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+            {
+                clients.config.http_auth_origin = Some(req_origin.clone());
             }
+            clients.clone()
+        };
+        let tcfg = &clients.config;
+        let configured_auth = &tcfg.http_auth;
+        if let Some(creds) = configured_auth
+            && !has_auth_header
+            && tcfg
+                .http_auth_origin
+                .as_ref()
+                .is_some_and(|origin| origin.eq_ignore_ascii_case(&req_origin))
+        {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
+            merged_req_headers.push(("Authorization".to_string(), format!("Basic {b64}")));
         }
         let has_extra_headers = !self.extra_headers().is_empty();
-        let redacted_req_headers = if configured_auth.is_some() || has_extra_headers {
+        let mut redacted_req_headers = if configured_auth.is_some() || has_extra_headers {
             redact_headers(&merged_req_headers)
         } else {
             merged_req_headers.clone()
         };
-        let req_body_text = body
+        let mut req_body_text = body
             .as_deref()
             .map(|b| String::from_utf8_lossy(b).into_owned());
         let safe_url = redact_url_credentials(parsed.as_str());
 
         // Enforce ceLLMate HTTP-layer capability policy before any mock or transport dispatch.
-        if let Err(reason) = self.policy().check(req_method.as_str(), parsed.as_str()) {
+        if let Err(reason) = self.policy().check(
+            req_method.as_str(),
+            &redact_url_credentials(parsed.as_str()),
+        ) {
             let duration_ms = start.elapsed().as_millis() as u64;
             self.record(CapturedExchange {
                 id,
@@ -628,11 +673,9 @@ impl NetClient {
         }
 
         // Check request-stage mock rules via unified RouteInterceptor (newest match wins)
-        let matched_req_mock = self
-            .interceptor
-            .write()
-            .ok()
-            .and_then(|mut ic| ic.match_request(req_method.as_str(), parsed.as_str()));
+        let matched_req_mock = self.interceptor.write().ok().and_then(|mut ic| {
+            ic.match_request_with_body(req_method.as_str(), parsed.as_str(), body.as_deref())
+        });
 
         if let Some(mock) = matched_req_mock {
             if mock.delay_ms > 0 {
@@ -663,22 +706,51 @@ impl NetClient {
                     )));
                 }
                 InterceptAction::Continue => {
+                    if let Some(url) = mock.rewrite_url {
+                        let rewritten = parsed
+                            .join(&url)
+                            .map_err(|e| NetError::InvalidUrl(url, e))?;
+                        if rewritten.origin() != parsed.origin() {
+                            strip_cross_origin_headers(&mut merged_req_headers);
+                        }
+                        parsed = rewritten;
+                    }
+                    if let Some(method) = mock.rewrite_method {
+                        req_method = Method::from_bytes(method.as_bytes())
+                            .map_err(|_| NetError::InvalidMethod(method))?;
+                    }
+                    if let Some(data) = mock.rewrite_post_data {
+                        body = Some(data.into_bytes());
+                        merged_req_headers
+                            .retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+                    }
+                    self.policy()
+                        .check(
+                            req_method.as_str(),
+                            &redact_url_credentials(parsed.as_str()),
+                        )
+                        .map_err(NetError::PolicyBlocked)?;
                     for (k, v) in mock.extra_headers {
                         merged_req_headers.retain(|(ek, _)| !ek.eq_ignore_ascii_case(&k));
                         merged_req_headers.push((k, v));
                     }
+                    redacted_req_headers = redact_headers(&merged_req_headers);
+                    req_body_text = body
+                        .as_deref()
+                        .map(|b| String::from_utf8_lossy(b).into_owned());
                 }
                 InterceptAction::Fulfill => {
                     let duration_ms = start.elapsed().as_millis() as u64;
                     let mut resp_headers =
                         vec![("content-type".to_string(), mock.content_type.clone())];
                     resp_headers.extend(mock.extra_headers.clone());
+                    let status = mock.status_override.unwrap_or(mock.status);
                     let exchange = CapturedExchange {
                         id,
                         method: req_method.to_string(),
                         url: safe_url.clone(),
                         final_url: safe_url.clone(),
-                        status: mock.status,
+                        status,
                         http_version: "MOCK".to_string(),
                         content_type: Some(mock.content_type.clone()),
                         request_headers: redacted_req_headers,
@@ -686,7 +758,7 @@ impl NetClient {
                         headers: resp_headers.clone(),
                         body: mock.body.clone(),
                         mocked: true,
-                        failed: mock.status >= 400,
+                        failed: status >= 400,
                         duration_ms,
                     };
                     self.record(exchange);
@@ -694,7 +766,7 @@ impl NetClient {
                         id,
                         url: safe_url.clone(),
                         final_url: safe_url,
-                        status: mock.status,
+                        status,
                         http_version: "MOCK".to_string(),
                         content_type: Some(mock.content_type),
                         headers: resp_headers,
@@ -723,11 +795,23 @@ impl NetClient {
                 failed: true,
                 duration_ms,
             });
-            return Err(NetError::Offline(parsed.to_string()));
+            return Err(NetError::Offline(redact_url_credentials(parsed.as_str())));
         }
 
-        let has_jar_cookies = self.cookie_jar.cookies(&parsed).is_some();
-        if !has_jar_cookies
+        let cache_allowed = self.cookie_jar.cookies(&parsed).is_none()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && configured_auth.is_none()
+            && tcfg.proxy.is_none()
+            && body.is_none()
+            && tcfg.client_certificates.is_empty()
+            && self
+                .interceptor
+                .read()
+                .is_ok_and(|ic| !ic.has_response_rules())
+            && original_url == parsed
+            && original_method == req_method;
+        if cache_allowed
             && let Some(cached) = self.asset_cache().get(
                 req_method.as_str(),
                 parsed.as_str(),
@@ -768,24 +852,19 @@ impl NetClient {
         }
 
         self.in_flight.fetch_add(1, Ordering::SeqCst);
-        let client = self
-            .http
-            .read()
-            .expect("http client lock")
-            .clone();
-        let mut builder = client.request(req_method.clone(), parsed.clone());
-        for (k, v) in &merged_req_headers {
-            builder = builder.header(k, v);
-        }
-        if let Some(payload) = body {
-            builder = builder.body(payload);
-        }
-
-        let result = builder.send().await;
+        let result = self
+            .send_following_redirects(
+                &clients,
+                req_method.clone(),
+                parsed.clone(),
+                merged_req_headers.clone(),
+                body.clone(),
+            )
+            .await;
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
 
         match result {
-            Ok(resp) => {
+            Ok((resp, redirected)) => {
                 let mut status = resp.status().as_u16();
                 let http_version = format!("{:?}", resp.version());
                 let final_url = redact_url_credentials(resp.url().as_str());
@@ -804,7 +883,12 @@ impl NetClient {
 
                 // Apply response-stage intercept rules via unified RouteInterceptor.
                 let matched_resp_rule = self.interceptor.write().ok().and_then(|mut ic| {
-                    ic.match_response(req_method.as_str(), &final_url, Some(parsed.as_str()))
+                    ic.match_response_with_body(
+                        req_method.as_str(),
+                        &final_url,
+                        Some(original_url.as_str()),
+                        body.as_deref(),
+                    )
                 });
                 if let Some(rule) = matched_resp_rule {
                     if rule.delay_ms > 0 {
@@ -819,11 +903,17 @@ impl NetClient {
                     status = mutated.status;
                     resp_headers = mutated.headers;
                     bytes = mutated.body;
-                    response_modified = mutated.body_modified;
+                    response_modified = true;
                 }
                 let duration_ms = start.elapsed().as_millis() as u64;
 
-                if !response_modified && !has_jar_cookies {
+                if !response_modified
+                    && !redirected
+                    && cache_allowed
+                    && final_url == parsed.as_str()
+                    && let Ok(current) = self.http.read()
+                    && current.config == *tcfg
+                {
                     self.asset_cache().maybe_store(
                         req_method.as_str(),
                         &final_url,
@@ -867,8 +957,8 @@ impl NetClient {
             }
             Err(err) => {
                 let duration_ms = start.elapsed().as_millis() as u64;
-                let err_chain = error_chain_string(&err);
-                let is_policy = err_chain.contains("HTTP policy");
+                let err_chain = err.to_string();
+                let is_policy = matches!(err, NetError::PolicyBlocked(_));
                 self.record(CapturedExchange {
                     id,
                     method: req_method.to_string(),
@@ -889,12 +979,167 @@ impl NetClient {
                     failed: true,
                     duration_ms,
                 });
-                if is_policy {
-                    Err(NetError::PolicyBlocked(err_chain))
-                } else {
-                    Err(NetError::Transport(err))
-                }
+                Err(err)
             }
+        }
+    }
+
+    async fn send_following_redirects(
+        &self,
+        clients: &TransportClients,
+        mut method: Method,
+        mut url: Url,
+        mut headers: Vec<(String, String)>,
+        mut body: Option<Vec<u8>>,
+    ) -> Result<(reqwest::Response, bool), NetError> {
+        for hop in 0..=10 {
+            self.policy()
+                .check(method.as_str(), &redact_url_credentials(url.as_str()))
+                .map_err(NetError::PolicyBlocked)?;
+            let client = clients.for_url(&url);
+            let response = self
+                .send_with_auth(
+                    &client,
+                    &method,
+                    &url,
+                    &headers,
+                    body.as_deref(),
+                    clients.auth_proxy.as_ref(),
+                )
+                .await?;
+            let status = response.status().as_u16();
+            if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+                return Ok((response, hop > 0));
+            }
+            let Some(location) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok((response, hop > 0));
+            };
+            let Ok(next_url) = url.join(location) else {
+                return Ok((response, hop > 0));
+            };
+            if hop == 10 {
+                return Err(NetError::Redirect("too many redirects".into()));
+            }
+            if !matches!(next_url.scheme(), "http" | "https") {
+                return Err(NetError::Redirect("non-HTTP redirect".into()));
+            }
+            if (matches!(status, 301 | 302) && method == Method::POST)
+                || (status == 303 && method != Method::HEAD)
+            {
+                method = Method::GET;
+                body = None;
+                headers.retain(|(k, _)| {
+                    !matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "content-type"
+                            | "content-length"
+                            | "transfer-encoding"
+                            | "content-encoding"
+                    )
+                });
+            }
+            if next_url.origin() != url.origin() {
+                strip_cross_origin_headers(&mut headers);
+            }
+            url = next_url;
+        }
+        unreachable!("redirect loop is bounded")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_with_auth(
+        &self,
+        client: &reqwest::Client,
+        method: &Method,
+        url: &Url,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+        proxy: Option<&Url>,
+    ) -> Result<reqwest::Response, NetError> {
+        let mut headers = headers.to_vec();
+        let mut request_url = url.clone();
+        if let Some(credentials) = url_credentials(url) {
+            let _ = request_url.set_username("");
+            let _ = request_url.set_password(None);
+            if !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(credentials);
+                headers.push(("authorization".into(), format!("Basic {encoded}")));
+            }
+        }
+        // A proxy Digest header must travel only to the explicitly configured HTTP proxy.
+        let proxy = proxy.filter(|_| url.scheme() == "http");
+        if proxy.is_none() {
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("proxy-authorization"));
+        }
+        let mut origin_retried = false;
+        let mut proxy_retried = false;
+        loop {
+            self.policy()
+                .check(method.as_str(), &redact_url_credentials(url.as_str()))
+                .map_err(NetError::PolicyBlocked)?;
+            let mut request = client.request(method.clone(), request_url.clone());
+            for (key, value) in &headers {
+                request = request.header(key, value);
+            }
+            if let Some(payload) = body {
+                request = request.body(payload.to_vec());
+            }
+            let response = request.send().await?;
+            let (auth, challenge, credentials, uri) = match response.status().as_u16() {
+                401 if !origin_retried => {
+                    origin_retried = true;
+                    let mut uri = url.path().to_string();
+                    if let Some(query) = url.query() {
+                        uri.push('?');
+                        uri.push_str(query);
+                    }
+                    (
+                        "authorization",
+                        "www-authenticate",
+                        basic_credentials(&headers, "authorization")
+                            .or_else(|| url_credentials(url)),
+                        uri,
+                    )
+                }
+                407 if !proxy_retried && proxy.is_some() => {
+                    proxy_retried = true;
+                    let credentials = basic_credentials(&headers, "proxy-authorization")
+                        .or_else(|| proxy.and_then(url_credentials));
+                    let mut target = url.clone();
+                    let _ = target.set_username("");
+                    let _ = target.set_password(None);
+                    target.set_fragment(None);
+                    (
+                        "proxy-authorization",
+                        "proxy-authenticate",
+                        credentials,
+                        target.to_string(),
+                    )
+                }
+                _ => return Ok(response),
+            };
+            let Some(credentials) = credentials else {
+                return Ok(response);
+            };
+            let values = response.headers().get_all(challenge);
+            let Some(authorization) = crate::digest::authorization(
+                values.iter().filter_map(|v| v.to_str().ok()),
+                &credentials,
+                method.as_str(),
+                &uri,
+                body.unwrap_or_default(),
+            ) else {
+                return Ok(response);
+            };
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case(auth));
+            headers.push((auth.into(), authorization));
         }
     }
 
@@ -950,40 +1195,170 @@ fn merge_json_value(target: &mut serde_json::Value, patch: serde_json::Value) {
     }
 }
 
-fn error_chain_string(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut out = err.to_string();
-    let mut cur = err.source();
-    while let Some(src) = cur {
-        out.push_str(": ");
-        out.push_str(&src.to_string());
-        cur = src.source();
+fn basic_credentials(headers: &[(String, String)], name: &str) -> Option<String> {
+    let value = &headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))?
+        .1;
+    let (scheme, encoded) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
     }
-    out
+    String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .ok()?,
+    )
+    .ok()
+}
+
+fn url_credentials(url: &Url) -> Option<String> {
+    if url.username().is_empty() {
+        return None;
+    }
+    let decode = |value: &str| {
+        // form_urlencoded decodes percent escapes; preserve literal separators in userinfo.
+        let escaped = value.replace('+', "%2B").replace('&', "%26");
+        url::form_urlencoded::parse(format!("v={escaped}").as_bytes())
+            .next()
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
+    };
+    Some(format!(
+        "{}:{}",
+        decode(url.username()),
+        decode(url.password().unwrap_or_default())
+    ))
+}
+
+fn strip_cross_origin_headers(headers: &mut Vec<(String, String)>) {
+    headers.retain(|(k, _)| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "accept"
+                | "accept-language"
+                | "accept-encoding"
+                | "user-agent"
+                | "content-type"
+                | "content-length"
+                | "content-encoding"
+                | "transfer-encoding"
+        )
+    });
+}
+
+#[derive(Clone)]
+struct TransportClients {
+    config: NetTransportConfig,
+    default: reqwest::Client,
+    identities: BTreeMap<String, reqwest::Client>,
+    auth_proxy: Option<Url>,
+}
+
+impl TransportClients {
+    fn for_url(&self, url: &Url) -> reqwest::Client {
+        self.identities
+            .get(&url.origin().ascii_serialization())
+            .unwrap_or(&self.default)
+            .clone()
+    }
+}
+
+fn build_transport_clients(
+    cfg: &NetTransportConfig,
+    cookie_jar: Arc<reqwest::cookie::Jar>,
+) -> Result<TransportClients, NetError> {
+    let default = build_reqwest_client(cfg, Arc::clone(&cookie_jar), None)?;
+    let mut identities = BTreeMap::new();
+    for cert in &cfg.client_certificates {
+        let origin = Url::parse(&cert.origin)
+            .map_err(|_| NetError::ClientCertificate("invalid origin".into()))?;
+        if origin.scheme() != "https" || origin.host_str().is_none() {
+            return Err(NetError::ClientCertificate("expected HTTPS origin".into()));
+        }
+        let read = |path: &str| {
+            std::fs::read(farsite_proto::normalize_os_path(path))
+                .map_err(|e| NetError::ClientCertificate(format!("cannot read identity file: {e}")))
+        };
+        let pem = if let Some(path) = &cert.pfx_path {
+            pkcs12_to_pem(path, cert.passphrase.as_deref().unwrap_or_default())?
+        } else {
+            let cert_path = cert
+                .cert_path
+                .as_deref()
+                .ok_or_else(|| NetError::ClientCertificate("missing certificate path".into()))?;
+            let mut pem = read(cert_path)?;
+            if let Some(key_path) = &cert.key_path {
+                pem.push(b'\n');
+                pem.extend(read(key_path)?);
+            }
+            pem
+        };
+        let identity = reqwest::Identity::from_pem(&pem)?;
+        let client = build_reqwest_client(cfg, Arc::clone(&cookie_jar), Some(identity))?;
+        identities.insert(origin.origin().ascii_serialization(), client);
+    }
+    let auth_proxy = cfg
+        .proxy
+        .as_deref()
+        .and_then(|p| Url::parse(p).ok())
+        .filter(|p| matches!(p.scheme(), "http" | "https") && cfg.proxy_bypass.is_empty());
+    Ok(TransportClients {
+        config: cfg.clone(),
+        default,
+        identities,
+        auth_proxy,
+    })
+}
+
+/// The workspace uses rustls, which accepts PEM identities only. Decode PKCS#12
+/// using OpenSSL when installed, keeping both password and private key off disk.
+fn pkcs12_to_pem(path: &str, passphrase: &str) -> Result<Vec<u8>, NetError> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    if passphrase.contains(['\r', '\n']) {
+        return Err(NetError::ClientCertificate(
+            "PKCS#12 password contains a line break".into(),
+        ));
+    }
+    let mut child = Command::new("openssl")
+        .args(["pkcs12", "-nodes", "-passin", "stdin", "-in"])
+        .arg(farsite_proto::normalize_os_path(path))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| {
+            NetError::ClientCertificate("PKCS#12 conversion requires OpenSSL on PATH".into())
+        })?;
+    let write_result = child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(format!("{passphrase}\n").as_bytes());
+    let result = child
+        .wait_with_output()
+        .map_err(|_| NetError::ClientCertificate("PKCS#12 conversion failed".into()))?;
+    if !result.status.success() || write_result.is_err() {
+        return Err(NetError::ClientCertificate(
+            "invalid PKCS#12 identity or password".into(),
+        ));
+    }
+    Ok(result.stdout)
 }
 
 fn build_reqwest_client(
     cfg: &NetTransportConfig,
-    policy: Arc<RwLock<HttpPolicy>>,
     cookie_jar: Arc<reqwest::cookie::Jar>,
+    identity: Option<reqwest::Identity>,
 ) -> Result<reqwest::Client, NetError> {
-    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= 10 {
-            return attempt.error("too many redirects");
-        }
-        let target_url = attempt.url().as_str();
-        if let Ok(pol) = policy.read()
-            && let Err(reason) = pol.check("GET", target_url)
-        {
-            return attempt.error(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                reason,
-            ));
-        }
-        attempt.follow()
-    });
     let mut builder = reqwest::Client::builder()
         .cookie_provider(cookie_jar)
-        .redirect(redirect_policy);
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(identity) = identity {
+        builder = builder.identity(identity);
+    }
     if cfg.ignore_https_errors {
         builder = builder.danger_accept_invalid_certs(true);
     }
@@ -1089,6 +1464,90 @@ mod tests {
         assert_eq!(redir.final_url, format!("{base}/new"));
         assert_eq!(redir.text(), "arrived");
         assert_eq!(session_a.history().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn digest_challenges_retry_origin_and_http_proxy_requests() {
+        for proxy in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (status, challenge, header) = if proxy {
+                    (
+                        "407 Proxy Authentication Required",
+                        "Proxy-Authenticate",
+                        "proxy-authorization",
+                    )
+                } else {
+                    ("401 Unauthorized", "WWW-Authenticate", "authorization")
+                };
+                for attempt in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                    assert!(request.contains(&format!(
+                        "{header}: {}",
+                        if attempt == 0 { "basic" } else { "digest" }
+                    )));
+                    let response = if attempt == 0 {
+                        format!(
+                            "HTTP/1.1 {status}\r\n{challenge}: Digest realm=\"test\", nonce=\"123\", qop=\"auth\", algorithm=SHA-256\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                    };
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let config = if proxy {
+                NetTransportConfig {
+                    proxy: Some(format!("http://example:example@{addr}")),
+                    ..Default::default()
+                }
+            } else {
+                NetTransportConfig {
+                    http_auth: Some("example:example".into()),
+                    ..Default::default()
+                }
+            };
+            let client = NetClient::with_config(config).unwrap();
+            let url = if proxy {
+                "http://proxy.test/path".into()
+            } else {
+                format!("http://{addr}/path")
+            };
+            assert_eq!(client.get(&url).await.unwrap().status, 200);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn preserved_post_redirect_checks_current_http_policy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/start", listener.local_addr().unwrap());
+        let client = NetClient::new().unwrap();
+        let server_client = client.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = [0; 4096];
+            let n = stream.read(&mut bytes).await.unwrap();
+            assert!(String::from_utf8_lossy(&bytes[..n]).starts_with("POST "));
+            server_client.set_policy(HttpPolicy {
+                read_only_http: true,
+                ..Default::default()
+            });
+            stream.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let result = client
+            .fetch("POST", &url, &[], Some(b"data".to_vec()))
+            .await;
+        server.await.unwrap();
+        assert!(
+            matches!(result, Err(NetError::PolicyBlocked(reason)) if reason.contains("POST") && reason.contains("/target"))
+        );
     }
 
     #[tokio::test]

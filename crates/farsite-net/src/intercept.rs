@@ -2,7 +2,7 @@
 //! shared across Native (`NetClient`), Chrome (`farsite-cdp`), and Firefox (`farsite-bidi`).
 
 use crate::client::{MockRule, apply_json_merge_patch};
-use farsite_proto::InterceptStage;
+use farsite_proto::{InterceptAction, InterceptStage};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +19,7 @@ pub struct MutatedResponse {
 pub struct RouteInterceptor {
     rules: Vec<MockRule>,
     hits: BTreeMap<String, usize>,
+    pub strict_unmatched_abort: bool,
 }
 
 impl RouteInterceptor {
@@ -27,13 +28,15 @@ impl RouteInterceptor {
     }
 
     pub fn from_rules(rules: Vec<MockRule>) -> Self {
-        Self {
-            rules,
-            hits: BTreeMap::new(),
+        let mut interceptor = Self::new();
+        for rule in rules {
+            interceptor.add_rule(rule);
         }
+        interceptor
     }
 
-    pub fn add_rule(&mut self, rule: MockRule) {
+    pub fn add_rule(&mut self, mut rule: MockRule) {
+        rule.remaining_times = rule.remaining_times.or(rule.times);
         self.rules.push(rule);
     }
 
@@ -54,6 +57,7 @@ impl RouteInterceptor {
     pub fn clear(&mut self) {
         self.rules.clear();
         self.hits.clear();
+        self.strict_unmatched_abort = false;
     }
 
     pub fn unroute(&mut self, url_pattern: Option<&str>) -> usize {
@@ -64,8 +68,7 @@ impl RouteInterceptor {
                 self.hits.remove(pat);
             }
             _ => {
-                self.rules.clear();
-                self.hits.clear();
+                self.clear();
             }
         }
         before.saturating_sub(self.rules.len())
@@ -88,40 +91,75 @@ impl RouteInterceptor {
 
     /// Match the newest request-stage rule and increment its hit counter.
     pub fn match_request(&mut self, method: &str, url: &str) -> Option<MockRule> {
-        let matched = self
-            .rules
-            .iter()
-            .rev()
-            .find(|r| r.stage == InterceptStage::Request && r.matches_request(method, url))
-            .cloned();
-        if let Some(ref rule) = matched {
-            self.record_hit(&rule.url_pattern);
-        }
-        matched
+        self.match_request_with_body(method, url, None)
     }
 
-    /// Match the newest response-stage rule (checking `final_url` then optional `orig_url`)
-    /// and increment its hit counter.
+    pub fn match_request_with_body(
+        &mut self,
+        method: &str,
+        url: &str,
+        body: Option<&[u8]>,
+    ) -> Option<MockRule> {
+        self.match_rule(InterceptStage::Request, method, url, None, body)
+            .or_else(|| {
+                if self.strict_unmatched_abort
+                    || self
+                        .rules
+                        .iter()
+                        .any(|r| r.stage == InterceptStage::Request && r.strict_unmatched_abort)
+                {
+                    Some(MockRule::new("*", 0, "", Vec::new()).with_action(InterceptAction::Abort))
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Match the newest response-stage rule (checking the final and original URLs).
     pub fn match_response(
         &mut self,
         method: &str,
         final_url: &str,
         orig_url: Option<&str>,
     ) -> Option<MockRule> {
-        let matched = self
-            .rules
-            .iter()
-            .rev()
-            .find(|r| {
-                r.stage == InterceptStage::Response
-                    && (r.matches_request(method, final_url)
-                        || orig_url.is_some_and(|u| r.matches_request(method, u)))
-            })
-            .cloned();
-        if let Some(ref rule) = matched {
-            self.record_hit(&rule.url_pattern);
+        self.match_response_with_body(method, final_url, orig_url, None)
+    }
+
+    pub fn match_response_with_body(
+        &mut self,
+        method: &str,
+        final_url: &str,
+        orig_url: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Option<MockRule> {
+        self.match_rule(InterceptStage::Response, method, final_url, orig_url, body)
+    }
+
+    fn match_rule(
+        &mut self,
+        stage: InterceptStage,
+        method: &str,
+        url: &str,
+        orig_url: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Option<MockRule> {
+        for rule in self.rules.iter_mut().rev() {
+            if rule.stage != stage
+                || rule.remaining_times == Some(0)
+                || !(rule.matches_request_with_body(method, url, body)
+                    || orig_url.is_some_and(|u| rule.matches_request_with_body(method, u, body)))
+            {
+                continue;
+            }
+            if let Some(remaining) = &mut rule.remaining_times {
+                *remaining -= 1;
+            }
+            *self.hits.entry(rule.url_pattern.clone()).or_insert(0) += 1;
+            if !rule.fallback {
+                return Some(rule.clone());
+            }
         }
-        matched
+        None
     }
 
     /// Apply a matched response-stage rule deterministically to an upstream HTTP response.
@@ -131,11 +169,7 @@ impl RouteInterceptor {
         mut headers: Vec<(String, String)>,
         mut body: Vec<u8>,
     ) -> MutatedResponse {
-        let status = if rule.status > 0 && rule.status != 200 {
-            rule.status
-        } else {
-            orig_status
-        };
+        let status = rule.status_override.unwrap_or(orig_status);
         headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("content-length")
                 && !rule
@@ -172,6 +206,71 @@ impl RouteInterceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_status_override_can_restore_success() {
+        let mut rule = MockRule::new("*", 200, "text/plain", Vec::new());
+        rule.status_override = Some(200);
+        let result = RouteInterceptor::apply_response_mutation(&rule, 404, vec![], vec![]);
+        assert_eq!(result.status, 200);
+        rule.status_override = None;
+        assert_eq!(
+            RouteInterceptor::apply_response_mutation(&rule, 404, vec![], vec![]).status,
+            404
+        );
+    }
+
+    #[test]
+    fn bounded_rules_expire_and_fallback_reaches_older_rules() {
+        let older = MockRule::new("*", 201, "text/plain", vec![]);
+        let mut newest = MockRule::new("*", 202, "text/plain", vec![]);
+        newest.times = Some(1);
+        let mut fallback = MockRule::new("*", 203, "text/plain", vec![]);
+        fallback.fallback = true;
+        fallback.times = Some(1);
+        let mut routes = RouteInterceptor::from_rules(vec![older, newest, fallback]);
+        assert_eq!(
+            routes
+                .match_request("GET", "https://x.test")
+                .unwrap()
+                .status,
+            202
+        );
+        assert_eq!(
+            routes
+                .match_request("GET", "https://x.test")
+                .unwrap()
+                .status,
+            201
+        );
+        assert_eq!(routes.route_hits(None)["*"], 3);
+    }
+
+    #[test]
+    fn graphql_routes_match_method_and_request_body() {
+        let mut rule =
+            MockRule::new("*/graphql", 200, "application/json", vec![]).with_method("POST");
+        rule.body_contains = Some("GetUser".into());
+        let mut routes = RouteInterceptor::from_rules(vec![rule]);
+        let url = "https://x.test/graphql";
+        let query = br#"{"query":"query GetUser { user { id } }"}"#;
+        assert!(
+            routes
+                .match_request_with_body("GET", url, Some(query))
+                .is_none()
+        );
+        assert!(
+            routes
+                .match_request_with_body("POST", url, Some(b"Other"))
+                .is_none()
+        );
+        assert!(routes.match_request("POST", url).is_none());
+        assert!(
+            routes
+                .match_request_with_body("POST", url, Some(query))
+                .is_some()
+        );
+    }
 
     #[test]
     fn route_interceptor_tracks_hits_and_mutates_responses() {
