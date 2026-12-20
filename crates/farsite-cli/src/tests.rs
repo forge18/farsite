@@ -104,18 +104,14 @@ fn parse_find_and_query_commands() {
 }
 
 #[test]
-fn parse_shot_and_inline_filmstrip_options() {
+fn parse_shot_capture_options() {
     let shot = parse_req(&["shot", "--base64", "--format", "webp", "--quality", "70", "--max-width", "800", "--filmstrip"]);
-    assert_eq!(
-        shot.command,
-        IpcCommand::Shot(ShotOptions {
-            filmstrip: true, base64: true, format: ShotFormat::Webp, quality: 70, max_width: Some(800), ..ShotOptions::default()
-        })
-    );
-    let inline = parse_req(&[
-        "act", "@g1:e4", "click", "--filmstrip", "--shot-start", "before", "--shot-duration", "1200",
-        "--shot-interval", "300", "--shot-out", "anim.jpg",
-    ]);
+    assert_eq!(shot.command, IpcCommand::Shot(ShotOptions { filmstrip: true, base64: true, format: ShotFormat::Webp, quality: 70, max_width: Some(800), ..ShotOptions::default() }));
+}
+
+#[test]
+fn parse_inline_filmstrip_options() {
+    let inline = parse_req(&["act", "@g1:e4", "click", "--filmstrip", "--shot-start", "before", "--shot-duration", "1200", "--shot-interval", "300", "--shot-out", "anim.jpg"]);
     let cap = inline.options.capture.expect("inline capture");
     assert!(cap.filmstrip && cap.start == FilmstripStart::Before);
     assert_eq!((cap.duration_ms, cap.interval_ms, cap.out.as_deref()), (Some(1200), Some(300), Some("anim.jpg")));
@@ -152,12 +148,16 @@ fn parse_diff_shot_emulate_and_os_path_normalization() {
 }
 
 #[test]
-fn parse_inputs_wait_tabs_downloads_and_clipboard() {
+fn parse_pointer_keyboard_and_wait_commands() {
     assert!(matches!(parse_req(&["act", "@g1:e2", "hover"]).command, IpcCommand::Act { action: ActionOp::Hover, .. }));
     assert!(matches!(parse_req(&["act", "@g1:e2", "drag-to", "@g1:e9"]).command, IpcCommand::Act { action: ActionOp::DragTo { .. }, .. }));
     assert_eq!(parse_req(&["press", "Control+a"]).command, IpcCommand::Press { key: "Control+a".into() });
     let w = parse_req(&["wait", "--any", "--url", "**/done", "--text", "Error", "--timeout", "1500"]);
     assert!(matches!(w.command, IpcCommand::Wait(ref s) if s.any && s.url.as_deref() == Some("**/done") && s.text.as_deref() == Some("Error") && s.timeout_ms == 1500));
+}
+
+#[test]
+fn parse_tabs_downloads_and_clipboard() {
     assert_eq!(parse_req(&["tab", "switch", "2"]).command, IpcCommand::Tab { op: TabOp::Switch { tab: 2 } });
     assert!(matches!(parse_req(&["download", "get", "@g1:e3", "--out", "r.csv"]).command, IpcCommand::Download { op: DownloadOp::Trigger { .. } }));
     assert_eq!(parse_req(&["clipboard", "write", "abc"]).command, IpcCommand::Clipboard { op: ClipboardOp::Write { text: "abc".into() } });
@@ -204,17 +204,19 @@ fn parse_enterprise_flags_and_sw_block() {
 }
 
 #[test]
-fn parse_a11y_webauthn_assert_schema_and_trace() {
-    assert_eq!(
-        parse_req(&["a11y", "--wcag", "aaa", "--check-pixels", "--diff"]).command,
-        IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aaa, check_pixels: true, diff: true })
-    );
+fn parse_accessibility_and_count_assertion() {
+    assert_eq!(parse_req(&["a11y", "--wcag", "aaa", "--check-pixels", "--diff"]).command, IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aaa, check_pixels: true, diff: true }));
+    assert_eq!(parse_req(&["assert", "count", "Add to cart", "3"]).command, IpcCommand::Assert { op: AssertOp::Count { query: "Add to cart".into(), expected: 3 }, timeout_ms: None });
+}
+
+#[test]
+fn parse_webauthn_command() {
     let wa = parse_req(&["--engine", "chrome", "webauthn", "add-credential", "--rp-id", "example.test", "--user-handle", "alice"]);
     assert!(matches!(wa.command, IpcCommand::WebAuthn { op: WebAuthnOp::AddCredential { ref rp_id, ref user_handle, .. } } if rp_id == "example.test" && user_handle == "alice"));
-    assert_eq!(
-        parse_req(&["assert", "count", "Add to cart", "3"]).command,
-        IpcCommand::Assert { op: AssertOp::Count { query: "Add to cart".into(), expected: 3 }, timeout_ms: None }
-    );
+}
+
+#[test]
+fn parse_extract_schema_and_trace_commands() {
     let ext = parse_req(&["extract", "r0", "--schema", r#"{"properties":{"title":{"type":"string"}}}"#]);
     assert!(matches!(ext.command, IpcCommand::Extract { region: RegionId(0), schema: Some(_), .. }));
     let tr = parse_req(&["trace", "inspect", "run.json", "--failures"]);
@@ -234,12 +236,19 @@ fn parse_connect_profile_frame_and_selectors() {
 }
 
 #[test]
-fn parse_intercept_install_detach_batch_and_skill() {
+fn parse_request_interception() {
     let inter = parse_req(&["net", "intercept", "*/api/*", "--action", "continue", "--set-header", "X-Test:1", "--delay-ms", "25"]);
     assert!(matches!(inter.command, IpcCommand::Net { op: NetOp::Intercept { action: InterceptAction::Continue, delay_ms: 25, .. } }));
+}
+
+#[test]
+fn parse_install_and_session_detach() {
     assert_eq!(parse_req(&["install", "--list"]).command, IpcCommand::InstallList);
     assert_eq!(parse_req(&["session", "detach", "ext"]).command, IpcCommand::SessionDetach { name: Some("ext".into()) });
+}
 
+#[test]
+fn parse_batch_input_and_embedded_skill() {
     let batch = parse_batch_input("open https://example.com\n# comment\nframes\nfind --css \"h1\"\n").unwrap();
     assert_eq!(batch.len(), 3);
     assert!(matches!(&batch[0], IpcCommand::BatchStep(step) if step.command["type"] == "open"));
@@ -248,16 +257,23 @@ fn parse_intercept_install_detach_batch_and_skill() {
 }
 
 #[test]
-fn parse_assertions_and_webkit_commands() {
-    let wk = parse_req(&["--engine", "webkit", "open", "https://example.com"]);
-    assert_eq!(wk.options.engine, EngineKind::Webkit);
+fn parse_webkit_and_network_commands() {
+    assert_eq!(parse_req(&["--engine", "webkit", "open", "https://example.com"]).options.engine, EngineKind::Webkit);
     assert!(matches!(parse_req(&["net", "route-list"]).command, IpcCommand::Net { op: NetOp::RouteList }));
     assert!(matches!(parse_req(&["net", "unroute", "*/api/*"]).command, IpcCommand::Net { op: NetOp::Unroute { url_pattern: Some(_) } }));
     assert!(matches!(parse_req(&["net", "inspect", "3"]).command, IpcCommand::Net { op: NetOp::Inspect { request_id: 3 } }));
+}
+
+#[test]
+fn parse_storage_and_assertion_commands() {
     assert!(matches!(parse_req(&["storage", "cookies", "delete", "sid"]).command, IpcCommand::Storage { op: StorageOp::Delete { .. }, .. }));
     assert!(matches!(parse_req(&["assert", "--not", "title", "*Error*"]).command, IpcCommand::Assert { op: AssertOp::Not { .. }, .. }));
     assert!(matches!(parse_req(&["get", "title"]).command, IpcCommand::Get { prop: GetProp::Title, target: None }));
     assert!(matches!(parse_req(&["is", "visible", "@g1:e2"]).command, IpcCommand::Is { state: IsState::Visible, .. }));
+}
+
+#[test]
+fn parse_input_frame_and_session_commands() {
     assert!(matches!(parse_req(&["mouse", "move", "10", "20"]).command, IpcCommand::Mouse { op: MouseOp::Move { .. } }));
     assert!(matches!(parse_req(&["scroll", "up", "250"]).command, IpcCommand::ScrollPage { dx: 0, dy: -250, target: None }));
     assert!(matches!(parse_req(&["frame", "switch", "1"]).command, IpcCommand::Frame { op: FrameOp::Switch { frame_id: 1 } }));
@@ -265,6 +281,10 @@ fn parse_assertions_and_webkit_commands() {
     assert!(matches!(parse_req(&["coverage", "stop"]).command, IpcCommand::Coverage { op: CoverageOp::Stop }));
     assert_eq!(parse_req(&["session", "list"]).command, IpcCommand::SessionList { owner: None });
     assert_eq!(parse_req(&["session", "close-all"]).command, IpcCommand::SessionCloseAll);
+}
+
+#[test]
+fn parse_pdf_emulation_shot_and_wait_commands() {
     assert!(matches!(parse_req(&["pdf", "out.pdf", "--format", "A4", "--landscape", "--margin", "12mm"]).command, IpcCommand::Pdf(p) if p.landscape && p.format.as_deref() == Some("A4")));
     assert!(matches!(parse_req(&["emulate", "--media", "print", "--cpu-throttle", "4", "--clear-permissions"]).command, IpcCommand::Emulate(e) if e.clear_permissions && e.media.as_deref() == Some("print") && e.cpu_throttle == Some(4.0)));
     assert!(matches!(parse_req(&["shot", "--mask", "@g1:e3", "--animations", "disabled"]).command, IpcCommand::Shot(s) if s.disable_animations && s.mask.len() == 1));
@@ -272,20 +292,36 @@ fn parse_assertions_and_webkit_commands() {
 }
 
 #[test]
-fn parse_expanded_ecosystem_11_commands() {
+fn parse_vitals_reading_and_security_commands() {
     assert_eq!(parse_req(&["vitals"]).command, IpcCommand::Vitals);
     assert!(matches!(parse_req(&["assert", "vitals", "--lcp-ms", "2500", "--cls", "0.1", "--ttfb-ms", "500"]).command, IpcCommand::Assert { op: AssertOp::Vitals { lcp_ms: Some(2500.0), cls: Some(0.1), ttfb_ms: Some(500.0), .. }, .. }));
     assert!(matches!(parse_req(&["read", "--format", "json"]).command, IpcCommand::Read { format: ReadFormat::Json }));
     assert!(matches!(parse_req(&["links", "--same-origin", "--check-broken", "--sitemap"]).command, IpcCommand::Links { same_origin: true, check_broken: true, include_sitemap: true }));
     assert_eq!(parse_req(&["audit-security"]).command, IpcCommand::AuditSecurity);
+}
+
+#[test]
+fn parse_interception_and_route_hit_commands() {
     assert!(matches!(parse_req(&["net", "intercept", "*/api/*", "--stage", "response", "--patch-json", "{\"ok\":true}", "--replace-body", "hi"]).command, IpcCommand::Net { op: NetOp::Intercept { stage: InterceptStage::Response, patch_json: Some(_), replace_body: Some(_), .. } }));
     assert!(matches!(parse_req(&["net", "route-hits", "*/api/*"]).command, IpcCommand::Net { op: NetOp::RouteHits { url_pattern: Some(_) } }));
     assert!(matches!(parse_req(&["assert", "route-hits", "*/api/*", "2"]).command, IpcCommand::Assert { op: AssertOp::RouteHits { expected: 2, .. }, .. }));
+}
+
+#[test]
+fn parse_vault_totp_commands() {
     assert!(matches!(parse_req(&["vault", "set-totp", "2fa", "JBSWY3DPEHPK3PXP", "--digits", "6", "--period", "30"]).command, IpcCommand::Vault { op: VaultOp::SetTotp { digits: 6, period: 30, .. } }));
     assert!(matches!(parse_req(&["vault", "fill-totp", "2fa", "@g1:e2"]).command, IpcCommand::Vault { op: VaultOp::FillTotp { .. } }));
+}
+
+#[test]
+fn parse_adaptive_find_and_action_commands() {
     assert!(matches!(parse_req(&["find", "Save", "--below", "@g1:e2", "--right-of", "@g1:e3", "--near", "@g1:e4", "--near-px", "80", "--adaptive", "save_btn"]).command, IpcCommand::Find(q) if q.below.is_some() && q.right_of.is_some() && q.near_px == Some(80) && q.adaptive_key.as_deref() == Some("save_btn")));
     assert!(matches!(parse_req(&["find", "--css", "my-card >>> button", "--no-pierce-shadow"]).command, IpcCommand::FindSelector { pierce_shadow: false, .. }));
     assert!(matches!(parse_req(&["act", "@g1:e2", "--adaptive", "submit_btn", "click"]).command, IpcCommand::Act { adaptive_key: Some(_), .. }));
+}
+
+#[test]
+fn parse_memory_crawl_and_window_commands() {
     assert!(matches!(parse_req(&["memory", "--set-baseline", "--diff-baseline"]).command, IpcCommand::Memory { set_baseline: true, diff_baseline: true }));
     assert!(matches!(parse_req(&["crawl", "https://example.com", "--max-pages", "5", "--max-depth", "1"]).command, IpcCommand::Crawl { max_pages: 5, max_depth: 1, same_origin: true, respect_robots: true, .. }));
     assert!(matches!(parse_req(&["window", "maximize"]).command, IpcCommand::Window { op: WindowOp::Maximize }));
@@ -305,11 +341,15 @@ fn parse_reliability_and_probe_commands() {
 }
 
 #[test]
-fn parse_web_gap_closure_commands() {
+fn parse_target_attachment_and_scene_commands() {
     assert_eq!(parse_req(&["targets"]).command, IpcCommand::Targets);
     assert!(matches!(parse_req(&["attach-target", "TGT-1"]).command, IpcCommand::AttachTarget { target: Some(ref t), url_match: None } if t == "TGT-1"));
     assert!(matches!(parse_req(&["connect-target", "--url-match", "localhost:3000"]).command, IpcCommand::AttachTarget { target: None, url_match: Some(ref u) } if u == "localhost:3000"));
     assert!(matches!(parse_req(&["scene", "@g1:e2", "--limit", "40"]).command, IpcCommand::Scene { target: Some(_), limit: 40 }));
+}
+
+#[test]
+fn parse_clock_and_scoped_storage_commands() {
     assert!(matches!(parse_req(&["clock", "step", "5", "--fps", "30"]).command, IpcCommand::Clock { op: ClockOp::Step { frames: 5, fps: 30 } }));
     assert!(matches!(parse_req(&["scroll", "down", "180", "--ref", "@g1:e4"]).command, IpcCommand::ScrollPage { dx: 0, dy: 180, target: Some(_) }));
     assert!(matches!(parse_req(&["storage", "indexeddb", "list"]).command, IpcCommand::Storage { scope: StorageScope::IndexedDb, op: StorageOp::List }));
@@ -357,22 +397,17 @@ fn parse_mouse_click_options() {
 }
 
 #[test]
-fn parse_act_click_options() {
+fn parse_click_action_options() {
     let target = SnapshotRef::new(4, 12);
-    assert_eq!(
-        parse_req(&["act", "@g4:e12", "click", "--force", "--trial", "--modifiers", "Shift,Meta",
-            "--button", "middle", "--click-count", "3"]).command,
-        IpcCommand::Act { target, adaptive_key: None, action: ActionOp::Click {
-            modifiers: vec!["Shift".into(), "Meta".into()], force: true, trial: true,
-            button: Some("middle".into()), click_count: Some(3),
-        } }
-    );
-    assert_eq!(
-        parse_req(&["act", "@g4:e12", "click", "--x", "3", "--y", "4", "--trial"]).command,
-        IpcCommand::Act { target, adaptive_key: None, action: ActionOp::ClickAt {
-            x: 3.0, y: 4.0, modifiers: vec![], force: false, trial: true, button: None, click_count: None,
-        } }
-    );
+    assert_eq!(parse_req(&["act", "@g4:e12", "click", "--force", "--trial", "--modifiers", "Shift,Meta", "--button", "middle", "--click-count", "3"]).command,
+        IpcCommand::Act { target, adaptive_key: None, action: ActionOp::Click { modifiers: vec!["Shift".into(), "Meta".into()], force: true, trial: true, button: Some("middle".into()), click_count: Some(3) } });
+}
+
+#[test]
+fn parse_coordinate_click_options() {
+    let target = SnapshotRef::new(4, 12);
+    assert_eq!(parse_req(&["act", "@g4:e12", "click", "--x", "3", "--y", "4", "--trial"]).command,
+        IpcCommand::Act { target, adaptive_key: None, action: ActionOp::ClickAt { x: 3.0, y: 4.0, modifiers: vec![], force: false, trial: true, button: None, click_count: None } });
 }
 
 #[test]
@@ -520,20 +555,21 @@ fn parse_client_identity() {
 }
 
 #[test]
-fn parse_locators_and_assertion_deadlines() {
-    let req = parse_req(&["find", "--has-text", "Ready", "--has-not-text", "Error", "--visible",
-        "--exact", "--strict", "--last", "--level", "2", "--checked=false", "--all-nodes"]);
+fn parse_locator_filters() {
+    let req = parse_req(&["find", "--has-text", "Ready", "--has-not-text", "Error", "--visible", "--exact", "--strict", "--last", "--level", "2", "--checked=false", "--all-nodes"]);
     let IpcCommand::Find(query) = req.command else { panic!("find"); };
     assert_eq!(query.has_text.as_deref(), Some("Ready"));
     assert_eq!(query.has_not_text.as_deref(), Some("Error"));
     assert_eq!(query.visible_only, Some(true));
     assert!(query.exact && query.strict && query.include_non_interactive);
     assert_eq!((query.nth, query.level, query.checked), (Some(-1), Some(2), Some(false)));
+}
+
+#[test]
+fn parse_assertion_deadline() {
     let req = parse_req(&["assert", "class", "@g1:e2", "active", "--exact", "--timeout", "900"]);
     assert_eq!(req.options.timeout_ms, Some(900));
-    assert!(matches!(req.command, IpcCommand::Assert {
-        op: AssertOp::Class { exact: true, .. }, timeout_ms: Some(900),
-    }));
+    assert!(matches!(req.command, IpcCommand::Assert { op: AssertOp::Class { exact: true, .. }, timeout_ms: Some(900) }));
 }
 
 #[test]
@@ -674,30 +710,19 @@ fn batch_global_engine_flags_keep_commands_and_output_paths() {
 }
 
 #[test]
-fn parse_agent_workflow_commands_and_flags() {
-    assert!(matches!(
-        parse_req(&["handoff", "--until-url", "**/home", "--keep-headed", "--save-state", "s.json"]).command,
-        IpcCommand::Handoff { until_url: Some(_), wait_ready: true, return_headless: false, save_state: Some(_), .. }
-    ));
-    assert!(matches!(
-        parse_req(&["wait", "--region", "r3", "--changed", "--settle", "500"]).command,
-        IpcCommand::Wait(w) if w.region == Some(RegionId(3)) && w.changed && w.settle_ms == 500
-    ));
-    assert!(matches!(
-        parse_req(&["collect", "r2", "--out", "rows.csv", "--format", "csv"]).command,
-        IpcCommand::Collect { list: RegionId(2), out: Some(_), format: Some(farsite_proto::ExportFormat::Csv), .. }
-    ));
+fn parse_handoff_wait_and_collect_commands() {
+    assert!(matches!(parse_req(&["handoff", "--until-url", "**/home", "--keep-headed", "--save-state", "s.json"]).command, IpcCommand::Handoff { until_url: Some(_), wait_ready: true, return_headless: false, save_state: Some(_), .. }));
+    assert!(matches!(parse_req(&["wait", "--region", "r3", "--changed", "--settle", "500"]).command, IpcCommand::Wait(w) if w.region == Some(RegionId(3)) && w.changed && w.settle_ms == 500));
+    assert!(matches!(parse_req(&["collect", "r2", "--out", "rows.csv", "--format", "csv"]).command, IpcCommand::Collect { list: RegionId(2), out: Some(_), format: Some(farsite_proto::ExportFormat::Csv), .. }));
+}
+
+#[test]
+fn parse_popup_and_agent_workflow_options() {
     let pop = parse_req(&["act", "@g1:e2", "--wait-popup", "--popup-timeout", "8000", "click"]);
     assert!(pop.options.wait_popup && pop.options.popup_timeout_ms == Some(8000));
     assert!(matches!(parse_req(&["audit-ui", "--no-contrast"]).command, IpcCommand::AuditUi { check_contrast: false }));
-    assert!(matches!(
-        parse_req(&["diff-shot", "base.png", "--mask", "@g1:e5"]).command,
-        IpcCommand::DiffShot { mask, .. } if mask.len() == 1
-    ));
-    assert!(matches!(
-        parse_req(&["cassette", "replay", "api.json", "--passthrough"]).command,
-        IpcCommand::Cassette { op: farsite_proto::CassetteOp::Replay { strict: false, .. } }
-    ));
+    assert!(matches!(parse_req(&["diff-shot", "base.png", "--mask", "@g1:e5"]).command, IpcCommand::DiffShot { mask, .. } if mask.len() == 1));
+    assert!(matches!(parse_req(&["cassette", "replay", "api.json", "--passthrough"]).command, IpcCommand::Cassette { op: farsite_proto::CassetteOp::Replay { strict: false, .. } }));
 }
 
 #[test]
@@ -710,20 +735,51 @@ fn download_wait_and_recipe_export_parse_their_contracts() {
     }
 }
 
-#[test]
-fn cli_outcome_exit_codes_follow_response_contract() {
+fn response_exit_code(cli: &Cli, response: IpcResponse) -> i32 {
     struct Respond(IpcResponse);
-    impl DaemonTransport for Respond { fn send(&self, _: &IpcRequest) -> Result<IpcResponse, CliError> { Ok(self.0.clone()) } }
+    impl DaemonTransport for Respond {
+        fn send(&self, _: &IpcRequest) -> Result<IpcResponse, CliError> { Ok(self.0.clone()) }
+    }
+    run_with_transport_status(cli, &Respond(response)).unwrap().exit_code
+}
+
+#[test]
+fn open_and_expectation_failures_have_distinct_exit_codes() {
     let open = Cli::try_parse_from(["farsite", "open", "https://example.test"]).unwrap();
     let expect = Cli::try_parse_from(["farsite", "--expect", "text~missing", "open", "https://example.test"]).unwrap();
+    assert_eq!(response_exit_code(&open, IpcResponse::Json { value: serde_json::json!({"ok": true}) }), 0);
+    assert_eq!(response_exit_code(&expect, IpcResponse::Json { value: serde_json::json!({"expectations": [{"passed": false}]}) }), 1);
+}
+
+#[test]
+fn assertion_failures_keep_distinct_exit_codes() {
+    let open = Cli::try_parse_from(["farsite", "open", "https://example.test"]).unwrap();
     let assert = Cli::try_parse_from(["farsite", "assert", "text", "ready"]).unwrap();
-    let ok = IpcResponse::Json { value: serde_json::json!({"ok": true}) };
-    let failed = IpcResponse::Json { value: serde_json::json!({"passed": false}) };
-    let expectation_failed = IpcResponse::Json { value: serde_json::json!({"expectations": [{"passed": false}]}) };
-    let error = IpcResponse::Error { diagnostic: ActionDiagnostic { code: DiagnosticCode::Detached, message: "failed".into(), target: None, blocking_ref: None, suggested_ref: None } };
-    assert_eq!(run_with_transport_status(&open, &Respond(ok.clone())).unwrap().exit_code, 0);
-    assert_eq!(run_with_transport_status(&expect, &Respond(expectation_failed)).unwrap().exit_code, 1);
-    assert_eq!(run_with_transport_status(&assert, &Respond(failed)).unwrap().exit_code, 1);
-    assert_eq!(run_with_transport_status(&open, &Respond(error.clone())).unwrap().exit_code, 1);
-    assert_eq!(run_with_transport_status(&assert, &Respond(error)).unwrap().exit_code, 2);
+    let error = || IpcResponse::Error { diagnostic: ActionDiagnostic { code: DiagnosticCode::Detached, message: "failed".into(), target: None, blocking_ref: None, suggested_ref: None } };
+    assert_eq!(response_exit_code(&open, error()), 1);
+    assert_eq!(response_exit_code(&assert, error()), 2);
+    assert_eq!(response_exit_code(&assert, IpcResponse::Json { value: serde_json::json!({"passed": false}) }), 1);
+}
+
+
+#[test]
+fn eval_file_is_read_and_missing_source_is_rejected() {
+    let sandbox = farsite_testkit::TestSandbox::new("cli-eval");
+    let path = sandbox.file("source.js");
+    std::fs::write(&path, "document.title").unwrap();
+    let cli = Cli::try_parse_from(["farsite", "eval", "--file", path.to_str().unwrap()]).unwrap();
+    assert_eq!(cli.to_ipc_request().unwrap().command, IpcCommand::Eval { expression: "document.title".into() });
+    let missing = Cli::try_parse_from(["farsite", "eval"]).unwrap();
+    assert!(matches!(missing.to_ipc_request(), Err(CliError::InvalidArgument(_))));
+    let absent_file = Cli::try_parse_from(["farsite", "eval", "--file", sandbox.file("missing.js").to_str().unwrap()]).unwrap();
+    assert!(matches!(absent_file.to_ipc_request(), Err(CliError::InvalidArgument(_))));
+    assert!(matches!(Cli::try_parse_from(["farsite", "eval", "-"]).unwrap().command,
+        Commands::Eval { expression: Some(ref source), file: None } if source == "-"));
+}
+
+#[test]
+fn fields_output_keeps_json_budget_envelope() {
+    let cli = Cli::try_parse_from(["farsite", "--fields", "status", "--max-bytes", "1", "map"]).unwrap();
+    let output = cli.format_response(&IpcResponse::Text { content: "ready".into() });
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&output).unwrap()["truncated"], true);
 }
