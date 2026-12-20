@@ -113,6 +113,27 @@ pub fn optimize_frame(
     })
 }
 
+/// Crop an RGBA frame by physical pixel coordinates, without an encode/decode round trip.
+pub fn crop_frame(frame: &RenderedFrame, rect: Rect) -> Result<RenderedFrame, PaintError> {
+    let rect = crate::RasterTransform::IDENTITY
+        .pixel_rect(rect, frame)
+        .ok_or_else(|| PaintError::Image("crop is outside the image".into()))?;
+    let x = rect.x.floor() as u32;
+    let y = rect.y.floor() as u32;
+    let width = (rect.x + rect.width).ceil() as u32 - x;
+    let height = (rect.y + rect.height).ceil() as u32 - y;
+    let img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
+        .ok_or_else(|| PaintError::Image("invalid RGBA buffer length".into()))?;
+    let rgba = image::imageops::crop_imm(&img, x, y, width, height)
+        .to_image()
+        .into_raw();
+    Ok(RenderedFrame {
+        width,
+        height,
+        rgba,
+    })
+}
+
 /// Decode encoded PNG/JPEG/WebP bytes back into a [`RenderedFrame`] (used by `diff-shot`).
 pub fn decode_image_to_frame(bytes: &[u8]) -> Result<RenderedFrame, PaintError> {
     let img = image::load_from_memory(bytes).map_err(|e| PaintError::Image(e.to_string()))?;

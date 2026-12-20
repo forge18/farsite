@@ -1,6 +1,6 @@
 //! Change-triggered timestamped filmstrip contact-sheet composer (`farsite shot --filmstrip`).
 
-use crate::annotate::{draw_text, fill_rect};
+use crate::annotate::{RasterTransform, draw_text, fill_rect};
 use crate::offscreen::{PaintError, RenderedFrame};
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
@@ -125,6 +125,15 @@ pub fn compose_probe_strip(
     targets: &[(String, farsite_proto::Rect)],
     padding: u32,
 ) -> Result<RenderedFrame, PaintError> {
+    compose_probe_strip_scaled(frame, targets, padding, RasterTransform::IDENTITY)
+}
+
+pub fn compose_probe_strip_scaled(
+    frame: &RenderedFrame,
+    targets: &[(String, farsite_proto::Rect)],
+    padding: u32,
+    transform: RasterTransform,
+) -> Result<RenderedFrame, PaintError> {
     if targets.is_empty() {
         return Err(PaintError::Image(
             "cannot compose probe strip from zero targets".into(),
@@ -139,18 +148,23 @@ pub fn compose_probe_strip(
 
     let max_tile_w = 360u32;
     let max_tile_h = 240u32;
-    let pad = padding.min(64) as i64;
+    let pad = padding.min(64) as f32;
     let mut tiles: Vec<(String, RgbaImage)> = Vec::with_capacity(targets.len());
 
     for (label, rect) in targets {
-        let x0 = (rect.x.floor() as i64 - pad).clamp(0, (frame.width - 1) as i64) as u32;
-        let y0 = (rect.y.floor() as i64 - pad).clamp(0, (frame.height - 1) as i64) as u32;
-        let x1 = ((rect.x + rect.width).ceil() as i64 + pad).clamp(x0 as i64 + 1, frame.width as i64)
-            as u32;
-        let y1 = ((rect.y + rect.height).ceil() as i64 + pad)
-            .clamp(y0 as i64 + 1, frame.height as i64) as u32;
-        let cw = (x1 - x0).max(1);
-        let ch = (y1 - y0).max(1);
+        let padded = farsite_proto::Rect {
+            x: rect.x - pad,
+            y: rect.y - pad,
+            width: rect.width + 2.0 * pad,
+            height: rect.height + 2.0 * pad,
+        };
+        let Some(r) = transform.pixel_rect(padded, frame) else {
+            continue;
+        };
+        let x0 = r.x.floor() as u32;
+        let y0 = r.y.floor() as u32;
+        let cw = (r.x + r.width).ceil() as u32 - x0;
+        let ch = (r.y + r.height).ceil() as u32 - y0;
         let cropped = src_img.crop_imm(x0, y0, cw, ch);
         let tile = if cw > max_tile_w || ch > max_tile_h {
             cropped
@@ -162,6 +176,11 @@ pub fn compose_probe_strip(
         tiles.push((label.clone(), tile));
     }
 
+    if tiles.is_empty() {
+        return Err(PaintError::Image(
+            "probe targets are outside the captured image".into(),
+        ));
+    }
     let header_h = 16u32;
     let gap = 6u32;
     let min_tile_w = 96u32;

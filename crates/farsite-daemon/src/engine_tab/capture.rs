@@ -1,18 +1,19 @@
 //! Unified cross-engine screenshots, filmstrips, PDF export, vitals, memory, coverage, and WebAuthn.
 
 use super::{EngineTab, ShotCapture, diag};
-use crate::capture::{FilmstripSchedule, sample_timed_filmstrip};
+use crate::capture::{FilmstripSchedule, VideoRecorder, sample_timed_filmstrip};
 use crate::js_shims::webauthn_js_expression;
 use crate::page_audit::{MemorySnapshot, grade_vitals};
 use farsite_paint::{
-    AnnotationTarget, RenderedFrame, annotate_frame, compose_filmstrip, compose_probe_strip,
-    mask_frame_rects, optimize_frame,
+    AnnotationTarget, RasterTransform, RenderedFrame, annotate_frame_scaled, compose_filmstrip,
+    compose_probe_strip_scaled, crop_frame, mask_frame_rects_scaled, optimize_frame,
 };
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, PageSnapshot, PdfOptions, ProbeOp, Rect, ShotFormat,
     ShotOptions, SnapshotRef, WebAuthnOp,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 impl<'a> EngineTab<'a> {
@@ -31,7 +32,7 @@ impl<'a> EngineTab<'a> {
                 .await
                 .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
             Self::WebKit(t) => t
-                .capture_frame()
+                .capture_frame_with_options(full_page, None)
                 .await
                 .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
         }
@@ -66,78 +67,8 @@ impl<'a> EngineTab<'a> {
                 .and_then(|n| n.rect)
         });
         let masks = resolve_mask_rects(&snap, &opts.mask)?;
-        let raster_clip = if matches!(self, Self::WebKit(_)) {
-            None
-        } else {
-            clip
-        };
-        if opts.disable_animations {
-            let _ = self
-                .eval_js(
-                    "globalThis.__farsiteSetAnimationsDisabled && globalThis.__farsiteSetAnimationsDisabled(true)",
-                    None,
-                    Duration::from_millis(500),
-                )
-                .await;
-        }
-        let capture_res = if opts.filmstrip {
-            let schedule =
-                FilmstripSchedule::from_params(opts.start, opts.duration_ms, opts.interval_ms);
-            let captured = match self {
-                Self::Chrome(t) => {
-                    sample_timed_filmstrip(None, schedule, |_| async {
-                        t.capture_frame(opts.full_page, clip)
-                            .await
-                            .map_err(|e| e.to_string())
-                    })
-                    .await
-                }
-                Self::Firefox(t) => {
-                    sample_timed_filmstrip(None, schedule, |_| async {
-                        t.capture_frame(opts.full_page, clip)
-                            .await
-                            .map_err(|e| e.to_string())
-                    })
-                    .await
-                }
-                Self::WebKit(t) => {
-                    sample_timed_filmstrip(None, schedule, |_| async {
-                        t.capture_frame().await.map_err(|e| e.to_string())
-                    })
-                    .await
-                }
-            }
-            .map_err(|e| diag(DiagnosticCode::Detached, e));
-            captured.and_then(|mut frames| {
-                for (_, frame) in &mut frames {
-                    apply_shot_masks(frame, &masks, snap.viewport.0, raster_clip);
-                }
-                let count = frames.len();
-                compose_filmstrip(&frames, 320)
-                    .map(|s| (s, count))
-                    .map_err(|e| diag(DiagnosticCode::Detached, format!("filmstrip failed: {e}")))
-            })
-        } else {
-            self.capture_frame(opts.full_page, clip)
-                .await
-                .map(|mut frame| {
-                    apply_shot_masks(&mut frame, &masks, snap.viewport.0, raster_clip);
-                    (frame, 1usize)
-                })
-        };
-        if opts.disable_animations {
-            let _ = self
-                .eval_js(
-                    "globalThis.__farsiteSetAnimationsDisabled && globalThis.__farsiteSetAnimationsDisabled(false)",
-                    None,
-                    Duration::from_millis(500),
-                )
-                .await;
-        }
-        let (mut frame, frame_count) = capture_res?;
-        let annotated_count = if opts.annotate {
-            let targets: Vec<AnnotationTarget> = self
-                .graph()
+        let targets: Vec<AnnotationTarget> = if opts.annotate {
+            self.graph()
                 .regions()
                 .iter()
                 .flat_map(|r| {
@@ -147,19 +78,128 @@ impl<'a> EngineTab<'a> {
                         occluded: n.occluded_by.is_some(),
                     })
                 })
-                .collect();
-            let count = targets.len();
-            annotate_frame(&mut frame, &targets);
-            count
+                .collect()
         } else {
-            0
+            Vec::new()
         };
-        // WebKit doesn't apply clip during capture_frame, so pass clip to optimize_frame for WebKit only.
-        let crop_rect = if matches!(self, Self::WebKit(_)) {
-            clip
+        let webkit = matches!(self, Self::WebKit(_));
+        // DOM rects are viewport-relative. Chrome's clip is document-relative,
+        // as is a full-document Firefox clip. Raster size can differ from CSS size.
+        let metrics = self.eval_js("JSON.stringify([devicePixelRatio,scrollX,scrollY,innerWidth,Math.max(document.documentElement.scrollWidth,innerWidth),Math.max(document.documentElement.scrollHeight,innerHeight)])", None, Duration::from_millis(500)).await.ok().and_then(|v| serde_json::from_str::<[f32; 6]>(&v).ok());
+        let [
+            dpr,
+            scroll_x,
+            scroll_y,
+            viewport_width,
+            document_width,
+            document_height,
+        ] = metrics.unwrap_or([
+            1.0,
+            0.0,
+            0.0,
+            snap.viewport.0 as f32,
+            snap.viewport.0 as f32,
+            snap.viewport.1 as f32,
+        ]);
+        let native_clip = clip
+            .map(|mut rect| {
+                if matches!(self, Self::Chrome(_)) || opts.full_page {
+                    rect.x += scroll_x;
+                    rect.y += scroll_y;
+                }
+                rect
+            })
+            .or_else(|| {
+                (opts.full_page && matches!(self, Self::Chrome(_)) && metrics.is_some()).then_some(
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: document_width,
+                        height: document_height,
+                    },
+                )
+            });
+        let (clip_x, clip_y, css_width) = if let Some(r) = clip.filter(|_| !webkit) {
+            (r.x, r.y, r.width)
+        } else if opts.full_page {
+            (-scroll_x, -scroll_y, document_width)
         } else {
-            None
+            (0.0, 0.0, viewport_width)
         };
+        if opts.disable_animations {
+            self.eval_js(FREEZE_ANIMATIONS, None, Duration::from_millis(500))
+                .await?;
+        }
+        let capture_res = if opts.filmstrip {
+            let schedule =
+                FilmstripSchedule::from_params(opts.start, opts.duration_ms, opts.interval_ms);
+            match self {
+                Self::Chrome(t) => {
+                    sample_timed_filmstrip(None, schedule, |_| async {
+                        t.capture_frame(opts.full_page, native_clip)
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                }
+                Self::Firefox(t) => {
+                    sample_timed_filmstrip(None, schedule, |_| async {
+                        t.capture_frame(opts.full_page, native_clip)
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                }
+                Self::WebKit(t) => {
+                    sample_timed_filmstrip(None, schedule, |_| async {
+                        t.capture_frame_with_options(opts.full_page, None)
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                }
+            }
+            .map_err(|e| diag(DiagnosticCode::Detached, e))
+        } else {
+            self.capture_frame(opts.full_page, native_clip)
+                .await
+                .map(|frame| vec![(0, frame)])
+        };
+        if opts.disable_animations {
+            let restore = self
+                .eval_js(RESTORE_ANIMATIONS, None, Duration::from_millis(500))
+                .await;
+            if capture_res.is_ok() {
+                restore?;
+            }
+        }
+        let mut frames = capture_res?;
+        for (_, frame) in &mut frames {
+            let mut transform = RasterTransform::for_capture(frame, css_width, clip_x, clip_y);
+            // Preserve the precise browser DPR where raster rounding accounts for the difference.
+            if dpr > 0.0 && (css_width * dpr - frame.width as f32).abs() <= 1.0 {
+                transform.dpr = dpr;
+            }
+            annotate_frame_scaled(frame, &targets, transform);
+            mask_frame_rects_scaled(frame, &masks, transform);
+            if let Some(rect) = clip.filter(|_| webkit) {
+                let rect = transform.pixel_rect(rect, frame).ok_or_else(|| {
+                    diag(DiagnosticCode::Detached, "shot target is outside the image")
+                })?;
+                let crop = crop_frame(frame, rect)
+                    .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
+                *frame = crop;
+            }
+        }
+        let frame_count = frames.len();
+        let frame = if opts.filmstrip {
+            compose_filmstrip(&frames, 320)
+                .map_err(|e| diag(DiagnosticCode::Detached, format!("filmstrip failed: {e}")))?
+        } else {
+            frames.pop().expect("single frame captured").1
+        };
+        let annotated_count = targets.len();
+        let crop_rect = None;
         Ok(ShotCapture {
             frame,
             crop_rect,
@@ -168,6 +208,54 @@ impl<'a> EngineTab<'a> {
             frame_count,
             tab_id,
         })
+    }
+
+    /// Start a recording tied to this tab and resolve its initial CSS mask boxes.
+    pub async fn video_start(
+        &mut self,
+        out: &str,
+        mask: &[SnapshotRef],
+    ) -> Result<VideoRecorder, ActionDiagnostic> {
+        let snap = self.snapshot();
+        let masks = resolve_mask_rects(&snap, mask)?;
+        let frame = self.capture_frame(false, None).await?;
+        let mut recorder = VideoRecorder::new(
+            out,
+            self.engine_kind(),
+            self.tab_id(),
+            frame,
+            snap.viewport.0 as f32,
+            masks,
+        )
+        .map_err(|e| diag(DiagnosticCode::Detached, e))?;
+        if let Self::Chrome(tab) = self {
+            recorder
+                .start_screencast(
+                    tab.cdp_connection(),
+                    tab.session_id().to_owned(),
+                    snap.viewport.0 as f32,
+                )
+                .await
+                .map_err(|e| diag(DiagnosticCode::Detached, e))?;
+        }
+        Ok(recorder)
+    }
+
+    /// Called by the daemon's periodic sampler for engines without screencast events.
+    pub async fn video_sample(
+        &mut self,
+        recorder: &mut VideoRecorder,
+    ) -> Result<(), ActionDiagnostic> {
+        if recorder.tab_id == self.tab_id()
+            && recorder.engine == self.engine_kind()
+            && recorder.sample_due()
+        {
+            let frame = self.capture_frame(false, None).await?;
+            recorder
+                .sample(frame, self.snapshot().viewport.0 as f32)
+                .map_err(|e| diag(DiagnosticCode::Detached, e))?;
+        }
+        Ok(())
     }
 
     pub async fn print_pdf(&mut self, opts: &PdfOptions) -> Result<Vec<u8>, ActionDiagnostic> {
@@ -259,20 +347,47 @@ impl<'a> EngineTab<'a> {
     }
 
     pub async fn coverage_stop(&mut self) -> Result<Value, ActionDiagnostic> {
-        match self {
-            Self::Chrome(t) => t
-                .coverage_stop()
-                .await
-                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
-            Self::Firefox(t) => t
-                .coverage_stop()
-                .await
-                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
-            Self::WebKit(t) => t
-                .coverage_stop()
-                .await
-                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
-        }
+        let Self::Chrome(tab) = self else {
+            return Ok(json!({ "engine": self.engine_name(), "supported": false,
+                "reason": "V8 precise coverage is Chromium-only" }));
+        };
+        let cdp = tab.cdp_connection();
+        let session = Some(tab.session_id());
+        let js = cdp
+            .send(session, "Profiler.takePreciseCoverage", json!({}))
+            .await;
+        let _ = cdp
+            .send(session, "Profiler.stopPreciseCoverage", json!({}))
+            .await;
+        let css = cdp
+            .send(session, "CSS.stopRuleUsageTracking", json!({}))
+            .await;
+        let scripts = js.as_ref().ok().and_then(|v| v["result"].as_array());
+        let (js_used, js_total) = scripts
+            .into_iter()
+            .flatten()
+            .map(script_coverage)
+            .fold((0, 0), |(used, total), (u, t)| (used + u, total + t));
+        let rules = css.as_ref().ok().and_then(|v| v["ruleUsage"].as_array());
+        let css_used = rules
+            .into_iter()
+            .flatten()
+            .filter(|r| r["used"] == true)
+            .count();
+        let css_total = rules.map_or(0, Vec::len);
+        let percent = |used: u64, total: u64| {
+            if total == 0 {
+                0.0
+            } else {
+                (used as f64 / total as f64 * 1000.0).round() / 10.0
+            }
+        };
+        Ok(json!({ "engine": "chrome", "supported": true,
+            "js_files": scripts.map_or(0, Vec::len), "js_used_bytes": js_used,
+            "js_total_bytes": js_total, "js_pct": percent(js_used, js_total),
+            "css_rules_used": css_used, "css_rules_total": css_total,
+            "css_pct": percent(css_used as u64, css_total as u64),
+        }))
     }
 
     pub async fn webauthn(&mut self, op: &WebAuthnOp) -> Result<Value, ActionDiagnostic> {
@@ -374,7 +489,23 @@ impl<'a> EngineTab<'a> {
                     ));
                 }
                 let frame = self.capture_frame(false, None).await?;
-                let strip = compose_probe_strip(&frame, &targets, *padding)
+                let transform =
+                    RasterTransform::for_capture(&frame, snap.viewport.0 as f32, 0.0, 0.0);
+                targets.retain(|(label, rect)| {
+                    if transform.pixel_rect(*rect, &frame).is_some() {
+                        true
+                    } else {
+                        missing.push(label.clone());
+                        false
+                    }
+                });
+                if targets.is_empty() {
+                    return Err(diag(
+                        DiagnosticCode::StaleRef,
+                        "probe targets are outside the viewport",
+                    ));
+                }
+                let strip = compose_probe_strip_scaled(&frame, &targets, *padding, transform)
                     .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
                 let encoded = optimize_frame(&strip, ShotFormat::Png, 85, None, None)
                     .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
@@ -516,25 +647,95 @@ fn resolve_mask_rects(
         .collect()
 }
 
-fn apply_shot_masks(
-    frame: &mut RenderedFrame,
-    masks: &[Rect],
-    viewport_width: u32,
-    clip: Option<Rect>,
-) {
-    if masks.is_empty() {
-        return;
+// Sweep V8's nested ranges in offset order. The most specific active range
+// determines execution; uncovered nested ranges override their covered parents.
+fn script_coverage(script: &Value) -> (u64, u64) {
+    let mut events = Vec::new();
+    for range in script["functions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|f| f["ranges"].as_array().into_iter().flatten())
+    {
+        let (Some(start), Some(end), Some(count)) = (
+            range["startOffset"].as_u64(),
+            range["endOffset"].as_u64(),
+            range["count"].as_u64(),
+        ) else {
+            continue;
+        };
+        if end > start {
+            let key = (end - start, std::cmp::Reverse(count > 0), events.len());
+            events.push((start, true, key));
+            events.push((end, false, key));
+        }
     }
-    let (x, y, width) = clip.map_or((0.0, 0.0, viewport_width as f32), |r| (r.x, r.y, r.width));
-    let scale = frame.width as f32 / width.max(1.0);
-    let rects: Vec<_> = masks
-        .iter()
-        .map(|r| Rect {
-            x: (r.x - x) * scale,
-            y: (r.y - y) * scale,
-            width: r.width * scale,
-            height: r.height * scale,
-        })
-        .collect();
-    mask_frame_rects(frame, &rects);
+    events.sort_unstable();
+    let mut active = BTreeSet::new();
+    let mut previous = 0;
+    let (mut used, mut total) = (0, 0);
+    for (offset, starts, key) in events {
+        if let Some(&(_, std::cmp::Reverse(covered), _)) = active.first() {
+            total += offset - previous;
+            if covered {
+                used += offset - previous;
+            }
+        }
+        if starts {
+            active.insert(key);
+        } else {
+            active.remove(&key);
+        }
+        previous = offset;
+    }
+    (used, total)
+}
+
+const FREEZE_ANIMATIONS: &str = r#"(() => {
+    const styles = [], paused = [];
+    globalThis.__farsiteCaptureFreeze = {styles, paused};
+    const seen = new Set();
+    function freeze(root) {
+        for (const a of root.getAnimations?.() || []) {
+            if (seen.has(a)) continue;
+            seen.add(a);
+            if (a.playState === 'running') { try { a.pause(); paused.push(a); } catch (_) {} }
+        }
+        const style = root.ownerDocument ? root.ownerDocument.createElement('style') : root.createElement('style');
+        style.textContent = '*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;animation-play-state:paused!important;transition-duration:0s!important;transition-delay:0s!important;caret-color:transparent!important;}';
+        (root.head || root.documentElement || root).appendChild(style);
+        styles.push(style);
+        for (const el of root.querySelectorAll('*')) {
+            if (el.shadowRoot) freeze(el.shadowRoot);
+            if (el.tagName === 'IFRAME') { try { if(el.contentDocument) freeze(el.contentDocument); } catch(_) {} }
+        }
+    }
+    freeze(document);
+    return true;
+})()"#;
+
+const RESTORE_ANIMATIONS: &str = r#"(() => {
+    const state = globalThis.__farsiteCaptureFreeze;
+    if (state) {
+        state.styles.forEach(style => style.remove());
+        state.paused.forEach(a => { if(a.playState === 'paused') a.play(); });
+        delete globalThis.__farsiteCaptureFreeze;
+    }
+    return true;
+})()"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coverage_counts_nested_ranges_once() {
+        let script = json!({"functions": [
+            {"ranges": [{"startOffset": 0, "endOffset": 100, "count": 1},
+                {"startOffset": 20, "endOffset": 60, "count": 0}]},
+            {"ranges": [{"startOffset": 30, "endOffset": 40, "count": 1}]},
+            {"ranges": [{"startOffset": 80, "endOffset": 95, "count": 1}]}
+        ]});
+        assert_eq!(script_coverage(&script), (70, 100));
+    }
 }
