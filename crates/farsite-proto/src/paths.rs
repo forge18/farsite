@@ -1,6 +1,6 @@
 //! Cross-OS path normalization and standard cache/home directory resolution.
 
-use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 /// Return the current user's home directory across Unix (`HOME`) and Windows (`USERPROFILE`, `HOMEDRIVE`+`HOMEPATH`).
 pub fn user_home_dir() -> Option<PathBuf> {
@@ -114,33 +114,65 @@ pub fn normalize_path_with_sep(raw: &str, sep: char, home: Option<&Path>) -> Pat
         }
     }
 
-    // Collapse `.` and safe `..` lexically
-    if sep == MAIN_SEPARATOR {
-        let mut out = PathBuf::new();
-        for comp in Path::new(&converted).components() {
-            match comp {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                        out.pop();
-                    } else if !matches!(
-                        out.components().next_back(),
-                        Some(Component::RootDir | Component::Prefix(_))
-                    ) {
-                        out.push(comp.as_os_str());
+    // Collapse `.` and safe `..` lexically for any target separator (not just host MAIN_SEPARATOR)
+    let (prefix, rooted, remaining) = split_normalized_prefix(&converted, sep, is_unc);
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in remaining.split(sep) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = parts.last() {
+                    if last != ".." {
+                        parts.pop();
+                    } else if !rooted {
+                        parts.push("..");
                     }
+                } else if !rooted {
+                    parts.push("..");
                 }
-                other => out.push(other.as_os_str()),
             }
+            other => parts.push(other),
         }
-        if out.as_os_str().is_empty() {
-            PathBuf::from(converted)
-        } else {
-            out
-        }
-    } else {
-        PathBuf::from(converted)
     }
+
+    let mut out = prefix;
+    if !parts.is_empty() {
+        if !out.is_empty() && !out.ends_with(sep) && !(out.len() == 2 && out.ends_with(':')) {
+            out.push(sep);
+        }
+        out.push_str(&parts.join(&sep.to_string()));
+    }
+    if out.is_empty() {
+        PathBuf::from(converted)
+    } else {
+        PathBuf::from(out)
+    }
+}
+
+fn split_normalized_prefix(converted: &str, sep: char, is_unc: bool) -> (String, bool, &str) {
+    if is_unc {
+        let after_slashes = &converted[2..];
+        let mut iter = after_slashes.splitn(3, sep);
+        let server = iter.next().unwrap_or("");
+        let share = iter.next();
+        let rest = iter.next().unwrap_or("");
+        let prefix = match share {
+            Some(sh) if !sh.is_empty() => format!(r"\\{server}\{sh}"),
+            _ => format!(r"\\{server}"),
+        };
+        return (prefix, true, rest);
+    }
+    let bytes = converted.as_bytes();
+    if sep == '\\' && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.get(2) == Some(&b'\\') {
+            return (converted[..3].to_string(), true, &converted[3..]);
+        }
+        return (converted[..2].to_string(), false, &converted[2..]);
+    }
+    if let Some(rest) = converted.strip_prefix(sep) {
+        return (sep.to_string(), true, rest);
+    }
+    (String::new(), false, converted)
 }
 
 /// Format a path cleanly for CLI/JSON output (stripping Windows `\\?\` verbatim prefix if present).
@@ -174,5 +206,21 @@ mod tests {
 
         let verbatim = format_display_path(Path::new(r"\\?\C:\Users\tester\shot.png"));
         assert_eq!(verbatim, r"C:\Users\tester\shot.png");
+    }
+
+    #[test]
+    fn collapses_parent_dirs_across_drive_unc_and_cross_os_separators() {
+        let win_home = Path::new(r"C:\Users\tester");
+        let p_drive = normalize_path_with_sep("~/a/b/.././c.png", '\\', Some(win_home));
+        assert_eq!(p_drive.to_string_lossy(), r"C:\Users\tester\a\c.png");
+
+        let p_root_clamp = normalize_path_with_sep(r"C:\..\..\escape.txt", '\\', None);
+        assert_eq!(p_root_clamp.to_string_lossy(), r"C:\escape.txt");
+
+        let p_unc = normalize_path_with_sep(r"\\srv/share\dir\..\file.wav", '\\', None);
+        assert_eq!(p_unc.to_string_lossy(), r"\\srv\share\file.wav");
+
+        let p_rel = normalize_path_with_sep("../a/../b.txt", '/', None);
+        assert_eq!(p_rel.to_string_lossy(), "../b.txt");
     }
 }
