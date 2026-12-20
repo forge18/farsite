@@ -3,7 +3,7 @@
 
 use super::{
     Page,
-    network::{fulfillment, headers, mutate_response},
+    network::{fulfillment, headers, mutate_response, request_body},
 };
 use crate::{pipe::transport, transport::WebKitError};
 use farsite_proto::{HttpPolicy, InterceptAction};
@@ -81,7 +81,7 @@ impl Page {
                 .ok_or_else(|| transport("intercepted URL missing"))?,
         )
         .map_err(|e| transport(e.to_string()))?;
-        let mut data = req["postData"].as_str().map(str::to_string);
+        let mut data = request_body(req);
         if data.is_none()
             && headers(&request_headers)
                 .iter()

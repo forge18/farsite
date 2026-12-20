@@ -22,11 +22,7 @@ Managed browser hosts are pooled by launch configuration. Chrome, Firefox, and W
 - Private exports, profile locks, and sensitive state reject symlinked paths and use staged, atomic owner-only writes (`0o600` on Unix). IPC socket directories and endpoints also enforce private permissions.
 - The CLI and daemon negotiate `IPC_PROTOCOL_VERSION = 2` (auto-restarting idle mismatched daemons) and enforce a 16 MiB IPC wire frame cap with malformed-input resilience.
 - The WebKit installer enforces a `cdn.playwright.dev` host allowlist and validates every ZIP member path against traversal and symlinks before invoking extraction.
-- WebKit inspector network events can omit request bodies, so cassette replay may match by HTTP method and URL rather than GraphQL operation and variables.
-
-## Known engine caveat
-
-- Preserve WebKit request bodies in network history (via `Network.getRequestPostData`) when WebKit inspector omits `postData`, so cassette replay can always match by GraphQL operation and variables on WebKit as well as Chrome and Firefox.
+- WebKit inspector base64-encoded request bodies (`postData`) are decoded into network history, route matching, upstream fetches, and GraphQL cassette signatures.
 
 ## Verification
 

@@ -211,7 +211,10 @@ FIXTURES = {
 </main></body></html>""",
     "/diff-shot": """<!doctype html><html><body><main><div id="counter" style="position:absolute;left:40px;top:40px;width:220px;height:100px;background:#eee;font:48px Arial">0000</div></main></body></html>""",
     "/graphql": """<!doctype html><html><body><main>GraphQL cassette fixture</main>
-<script>window.runQueries=async()=>Promise.all(['GetProfile','GetInventory'].map(operationName=>fetch('/graphql?operation='+operationName,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer graphql-fixture-secret'},body:JSON.stringify({operationName,query:'query '+operationName+' { value }',variables:{b:2,a:1}})}).then(response=>response.json())));</script>
+<script>
+  window.runQueries=async()=>Promise.all(['GetProfile','GetInventory'].map(operationName=>fetch('/graphql',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer graphql-fixture-secret'},body:JSON.stringify({operationName,query:'query '+operationName+' { value }',variables:{b:2,a:1}})}).then(response=>response.json())));
+  window.runQueriesReversed=async()=>Promise.all(['GetInventory','GetProfile'].map(operationName=>fetch('/graphql',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer graphql-fixture-secret'},body:JSON.stringify({operationName,query:'query '+operationName+' { value }',variables:{a:1,b:2}})}).then(response=>response.json())));
+</script>
 </body></html>""",
     "/links": """<!doctype html><html><body><main><a href="/travel">Travel</a></main></body></html>""",
     "/travel": """<!doctype html><html><body><main><h1>Travel</h1></main></body></html>""",
@@ -539,8 +542,7 @@ def main() -> int:
                 assert "GetProfile" in recorded["content"] and "GetInventory" in recorded["content"], recorded
                 stopped = run_json(["--session", s, "--engine", e, "cassette", "stop"])
                 assert stopped["entries"] == 2, stopped
-                expected_graphql = 0 if e == "webkit" else 2
-                assert stopped["graphql_entries"] == expected_graphql, stopped
+                assert stopped["graphql_entries"] == 2, stopped
                 with open(path, encoding="utf-8") as cassette:
                     contents = cassette.read()
                 assert "graphql-fixture-secret" not in contents, "Authorization secret was not scrubbed"
@@ -548,8 +550,9 @@ def main() -> int:
                     assert os.stat(path).st_mode & 0o777 == 0o600, oct(os.stat(path).st_mode & 0o777)
                 posts = Handler.graphql_posts
                 run_json(["--session", s, "--engine", e, "cassette", "replay", path])
-                replayed = run_json(["--session", s, "--engine", e, "eval", "window.runQueries()"])
-                assert "GetProfile" in replayed["content"] and "GetInventory" in replayed["content"], replayed
+                replayed = run_json(["--session", s, "--engine", e, "eval", "window.runQueriesReversed().then(JSON.stringify)"])
+                parsed = json.loads(replayed["content"])
+                assert [item["data"]["value"] for item in parsed] == ["GetInventory", "GetProfile"], parsed
                 assert Handler.graphql_posts == posts, "GraphQL replay reached the local server"
             return f"graphql_posts=2 graphql_signatures={stopped['graphql_entries']} authorization_scrubbed=True permissions=0600 offline_replay=True"
 

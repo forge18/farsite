@@ -3,7 +3,7 @@ use super::*;
 
 #[test]
 fn rewritten_request_is_binary_safe_and_scopes_credentials() {
-    let req = json!({"url":"https://a.test/old","method":"POST","headers":{"Authorization":"secret","X-Private":"private","Content-Length":"3"},"postData":"old"});
+    let req = json!({"url":"https://a.test/old","method":"POST","headers":{"Authorization":"secret","X-Private":"private","Content-Length":"3"},"postData":"b2xk"});
     let mut rule = MockRule::new("*", 200, "text/plain", vec![]);
     rule.rewrite_url = Some("https://b.test/new".into());
     rule.rewrite_method = Some("PUT".into());
@@ -19,6 +19,7 @@ fn rewritten_request_is_binary_safe_and_scopes_credentials() {
     assert_eq!(effective["url"], "https://b.test/new");
     assert_eq!(effective["method"], "PUT");
     assert_eq!(params["postData"], "bmV3");
+    assert_eq!(request_body(&effective).as_deref(), Some(b"new".as_slice()));
     assert_eq!(effective["headers"], json!({"X-Added":"yes"}));
 }
 
@@ -33,7 +34,7 @@ fn response_matching_consumes_fallback_and_times_with_body() {
     let mut fallback = older.clone();
     fallback.fallback = true;
     let mut routes = RouteInterceptor::from_rules(vec![older, fallback]);
-    let req = json!({"method":"POST","postData":"query"});
+    let req = json!({"method":"POST","postData":"cXVlcnk="});
     let rule = select_response(
         &mut routes,
         &req,
@@ -75,7 +76,7 @@ async fn strict_request_matching_preserves_mock_and_exhaustion() {
     mock.strict_unmatched_abort = true;
     let page = super::super::test_support::test_page(RouteInterceptor::from_rules(vec![mock]));
     let rid = json!("request");
-    let req = json!({"url":"https://a.test/graphql","method":"POST","postData":"GetUser"});
+    let req = json!({"url":"https://a.test/graphql","method":"POST","postData":"R2V0VXNlcg=="});
     let (command, body) = page.request_command("target", &rid, &req).await;
     assert_eq!(command, "Network.interceptRequestWithResponse");
     assert_eq!(body["content"], "AP8=");
@@ -87,6 +88,20 @@ async fn strict_request_matching_preserves_mock_and_exhaustion() {
         page.state.lock().unwrap().settings.routes.route_hits(None)["*/graphql"],
         1
     );
+}
+
+#[test]
+fn inspector_decodes_base64_post_data_into_request_history() {
+    let page = super::super::test_support::test_page(RouteInterceptor::default());
+    let gql = r#"{"operationName":"GetProfile","query":"query GetProfile { me }","variables":{"id":1}}"#;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(gql);
+    page.network_event(
+        "target",
+        "Network.requestWillBeSent",
+        &json!({"requestId":"r1","request":{"url":"https://x.test/graphql","method":"POST","postData":b64}}),
+    );
+    let state = page.state.lock().unwrap();
+    assert_eq!(state.requests.get(&1).unwrap().request_body.as_deref(), Some(gql));
 }
 
 #[test]
