@@ -251,10 +251,10 @@ fn md5(bytes: &[u8]) -> String {
         [6, 10, 15, 21],
     ];
     let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
-    for block in padded(bytes, true).chunks_exact(64) {
+    for block in padded(bytes, true).as_chunks::<64>().0 {
         let mut words = [0u32; 16];
-        for (word, chunk) in words.iter_mut().zip(block.chunks_exact(4)) {
-            *word = u32::from_le_bytes(chunk.try_into().unwrap());
+        for (word, chunk) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*chunk);
         }
         let [mut a, mut b, mut c, mut d] = state;
         for (i, k) in K.iter().enumerate() {
@@ -306,10 +306,10 @@ fn sha256(bytes: &[u8]) -> String {
         0x1f83d9ab,
         0x5be0cd19,
     ];
-    for block in padded(bytes, false).chunks_exact(64) {
+    for block in padded(bytes, false).as_chunks::<64>().0 {
         let mut words = [0u32; 64];
-        for (word, chunk) in words.iter_mut().zip(block.chunks_exact(4)) {
-            *word = u32::from_be_bytes(chunk.try_into().unwrap());
+        for (word, chunk) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*chunk);
         }
         for i in 16..64 {
             let x = words[i - 15];

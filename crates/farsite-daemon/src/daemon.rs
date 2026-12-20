@@ -587,6 +587,9 @@ impl DaemonState {
                 let ff_cached = farsite_bidi::find_installed_firefox();
                 let wk_bin = farsite_webkit::find_webkit_binary(false);
                 let wk_driver = farsite_webkit::find_webkit_driver();
+                let wk_webdriver_opt_in = std::env::var("FARSITE_WEBKIT_WEBDRIVER").as_deref()
+                    == Ok("1")
+                    || std::env::var_os("FARSITE_TAURI_APP").is_some();
                 return Some(IpcResponse::Json {
                     value: serde_json::json!({
                         "browsers": [
@@ -604,7 +607,7 @@ impl DaemonState {
                             },
                             {
                                 "engine": "webkit",
-                                "installed": wk_bin.is_some() || wk_driver.is_some(),
+                                "installed": wk_bin.is_some() || (wk_webdriver_opt_in && wk_driver.is_some()),
                                 "source": if wk_bin.is_some() { "inspector_pipe" } else if wk_driver.is_some() { "system_webdriver" } else { "missing" },
                                 "path": wk_bin.as_ref().or(wk_driver.as_ref()).map(|p| p.display().to_string()),
                             }
