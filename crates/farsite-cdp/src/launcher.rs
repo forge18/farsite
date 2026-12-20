@@ -418,7 +418,8 @@ impl ChromeProcess {
             if !headless_shell {
                 cmd.arg("--headless=new");
             }
-            cmd.arg("--use-gl=angle")
+            cmd.arg("--enable-features=CDPScreenshotNewSurface")
+                .arg("--use-gl=angle")
                 .arg("--use-angle=swiftshader")
                 .arg("--enable-unsafe-swiftshader")
                 .arg("about:blank");

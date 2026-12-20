@@ -574,15 +574,15 @@ impl ChromeTab {
     }
 
     async fn yield_after_interactive_input(&self) {
-        // Yield one animation frame + macrotask so Chrome registers any triggered form POST
-        // or link navigation in `in_flight` / `document.readyState` before `settle()` runs.
+        // Yield one macrotask turn so Chrome registers any triggered form POST or link
+        // navigation in `in_flight` / `document.readyState` before `settle()` runs.
         let _ = self
             .cdp
             .send_with_timeout(
                 Some(&self.session_id),
                 "Runtime.evaluate",
                 json!({
-                    "expression": "new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)))",
+                    "expression": "new Promise(r => setTimeout(r, 0))",
                     "awaitPromise": true,
                     "returnByValue": true
                 }),
