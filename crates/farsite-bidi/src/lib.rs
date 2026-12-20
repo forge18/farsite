@@ -8,8 +8,8 @@ pub mod snapshot;
 pub mod transport;
 
 pub use install::{
-    InstalledFirefox, ensure_firefox, find_installed_firefox, firefox_cache_root,
-    resolve_firefox_download,
+    InstalledFirefox, clean_firefox_cache, ensure_firefox, find_installed_firefox,
+    firefox_cache_root, resolve_firefox_download, update_firefox,
 };
 pub use launcher::{FirefoxLaunchOptions, FirefoxProcess, find_firefox_binary};
 pub use session::{BidiNetworkEntry, FirefoxCheckpoint, FirefoxStorageState, FirefoxTab};

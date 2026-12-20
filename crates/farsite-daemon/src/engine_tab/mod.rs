@@ -358,6 +358,20 @@ impl<'a> EngineTab<'a> {
         let _ = self.refresh_snapshot_checked(sem_opts).await;
     }
 
+    pub async fn refresh_snapshot_if_changed(
+        &mut self,
+        sem_opts: SemanticOptions,
+    ) -> Result<(), ActionDiagnostic> {
+        match self {
+            Self::Chrome(t) => t
+                .refresh_snapshot_if_changed(sem_opts)
+                .await
+                .map(|_| ())
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            _ => self.refresh_snapshot_checked(sem_opts).await,
+        }
+    }
+
     pub async fn refresh_snapshot_checked(
         &mut self,
         sem_opts: SemanticOptions,
@@ -429,6 +443,32 @@ impl<'a> EngineTab<'a> {
                 Some(fid) if fid > 0 => t.eval_in_frame(fid, expression).await,
                 _ => t.eval(expression).await,
             }.map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+        }
+    }
+
+    pub async fn navigate_to(
+        &mut self,
+        url: &str,
+        settle_timeout: Duration,
+        sem_opts: SemanticOptions,
+    ) -> Result<RegionMap, ActionDiagnostic> {
+        match self {
+            Self::Chrome(t) => t
+                .navigate(url, settle_timeout, sem_opts)
+                .await
+                .map(|()| t.graph().region_map())
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::Firefox(t) => t
+                .navigate(url, settle_timeout, sem_opts)
+                .await
+                .map(|()| t.graph().region_map())
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::WebKit(t) => {
+                t.navigate_to(url, sem_opts)
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
+                Ok(t.graph().region_map())
+            }
         }
     }
 

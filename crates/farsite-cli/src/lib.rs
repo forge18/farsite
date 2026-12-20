@@ -2,14 +2,19 @@
 
 pub mod batch;
 pub mod commands;
+pub mod completions;
+pub mod config;
 pub mod convert;
 pub mod format;
+pub mod stdio;
 pub mod transport;
 
 pub use batch::parse_batch_input;
 pub use commands::*;
-pub use format::{format_response, format_response_with_fields, project_json_fields};
-pub use transport::SocketTransport;
+pub use format::{
+    apply_output_budget, format_response, format_response_with_fields, project_json_fields,
+};
+pub use transport::{PersistentSocketTransport, SocketTransport};
 
 use farsite_proto::{IpcRequest, IpcResponse};
 use base64::Engine as _;
@@ -34,7 +39,17 @@ pub trait DaemonTransport {
 impl Cli {
     /// Use the JSON envelope whenever an inline capture is requested, even if it fails.
     pub fn format_response(&self, response: &IpcResponse) -> String {
-        format_response_with_fields(response, self.json || self.shot || self.filmstrip, &self.fields)
+        let as_json = self.json
+            || self.shot
+            || self.filmstrip
+            || !self.fields.is_empty()
+            || matches!(response, IpcResponse::Json { .. });
+        apply_output_budget(
+            format_response_with_fields(response, as_json, &self.fields),
+            as_json,
+            self.max_bytes,
+            self.cursor,
+        )
     }
 }
 
@@ -78,6 +93,7 @@ pub fn run_with_transport_status<T: DaemonTransport>(
 }
 
 #[cfg(test)]
+#[path = "tests/mod.rs"]
 mod tests;
 
 fn response_failed(response: &IpcResponse, _command: &Commands) -> bool {

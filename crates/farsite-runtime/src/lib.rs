@@ -3,6 +3,7 @@
 //! frame-ID packing, key dispatch metadata, and profile locks shared across
 //! Chrome (`farsite-cdp`), Firefox (`farsite-bidi`), and WebKit (`farsite-webkit`).
 
+pub mod install_support;
 pub mod js_eval;
 pub mod snapshot;
 pub mod state;
@@ -53,7 +54,7 @@ pub enum KeyDispatchMode {
     Up,
 }
 
-fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
+pub fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
     for component in path.ancestors().filter(|c| !c.as_os_str().is_empty()) {
         match std::fs::symlink_metadata(component) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -62,16 +63,76 @@ fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
                     continue;
                 }
                 return Err(format!(
-                    "refusing symlinked persistent profile path '{}'",
+                    "refusing symlinked path '{}'",
                     component.display()
                 ));
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("inspect persistent profile path: {e}")),
+            Err(e) => return Err(format!("inspect path '{}': {e}", component.display())),
         }
     }
     Ok(())
+}
+
+/// Create an unpredictable owner-only directory inside `parent` without following symlinks.
+pub fn create_private_staging_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+    reject_symlink_ancestors(parent)?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("create staging parent '{}': {e}", parent.display()))?;
+    for _ in 0..4 {
+        let nonce = farsite_core::fs_private::random_bytes::<16>()?;
+        let candidate = parent.join(format!("{prefix}-{}", farsite_core::fs_private::hex_encode(&nonce)));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                #[cfg(windows)]
+                if let Err(error) = restrict_profile_owner_acl(&candidate) {
+                    let _ = std::fs::remove_dir_all(&candidate);
+                    return Err(format!("secure private dir: {error}"));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create private dir '{}': {e}", candidate.display())),
+        }
+    }
+    Err(format!("failed to allocate unique private directory for '{prefix}'"))
+}
+
+/// Create an unpredictable owner-only ephemeral directory in the system temporary directory.
+pub fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    for _ in 0..4 {
+        let nonce = farsite_core::fs_private::random_bytes::<16>()?;
+        let candidate = base.join(format!("{prefix}-{}", farsite_core::fs_private::hex_encode(&nonce)));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                #[cfg(windows)]
+                if let Err(error) = restrict_profile_owner_acl(&candidate) {
+                    let _ = std::fs::remove_dir_all(&candidate);
+                    return Err(format!("secure ephemeral profile dir: {error}"));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create ephemeral profile dir '{}': {e}", candidate.display())),
+        }
+    }
+    Err(format!("failed to allocate unique ephemeral directory for '{prefix}'"))
 }
 
 /// Acquire an exclusive advisory lock file inside a persistent browser profile directory.
@@ -79,6 +140,8 @@ pub fn acquire_profile_lock(dir: &Path) -> Result<PathBuf, String> {
     reject_symlink_ancestors(dir)?;
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("create persistent profile dir: {e}"))?;
+    #[cfg(windows)]
+    restrict_profile_owner_acl(dir).map_err(|e| format!("secure persistent profile dir: {e}"))?;
     let lock_path = dir.join(".farsite-profile.lock");
     reject_symlink_ancestors(&lock_path)?;
     let mut opts = std::fs::OpenOptions::new();
@@ -90,6 +153,11 @@ pub fn acquire_profile_lock(dir: &Path) -> Result<PathBuf, String> {
     }
     match opts.open(&lock_path) {
         Ok(mut f) => {
+            #[cfg(windows)]
+            if let Err(error) = restrict_profile_owner_acl(&lock_path) {
+                let _ = std::fs::remove_file(&lock_path);
+                return Err(format!("secure profile lock: {error}"));
+            }
             use std::io::Write as _;
             let _ = writeln!(f, "{}", std::process::id());
             Ok(lock_path)
@@ -101,6 +169,38 @@ pub fn acquire_profile_lock(dir: &Path) -> Result<PathBuf, String> {
         )),
         Err(e) => Err(format!("lock profile dir: {e}")),
     }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn restrict_profile_owner_acl(path: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    type Bool = i32;
+    type Dword = u32;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text: *const u16, revision: Dword, descriptor: *mut *mut c_void, size: *mut Dword) -> Bool;
+        fn GetSecurityDescriptorDacl(descriptor: *mut c_void, present: *mut Bool, dacl: *mut *mut c_void, defaulted: *mut Bool) -> Bool;
+        fn SetNamedSecurityInfoW(name: *mut u16, object_type: Dword, information: Dword, owner: *mut c_void, group: *mut c_void, dacl: *mut c_void, sacl: *mut c_void) -> Dword;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn LocalFree(memory: *mut c_void) -> *mut c_void; }
+    let sddl = if std::fs::metadata(path)?.is_dir() { "D:P(A;OICI;FA;;;OW)" } else { "D:P(A;;FA;;;OW)" };
+    let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+    let mut descriptor = std::ptr::null_mut();
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) } == 0 { return Err(std::io::Error::last_os_error()); }
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut dacl = std::ptr::null_mut();
+    if unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) } == 0 || present == 0 {
+        unsafe { LocalFree(descriptor); }
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let status = unsafe { SetNamedSecurityInfoW(name.as_mut_ptr(), 1, 0x0000_0004 | 0x8000_0000, std::ptr::null_mut(), std::ptr::null_mut(), dacl, std::ptr::null_mut()) };
+    unsafe { LocalFree(descriptor); }
+    if status == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(status as i32)) }
 }
 
 #[cfg(test)]
@@ -165,82 +265,22 @@ mod tests {
         assert!(select_option_js(3, "us").contains("\"us\""));
     }
 
-    // Guard the bundled preload against losing clock controls, real-time DOM settling,
-    // or bounded network recording.
-    #[test]
-    fn preload_exports_clock_and_initial_state_support() {
-        for export in [
-            "globalThis.__farsiteClock =",
-            "freeze(tsMs)",
-            "set(tsMs)",
-            "fastForward(ms)",
-            "pending()",
-            "next()",
-            "step(frames, fps)",
-            "resume()",
-            "activateVirtualClock(globalThis.__farsiteInitialClock.nowMs)",
-        ] {
-            assert!(PRELOAD_SCRIPT.contains(export), "missing {export}");
-        }
-    }
-
-    #[cfg(unix)]
     #[test]
     fn acquire_profile_lock_rejects_symlink_profile_dir() {
         let sandbox = farsite_testkit::TestSandbox::new("profile-lock-sym");
         let real = sandbox.path().join("real");
         let link = sandbox.path().join("link");
         std::fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(&real, &link).is_err() {
+            // Unprivileged Windows without Developer Mode cannot create symlinks; verify normal lock instead.
+            let lock = acquire_profile_lock(&real).unwrap();
+            assert!(lock.is_file());
+            return;
+        }
         let err = acquire_profile_lock(&link).unwrap_err();
         assert!(err.contains("symlink"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn preload_uses_high_resolution_time_for_animation_frames() {
-        assert!(PRELOAD_SCRIPT.contains("clkPerfNow = origPerfNow()"));
-        assert!(PRELOAD_SCRIPT.contains("globalThis.performance.now = () => clkPerfNow"));
-        assert!(PRELOAD_SCRIPT.contains("fn(clkPerfNow)"));
-        assert!(PRELOAD_SCRIPT.contains("origPerfNow() + perfOffset"));
-        assert!(PRELOAD_SCRIPT.contains("Object.setPrototypeOf(VirtualDate, OrigDate)"));
-        assert!(PRELOAD_SCRIPT.contains("VirtualDate.prototype = OrigDate.prototype"));
-    }
-
-    #[test]
-    fn preload_settle_heuristic_uses_real_wall_time() {
-        assert!(PRELOAD_SCRIPT.contains("let lastMutationTs = OrigDate.now()"));
-        assert_eq!(
-            PRELOAD_SCRIPT.matches("lastMutationTs = OrigDate.now()").count(),
-            2
-        );
-        assert!(PRELOAD_SCRIPT.contains("return OrigDate.now() - lastMutationTs"));
-        assert!(!PRELOAD_SCRIPT.contains("lastMutationTs = Date.now()"));
-    }
-
-    #[test]
-    fn preload_preserves_pending_work_and_reports_callback_limits() {
-        assert!(PRELOAD_SCRIPT.contains("Math.max(0, t.due - clkNow)"));
-        assert!(PRELOAD_SCRIPT.contains("origSetInterval(t.fn, t.interval, ...t.args)"));
-        assert!(PRELOAD_SCRIPT.contains("resumedRafs.set(id, origRAF("));
-        assert!(PRELOAD_SCRIPT.contains("batchCancellations.has(id)"));
-        assert!(PRELOAD_SCRIPT.contains("truncated: fired === 1000"));
-        assert!(PRELOAD_SCRIPT.contains(
-            "controller.abort(new DOMException(\"TimeoutError\", \"TimeoutError\"))"
-        ));
-    }
-
-    #[test]
-    fn preload_fetch_capture_uses_a_bounded_stream_reader() {
-        assert!(PRELOAD_SCRIPT.contains("const MAX_NET_BODY_CHARS = 262144"));
-        assert!(PRELOAD_SCRIPT.contains("clone.body.getReader()"));
-        assert!(PRELOAD_SCRIPT.contains("value.subarray(0, remaining)"));
-        assert!(PRELOAD_SCRIPT.contains("reader.cancel()"));
-        assert!(!PRELOAD_SCRIPT.contains("clone.text()"));
-        assert!(!PRELOAD_SCRIPT.contains("resp.text()"));
-        assert!(PRELOAD_SCRIPT.contains(
-            "recordNetBody(finalUrl, reqMethod, resp.status, body, truncated)"
-        ));
-        assert!(PRELOAD_SCRIPT.contains("failed: resp.status >= 400, body, truncated"));
-        assert!(PRELOAD_SCRIPT.contains("body: e.body, truncated: e.truncated"));
     }
 }

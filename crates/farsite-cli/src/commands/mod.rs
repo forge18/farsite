@@ -64,8 +64,14 @@ pub struct Cli {
     pub clear_overlays: bool,
 
     /// Mask untrusted/UGC text & strip hidden prompt-injection elements (UCM)
-    #[arg(long, global = true)]
-    pub mask_untrusted: bool,
+    #[arg(
+        long = "mask-untrusted",
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    pub mask_untrusted: Option<bool>,
 
     /// Allowlist HTTP origin or wildcard host (repeatable; ceLLMate capability policy)
     #[arg(long = "allow-origin", global = true)]
@@ -86,6 +92,10 @@ pub struct Cli {
     /// Feed a 16-bit PCM WAV file into Chrome's fake microphone (`getUserMedia` / voice input)
     #[arg(long = "fake-audio", global = true)]
     pub fake_audio: Option<String>,
+
+    /// Feed a Y4M/MJPEG video file into Chrome's fake camera (`getUserMedia` video) or enable fake streams on Firefox
+    #[arg(long = "fake-video", global = true)]
+    pub fake_video: Option<String>,
 
     /// Attach an optimized inline screenshot to the command response
     #[arg(long = "shot", global = true)]
@@ -152,8 +162,14 @@ pub struct Cli {
     pub client_key: Option<String>,
 
     /// Ignore self-signed or invalid TLS certificates (staging/dev environments)
-    #[arg(long = "ignore-https-errors", global = true)]
-    pub ignore_https_errors: bool,
+    #[arg(
+        long = "ignore-https-errors",
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    pub ignore_https_errors: Option<bool>,
 
     /// Preload cookies & storage from a saved storage-state JSON file on `open`
     #[arg(long = "storage-state", global = true)]
@@ -182,6 +198,18 @@ pub struct Cli {
     /// Request deadline in milliseconds (0 disables the deadline)
     #[arg(long, global = true)]
     pub timeout: Option<u64>,
+
+    /// Optional owner tag for multi-agent session attribution
+    #[arg(long, global = true)]
+    pub owner: Option<String>,
+
+    /// Maximum response output size in bytes (truncates deterministically with continuation cursor)
+    #[arg(long = "max-bytes", global = true)]
+    pub max_bytes: Option<usize>,
+
+    /// Continuation byte offset returned by a previous `--max-bytes` truncated output
+    #[arg(long, global = true)]
+    pub cursor: Option<usize>,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -251,6 +279,8 @@ pub enum Commands {
         #[arg(long = "state")]
         state: Option<String>,
     },
+    /// Navigate the active tab in place to a URL without opening a new tab
+    Goto { url: String },
     /// Navigate back in tab history
     Back,
     /// Navigate forward in tab history
@@ -362,6 +392,9 @@ pub enum Commands {
     Batch {
         #[arg(long)]
         file: Option<String>,
+        /// Continue executing remaining steps after a step fails
+        #[arg(long = "continue-on-error")]
+        continue_on_error: bool,
     },
     /// Batched multi-slice read in one IPC round-trip (e.g. `--include map,net:failed,console:error`)
     Query {
@@ -369,20 +402,7 @@ pub enum Commands {
         include: Vec<String>,
     },
     /// Perform a trusted native action on a snapshot-qualified ref (e.g. @g4:e12)
-    Act {
-        target: SnapshotRef,
-        /// Auto-save / self-heal target ref using an adaptive fingerprint key
-        #[arg(long)]
-        adaptive: Option<String>,
-        /// Wait for and adopt a popup opened by this action (OAuth/SSO flow)
-        #[arg(long = "wait-popup")]
-        wait_popup: bool,
-        /// Timeout in ms to wait for a popup when `--wait-popup` is set (default 5000)
-        #[arg(long = "popup-timeout")]
-        popup_timeout: Option<u64>,
-        #[command(subcommand)]
-        op: ActSubcommand,
-    },
+    Act(Box<ActArgs>),
     /// Send a key or chord to the active focus (e.g. `Enter`, `Tab`, `Control+a`)
     Press { key: String },
     /// Hold a key down on the active focus
@@ -434,16 +454,7 @@ pub enum Commands {
         op: ApiSubcommand,
     },
     /// Send an authenticated ad-hoc HTTP request reusing live session cookies, env vars, and HttpPolicy
-    Req {
-        method: String,
-        url: String,
-        #[arg(short = 'H', long = "header")]
-        headers: Vec<String>,
-        #[arg(short = 'd', long = "data")]
-        data: Option<String>,
-        #[arg(long = "assert")]
-        assertions: Vec<String>,
-    },
+    Req(Box<ReqArgs>),
     /// Manage session-scoped {{var}} environment variables (never saved into recipes)
     Env {
         #[command(subcommand)]
@@ -459,8 +470,12 @@ pub enum Commands {
         #[arg(long)]
         listeners: bool,
     },
-    /// Console REPL: evaluate JS in the active tab's runtime
-    Eval { expression: String },
+    /// Console REPL: evaluate JS in the active tab's runtime (inline expression, `--file <path>`, or `-` for stdin)
+    Eval {
+        expression: Option<String>,
+        #[arg(long)]
+        file: Option<String>,
+    },
     /// Send a raw Chrome DevTools Protocol command
     Cdp {
         method: String,
@@ -475,6 +490,11 @@ pub enum Commands {
     Workers,
     /// Evaluate JavaScript in a worker
     WorkerEval { worker_id: String, expr: String },
+    /// Inspect, evaluate in, or open popups for loaded Chrome MV3 extensions (`extension list|eval|open-popup`)
+    Extension {
+        #[command(subcommand)]
+        op: ExtensionSubcommand,
+    },
     /// Application panel: inspect, set, or clear cookies and Web Storage
     Storage {
         #[arg(value_enum)]
@@ -497,17 +517,7 @@ pub enum Commands {
         prompt: Option<String>,
     },
     /// Emit a synthetic Web Speech API (`SpeechRecognition`) transcript (and optional PCM WAV)
-    Speech {
-        transcript: String,
-        #[arg(long)]
-        interim: bool,
-        #[arg(long, default_value_t = 0.95)]
-        confidence: f32,
-        #[arg(long)]
-        lang: Option<String>,
-        #[arg(long = "wav-out")]
-        wav_out: Option<String>,
-    },
+    Speech(Box<SpeechArgs>),
     /// Listen to browser audio (Web Audio, <audio>/<video>, WebRTC, speechSynthesis, captions)
     Listen {
         /// Capture duration in ms (default `2000`, hard cap `30000`)
@@ -563,19 +573,7 @@ pub enum Commands {
         diff_baseline: bool,
     },
     /// Politely crawl multiple pages (respecting `robots.txt` and `HttpPolicy`) into clean Readability content
-    Crawl {
-        url: String,
-        #[arg(long = "max-pages", default_value_t = 20)]
-        max_pages: usize,
-        #[arg(long = "max-depth", default_value_t = 2)]
-        max_depth: usize,
-        #[arg(long = "allow-external")]
-        allow_external: bool,
-        #[arg(long = "ignore-robots")]
-        ignore_robots: bool,
-        #[arg(long, value_enum, default_value_t = CliReadFormat::Md)]
-        format: CliReadFormat,
-    },
+    Crawl(Box<CrawlArgs>),
     /// Manage OS browser window state (`window get|maximize|minimize|fullscreen|restore|rect`)
     Window {
         #[command(subcommand)]
@@ -583,6 +581,8 @@ pub enum Commands {
     },
     /// Show console logs, uncaught JS errors, and failed fetches
     Diag,
+    /// Stream recent console, network, and error events from the active tab
+    Tail(Box<TailArgs>),
     /// List live attachable CDP targets (Electron/CEF/WebView2/Qt/Android/MAUI/extension windows)
     Targets,
     /// Attach to an existing open CDP target window/webview instead of creating a new tab
@@ -626,6 +626,9 @@ pub enum Commands {
         #[arg(long)]
         scrub_pii: bool,
     },
+    /// Replay a HAR 1.2 archive directly into session mocks (alias for `net replay-har`)
+    #[command(name = "har-replay")]
+    HarReplay(Box<HarReplayArgs>),
     /// Deterministic virtual clock (`clock freeze|set|fast-forward|pending|next|resume`)
     Clock {
         #[command(subcommand)]
@@ -641,7 +644,7 @@ pub enum Commands {
         #[command(subcommand)]
         op: SwSubcommand,
     },
-    /// Zero-JS Rust WCAG accessibility audit with optional rendered-pixel contrast & diffing
+    /// Zero-JS Rust WCAG accessibility audit with optional rendered-pixel contrast, keyboard audit, & diffing
     A11y {
         #[arg(long, value_enum, default_value_t = CliWcagLevel::Aa)]
         wcag: CliWcagLevel,
@@ -649,6 +652,9 @@ pub enum Commands {
         check_pixels: bool,
         #[arg(long)]
         diff: bool,
+        /// Check keyboard tab order, unreachable interactive controls, and modal focus traps
+        #[arg(long = "check-keyboard")]
+        check_keyboard: bool,
     },
     /// WebAuthn / Passkey virtual authenticator (`webauthn enable|add-credential|list|clear`)
     Webauthn {
@@ -662,14 +668,27 @@ pub enum Commands {
         #[command(subcommand)]
         op: TraceSubcommand,
     },
-    /// Install or list managed Chrome/Firefox binaries (`install chrome|firefox` or `install --list`)
+    /// Install, update, clean, or list managed browser binaries
     Install {
         #[arg(value_enum)]
         browser: Option<CliEngineKind>,
         #[arg(long)]
         list: bool,
+        #[arg(long)]
+        update: bool,
+        #[arg(long)]
+        clean: bool,
     },
-    /// Print or inspect the built-in CLI agent skill (`skill print`)
+    /// Inspect browsers, daemon health, permissions, and runtime libraries
+    Doctor,
+    /// Stream persistent newline-delimited CLI or JSON commands over stdin/stdout (zero spawn per call)
+    Stdio,
+    /// Generate shell completion script (`completions bash|zsh|fish|powershell`)
+    Completions {
+        #[arg(value_enum)]
+        shell: CliShell,
+    },
+    /// Print or install the built-in CLI agent skill (`skill print|install`)
     Skill {
         #[command(subcommand)]
         op: SkillSubcommand,
@@ -681,7 +700,7 @@ pub enum Commands {
     /// Rewind the current tab to a saved checkpoint
     Rewind { name: String },
     /// Export a verified session trace as a deterministic replay recipe
-    Export(ExportArgs),
+    Export(Box<ExportArgs>),
     /// Replay a verified recipe at native speed with live fallback
     Replay { path: String },
     /// Manage session lifecycle (e.g. `farsite session close [name]`)
@@ -694,6 +713,103 @@ pub enum Commands {
         #[command(subcommand)]
         op: Option<DaemonSubcommand>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct ActArgs {
+    pub target: SnapshotRef,
+    /// Auto-save / self-heal target ref using an adaptive fingerprint key
+    #[arg(long)]
+    pub adaptive: Option<String>,
+    /// Wait for and adopt a popup opened by this action (OAuth/SSO flow)
+    #[arg(long = "wait-popup")]
+    pub wait_popup: bool,
+    /// Timeout in ms to wait for a popup when `--wait-popup` is set (default 5000)
+    #[arg(long = "popup-timeout")]
+    pub popup_timeout: Option<u64>,
+    #[command(subcommand)]
+    pub op: ActSubcommand,
+}
+
+#[derive(Debug, Args)]
+pub struct ReqArgs {
+    pub method: String,
+    pub url: String,
+    #[arg(short = 'H', long = "header")]
+    pub headers: Vec<String>,
+    #[arg(short = 'd', long = "data")]
+    pub data: Option<String>,
+    #[arg(long = "assert")]
+    pub assertions: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SpeechArgs {
+    pub transcript: String,
+    #[arg(long)]
+    pub interim: bool,
+    #[arg(long, default_value_t = 0.95)]
+    pub confidence: f32,
+    #[arg(long)]
+    pub lang: Option<String>,
+    #[arg(long = "wav-out")]
+    pub wav_out: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct CrawlArgs {
+    pub url: String,
+    #[arg(long = "max-pages", default_value_t = 20)]
+    pub max_pages: usize,
+    #[arg(long = "max-depth", default_value_t = 2)]
+    pub max_depth: usize,
+    #[arg(long = "allow-external")]
+    pub allow_external: bool,
+    #[arg(long = "ignore-robots")]
+    pub ignore_robots: bool,
+    #[arg(long, value_enum, default_value_t = CliReadFormat::Md)]
+    pub format: CliReadFormat,
+    /// Maximum requests per second per origin (pacing cap)
+    #[arg(long)]
+    pub rps: Option<f64>,
+}
+
+#[derive(Debug, Args)]
+pub struct TailArgs {
+    /// Include console messages
+    #[arg(long)]
+    pub console: bool,
+    /// Include network requests
+    #[arg(long)]
+    pub network: bool,
+    /// Include page errors and failed requests only
+    #[arg(long)]
+    pub errors: bool,
+    /// Capture window duration in milliseconds (default 1000)
+    #[arg(long)]
+    pub duration: Option<u64>,
+    /// Maximum events to return (default 100)
+    #[arg(long)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+pub struct HarReplayArgs {
+    pub path: String,
+    #[arg(long = "ignore-params", value_delimiter = ',')]
+    pub ignore_params: Vec<String>,
+    #[arg(long)]
+    pub scrub_pii: bool,
+    #[arg(long)]
+    pub strict: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliShell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
 }
 
 #[derive(Debug, Args)]
@@ -723,6 +839,15 @@ pub struct CollectArgs {
     /// Optional JSON Schema (inline JSON or `@file.json`) to validate collected rows
     #[arg(long)]
     pub schema: Option<String>,
+    /// Auto-scroll virtualized lists to accumulate unique rows
+    #[arg(long = "scroll-all")]
+    pub scroll_all: bool,
+    /// Click a pagination "Next" button ref repeatedly to accumulate multi-page rows
+    #[arg(long = "next-ref")]
+    pub next_ref: Option<SnapshotRef>,
+    /// Maximum scroll/pagination pages to traverse (default 10)
+    #[arg(long = "max-pages")]
+    pub max_pages: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -824,6 +949,12 @@ pub struct ShotArgs {
     /// Control CSS animations during capture (`allow` or `disabled`)
     #[arg(long = "animations")]
     pub animations: Option<String>,
+    /// Crop screenshot to a pixel rectangle `x,y,width,height`
+    #[arg(long)]
+    pub clip: Option<String>,
+    /// Capture transparent background instead of default white (PNG/WebP)
+    #[arg(long = "omit-background")]
+    pub omit_background: bool,
 }
 
 #[derive(Debug, Args)]
@@ -862,6 +993,12 @@ pub struct PdfArgs {
     pub header_template: Option<String>,
     #[arg(long = "footer-template")]
     pub footer_template: Option<String>,
+    /// Page ranges to print (e.g. `1-3,5`)
+    #[arg(long = "page-ranges")]
+    pub page_ranges: Option<String>,
+    /// Scale factor for PDF rendering (`0.1` to `2.0`)
+    #[arg(long)]
+    pub scale: Option<f32>,
 }
 
 #[derive(Debug, Args)]

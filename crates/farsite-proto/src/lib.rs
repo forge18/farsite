@@ -169,7 +169,7 @@ impl<'de> Deserialize<'de> for RegionId {
     }
 }
 
-pub use farsite_core::Rect;
+pub use farsite_core::{Rect, sha256_bytes, sha256_hex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -763,6 +763,8 @@ pub struct RequestOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fake_audio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fake_video: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<InlineCaptureOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen: Option<ListenOptions>,
@@ -794,6 +796,8 @@ pub struct RequestOptions {
     pub wait_popup: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub popup_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -841,6 +845,24 @@ pub struct BatchStepOptions {
     pub expect: Vec<String>,
     pub frame: Option<u64>,
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_as: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ExtensionOp {
+    List,
+    Eval {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        expr: String,
+    },
+    OpenPopup {
+        extension_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -848,6 +870,7 @@ pub struct BatchStepOptions {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcCommand {
     Open { url: String, headed: bool },
+    Goto { url: String },
     Back,
     Forward,
     Reload,
@@ -906,7 +929,11 @@ pub enum IpcCommand {
     Coverage { op: CoverageOp },
     Vault { op: VaultOp },
     InitScript { op: InitScriptOp },
-    Batch { commands: Vec<IpcCommand> },
+    Batch {
+        commands: Vec<IpcCommand>,
+        #[serde(default)]
+        continue_on_error: bool,
+    },
     /// A declarative batch step. The command is decoded after earlier refs are substituted.
     BatchStep(BatchStep),
     Query { include: Vec<String> },
@@ -942,6 +969,12 @@ pub enum IpcCommand {
         format: Option<ExportFormat>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema: Option<String>,
+        #[serde(default)]
+        scroll_all: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_ref: Option<SnapshotRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_pages: Option<usize>,
     },
     Net { op: NetOp },
     ScanJs {
@@ -988,12 +1021,17 @@ pub enum IpcCommand {
         worker_id: String,
         expr: String,
     },
+    Extension {
+        op: ExtensionOp,
+    },
     Storage {
         scope: StorageScope,
         op: StorageOp,
     },
     StorageStateSave {
         path: String,
+        #[serde(default)]
+        encrypt: bool,
     },
     StorageStateLoad {
         path: String,
@@ -1063,11 +1101,25 @@ pub enum IpcCommand {
         respect_robots: bool,
         #[serde(default)]
         format: ReadFormat,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rps: Option<f64>,
     },
     Window {
         op: WindowOp,
     },
     Diag,
+    Tail {
+        #[serde(default)]
+        console: bool,
+        #[serde(default)]
+        network: bool,
+        #[serde(default)]
+        errors: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
     Targets,
     AttachTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1111,7 +1163,13 @@ pub enum IpcCommand {
     },
     Trace { op: TraceOp },
     Install { browser: EngineKind },
+    InstallUpdate { browser: EngineKind },
+    InstallClean {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browser: Option<EngineKind>,
+    },
     InstallList,
+    Doctor,
     Checkpoint { name: String },
     Fork { name: String },
     Rewind { name: String },
@@ -1121,12 +1179,23 @@ pub enum IpcCommand {
         format: RecipeExportFormat,
     },
     Replay { path: String },
-    SessionList,
+    SessionList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+    },
     SessionClose { name: Option<String> },
     SessionCloseAll,
     SessionDetach { name: Option<String> },
     DaemonStatus,
     DaemonStop,
+    DaemonLogs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lines: Option<usize>,
+    },
+    DaemonDrain {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
 }
 
 fn default_selector_limit() -> usize {

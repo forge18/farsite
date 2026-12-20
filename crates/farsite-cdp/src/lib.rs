@@ -8,10 +8,14 @@ pub mod session;
 pub mod snapshot;
 pub mod transport;
 
-pub use install::{InstalledChrome, chrome_cache_root, ensure_chrome, find_installed_chrome};
+pub use install::{
+    InstalledChrome, chrome_cache_root, chrome_headless_shell_cache_root, clean_chrome_cache,
+    ensure_chrome, find_installed_chrome, find_installed_chrome_headless_shell, update_chrome,
+};
 pub use launcher::{
     CdpTargetInfo, ChromeLaunchOptions, ChromeProcess, acquire_profile_lock, connect_cdp_endpoint,
-    find_chrome_binary, list_cdp_targets, list_cdp_targets_via_cdp,
+    find_chrome_binary, find_chrome_headless_shell_binary, list_cdp_targets,
+    list_cdp_targets_via_cdp,
 };
 pub use session::{
     CdpDownload, CdpNetworkEntry, CdpWorker, ChromeCheckpoint, ChromeStorageState, ChromeTab,

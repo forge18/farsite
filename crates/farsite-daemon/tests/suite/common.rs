@@ -171,7 +171,7 @@ impl SessionGuard {
             !matches!(
                 request.command,
                 IpcCommand::SessionCloseAll
-                    | IpcCommand::SessionList
+                    | IpcCommand::SessionList { .. }
                     | IpcCommand::DaemonStop
                     | IpcCommand::DaemonStatus
                     | IpcCommand::SessionDetach { .. }

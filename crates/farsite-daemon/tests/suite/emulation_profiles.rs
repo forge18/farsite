@@ -4,7 +4,7 @@
 use crate::common::shared_corpus_url;
 use crate::common::{eval_text, shared_daemon, session_req};
 use farsite_proto::{
-    BrowserProfile, DialogAction, EmulateConfig, FindQuery, IpcCommand, IpcResponse,
+    BrowserProfile, DiagnosticCode, DialogAction, EmulateConfig, FindQuery, IpcCommand, IpcResponse,
     RequestOptions, ShotFormat, ShotOptions,
 };
 use farsite_testkit::{TestSandbox};
@@ -103,6 +103,34 @@ async fn live_emulate_dialog_find_and_batched_query() {
         panic!("expected Query JSON");
     };
     assert!(queried.get("map").is_some() && queried.get("perf").is_some() && queried.get("net").is_some());
+}
+
+#[tokio::test]
+async fn named_device_emulation_applies_and_overrides_fields() {
+    let mut state = shared_daemon("emul-device-preset").await;
+    let url = format!("{}/02-login-form.html", shared_corpus_url());
+    let _ = state.handle_request(session_req("s", Default::default(), IpcCommand::Open { url, headed: false })).await;
+    let options = RequestOptions { session: Some("s".into()), ..Default::default() };
+    for (dpr, expected) in [(None, "393x852@3|true"), (Some(2.0), "393x852@2|true")] {
+        let config = EmulateConfig { device: Some("iPhone 15".into()), dpr, ..Default::default() };
+        let response = state.handle_request(session_req("s", Default::default(), IpcCommand::Emulate(config))).await;
+        assert!(matches!(response, IpcResponse::Json { .. }));
+        let got = eval_text(&mut state, &options,
+            "innerWidth+'x'+innerHeight+'@'+devicePixelRatio+'|'+(navigator.maxTouchPoints>0)").await;
+        assert_eq!(got, expected);
+        assert!(eval_text(&mut state, &options, "navigator.userAgent").await.contains("iPhone"));
+    }
+}
+
+#[tokio::test]
+async fn unknown_device_preset_lists_supported_names() {
+    let mut state = shared_daemon("emul-unknown-device").await;
+    let response = state.handle_request(session_req("s", Default::default(), IpcCommand::Emulate(
+        EmulateConfig { device: Some("not-a-device".into()), ..Default::default() },
+    ))).await;
+    let IpcResponse::Error { diagnostic } = response else { panic!("expected invalid preset"); };
+    assert_eq!(diagnostic.code, DiagnosticCode::InvalidQuery);
+    assert!(diagnostic.message.contains("iphone-15"));
 }
 
 #[tokio::test]

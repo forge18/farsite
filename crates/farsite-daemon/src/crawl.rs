@@ -15,6 +15,7 @@ use tokio::time::Instant;
 use url::Url;
 
 const MAX_CRAWL_DELAY_SECS: f64 = 30.0;
+const MAX_RETRY_AFTER_SECS: f64 = 10.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct RobotsRules {
@@ -203,7 +204,6 @@ pub struct CrawledPage {
 
 struct OriginRobots {
     rules: RobotsRules,
-    next_fetch: Instant,
 }
 
 async fn robots_for_origin<'a>(
@@ -215,9 +215,26 @@ async fn robots_for_origin<'a>(
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::hash_map::Entry::Vacant(entry) => {
             let rules = fetch_robots(net, origin).await;
-            entry.insert(OriginRobots { rules, next_fetch: Instant::now() })
+            entry.insert(OriginRobots { rules })
         }
     }
+}
+
+fn request_interval(robots_delay: Option<f64>, rps: Option<f64>) -> Duration {
+    let rate_delay = rps
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+        .map(|rate| (1.0 / rate).min(u64::MAX as f64 / 2.0))
+        .unwrap_or_default();
+    Duration::from_secs_f64(robots_delay.unwrap_or_default().max(rate_delay))
+}
+
+pub fn parse_retry_after_secs(headers: &[(String, String)]) -> Option<f64> {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, value)| value.trim().parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .map(|seconds| seconds.min(MAX_RETRY_AFTER_SECS))
 }
 
 fn crawl_origin(url: &str) -> Option<String> {
@@ -287,27 +304,36 @@ enum CrawlFetchError {
     Other(String, String),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_crawl_page(
     net: &NetClient,
     robots: &mut HashMap<String, OriginRobots>,
+    next_fetch: &mut HashMap<String, Instant>,
     mut url: String,
     allowed_origin: Option<&str>,
     respect_robots: bool,
+    rps: Option<f64>,
+    retries: &mut usize,
 ) -> Result<NetResponse, CrawlFetchError> {
-    for hop in 0..=10 {
+    let mut hop = 0;
+    let mut retried = false;
+    loop {
         let Some(origin) = crawl_origin(&url) else {
             return Err(CrawlFetchError::Other(url, "invalid HTTP URL".into()));
         };
         if allowed_origin.is_some_and(|allowed| allowed != origin) {
             return Err(CrawlFetchError::Other(url, "cross-origin redirect".into()));
         }
-        if respect_robots {
-            let entry = robots_for_origin(net, robots, &origin).await;
-            if !crawl_allowed(&entry.rules, &url) {
+        let crawl_delay = if respect_robots {
+            let rules = robots_for_origin(net, robots, &origin).await.rules.clone();
+            if !crawl_allowed(&rules, &url) {
                 return Err(CrawlFetchError::Robots(url));
             }
-            tokio::time::sleep_until(entry.next_fetch).await;
-        }
+            rules.crawl_delay_secs
+        } else { None };
+        let interval = request_interval(crawl_delay, rps);
+        let ready_at = *next_fetch.entry(origin.clone()).or_insert_with(Instant::now);
+        tokio::time::sleep_until(ready_at).await;
         // Prevent the transport following a cross-origin redirect without
         // either the caller's permitted origin or a fresh robots check.
         let response = crawl_fetch_single_hop(
@@ -315,10 +341,11 @@ async fn fetch_crawl_page(
             &url,
             allowed_origin.is_some() || respect_robots,
         ).await;
-        if let Some(entry) = robots.get_mut(&origin) {
-            entry.next_fetch = Instant::now()
-                + Duration::from_secs_f64(entry.rules.crawl_delay_secs.unwrap_or_default());
-        }
+        let request_end = Instant::now();
+        let ready_at = request_end.checked_add(interval).unwrap_or_else(|| {
+            request_end + Duration::from_secs(MAX_CRAWL_DELAY_SECS as u64)
+        });
+        next_fetch.insert(origin.clone(), ready_at);
         let response = response.map_err(|e| CrawlFetchError::Other(url.clone(), e.to_string()))?;
         let final_url = strip_fragment(&response.final_url);
         if respect_robots && final_url != url {
@@ -330,17 +357,27 @@ async fn fetch_crawl_page(
         if matches!(response.status, 301 | 302 | 303 | 307 | 308)
             && let Some((_, location)) = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("location"))
         {
-            if hop == 10 {
+            if hop >= 10 {
                 return Err(CrawlFetchError::Other(url, "too many redirects".into()));
             }
+            hop += 1;
             let next = Url::parse(&final_url).ok().and_then(|base| base.join(location).ok())
                 .ok_or_else(|| CrawlFetchError::Other(url.clone(), "invalid redirect URL".into()))?;
             url = strip_fragment(next.as_str());
             continue;
         }
+        if matches!(response.status, 429 | 503) && !retried {
+            let delay = parse_retry_after_secs(&response.headers)
+                .map(Duration::from_secs_f64)
+                .unwrap_or(Duration::from_millis(250));
+            let pacing_deadline = *next_fetch.get(&origin).expect("request pacing was recorded");
+            tokio::time::sleep_until((Instant::now() + delay).max(pacing_deadline)).await;
+            *retries += 1;
+            retried = true;
+            continue;
+        }
         return Ok(response);
     }
-    unreachable!("redirect loop is bounded")
 }
 
 pub async fn run_polite_crawl(
@@ -352,9 +389,27 @@ pub async fn run_polite_crawl(
     respect_robots: bool,
     format: ReadFormat,
 ) -> Value {
+    run_polite_crawl_with_rps(
+        net, start_url, max_pages, max_depth, same_origin, respect_robots, format, None,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_polite_crawl_with_rps(
+    net: &NetClient,
+    start_url: &str,
+    max_pages: usize,
+    max_depth: usize,
+    same_origin: bool,
+    respect_robots: bool,
+    format: ReadFormat,
+    rps: Option<f64>,
+) -> Value {
     let cap = max_pages.clamp(1, 200);
     let origin = crawl_origin(start_url);
     let mut robots = HashMap::new();
+    let mut next_fetch = HashMap::new();
+    let mut retries = 0usize;
     // Bound all candidates, including unavailable hosts, HTTP errors and robots denials.
     let attempt_limit = cap * 2;
     let mut visited: HashSet<String> = HashSet::new();
@@ -373,7 +428,10 @@ pub async fn run_polite_crawl(
         }
         let Some((url, depth)) = queue.pop_front() else { break };
         let allowed_origin = origin.as_deref().filter(|_| same_origin);
-        let response = fetch_crawl_page(net, &mut robots, url.clone(), allowed_origin, respect_robots).await;
+        let response = fetch_crawl_page(
+            net, &mut robots, &mut next_fetch, url.clone(), allowed_origin,
+            respect_robots, rps, &mut retries,
+        ).await;
         match response {
             Ok(resp) => {
                 let final_url = strip_fragment(&resp.final_url);
@@ -431,6 +489,7 @@ pub async fn run_polite_crawl(
         "max_depth": max_depth,
         "same_origin": same_origin,
         "respect_robots": respect_robots,
+        "retries": retries,
         "skipped_by_robots": skipped_by_robots,
         "errors": errors,
         "pages": pages,
@@ -502,6 +561,9 @@ pub(crate) async fn enrich_links_report_with_cookies(
         let mut seen = HashSet::new();
         for sm_url in candidates.into_iter().take(5) {
             let resolved = resolve_url(&orig, &sm_url);
+            if url_origin(&resolved).as_deref() != Some(orig.as_str()) {
+                continue;
+            }
             if let Ok(resp) = net.get(&resolved).await
                 && resp.status < 400
             {
@@ -582,6 +644,48 @@ mod tests {
     fn robots_path_includes_query_even_without_explicit_slash() {
         assert_eq!(path_and_query("https://example.test?secret=1#fragment"), "/?secret=1");
         assert_eq!(crawl_origin("https://EXAMPLE.test:443/a"), Some("https://example.test".into()));
+    }
+
+    #[test]
+    fn retry_after_parses_delta_seconds_and_caps_waits() {
+        let header = |value: &str| vec![("Retry-After".into(), value.into())];
+        assert_eq!(parse_retry_after_secs(&header("2")), Some(2.0));
+        assert_eq!(parse_retry_after_secs(&header("20")), Some(10.0));
+        assert_eq!(parse_retry_after_secs(&header("Wed, 21 Oct 2015 07:28:00 GMT")), None);
+        assert_eq!(parse_retry_after_secs(&header("-1")), None);
+    }
+
+    #[test]
+    fn request_interval_uses_the_stricter_origin_delay() {
+        assert_eq!(request_interval(Some(0.75), Some(2.0)), Duration::from_millis(750));
+        assert_eq!(request_interval(Some(2.0), Some(4.0)), Duration::from_secs(2));
+        assert_eq!(request_interval(None, Some(0.5)), Duration::from_secs(2));
+        assert_eq!(request_interval(None, Some(0.01)), Duration::from_secs(100));
+    }
+
+    #[tokio::test]
+    async fn crawl_retries_a_rate_limited_page_once() {
+        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                let _ = stream.read(&mut request).await.unwrap();
+                let (status, headers, body) = if attempt == 0 {
+                    ("429 Too Many Requests", "Retry-After: 0\r\n", "busy")
+                } else { ("200 OK", "", "<html><title>Ready</title><p>Ready</p></html>") };
+                let response = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let net = NetClient::new().unwrap();
+        let report = run_polite_crawl_with_rps(&net, &format!("http://{address}/"), 1, 0, true, false, ReadFormat::Md, None).await;
+        server.await.unwrap();
+        assert_eq!(report["retries"], 1);
+        assert_eq!(report["pages_crawled"], 1);
+        assert_eq!(net.history().len(), 2);
     }
 
     #[tokio::test]

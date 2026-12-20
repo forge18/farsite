@@ -175,7 +175,7 @@ pub fn build_har_json(creator_name: &str, entries: &[HarNetEntry]) -> Value {
     json!({
         "log": {
             "version": "1.2",
-            "creator": { "name": creator_name, "version": "0.1.0" },
+            "creator": { "name": creator_name, "version": env!("CARGO_PKG_VERSION") },
             "entries": har_entries,
         }
     })

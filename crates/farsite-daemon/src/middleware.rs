@@ -234,20 +234,24 @@ pub async fn stop_trace_session(
 }
 
 pub fn inspect_trace_op(op: &TraceOp) -> Option<IpcResponse> {
-    if let TraceOp::Inspect {
-        path,
-        failures_only,
-    } = op
-    {
-        return Some(
-            match inspect_trace_file(farsite_proto::normalize_os_path(path).as_path(), *failures_only)
-            {
+    match op {
+        TraceOp::Inspect { path, failures_only } => Some(
+            match inspect_trace_file(farsite_proto::normalize_os_path(path).as_path(), *failures_only) {
                 Ok(value) => IpcResponse::Json { value },
-                Err(d) => IpcResponse::Error { diagnostic: d },
+                Err(diagnostic) => IpcResponse::Error { diagnostic },
             },
-        );
+        ),
+        TraceOp::View { path, out } => Some(
+            match crate::trace_bundle::write_trace_viewer_file(
+                farsite_proto::normalize_os_path(path).as_path(),
+                farsite_proto::normalize_os_path(out).as_path(),
+            ) {
+                Ok(value) => IpcResponse::Json { value },
+                Err(diagnostic) => IpcResponse::Error { diagnostic },
+            },
+        ),
+        _ => None,
     }
-    None
 }
 
 /// Resolve the exact owning frame URL for a `target` ref inside a [`PageSnapshot`],

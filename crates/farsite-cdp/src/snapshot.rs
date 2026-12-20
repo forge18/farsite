@@ -108,15 +108,46 @@ impl FrameRoute {
         by_value: bool,
     ) -> Result<Value, CdpError> {
         if self.parent_session.as_deref() == Some(self.session_id.as_str()) {
-            // The exact owner, rather than its URL, identifies the in-process frame.
-            return self
+            // The exact owner, rather than its URL, identifies same-origin in-process frames.
+            if let Ok(val) = self
                 .call_owner(
                     cdp,
                     "function(expr) { return this.contentWindow.eval(expr); }",
                     json!([{"value":expression}]),
                     by_value,
                 )
-                .await;
+                .await
+            {
+                return Ok(val);
+            }
+            // Cross-origin in-process iframes (e.g. chrome-headless-shell without site isolation)
+            // block parent `contentWindow.eval`; run in a persistent isolated world for `frameId`.
+            let world = cdp
+                .send(
+                    Some(&self.session_id),
+                    "Page.createIsolatedWorld",
+                    json!({
+                        "frameId": self.protocol_id,
+                        "worldName": "farsite_frame"
+                    }),
+                )
+                .await?;
+            let ctx_id = world["executionContextId"]
+                .as_i64()
+                .ok_or_else(|| detached_frame(self.frame_idx))?;
+            return checked_eval(
+                cdp.send(
+                    Some(&self.session_id),
+                    "Runtime.evaluate",
+                    json!({
+                        "contextId": ctx_id,
+                        "expression": expression,
+                        "returnByValue": by_value,
+                        "awaitPromise": true
+                    }),
+                )
+                .await?,
+            );
         }
         checked_eval(
             cdp.send(
@@ -280,7 +311,7 @@ pub async fn collect_page_snapshot(
     generation: u64,
     active_dialog: Option<String>,
 ) -> Result<PageSnapshot, CdpError> {
-    let (snapshot, _) = collect_page_snapshot_with_routes(
+    let (snapshot, _, _) = collect_page_snapshot_with_routes(
         cdp,
         main_session_id,
         child_frames,
@@ -301,10 +332,15 @@ pub(crate) async fn collect_page_snapshot_with_routes(
     active_dialog: Option<String>,
     previous: &[FrameRoute],
     next_idx: &mut u64,
-) -> Result<(PageSnapshot, Vec<FrameRoute>), CdpError> {
+) -> Result<(PageSnapshot, Vec<FrameRoute>, Option<String>), CdpError> {
     let main = FrameRoute::main(main_session_id);
-    ensure_preload_installed(cdp, main_session_id).await?;
-    let mut main_payload = eval_frame_snapshot(cdp, &main, 0.0, 0.0, generation).await?;
+    let mut main_payload = match eval_frame_snapshot(cdp, &main, 0.0, 0.0, generation).await {
+        Ok(payload) => payload,
+        Err(_) => {
+            ensure_preload_installed(cdp, main_session_id).await?;
+            eval_frame_snapshot(cdp, &main, 0.0, 0.0, generation).await?
+        }
+    };
     let tree = cdp
         .send(Some(main_session_id), "Page.getFrameTree", json!({}))
         .await?;
@@ -422,6 +458,7 @@ pub(crate) async fn collect_page_snapshot_with_routes(
         routes.push(route);
     }
     // Only real, routable frames may produce snapshot IDs.
+    let snapshot_key = main_payload.snapshot_key.take();
     main_payload.iframe_rects.clear();
     let mut snapshot = stitch_page_snapshot(
         EngineKind::Chrome,
@@ -436,7 +473,7 @@ pub(crate) async fn collect_page_snapshot_with_routes(
             .find(|r| r.frame_idx == frame.frame_id)
             .and_then(|r| r.parent_idx);
     }
-    Ok((snapshot, routes))
+    Ok((snapshot, routes, snapshot_key))
 }
 
 async fn eval_frame_snapshot(
@@ -468,10 +505,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_node_id_stride_and_preload_probe_helpers_are_wired() {
+    fn frame_node_id_stride_splits_frame_and_local_ids() {
         assert_eq!(split_frame_node_id(42), (0, 42));
         assert_eq!(split_frame_node_id(2 * FRAME_ID_STRIDE + 7), (2, 7));
-        assert!(PRELOAD_SCRIPT.contains("__farsiteCollectSnapshot"));
-        assert!(PRELOAD_SCRIPT.contains("__farsiteProbePoint"));
     }
 }

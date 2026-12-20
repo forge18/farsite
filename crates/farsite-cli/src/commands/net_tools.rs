@@ -245,6 +245,12 @@ pub enum TraceSubcommand {
         #[arg(long)]
         failures: bool,
     },
+    /// Render a self-contained offline HTML trace report from a saved trace JSON file
+    View {
+        path: String,
+        #[arg(long)]
+        out: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

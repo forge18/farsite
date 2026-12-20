@@ -11,7 +11,10 @@ pub mod schema;
 pub mod ui_audit;
 pub mod validate;
 
-pub use a11y::{A11yDiff, A11yReport, A11ySeverity, A11yViolation, audit_snapshot, diff_a11y_reports};
+pub use a11y::{
+    A11yDiff, A11yReport, A11ySeverity, A11yViolation, audit_keyboard_navigation, audit_snapshot,
+    diff_a11y_reports,
+};
 pub use diff::compute_diff_from_snapshot;
 pub use readability::extract_region;
 

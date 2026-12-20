@@ -60,7 +60,8 @@ impl Cli {
                 (origin.to_owned(), path.to_owned())
             } else {
                 let url = match &self.command {
-                    Commands::Open { url, .. } | Commands::Req { url, .. } => url,
+                    Commands::Open { url, .. } => url,
+                    Commands::Req(args) => &args.url,
                     _ => {
                         return Err(CliError::InvalidArgument(
                             "--client-cert requires HTTPS_ORIGIN=PATH for this command".into(),
@@ -79,11 +80,7 @@ impl Cli {
             Vec::new()
         };
         let (wait_popup, popup_timeout_ms) = match &self.command {
-            Commands::Act {
-                wait_popup,
-                popup_timeout,
-                ..
-            } => (*wait_popup, *popup_timeout),
+            Commands::Act(args) => (args.wait_popup, args.popup_timeout),
             _ => (false, None),
         };
         let options = RequestOptions {
@@ -99,17 +96,18 @@ impl Cli {
             dry_run: self.dry_run,
             confirm_writes: self.confirm_writes,
             clear_overlays: self.clear_overlays,
-            mask_untrusted: self.mask_untrusted,
+            mask_untrusted: self.mask_untrusted.unwrap_or(false),
             http_policy,
             extensions: self.extensions.iter().map(|p| norm_path(p)).collect(),
             fake_audio: self.fake_audio.as_deref().map(norm_path),
+            fake_video: self.fake_video.as_deref().map(norm_path),
             capture,
             listen,
             proxy: self.proxy.clone(),
             proxy_bypass: self.proxy_bypass.clone(),
             http_auth: self.http_auth.clone(),
             client_certificates,
-            ignore_https_errors: self.ignore_https_errors,
+            ignore_https_errors: self.ignore_https_errors.unwrap_or(false),
             state_path: open_state
                 .or(self.state_path.as_deref())
                 .map(norm_path),
@@ -121,6 +119,7 @@ impl Cli {
             timeout_ms: self.timeout,
             wait_popup,
             popup_timeout_ms,
+            owner: self.owner.clone(),
         };
 
         let command = match &self.command {
@@ -128,6 +127,7 @@ impl Cli {
                 url: url.clone(),
                 headed: *headed,
             },
+            Commands::Goto { url } => IpcCommand::Goto { url: url.clone() },
             Commands::Back => IpcCommand::Back,
             Commands::Forward => IpcCommand::Forward,
             Commands::Reload => IpcCommand::Reload,
@@ -262,7 +262,10 @@ impl Cli {
                     InitScriptSubcommand::Clear => InitScriptOp::Clear,
                 },
             },
-            Commands::Batch { file } => {
+            Commands::Batch {
+                file,
+                continue_on_error,
+            } => {
                 let raw = match file {
                     Some(p) => {
                         let norm = normalize_os_path(p);
@@ -282,17 +285,15 @@ impl Cli {
                 };
                 IpcCommand::Batch {
                     commands: parse_batch_input(&raw)?,
+                    continue_on_error: *continue_on_error,
                 }
             }
             Commands::Query { include } => IpcCommand::Query {
                 include: include.clone(),
             },
-            Commands::Act {
-                target,
-                adaptive,
-                op,
-                ..
-            } => interact::convert_act(*target, adaptive.as_deref(), op)?,
+            Commands::Act(args) => {
+                interact::convert_act(args.target, args.adaptive.as_deref(), &args.op)?
+            }
             Commands::Press { key } => IpcCommand::Press { key: key.clone() },
             Commands::Keydown { key } => IpcCommand::KeyDown { key: key.clone() },
             Commands::Keyup { key } => IpcCommand::KeyUp { key: key.clone() },
@@ -420,6 +421,9 @@ impl Cli {
                     out: c.out.as_deref().map(norm_path),
                     format: c.format.map(Into::into),
                     schema: resolved_schema,
+                    scroll_all: c.scroll_all,
+                    next_ref: c.next_ref,
+                    max_pages: c.max_pages,
                 }
             }
             Commands::Net(n) => net_assert::convert_net(&n.op)?,
@@ -445,26 +449,20 @@ impl Cli {
                     assertions: assertions.clone(),
                 },
             },
-            Commands::Req {
-                method,
-                url,
-                headers,
-                data,
-                assertions,
-            } => {
-                let mut parsed_headers = Vec::with_capacity(headers.len());
-                for h in headers {
+            Commands::Req(args) => {
+                let mut parsed_headers = Vec::with_capacity(args.headers.len());
+                for h in &args.headers {
                     let (k, v) = h.split_once(':').ok_or_else(|| {
                         CliError::InvalidArgument(format!("header '{h}': expected 'Key: Value'"))
                     })?;
                     parsed_headers.push((k.trim().to_string(), v.trim().to_string()));
                 }
                 IpcCommand::Req {
-                    method: method.clone(),
-                    url: url.clone(),
+                    method: args.method.clone(),
+                    url: args.url.clone(),
                     headers: parsed_headers,
-                    data: data.clone(),
-                    assertions: assertions.clone(),
+                    data: args.data.clone(),
+                    assertions: args.assertions.clone(),
                 }
             }
             Commands::Env { op } => {
@@ -493,9 +491,31 @@ impl Cli {
                 html: *html,
                 listeners: *listeners,
             },
-            Commands::Eval { expression } => IpcCommand::Eval {
-                expression: expression.clone(),
-            },
+            Commands::Eval { expression, file } => {
+                let source = if let Some(path) = file {
+                    let norm = normalize_os_path(path);
+                    std::fs::read_to_string(&norm).map_err(|e| {
+                        CliError::InvalidArgument(format!(
+                            "failed to read eval file '{}': {e}",
+                            norm.display()
+                        ))
+                    })?
+                } else if expression.as_deref() == Some("-") {
+                    use std::io::Read as _;
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| CliError::InvalidArgument(format!("read eval stdin: {e}")))?;
+                    buf
+                } else if let Some(expr) = expression {
+                    expr.clone()
+                } else {
+                    return Err(CliError::InvalidArgument(
+                        "eval requires an expression, `-` for stdin, or `--file <path>`".into(),
+                    ));
+                };
+                IpcCommand::Eval { expression: source }
+            }
             Commands::Cdp { method, params } | Commands::Bidi { method, params } => {
                 let params =
                     serde_json::from_str(params.as_deref().unwrap_or("{}")).map_err(|e| {
@@ -518,11 +538,27 @@ impl Cli {
                 worker_id: worker_id.clone(),
                 expr: expr.clone(),
             },
+            Commands::Extension { op } => IpcCommand::Extension {
+                op: match op {
+                    ExtensionSubcommand::List => farsite_proto::ExtensionOp::List,
+                    ExtensionSubcommand::Eval { expr, target } => farsite_proto::ExtensionOp::Eval {
+                        target: target.clone(),
+                        expr: expr.clone(),
+                    },
+                    ExtensionSubcommand::OpenPopup { extension_id, path } => {
+                        farsite_proto::ExtensionOp::OpenPopup {
+                            extension_id: extension_id.clone(),
+                            path: path.clone(),
+                        }
+                    }
+                },
+            },
             Commands::Storage { scope, op } => net_assert::convert_storage(*scope, op)?,
             Commands::StorageState { op } => match op {
-                StorageStateSubcommand::Save { path } => {
+                StorageStateSubcommand::Save { path, encrypt } => {
                     IpcCommand::StorageStateSave {
                         path: norm_path(path),
+                        encrypt: *encrypt,
                     }
                 }
                 StorageStateSubcommand::Load { path } => {
@@ -536,18 +572,12 @@ impl Cli {
                 action: (*action).into(),
                 prompt: prompt.clone(),
             },
-            Commands::Speech {
-                transcript,
-                interim,
-                confidence,
-                lang,
-                wav_out,
-            } => IpcCommand::Speech {
-                transcript: transcript.clone(),
-                interim: *interim,
-                confidence: *confidence,
-                lang: lang.clone(),
-                wav_out: wav_out.as_deref().map(norm_path),
+            Commands::Speech(args) => IpcCommand::Speech {
+                transcript: args.transcript.clone(),
+                interim: args.interim,
+                confidence: args.confidence,
+                lang: args.lang.clone(),
+                wav_out: args.wav_out.as_deref().map(norm_path),
             },
             Commands::Listen {
                 duration,
@@ -612,20 +642,14 @@ impl Cli {
                 set_baseline: *set_baseline,
                 diff_baseline: *diff_baseline,
             },
-            Commands::Crawl {
-                url,
-                max_pages,
-                max_depth,
-                allow_external,
-                ignore_robots,
-                format,
-            } => IpcCommand::Crawl {
-                url: url.clone(),
-                max_pages: *max_pages,
-                max_depth: *max_depth,
-                same_origin: !*allow_external,
-                respect_robots: !*ignore_robots,
-                format: (*format).into(),
+            Commands::Crawl(args) => IpcCommand::Crawl {
+                url: args.url.clone(),
+                max_pages: args.max_pages,
+                max_depth: args.max_depth,
+                same_origin: !args.allow_external,
+                respect_robots: !args.ignore_robots,
+                format: args.format.into(),
+                rps: args.rps,
             },
             Commands::Window { op } => IpcCommand::Window {
                 op: match op {
@@ -648,6 +672,13 @@ impl Cli {
                 },
             },
             Commands::Diag => IpcCommand::Diag,
+            Commands::Tail(args) => IpcCommand::Tail {
+                console: args.console,
+                network: args.network,
+                errors: args.errors,
+                duration_ms: args.duration,
+                limit: args.limit,
+            },
             Commands::Targets => IpcCommand::Targets,
             Commands::AttachTarget { target, url_match } => IpcCommand::AttachTarget {
                 target: target.clone(),
@@ -677,6 +708,8 @@ impl Cli {
                     .animations
                     .as_deref()
                     .is_some_and(|a| a.eq_ignore_ascii_case("disabled")),
+                clip: s.clip.as_deref().map(parse_clip_rect).transpose()?,
+                omit_background: s.omit_background,
             }),
             Commands::DiffShot(d) => IpcCommand::DiffShot {
                 baseline: norm_path(&d.baseline),
@@ -706,18 +739,37 @@ impl Cli {
                     MediaSubcommand::Rate { target, value } => MediaOp::Rate { target: *target, value: *value },
                 },
             },
-            Commands::Pdf(p) => IpcCommand::Pdf(PdfOptions {
-                path: norm_path(&p.path),
-                format: p.format.clone(),
-                landscape: p.landscape,
-                print_background: !p.no_background,
-                margin: p.margin.clone(),
-                header_template: p.header_template.clone(),
-                footer_template: p.footer_template.clone(),
-            }),
+            Commands::Pdf(p) => {
+                if let Some(scale) = p.scale
+                    && (!scale.is_finite() || !(0.1..=2.0).contains(&scale))
+                {
+                    return Err(CliError::InvalidArgument(format!(
+                        "invalid --scale '{scale}': expected a number between 0.1 and 2.0"
+                    )));
+                }
+                IpcCommand::Pdf(PdfOptions {
+                    path: norm_path(&p.path),
+                    format: p.format.clone(),
+                    landscape: p.landscape,
+                    print_background: !p.no_background,
+                    margin: p.margin.clone(),
+                    header_template: p.header_template.clone(),
+                    footer_template: p.footer_template.clone(),
+                    page_ranges: p.page_ranges.clone(),
+                    scale: p.scale,
+                })
+            }
             Commands::Har { path, scrub_pii } => IpcCommand::Har {
                 path: norm_path(path),
                 scrub_pii: *scrub_pii,
+            },
+            Commands::HarReplay(args) => IpcCommand::Net {
+                op: farsite_proto::NetOp::ReplayHar {
+                    path: norm_path(&args.path),
+                    ignore_params: args.ignore_params.clone(),
+                    scrub_pii: args.scrub_pii,
+                    strict: args.strict,
+                },
             },
             Commands::Clock { op } => net_assert::convert_clock(op)?,
             Commands::Ws { op } => net_assert::convert_ws(op, self.timeout),
@@ -732,10 +784,12 @@ impl Cli {
                 wcag,
                 check_pixels,
                 diff,
+                check_keyboard,
             } => IpcCommand::A11y(A11yOptions {
                 wcag: (*wcag).into(),
                 check_pixels: *check_pixels,
                 diff: *diff,
+                check_keyboard: *check_keyboard,
             }),
             Commands::Webauthn { op } => net_assert::convert_webauthn(op),
             Commands::Assert(a) => net_assert::convert_assert(a.negate, &a.op, self.timeout)?,
@@ -749,10 +803,33 @@ impl Cli {
                         path: norm_path(path),
                         failures_only: *failures,
                     },
+                    TraceSubcommand::View { path, out } => TraceOp::View {
+                        path: norm_path(path),
+                        out: norm_path(out),
+                    },
                 },
             },
-            Commands::Install { browser, list } => {
-                if *list || browser.is_none() {
+            Commands::Install {
+                browser,
+                list,
+                update,
+                clean,
+            } => {
+                if *clean {
+                    IpcCommand::InstallClean {
+                        browser: browser.map(Into::into),
+                    }
+                } else if *update {
+                    let Some(target) = browser else {
+                        return Err(CliError::Transport(
+                            "install --update requires a browser name (chrome, firefox, or webkit)"
+                                .into(),
+                        ));
+                    };
+                    IpcCommand::InstallUpdate {
+                        browser: (*target).into(),
+                    }
+                } else if *list || browser.is_none() {
                     IpcCommand::InstallList
                 } else {
                     IpcCommand::Install {
@@ -760,9 +837,10 @@ impl Cli {
                     }
                 }
             }
-            Commands::Skill { .. } => {
+            Commands::Doctor => IpcCommand::Doctor,
+            Commands::Completions { .. } | Commands::Skill { .. } | Commands::Stdio => {
                 return Err(CliError::Transport(
-                    "skill print executes locally, not over IPC".into(),
+                    "completions, skill, and stdio commands execute locally, not over IPC".into(),
                 ));
             }
             Commands::Checkpoint { name } => IpcCommand::Checkpoint { name: name.clone() },
@@ -776,7 +854,9 @@ impl Cli {
                 path: norm_path(path),
             },
             Commands::Session { op } => match op {
-                SessionSubcommand::List => IpcCommand::SessionList,
+                SessionSubcommand::List { owner } => IpcCommand::SessionList {
+                    owner: owner.clone(),
+                },
                 SessionSubcommand::Close { name } => IpcCommand::SessionClose { name: name.clone() },
                 SessionSubcommand::CloseAll => IpcCommand::SessionCloseAll,
                 SessionSubcommand::Detach { name } => IpcCommand::SessionDetach { name: name.clone() },
@@ -784,6 +864,10 @@ impl Cli {
             Commands::Daemon { op } => match op {
                 Some(DaemonSubcommand::Status) => IpcCommand::DaemonStatus,
                 Some(DaemonSubcommand::Stop) => IpcCommand::DaemonStop,
+                Some(DaemonSubcommand::Logs { lines }) => IpcCommand::DaemonLogs { lines: *lines },
+                Some(DaemonSubcommand::Drain { timeout_ms }) => IpcCommand::DaemonDrain {
+                    timeout_ms: *timeout_ms,
+                },
                 None | Some(DaemonSubcommand::Run) => {
                     return Err(CliError::Transport(
                         "daemon run executes locally, not over IPC".into(),
@@ -794,6 +878,32 @@ impl Cli {
 
         Ok(IpcRequest { options, command })
     }
+}
+
+fn parse_clip_rect(raw: &str) -> Result<(u32, u32, u32, u32), CliError> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(CliError::InvalidArgument(format!(
+            "invalid --clip '{raw}': expected x,y,width,height"
+        )));
+    }
+    let parse_u32 = |s: &str| {
+        s.parse::<u32>().map_err(|_| {
+            CliError::InvalidArgument(format!("invalid --clip '{raw}': expected non-negative integers"))
+        })
+    };
+    let (x, y, w, h) = (
+        parse_u32(parts[0])?,
+        parse_u32(parts[1])?,
+        parse_u32(parts[2])?,
+        parse_u32(parts[3])?,
+    );
+    if w == 0 || h == 0 {
+        return Err(CliError::InvalidArgument(format!(
+            "invalid --clip '{raw}': width and height must be positive"
+        )));
+    }
+    Ok((x, y, w, h))
 }
 
 fn absolute_path(raw: &str) -> Result<String, CliError> {

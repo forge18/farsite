@@ -1,10 +1,10 @@
-//! Phase 12.3 & 12.4 integration tests: pipelined `batch` (success + fail-closed short-circuit),
+//! Batch execution and frame-scoping integration tests: pipelined `batch` (success + fail-closed short-circuit),
 //! `find --css` / `--xpath`, `frames` + `--frame <id>` scoping.
 
 
 use crate::common::{SessionGuard, shared_daemon, req};
 use farsite_proto::EngineKind;
-use farsite_proto::{IpcCommand, IpcResponse, RegionId, RequestOptions};
+use farsite_proto::{BatchStep, BatchStepOptions, IpcCommand, IpcResponse, RegionId, RequestOptions};
 use farsite_testkit::{start_http_server};
 
 async fn start_frames_server() -> String {
@@ -40,6 +40,7 @@ async fn batch_pipelines_commands() {
     let ok_batch = daemon
         .handle_request(req(
             IpcCommand::Batch {
+                continue_on_error: false,
                 commands: vec![
                     IpcCommand::Open {
                         url: format!("{base}/batch"),
@@ -105,6 +106,7 @@ async fn batch_short_circuits_on_error() {
     let bad_batch = daemon
         .handle_request(req(
             IpcCommand::Batch {
+                continue_on_error: false,
                 commands: vec![
                     IpcCommand::Eval {
                         expression: "globalThis.__ranStep0 = true; 's0'".into(),
@@ -139,6 +141,66 @@ async fn batch_short_circuits_on_error() {
         IpcResponse::Text { content } => assert_eq!(content, "true,false"),
         other => panic!("unexpected side_effect: {other:?}"),
     }
+}
+
+fn batch_step(command: serde_json::Value, save_as: Option<&str>) -> IpcCommand {
+    IpcCommand::BatchStep(BatchStep {
+        command,
+        options: BatchStepOptions { save_as: save_as.map(str::to_string), ..Default::default() },
+    })
+}
+
+#[tokio::test]
+async fn batch_substitutes_named_url_and_text_variables() {
+    let mut daemon = shared_daemon("batch-named-vars").await;
+    let base = start_frames_server().await;
+    let commands = vec![
+        batch_step(serde_json::json!({"type":"open","url":format!("{base}/batch"),"headed":false}), Some("page_url")),
+        batch_step(serde_json::json!({"type":"open","url":"$page_url","headed":false}), None),
+        IpcCommand::Eval { expression: "document.title".into() },
+        batch_step(serde_json::json!({"type":"eval","expression":"'$last_text'"}), None),
+        batch_step(serde_json::json!({"type":"eval","expression":"'$last_url'"}), None),
+    ];
+    let response = daemon.handle_request(req(IpcCommand::Batch { commands, continue_on_error: false }, RequestOptions::default())).await;
+    let IpcResponse::Json { value } = response else { panic!("expected batch response: {response:?}") };
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["results"][3]["response"]["content"], "Batch App");
+    assert_eq!(value["results"][4]["response"]["content"], format!("{base}/batch"));
+}
+
+#[tokio::test]
+async fn batch_continues_after_a_failed_step() {
+    let mut daemon = shared_daemon("batch-continue-errors").await;
+    let base = start_frames_server().await;
+    daemon.handle_request(req(IpcCommand::Open { url: format!("{base}/batch"), headed: false }, RequestOptions::default())).await;
+    let commands = vec![
+        IpcCommand::Eval { expression: "globalThis.__continued = false".into() },
+        IpcCommand::Zoom { region: RegionId(999_999) },
+        IpcCommand::Eval { expression: "globalThis.__continued = true".into() },
+    ];
+    let response = daemon.handle_request(req(IpcCommand::Batch { commands, continue_on_error: true }, RequestOptions::default())).await;
+    let IpcResponse::Json { value } = response else { panic!("expected batch response: {response:?}") };
+    assert_eq!(value["failed_count"], 1);
+    assert_eq!(value["completed_steps"], 3);
+    assert_eq!(value["results"][1]["failed"], true);
+    let response = daemon.handle_request(req(IpcCommand::Eval { expression: "String(globalThis.__continued)".into() }, RequestOptions::default())).await;
+    assert!(matches!(response, IpcResponse::Text { content } if content == "true"));
+}
+
+#[tokio::test]
+async fn chrome_tail_collects_live_console_error_and_network_events() {
+    let mut daemon = shared_daemon("chrome-live-tail").await;
+    let base = start_frames_server().await;
+    let response = daemon.handle_request(req(IpcCommand::Open { url: format!("{base}/batch"), headed: false }, RequestOptions::default())).await;
+    assert!(matches!(response, IpcResponse::Map(_)));
+    daemon.handle_request(req(IpcCommand::Eval { expression: "setTimeout(() => { console.log('tail_console'); console.error('tail_error'); fetch('/batch'); setTimeout(() => { throw new Error('tail_js_error') }, 0) }, 50); 'started'".into() }, RequestOptions::default())).await;
+    let response = daemon.handle_request(req(IpcCommand::Tail { console: true, network: true, errors: true,
+        duration_ms: Some(400), limit: Some(20) }, RequestOptions::default())).await;
+    let IpcResponse::Json { value } = response else { panic!("expected tail response: {response:?}") };
+    let events = value["events"].as_array().expect("events");
+    assert!(events.iter().any(|event| event["type"] == "console"));
+    assert!(events.iter().any(|event| event["type"] == "js_error"));
+    assert!(events.iter().any(|event| event["type"] == "network"));
 }
 
 async fn open_chrome_frames() -> (SessionGuard, u64) {

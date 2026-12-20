@@ -11,6 +11,7 @@ pub mod image_ops;
 pub mod ipc_async;
 pub mod ipc_wire;
 pub mod paths;
+pub mod sha256;
 
 pub use format::project_json_fields_with;
 pub use fs_private::{
@@ -26,3 +27,4 @@ pub use paths::{
     app_cache_dir, farsite_cache_dir, format_display_path, normalize_os_path,
     normalize_path_with_sep, user_home_dir,
 };
+pub use sha256::{sha256_bytes, sha256_hex};

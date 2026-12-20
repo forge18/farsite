@@ -1,7 +1,7 @@
 //! Keep the CLI table inspection, diagnostics, attachment, and image output contracts covered.
 use clap::Parser;
 use crate::run_cli;
-use farsite_cli::{Cli, SocketTransport, run_with_transport_status};
+use farsite_cli::{Cli, Commands, SkillSubcommand, SocketTransport, run_with_transport_status};
 use farsite_daemon::{DaemonConfig, DaemonServer};
 use farsite_net::corpus_server::CorpusServer;
 use farsite_testkit::{TestSandbox, corpus_root};
@@ -131,4 +131,39 @@ async fn cli_exit_codes_and_json_envelope_are_stable() {
         }
         assert_eq!(Cli::try_parse_from(["farsite", "unknown-command"]).unwrap_err().exit_code(), 2);
     }).await.unwrap();
+}
+
+#[test]
+fn completions_skill_install_and_output_cursor_are_usable() {
+    let parsed = Cli::try_parse_from(["farsite", "completions", "bash"]).unwrap();
+    let Commands::Completions { shell } = parsed.command else {
+        panic!("completion command");
+    };
+    let script = farsite_cli::completions::generate_completions(shell);
+    assert!(script.contains("audit-ui") && script.contains("--max-bytes"));
+    let sandbox = TestSandbox::new("cli-ergonomics");
+    let dir = sandbox.path().to_str().unwrap();
+    let parsed = Cli::try_parse_from([
+        "farsite", "skill", "install", "--target", "all", "--dir", dir,
+    ])
+    .unwrap();
+    let Commands::Skill {
+        op: SkillSubcommand::Install { target, dir },
+    } = parsed.command
+    else {
+        panic!("skill install command");
+    };
+    let paths = farsite_cli::completions::install_skill(target, dir.as_deref()).unwrap();
+    assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), farsite_cli::AGENT_SKILL_MD);
+    let response = farsite_proto::IpcResponse::Text { content: "abcdef".into() };
+    let first = Cli::try_parse_from(["farsite", "--max-bytes", "3", "eval", "true"])
+        .unwrap()
+        .format_response(&response);
+    let next = Cli::try_parse_from([
+        "farsite", "--max-bytes", "3", "--cursor", "3", "eval", "true",
+    ])
+    .unwrap()
+    .format_response(&response);
+    assert!(first.contains("abc") && first.contains("--cursor 3"));
+    assert!(next.contains("def") && next.contains("bytes 3..6/7"));
 }

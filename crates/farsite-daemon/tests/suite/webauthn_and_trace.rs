@@ -39,7 +39,7 @@ async fn chrome_a11y_and_zero_llm_schema_extraction() {
 
     let IpcResponse::Json { value } = daemon
         .handle_request(req(
-            IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aa, check_pixels: true, diff: false }),
+            IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aa, check_pixels: true, diff: false, check_keyboard: false }),
             opts.clone(),
         ))
         .await
@@ -92,10 +92,18 @@ async fn chrome_assertions_aria_snapshot_and_compact_trace_digest() {
     let IpcResponse::Json { value: stopped } = daemon.handle_request(req(IpcCommand::Trace { op: TraceOp::Stop { out: trace_file.clone() } }, opts.clone())).await else { panic!("stop") };
     assert!(stopped["steps"].as_u64().unwrap() >= 4);
 
-    let IpcResponse::Json { value: inspected } = daemon.handle_request(req(IpcCommand::Trace { op: TraceOp::Inspect { path: trace_file, failures_only: true } }, opts)).await else { panic!("inspect") };
+    let IpcResponse::Json { value: inspected } = daemon.handle_request(req(IpcCommand::Trace { op: TraceOp::Inspect { path: trace_file.clone(), failures_only: true } }, opts.clone())).await else { panic!("inspect") };
     assert_eq!(inspected["failed_steps"], 1);
     let digest = inspected["digest"].as_str().unwrap();
     assert!(digest.contains("Nonexistent Banner") && digest.len() < 1600);
+    let report = sb.file("trace.html");
+    let IpcResponse::Json { value: viewed } = daemon.handle_request(req(IpcCommand::Trace { op: TraceOp::View {
+        path: trace_file, out: report.display().to_string(),
+    } }, opts)).await else { panic!("trace view") };
+    assert!(viewed["bytes"].as_u64().unwrap() > 0);
+    let html = std::fs::read_to_string(report).unwrap();
+    assert!(html.contains("<!doctype html>") && html.contains("Failed only"));
+    assert!(!html.contains("<script src=") && !html.contains("<link href=") && !html.contains("src=\"http"));
 }
 
 #[tokio::test]
@@ -113,7 +121,7 @@ async fn chrome_webauthn_virtual_authenticator_and_pixel_a11y() {
     assert_eq!((&en["enabled"], &added["rp_id"], &listed["count"], &cleared["cleared"]), (&serde_json::json!(true), &serde_json::json!("localhost"), &serde_json::json!(1), &serde_json::json!(true)));
 
     let IpcResponse::Json { value } = daemon
-        .handle_request(req(IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aa, check_pixels: true, diff: false }), opts))
+        .handle_request(req(IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aa, check_pixels: true, diff: false, check_keyboard: false }), opts))
         .await
     else {
         panic!("expected Chrome pixel a11y Json");

@@ -3,7 +3,7 @@
 
 use crate::capture::attach_capture_to_response;
 use crate::chrome_bridge::{ChromeHost, handle_chrome_request};
-use crate::crawl::run_polite_crawl;
+use crate::crawl::run_polite_crawl_with_rps;
 use crate::external_bridge::apply_session_policy_and_transport;
 use crate::firefox_bridge::{FirefoxHost, handle_firefox_request};
 use crate::listen::attach_listen_to_response;
@@ -17,12 +17,18 @@ use crate::session_state::Session;
 use crate::trace_bundle::TraceRecorder;
 use crate::webkit_bridge::{WebKitHost, handle_webkit_request};
 use farsite_proto::{
-    ActionDiagnostic, DiagnosticCode, EngineKind, FilmstripStart, IpcCommand, IpcRequest,
+    ActionDiagnostic, ClientCertificate, DiagnosticCode, EngineKind, FilmstripStart, IpcCommand, IpcRequest,
     IpcResponse, TabOp, TraceOp,
 };
 use farsite_semantic::SemanticOptions;
+#[path = "batch_exec.rs"]
+mod batch_exec;
+#[path = "daemon_admin.rs"]
+mod daemon_admin;
+use batch_exec::{batch_has_global_command, resolve_request_paths};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -60,7 +66,7 @@ impl Default for DaemonConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LaunchConfig {
     pub headed: bool,
     pub proxy: Option<String>,
@@ -69,7 +75,31 @@ pub(crate) struct LaunchConfig {
     pub connect: Option<String>,
     pub extensions: Vec<String>,
     pub fake_audio: Option<String>,
+    pub fake_video: Option<String>,
     pub ignore_https_errors: bool,
+    pub client_certificates: Vec<ClientCertificate>,
+}
+
+impl std::hash::Hash for LaunchConfig {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.headed.hash(state);
+        self.proxy.hash(state);
+        self.proxy_bypass.hash(state);
+        self.profile_dir.hash(state);
+        self.connect.hash(state);
+        self.extensions.hash(state);
+        self.fake_audio.hash(state);
+        self.fake_video.hash(state);
+        self.ignore_https_errors.hash(state);
+        for cert in &self.client_certificates {
+            cert.origin.hash(state);
+            cert.cert_path.hash(state);
+            cert.key_path.hash(state);
+            cert.pfx_path.hash(state);
+            cert.passphrase.hash(state);
+        }
+        self.client_certificates.len().hash(state);
+    }
 }
 
 impl LaunchConfig {
@@ -86,7 +116,9 @@ impl LaunchConfig {
             connect: options.connect.clone(),
             extensions: options.extensions.clone(),
             fake_audio: options.fake_audio.clone(),
+            fake_video: options.fake_video.clone(),
             ignore_https_errors: options.ignore_https_errors,
+            client_certificates: options.client_certificates.clone(),
         }
     }
 }
@@ -106,6 +138,7 @@ impl SessionRegistry {
             session.id.clone(),
             serde_json::json!({
                 "session": session.id,
+                "owner": session.owner,
                 "chrome_tabs": session.chrome_tabs.len(),
                 "firefox_tabs": session.firefox_tabs.len(),
                 "webkit_tabs": session.webkit_tabs.len(),
@@ -124,6 +157,7 @@ pub struct DaemonState {
     started_at: Instant,
     last_activity: SyncMutex<Instant>,
     vault_lock: SyncMutex<()>,
+    draining: AtomicBool,
 }
 
 impl DaemonState {
@@ -138,6 +172,7 @@ impl DaemonState {
             started_at: now,
             last_activity: SyncMutex::new(now),
             vault_lock: SyncMutex::new(()),
+            draining: AtomicBool::new(false),
         }
     }
 
@@ -221,7 +256,12 @@ impl DaemonState {
         })
     }
 
-    fn get_session(&self, id: &str, create: bool) -> Result<Option<SessionSlot>, ActionDiagnostic> {
+    fn get_session(
+        &self,
+        id: &str,
+        create: bool,
+        owner: Option<String>,
+    ) -> Result<Option<SessionSlot>, ActionDiagnostic> {
         let mut registry = self.sessions.write().unwrap();
         if let Some(slot) = registry.sessions.get(id) {
             return Ok(Some(slot.clone()));
@@ -229,14 +269,24 @@ impl DaemonState {
         if !create {
             return Ok(None);
         }
+        if self.draining.load(Ordering::Acquire) {
+            return Err(diag_err(
+                DiagnosticCode::Detached,
+                "daemon is draining; refusing new sessions",
+            ));
+        }
         if registry.sessions.len() >= self.config.max_sessions {
             return Err(diag_err(
                 DiagnosticCode::BlockedByGuardrail,
                 format!("max_sessions limit ({}) reached", self.config.max_sessions),
             ));
         }
-        let session =
-            Session::new(id.to_owned()).map_err(|msg| diag_err(DiagnosticCode::Detached, msg))?;
+        let mut session = Session::new(id.to_owned()).map_err(|msg| {
+            crate::daemon_log::log_event("ERROR", &format!("session create failed: {msg}"));
+            diag_err(DiagnosticCode::Detached, msg)
+        })?;
+        session.owner = owner;
+        crate::daemon_log::log_event("INFO", &format!("session created: {}", session.id));
         registry.update_summary(&session);
         let slot = Arc::new(Mutex::new(session));
         registry.sessions.insert(id.to_owned(), slot.clone());
@@ -283,6 +333,7 @@ impl DaemonState {
             if now.saturating_duration_since(session.last_active) >= self.config.session_ttl
                 && self.remove_session(&id, &slot)
             {
+                crate::daemon_log::log_event("INFO", &format!("session reaped: {id}"));
                 close_tabs(&mut session).await;
                 reaped += 1;
             }
@@ -336,7 +387,7 @@ impl DaemonState {
     }
 
     async fn end_session(&self, id: &str, detach: bool) -> (bool, bool) {
-        let Some(slot) = self.get_session(id, false).ok().flatten() else {
+        let Some(slot) = self.get_session(id, false, None).ok().flatten() else {
             return (false, false);
         };
         let mut session = slot.lock().await;
@@ -370,6 +421,7 @@ impl DaemonState {
             }
         }
         self.reap_unused_hosts().await;
+        crate::daemon_log::log_event("INFO", &format!("session closed: {id}"));
         (true, external)
     }
 
@@ -378,6 +430,7 @@ impl DaemonState {
     }
 
     pub async fn shutdown(&self) {
+        crate::daemon_log::log_event("INFO", "daemon shutdown starting");
         for (id, _) in self.session_slots() {
             self.close_session(&id).await;
         }
@@ -392,6 +445,13 @@ impl DaemonState {
             .values()
             .cloned()
             .collect()
+    }
+
+    pub(crate) fn begin_drain(&self) {
+        let _registry = self.sessions.write().unwrap();
+        if !self.draining.swap(true, Ordering::AcqRel) {
+            crate::daemon_log::log_event("INFO", "daemon drain started");
+        }
     }
 
     pub fn status_json(&self) -> serde_json::Value {
@@ -428,6 +488,7 @@ impl DaemonState {
             "firefox_pids": firefox_pids,
             "webkit_running": self.webkit_host.try_lock().is_ok_and(|h| h.is_running()),
             "max_sessions": self.config.max_sessions,
+            "draining": self.draining.load(Ordering::Acquire),
             "max_tabs_per_session": self.config.max_tabs_per_session,
             "session_ttl_secs": self.config.session_ttl.as_secs(),
             "daemon_idle_timeout_secs": self.config.daemon_idle_timeout.map(|d| d.as_secs()),
@@ -438,20 +499,47 @@ impl DaemonState {
         self.dispatch_request(req).await
     }
 
-    pub(crate) async fn dispatch_request(&self, req: IpcRequest) -> IpcResponse {
+    pub(crate) async fn dispatch_request(&self, mut req: IpcRequest) -> IpcResponse {
+        resolve_request_paths(&mut req, None);
         let timeout_ms = req.options.timeout_ms.filter(|ms| *ms > 0);
         if let Some(ms) = timeout_ms.filter(|_| !matches!(&req.command, IpcCommand::Assert { .. })) {
-            return match run_with_request_deadline(ms, self.dispatch_request_inner(req)).await {
+            return match run_with_request_deadline(ms, self.dispatch_request_inner(req, None)).await {
                 Ok(response) => response,
                 Err(()) => IpcResponse::Error {
                     diagnostic: diag_err(DiagnosticCode::SettleTimeout, format!("request timed out after {ms}ms")),
                 },
             };
         }
-        self.dispatch_request_inner(req).await
+        self.dispatch_request_inner(req, None).await
     }
 
-    async fn dispatch_request_inner(&self, req: IpcRequest) -> IpcResponse {
+    pub(crate) async fn dispatch_request_with_cwd(
+        &self,
+        mut req: IpcRequest,
+        caller_cwd: Option<&str>,
+    ) -> IpcResponse {
+        resolve_request_paths(&mut req, caller_cwd);
+        self.dispatch_resolved_request(req, caller_cwd).await
+    }
+
+    async fn dispatch_resolved_request(
+        &self,
+        req: IpcRequest,
+        caller_cwd: Option<&str>,
+    ) -> IpcResponse {
+        let timeout_ms = req.options.timeout_ms.filter(|ms| *ms > 0);
+        if let Some(ms) = timeout_ms.filter(|_| !matches!(&req.command, IpcCommand::Assert { .. })) {
+            return match run_with_request_deadline(ms, self.dispatch_request_inner(req, caller_cwd)).await {
+                Ok(response) => response,
+                Err(()) => IpcResponse::Error {
+                    diagnostic: diag_err(DiagnosticCode::SettleTimeout, format!("request timed out after {ms}ms")),
+                },
+            };
+        }
+        self.dispatch_request_inner(req, caller_cwd).await
+    }
+
+    async fn dispatch_request_inner(&self, req: IpcRequest, caller_cwd: Option<&str>) -> IpcResponse {
         if let Some(diagnostic) = crate::guardrails::check_request_guardrail(&req) {
             return IpcResponse::Error { diagnostic };
         }
@@ -467,10 +555,22 @@ impl DaemonState {
 
         // A batch containing registry-wide commands cannot hold a session lock while
         // closing that very session. Ordinary session-local batches keep one lock.
-        if let IpcCommand::Batch { commands } = &req.command
-            && commands.iter().any(|command| batch_has_global_command(command, &req.options))
+        if let IpcCommand::Batch {
+            commands,
+            continue_on_error,
+        } = &req.command
+            && commands
+                .iter()
+                .any(|command| batch_has_global_command(command, &req.options))
         {
-            return Box::pin(self.run_batch(None, req.options, commands.clone())).await;
+            return Box::pin(self.run_batch(
+                None,
+                req.options,
+                commands.clone(),
+                *continue_on_error,
+                caller_cwd,
+            ))
+            .await;
         }
         let create = !matches!(
             req.command,
@@ -481,7 +581,7 @@ impl DaemonState {
                 | IpcCommand::Vault { .. }
         );
         loop {
-            let slot = match self.get_session(&session_id, create) {
+            let slot = match self.get_session(&session_id, create, req.options.owner.clone()) {
                 Ok(Some(slot)) => slot,
                 Ok(None) => {
                     if let IpcCommand::Vault { ref op } = req.command {
@@ -514,209 +614,21 @@ impl DaemonState {
                 crate::trace::TraceEvents::sample(&mut session).await;
             }
             session.prune_dead_tabs().await;
-            let response = self.handle_session_request(&mut session, req).await;
+            let response = self.handle_session_request(&mut session, req, caller_cwd).await;
             *self.last_activity.lock().unwrap() = Instant::now();
             return response;
         }
     }
 
-    async fn handle_global_request(
-        &self,
-        req: &IpcRequest,
-        session_id: &str,
-    ) -> Option<IpcResponse> {
-        match &req.command {
-            IpcCommand::DaemonStatus => {
-                self.reap_expired_and_idle().await;
-                return Some(IpcResponse::Json {
-                    value: self.status_json(),
-                });
-            }
-            IpcCommand::DaemonStop => {
-                self.shutdown().await;
-                return Some(IpcResponse::Text {
-                    content: "farsite daemon stopped cleanly".into(),
-                });
-            }
-            IpcCommand::SessionList => {
-                let sessions = self.session_list();
-                return Some(IpcResponse::Json {
-                    value: serde_json::json!({"count": sessions.len(), "sessions": sessions}),
-                });
-            }
-            IpcCommand::SessionClose { name } => {
-                let target = name.as_deref().unwrap_or(session_id);
-                let closed = self.close_session(target).await;
-                let status = self.status_json();
-                return Some(IpcResponse::Json {
-                    value: serde_json::json!({
-                        "session": target,
-                        "closed": closed,
-                        "active_sessions": self.session_count(),
-                        "chrome_running": status["chrome_pid"].is_number(),
-                        "firefox_running": status["firefox_pid"].is_number(),
-                    }),
-                });
-            }
-            IpcCommand::SessionCloseAll => {
-                let mut closed = 0;
-                for (id, _) in self.session_slots() {
-                    closed += usize::from(self.close_session(&id).await);
-                }
-                return Some(IpcResponse::Json {
-                    value: serde_json::json!({"closed": closed, "active_sessions": self.session_count()}),
-                });
-            }
-            IpcCommand::SessionDetach { name } => {
-                let target = name.as_deref().unwrap_or(session_id);
-                let (removed, external) = self.end_session(target, true).await;
-                return Some(IpcResponse::Json {
-                    value: serde_json::json!({
-                        "session": target,
-                        "detached": removed,
-                        "external_browser_kept_alive": external,
-                        "active_sessions": self.session_count(),
-                    }),
-                });
-            }
-            IpcCommand::Trace { op } => return inspect_trace_op(op),
-            IpcCommand::InstallList => {
-                let chrome_sys = farsite_cdp::find_chrome_binary();
-                let chrome_cached = farsite_cdp::find_installed_chrome();
-                let ff_sys = farsite_bidi::find_firefox_binary();
-                let ff_cached = farsite_bidi::find_installed_firefox();
-                let wk_bin = farsite_webkit::find_webkit_binary(false);
-                let wk_driver = farsite_webkit::find_webkit_driver();
-                let wk_webdriver_opt_in = std::env::var("FARSITE_WEBKIT_WEBDRIVER").as_deref()
-                    == Ok("1")
-                    || std::env::var_os("FARSITE_TAURI_APP").is_some();
-                return Some(IpcResponse::Json {
-                    value: serde_json::json!({
-                        "browsers": [
-                            {
-                                "engine": "chrome",
-                                "installed": chrome_sys.is_some() || chrome_cached.is_some(),
-                                "source": if chrome_cached.is_some() { "farsite_cache" } else if chrome_sys.is_some() { "system" } else { "missing" },
-                                "path": chrome_cached.as_ref().or(chrome_sys.as_ref()).map(|p| p.display().to_string()),
-                            },
-                            {
-                                "engine": "firefox",
-                                "installed": ff_sys.is_some() || ff_cached.is_some(),
-                                "source": if ff_cached.is_some() { "farsite_cache" } else if ff_sys.is_some() { "system" } else { "missing" },
-                                "path": ff_cached.as_ref().or(ff_sys.as_ref()).map(|p| p.display().to_string()),
-                            },
-                            {
-                                "engine": "webkit",
-                                "installed": wk_bin.is_some() || (wk_webdriver_opt_in && wk_driver.is_some()),
-                                "source": if wk_bin.is_some() { "inspector_pipe" } else if wk_driver.is_some() { "system_webdriver" } else { "missing" },
-                                "path": wk_bin.as_ref().or(wk_driver.as_ref()).map(|p| p.display().to_string()),
-                            }
-                        ]
-                    }),
-                });
-            }
-            IpcCommand::Install { browser } => {
-                return Some(match browser {
-                    EngineKind::Chrome => match farsite_cdp::ensure_chrome(false).await {
-                        Ok(info) => IpcResponse::Json {
-                            value: serde_json::to_value(info).unwrap_or_default(),
-                        },
-                        Err(e) => IpcResponse::Error {
-                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
-                        },
-                    },
-                    EngineKind::Firefox => match farsite_bidi::ensure_firefox(false).await {
-                        Ok(info) => IpcResponse::Json {
-                            value: serde_json::to_value(info).unwrap_or_default(),
-                        },
-                        Err(e) => IpcResponse::Error {
-                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
-                        },
-                    },
-                    EngineKind::Webkit => match farsite_webkit::install_webkit_binary().await {
-                        Ok(path) => IpcResponse::Json {
-                            value: serde_json::json!({
-                                "browser": "webkit",
-                                "status": "installed",
-                                "path": path.display().to_string(),
-                            }),
-                        },
-                        Err(e) => IpcResponse::Error {
-                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
-                        },
-                    },
-                });
-            }
-            _ => {}
-        }
-        None
-    }
 
-    async fn run_batch(
+
+
+    async fn handle_session_request(
         &self,
-        mut session: Option<&mut Session>,
-        base_opts: farsite_proto::RequestOptions,
-        commands: Vec<IpcCommand>,
+        session: &mut Session,
+        req: IpcRequest,
+        caller_cwd: Option<&str>,
     ) -> IpcResponse {
-        let mut results = Vec::with_capacity(commands.len());
-        let mut failed_at_step: Option<usize> = None;
-        let mut error_detail: Option<serde_json::Value> = None;
-        for (idx, cmd) in commands.into_iter().enumerate() {
-            let sub_req = match crate::dispatch::prepare_batch_step(cmd, &base_opts)
-                .and_then(|prepared| crate::dispatch::resolve_batch_step(prepared, &results)) {
-                Ok(req) => req,
-                Err(diagnostic) => {
-                    let resp = IpcResponse::Error { diagnostic };
-                    let val = serde_json::to_value(&resp).unwrap_or_default();
-                    results.push(serde_json::json!({
-                        "step": idx,
-                        "ok": false,
-                        "response": val,
-                    }));
-                    failed_at_step = Some(idx);
-                    error_detail = Some(val);
-                    break;
-                }
-            };
-            let step_timeout = sub_req.options.timeout_ms.filter(|ms| *ms > 0)
-                .filter(|_| !matches!(&sub_req.command, IpcCommand::Assert { .. }));
-            let resp = if let Some(session) = session.as_deref_mut() {
-                if let Some(ms) = step_timeout {
-                    run_with_request_deadline(ms, self.handle_session_request(session, sub_req)).await
-                        .unwrap_or_else(|_| IpcResponse::Error {
-                            diagnostic: diag_err(DiagnosticCode::SettleTimeout, format!("request timed out after {ms}ms")),
-                        })
-                } else {
-                    Box::pin(self.handle_session_request(session, sub_req)).await
-                }
-            } else {
-                Box::pin(self.dispatch_request(sub_req)).await
-            };
-            let is_err = resp.is_failure();
-            let val = serde_json::to_value(&resp).unwrap_or_default();
-            results.push(serde_json::json!({
-                "step": idx,
-                "ok": !is_err,
-                "response": val,
-            }));
-            if is_err {
-                failed_at_step = Some(idx);
-                error_detail = Some(val);
-                break;
-            }
-        }
-        IpcResponse::Json {
-            value: serde_json::json!({
-                "ok": failed_at_step.is_none(),
-                "completed_steps": results.len(),
-                "failed_at_step": failed_at_step,
-                "error": error_detail,
-                "results": results,
-            }),
-        }
-    }
-
-    async fn handle_session_request(&self, session: &mut Session, req: IpcRequest) -> IpcResponse {
         if let Some(diagnostic) = crate::guardrails::check_request_guardrail(&req) {
             return IpcResponse::Error { diagnostic };
         }
@@ -732,11 +644,24 @@ impl DaemonState {
                     }
                 }
                 TraceOp::Stop { out } => stop_trace_session(session, &session_id, out).await,
-                TraceOp::Inspect { .. } => inspect_trace_op(op).expect("trace inspection response"),
+                TraceOp::Inspect { .. } | TraceOp::View { .. } => {
+                    inspect_trace_op(op).expect("trace inspection or viewer response")
+                }
             };
         }
-        if let IpcCommand::Batch { commands } = req.command {
-            return Box::pin(self.run_batch(Some(session), req.options, commands)).await;
+        if let IpcCommand::Batch {
+            commands,
+            continue_on_error,
+        } = req.command
+        {
+            return Box::pin(self.run_batch(
+                Some(session),
+                req.options,
+                commands,
+                continue_on_error,
+                caller_cwd,
+            ))
+            .await;
         }
 
         let clock_command = matches!(req.command, IpcCommand::Clock { .. });
@@ -769,12 +694,17 @@ impl DaemonState {
             IpcCommand::Shot(_) | IpcCommand::Listen(_) | IpcCommand::Video { .. }
                 | IpcCommand::DaemonStatus
                 | IpcCommand::DaemonStop
-                | IpcCommand::SessionList
+                | IpcCommand::DaemonLogs { .. }
+                | IpcCommand::DaemonDrain { .. }
+                | IpcCommand::Doctor
+                | IpcCommand::SessionList { .. }
                 | IpcCommand::SessionClose { .. }
                 | IpcCommand::SessionCloseAll
                 | IpcCommand::SessionDetach { .. }
                 | IpcCommand::Vault { .. }
                 | IpcCommand::Install { .. }
+                | IpcCommand::InstallUpdate { .. }
+                | IpcCommand::InstallClean { .. }
                 | IpcCommand::InstallList
         );
         let capture_opts = if skip_inline {
@@ -1086,11 +1016,23 @@ impl DaemonState {
                 same_origin,
                 respect_robots,
                 format,
+                rps,
             } => {
+                if rps.is_some_and(|rate| !rate.is_finite() || rate <= 0.0) {
+                    return IpcResponse::Error {
+                        diagnostic: ActionDiagnostic {
+                            code: DiagnosticCode::InvalidQuery,
+                            message: "--rps must be a finite number greater than 0".into(),
+                            target: None,
+                            blocking_ref: None,
+                            suggested_ref: None,
+                        },
+                    };
+                }
                 if let Err(d) = apply_session_policy_and_transport(session, &req).await {
                     return IpcResponse::Error { diagnostic: d };
                 }
-                let value = run_polite_crawl(
+                let value = run_polite_crawl_with_rps(
                     &session.net.clone(),
                     url,
                     *max_pages,
@@ -1098,6 +1040,7 @@ impl DaemonState {
                     *same_origin,
                     *respect_robots,
                     *format,
+                    *rps,
                 )
                 .await;
                 return IpcResponse::Json { value };
@@ -1325,26 +1268,6 @@ impl DaemonState {
     }
 }
 
-fn batch_has_global_command(command: &IpcCommand, options: &farsite_proto::RequestOptions) -> bool {
-    let Ok(prepared) = crate::dispatch::prepare_batch_step(command.clone(), options) else {
-        return false;
-    };
-    let command = &prepared.command;
-    match command {
-        IpcCommand::Batch { commands } => commands.iter()
-            .any(|command| batch_has_global_command(command, &prepared.options)),
-        IpcCommand::DaemonStatus
-        | IpcCommand::DaemonStop
-        | IpcCommand::SessionList
-        | IpcCommand::SessionClose { .. }
-        | IpcCommand::SessionCloseAll
-        | IpcCommand::SessionDetach { .. }
-        | IpcCommand::Install { .. }
-        | IpcCommand::InstallList => true,
-        _ => false,
-    }
-}
-
 async fn run_with_request_deadline<F>(timeout_ms: u64, future: F) -> Result<IpcResponse, ()>
 where
     F: std::future::Future<Output = IpcResponse>,
@@ -1363,197 +1286,6 @@ mod request_deadline_tests {
     }
 }
 
-pub(crate) fn resolve_request_paths(req: &mut IpcRequest, caller_cwd: &str) {
-    let cwd = farsite_proto::normalize_os_path(caller_cwd);
-    if !cwd.is_absolute() {
-        return;
-    }
-    let resolve = |value: &mut String| {
-        let mut path = farsite_proto::normalize_os_path(value);
-        if !path.is_absolute() {
-            path = farsite_proto::normalize_os_path(&farsite_proto::format_display_path(
-                &cwd.join(path),
-            ));
-        }
-        *value = farsite_proto::format_display_path(&path);
-    };
-    let optional = |path: &mut Option<String>| {
-        if let Some(path) = path {
-            resolve(path);
-        }
-    };
-    optional(&mut req.options.profile_dir);
-    optional(&mut req.options.state_path);
-    optional(&mut req.options.fake_audio);
-    req.options.extensions.iter_mut().for_each(resolve);
-    for cert in &mut req.options.client_certificates {
-        optional(&mut cert.cert_path);
-        optional(&mut cert.key_path);
-        optional(&mut cert.pfx_path);
-    }
-    if let Some(capture) = &mut req.options.capture {
-        optional(&mut capture.out);
-    }
-    if let Some(listen) = &mut req.options.listen {
-        optional(&mut listen.out);
-    }
-    resolve_command_paths(&mut req.command, &resolve);
-}
-
-fn resolve_command_paths(command: &mut IpcCommand, resolve: &impl Fn(&mut String)) {
-    use farsite_proto::{ActionOp, AssertOp, DownloadOp, EnvOp, FileChooserOp, NetOp, ProbeOp};
-    let optional = |path: &mut Option<String>| {
-        if let Some(path) = path {
-            resolve(path);
-        }
-    };
-    match command {
-        IpcCommand::Batch { commands } => {
-            for cmd in commands {
-                resolve_command_paths(cmd, resolve);
-            }
-        }
-        IpcCommand::BatchStep(step) => {
-            if let Some(path) = &mut step.options.state_path { resolve(path); }
-            resolve_batch_json_paths(&mut step.command, resolve);
-        }
-        IpcCommand::Assert { op, .. } => {
-            let mut op = op;
-            while let AssertOp::Not { inner } = op {
-                op = inner;
-            }
-            if let AssertOp::Snapshot { baseline, .. } = op {
-                resolve(baseline);
-            }
-        }
-        IpcCommand::Shot(opts) => optional(&mut opts.out),
-        IpcCommand::Listen(opts) => optional(&mut opts.out),
-        IpcCommand::Pdf(opts) => resolve(&mut opts.path),
-        IpcCommand::DiffShot { baseline, out, .. } => {
-            resolve(baseline);
-            optional(out);
-        }
-        IpcCommand::StorageStateSave { path }
-        | IpcCommand::StorageStateLoad { path }
-        | IpcCommand::Har { path, .. }
-        | IpcCommand::ExportRecipe { path, .. }
-        | IpcCommand::Replay { path }
-        | IpcCommand::Env {
-            op: EnvOp::Load { path },
-        }
-        | IpcCommand::Net {
-            op: NetOp::ReplayHar { path, .. },
-        }
-        | IpcCommand::Trace {
-            op: TraceOp::Inspect { path, .. },
-        }
-        | IpcCommand::Trace {
-            op: TraceOp::Stop { out: path },
-        }
-        | IpcCommand::Act {
-            action: ActionOp::Upload { path },
-            ..
-        }
-        | IpcCommand::Video {
-            op: farsite_proto::VideoOp::Start { path, .. },
-        } => resolve(path),
-        IpcCommand::Act {
-            action: ActionOp::UploadFiles { paths },
-            ..
-        }
-        | IpcCommand::FileChooser {
-            op: FileChooserOp::Set { paths },
-        } => paths.iter_mut().for_each(resolve),
-        IpcCommand::Download {
-            op: DownloadOp::Trigger { out, .. } | DownloadOp::Wait { out, .. },
-        }
-        | IpcCommand::Probe(ProbeOp::Refs { out, .. })
-        | IpcCommand::Speech { wav_out: out, .. }
-        | IpcCommand::AddStyleTag { path: out, .. }
-        | IpcCommand::AddScriptTag { path: out, .. }
-        | IpcCommand::Extract { out, .. }
-        | IpcCommand::Collect { out, .. }
-        | IpcCommand::Handoff { save_state: out, .. }
-        | IpcCommand::Net {
-            op: NetOp::Intercept { body_file: out, .. },
-        } => optional(out),
-        IpcCommand::Cassette {
-            op: farsite_proto::CassetteOp::Record { path } | farsite_proto::CassetteOp::Replay { path, .. },
-        } => resolve(path),
-        _ => {}
-    }
-}
-
-/// Declarative steps may contain unresolved refs; handle their path-bearing fields
-/// without deserializing the target or changing placeholder strings.
-fn resolve_batch_json_paths(value: &mut serde_json::Value, resolve: &impl Fn(&mut String)) {
-    let kind = value["type"].as_str().unwrap_or_default().to_owned();
-    if kind == "batch" {
-        if let Some(commands) = value["commands"].as_array_mut() {
-            for command in commands {
-                resolve_batch_json_paths(command, resolve);
-            }
-        }
-        return;
-    }
-    if kind == "batch_step" {
-        resolve_batch_json_paths(&mut value["command"], resolve);
-        return;
-    }
-    let (container, field) = match kind.as_str() {
-        "storage_state_save" | "storage_state_load" | "har" | "export_recipe" | "replay"
-        | "pdf" | "add_style_tag" | "add_script_tag" => (value, "path"),
-        "shot" | "listen" | "diff_shot" | "probe" => {
-            if kind == "diff_shot" && let Some(path) = value["baseline"].as_str() {
-                let mut path = path.to_owned();
-                resolve(&mut path);
-                value["baseline"] = path.into();
-            }
-            (value, "out")
-        }
-        "speech" => (value, "wav_out"),
-        "extract" | "collect" => (value, "out"),
-        "handoff" => (value, "save_state"),
-        "env" | "video" | "cassette" => (&mut value["op"], "path"),
-        "trace" => {
-            let op = &mut value["op"];
-            let field = if op["op"] == "stop" { "out" } else { "path" };
-            (op, field)
-        }
-        "net" => {
-            let op = &mut value["op"];
-            let field = if op["cmd"] == "intercept" { "body_file" } else { "path" };
-            (op, field)
-        }
-        "download" => (&mut value["op"], "out"),
-        "assert" => {
-            let mut op = &mut value["op"];
-            while op["op"] == "not" {
-                op = &mut op["inner"];
-            }
-            (op, "baseline")
-        },
-        "act" => (&mut value["action"], "path"),
-        "file_chooser" => (&mut value["op"], "paths"),
-        _ => return,
-    };
-    if let Some(path) = container.get_mut(field).and_then(|field| field.as_str().map(ToOwned::to_owned)) {
-        let mut path = path;
-        resolve(&mut path);
-        container[field] = path.into();
-    }
-    if matches!(kind.as_str(), "act" | "file_chooser")
-        && let Some(paths) = container.get_mut("paths").and_then(serde_json::Value::as_array_mut)
-    {
-        for path in paths {
-            if let Some(raw) = path.as_str() {
-                let mut raw = raw.to_owned();
-                resolve(&mut raw);
-                *path = raw.into();
-            }
-        }
-    }
-}
 
 fn idle_hosts<H>(hosts: &HostRegistry<H>) -> Vec<OwnedMutexGuard<H>> {
     hosts
@@ -1602,6 +1334,7 @@ impl Drop for ActiveSession<'_> {
     }
 }
 
+
 fn diag_err(code: DiagnosticCode, message: impl Into<String>) -> ActionDiagnostic {
     ActionDiagnostic {
         code,
@@ -1615,28 +1348,29 @@ fn diag_err(code: DiagnosticCode, message: impl Into<String>) -> ActionDiagnosti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    #[test]
-    fn declarative_upload_paths_resolve_without_consuming_reference_placeholders() {
-        let sandbox = farsite_testkit::TestSandbox::new("batch-path");
-        let cwd = farsite_proto::format_display_path(sandbox.path());
-        let mut req = IpcRequest {
-            command: IpcCommand::BatchStep(farsite_proto::BatchStep {
-                command: json!({
-                    "type": "act", "target": "$last_ref",
-                    "action": {"op": "upload_files", "paths": ["a.txt", "b.txt"]}
-                }),
-                options: Default::default(),
-            }),
-            options: Default::default(),
-        };
-        resolve_request_paths(&mut req, &cwd);
-        let IpcCommand::BatchStep(step) = req.command else { panic!("batch step changed type") };
-        assert_eq!(step.command["target"], "$last_ref");
-        assert_eq!(step.command["action"]["paths"], json!([
-            farsite_proto::format_display_path(&sandbox.path().join("a.txt")),
-            farsite_proto::format_display_path(&sandbox.path().join("b.txt")),
-        ]));
+    #[tokio::test]
+    async fn requests_for_different_sessions_do_not_wait_on_one_session_lock() {
+        tokio::task::LocalSet::new().run_until(async {
+            let state = Arc::new(DaemonState::new(DaemonConfig::default()));
+            let held = state.get_session("slow", true, None).unwrap().unwrap().lock_owned().await;
+            let request = |id: &str| IpcRequest {
+                options: farsite_proto::RequestOptions { session: Some(id.into()), ..Default::default() },
+                command: IpcCommand::Net { op: farsite_proto::NetOp::RouteList },
+            };
+            let first_state = Arc::clone(&state);
+            let first = tokio::task::spawn_local(async move {
+                first_state.dispatch_request(request("slow")).await
+            });
+            tokio::task::yield_now().await;
+            let second = tokio::time::timeout(
+                Duration::from_secs(1),
+                state.dispatch_request(request("fast")),
+            ).await.unwrap();
+            assert!(matches!(second, IpcResponse::Json { .. }));
+            drop(held);
+            assert!(matches!(first.await.unwrap(), IpcResponse::Json { .. }));
+        }).await;
     }
+
 }

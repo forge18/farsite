@@ -24,6 +24,53 @@ struct VaultEntry {
     bound_origin: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct StorageStateEnvelope {
+    farsite_encrypted_state: u32,
+    nonce_b64: String,
+    ciphertext_b64: String,
+    mac_b64: String,
+    context: String,
+}
+const STORAGE_STATE_CONTEXT: &str = "farsite-storage-state-v1";
+
+pub fn encrypt_storage_state(plain_json: &str) -> Result<String, String> {
+    encrypt_storage_state_at(&default_vault_path(), plain_json)
+}
+pub fn decrypt_storage_state_if_encrypted(raw: &str) -> Result<String, String> {
+    decrypt_storage_state_at(&default_vault_path(), raw)
+}
+fn encrypt_storage_state_at(vault_path: &Path, plain_json: &str) -> Result<String, String> {
+    let key = load_or_create_key(vault_path)?;
+    let (enc_key, mac_key) = derive_subkeys(&key);
+    let entry = encrypt_entry(&enc_key, &mac_key, plain_json.as_bytes(), Some(STORAGE_STATE_CONTEXT))?;
+    serde_json::to_string(&StorageStateEnvelope {
+        farsite_encrypted_state: 1,
+        nonce_b64: entry.nonce_b64,
+        ciphertext_b64: entry.ciphertext_b64,
+        mac_b64: entry.mac_b64,
+        context: STORAGE_STATE_CONTEXT.into(),
+    }).map_err(|e| format!("encode encrypted storage state: {e}"))
+}
+fn decrypt_storage_state_at(vault_path: &Path, raw: &str) -> Result<String, String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else { return Ok(raw.into()); };
+    if value.get("farsite_encrypted_state").is_none() { return Ok(raw.into()); }
+    let envelope: StorageStateEnvelope = serde_json::from_value(value).map_err(|e| format!("invalid encrypted storage state: {e}"))?;
+    if envelope.farsite_encrypted_state != 1 || envelope.context != STORAGE_STATE_CONTEXT { return Err("unsupported encrypted storage-state envelope".into()); }
+    let entry = VaultEntry { nonce_b64: envelope.nonce_b64, ciphertext_b64: envelope.ciphertext_b64, mac_b64: envelope.mac_b64, bound_origin: Some(STORAGE_STATE_CONTEXT.into()) };
+    let key = load_existing_key(vault_path)?;
+    let (enc_key, mac_key) = derive_subkeys(&key);
+    decrypt_entry("storage-state", &entry, &enc_key, &mac_key, 3)
+}
+pub fn known_secret_values() -> Vec<String> {
+    let path = default_vault_path();
+    if !path.is_file() { return Vec::new(); }
+    let Ok(store) = load_store(&path) else { return Vec::new(); };
+    let Ok(key) = load_existing_key(&path) else { return Vec::new(); };
+    let (enc_key, mac_key) = if store.version >= 2 { derive_subkeys(&key) } else { (key, key) };
+    store.entries.iter().filter_map(|(name, entry)| decrypt_entry(name, entry, &enc_key, &mac_key, store.version).ok()).collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultResolveError {
     OriginMismatch(String),
@@ -279,6 +326,13 @@ fn load_or_create_key(vault_path: &Path) -> Result<[u8; 32], String> {
     }
     let key = random_bytes::<32>()?;
     write_owner_only_file(&key_path, &key, true).map_err(|e| format!("write vault key: {e}"))?;
+    Ok(key)
+}
+fn load_existing_key(vault_path: &Path) -> Result<[u8; 32], String> {
+    let raw = std::fs::read(vault_path.with_extension("key")).map_err(|e| format!("read vault key: {e}"))?;
+    if raw.len() != 32 { return Err("invalid vault key length".into()); }
+    let mut key = [0; 32];
+    key.copy_from_slice(&raw);
     Ok(key)
 }
 
@@ -547,6 +601,7 @@ fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn normalize_vault_origin_strips_default_ports_and_rejects_bad_schemes() {
@@ -556,5 +611,25 @@ mod tests {
         assert!(normalize_vault_origin("javascript:alert(1)").is_err());
         assert!(normalize_vault_origin("file:///etc/passwd").is_err());
         assert!(normalize_vault_origin("   ").is_err());
+    }
+    #[test]
+    fn encrypted_storage_state_round_trips_and_plain_json_passes_through() {
+        let sandbox = farsite_testkit::TestSandbox::new("vault-storage-state");
+        let path = sandbox.path().join("vault.json");
+        let plain = r#"{"cookies":[],"origins":[]}"#;
+        let encrypted = encrypt_storage_state_at(&path, plain).unwrap();
+        assert_eq!(decrypt_storage_state_at(&path, &encrypted).unwrap(), plain);
+        assert_eq!(decrypt_storage_state_at(&path, plain).unwrap(), plain);
+    }
+    #[test]
+    fn encrypted_storage_state_rejects_tampering() {
+        let sandbox = farsite_testkit::TestSandbox::new("vault-storage-tamper");
+        let path = sandbox.path().join("vault.json");
+        let raw = encrypt_storage_state_at(&path, "{}").unwrap();
+        let mut envelope: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        envelope["ciphertext_b64"] = json!("AAAA");
+        assert!(decrypt_storage_state_at(&path, &envelope.to_string()).is_err());
+        std::fs::write(path.with_extension("key"), [9u8; 32]).unwrap();
+        assert!(decrypt_storage_state_at(&path, &raw).is_err());
     }
 }

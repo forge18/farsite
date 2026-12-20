@@ -145,11 +145,12 @@ pub(super) fn convert_vault(op: &VaultSubcommand) -> IpcCommand {
 
 pub(super) fn convert_emulate(args: &EmulateArgs, grant_permissions: &[String]) -> Result<IpcCommand, CliError> {
     let EmulateArgs {
-        viewport, dpr, mobile, touch, landscape, color_scheme, reduced_motion, throttle, ua,
+        device, viewport, dpr, mobile, touch, landscape, color_scheme, reduced_motion, throttle, ua,
         locale, tz, geo, offline, prefers_contrast, forced_colors, clear_permissions, media,
         cpu_throttle,
     } = args;
     Ok(IpcCommand::Emulate(EmulateConfig {
+        device: device.clone(),
         viewport: viewport.as_deref().map(parse_viewport).transpose()?,
         dpr: *dpr,
         is_mobile: *mobile,

@@ -11,8 +11,8 @@ use crate::har::{parse_har_to_mocks, sanitize_har_json};
 use crate::session_state::Session;
 use farsite_net::MockRule;
 use farsite_proto::{
-    ActionDiagnostic, ActionOp, DiagnosticCode, DownloadOp, EngineKind, EnvOp, IpcCommand, IpcRequest,
-    IpcResponse, NetOp,
+    ActionDiagnostic, ActionOp, DiagnosticCode, DownloadOp, EngineKind, EnvOp, ExtensionOp,
+    IpcCommand, IpcRequest, IpcResponse, NetOp,
 };
 use farsite_scan::{
     scan_page_and_network, synthesize_api_actions, synthesize_api_actions_from_exchanges,
@@ -22,6 +22,35 @@ use farsite_semantic::SemanticOptions;
 use std::time::Duration;
 
 const HTTP_REQUEST_ID_BASE: u64 = 1 << 40;
+
+fn clean_extension_path(path: Option<&str>) -> Result<String, &'static str> {
+    let path = path.unwrap_or("popup.html");
+    if path.is_empty()
+        || path.contains("..")
+        || path.contains("://")
+        || path.contains(':')
+        || path.starts_with('/')
+        || path.contains('\\')
+    {
+        return Err("extension popup path must be a clean relative path");
+    }
+    let clean = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    if clean.is_empty() {
+        Err("extension popup path must not be empty")
+    } else {
+        Ok(clean)
+    }
+}
+
+fn valid_extension_id(id: &str) -> bool {
+    let chromium_id = id.len() == 32 && id.bytes().all(|byte| (b'a'..=b'p').contains(&byte));
+    let simple_id = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    chromium_id || simple_id
+}
 
 pub(super) async fn dispatch_net_cmd(
     session: &mut Session,
@@ -132,6 +161,100 @@ pub(super) async fn dispatch_net_cmd(
                     })
                     .unwrap_or_else(|diagnostic| IpcResponse::Error { diagnostic }),
             )
+        }
+        IpcCommand::Extension { op } => {
+            if engine != EngineKind::Chrome {
+                return Some(IpcResponse::Error {
+                    diagnostic: diag(DiagnosticCode::Detached, "extension commands require --engine chrome"),
+                });
+            }
+            let tab = match EngineTab::from_session(session, engine) {
+                Ok(tab) => tab,
+                Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }),
+            };
+            let EngineTab::Chrome(tab) = tab else {
+                return Some(IpcResponse::Error {
+                    diagnostic: diag(DiagnosticCode::Detached, "extension commands require --engine chrome"),
+                });
+            };
+            Some(match op {
+                ExtensionOp::List => match tab.extension_targets().await {
+                    Ok(targets) => IpcResponse::Json {
+                        value: json!({ "count": targets.len(), "targets": targets }),
+                    },
+                    Err(error) => IpcResponse::Error {
+                        diagnostic: diag(DiagnosticCode::Detached, error.to_string()),
+                    },
+                },
+                ExtensionOp::Eval { target, expr } => {
+                    match tab.extension_targets().await {
+                        Ok(targets) => {
+                            let selected = targets.iter().find(|entry| {
+                                let target_id = entry["target_id"].as_str().unwrap_or_default();
+                                let extension_id = entry["extension_id"].as_str();
+                                target.as_ref().is_none_or(|selector| {
+                                    target_id.starts_with(selector)
+                                        || extension_id == Some(selector.as_str())
+                                })
+                            });
+                            if let Some(selected) = selected {
+                                let target_id = selected["target_id"].as_str().unwrap_or_default();
+                                match tab.eval_in_target(target_id, expr).await {
+                                    Ok(result) => IpcResponse::Json {
+                                        value: json!({ "target_id": target_id, "result": result }),
+                                    },
+                                    Err(error) => IpcResponse::Error {
+                                        diagnostic: diag(DiagnosticCode::Detached, error.to_string()),
+                                    },
+                                }
+                            } else {
+                                IpcResponse::Error {
+                                    diagnostic: diag(
+                                        DiagnosticCode::InvalidQuery,
+                                        target.as_ref().map_or_else(
+                                            || "no extension targets found".to_owned(),
+                                            |target| format!("no extension target matches '{target}'"),
+                                        ),
+                                    ),
+                                }
+                            }
+                        }
+                        Err(error) => IpcResponse::Error {
+                            diagnostic: diag(DiagnosticCode::Detached, error.to_string()),
+                        },
+                    }
+                }
+                ExtensionOp::OpenPopup { extension_id, path } => {
+                    if !valid_extension_id(extension_id) {
+                        return Some(IpcResponse::Error {
+                            diagnostic: diag(DiagnosticCode::InvalidQuery, "invalid extension ID"),
+                        });
+                    }
+                    let path = match clean_extension_path(path.as_deref()) {
+                        Ok(path) => path,
+                        Err(message) => {
+                            return Some(IpcResponse::Error {
+                                diagnostic: diag(DiagnosticCode::InvalidQuery, message),
+                            });
+                        }
+                    };
+                    let url = format!("chrome-extension://{extension_id}/{path}");
+                    match tab.navigate(&url, Duration::from_secs(5), SemanticOptions::default()).await {
+                        Ok(()) => IpcResponse::Json {
+                            value: json!({
+                                "opened": true,
+                                "extension_id": extension_id,
+                                "path": path,
+                                "url": tab.url(),
+                                "title": tab.title(),
+                            }),
+                        },
+                        Err(error) => IpcResponse::Error {
+                            diagnostic: diag(DiagnosticCode::Detached, error.to_string()),
+                        },
+                    }
+                }
+            })
         }
         IpcCommand::WorkerEval { worker_id, expr } => {
             let result = match EngineTab::from_session(session, engine) {

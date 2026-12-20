@@ -7,7 +7,8 @@
 
 use crate::common::{eval_text, shared_daemon, standalone_daemon, req};
 use farsite_proto::{
-    AssertOp, CoverageOp, EmulateConfig, FindQuery, FrameOp, GetProp, IpcCommand, IpcResponse,
+    A11yOptions, AssertOp, CoverageOp, EmulateConfig, FindQuery, FrameOp, GetProp, IpcCommand,
+    IpcResponse,
     IsState, MouseOp, NetOp, PdfOptions, RequestOptions, ShotOptions, SnapshotRef, StorageOp,
     StorageScope, WaitSpec,
 };
@@ -242,7 +243,7 @@ async fn session_list_and_close_all_report_daemon_lifecycle() {
     let opts = RequestOptions::default();
     let base = spawn_checkout_server().await;
     assert!(matches!(daemon.handle_request(req(IpcCommand::Open { url: base, headed: false }, opts.clone())).await, IpcResponse::Map(_)));
-    let IpcResponse::Json { value: sl } = daemon.handle_request(req(IpcCommand::SessionList, opts.clone())).await else { panic!("expected SessionList"); };
+    let IpcResponse::Json { value: sl } = daemon.handle_request(req(IpcCommand::SessionList { owner: None }, opts.clone())).await else { panic!("expected SessionList"); };
     assert_eq!(sl["count"], 1);
     let IpcResponse::Json { value: ca } = daemon.handle_request(req(IpcCommand::SessionCloseAll, opts)).await else { panic!("expected SessionCloseAll"); };
     assert_eq!((&ca["closed"], &ca["active_sessions"]), (&serde_json::json!(1), &serde_json::json!(0)));
@@ -262,4 +263,39 @@ async fn set_content_creates_a_real_chrome_tab_in_a_fresh_session() {
     let IpcResponse::Json { value } = daemon.handle_request(req(IpcCommand::Perf, opts)).await
         else { panic!("expected real tab perf"); };
     assert_eq!(value["engine"], "chrome");
+}
+
+#[tokio::test]
+async fn keyboard_a11y_reports_tab_order_unreachable_controls_and_dialogs() {
+    let mut daemon = shared_daemon("keyboard-a11y").await;
+    let opts = RequestOptions::default();
+    let html = r#"<html><head><title>Keyboard checks</title></head><body><main><div tabindex="5">Skip</div><div role="button">Press</div><dialog open></dialog></main></body></html>"#;
+    let _ = daemon
+        .handle_request(req(
+            IpcCommand::SetContent { html: html.into() },
+            opts.clone(),
+        ))
+        .await;
+    let IpcResponse::Json { value } = daemon
+        .handle_request(req(
+            IpcCommand::A11y(A11yOptions {
+                check_keyboard: true,
+                ..A11yOptions::default()
+            }),
+            opts,
+        ))
+        .await
+    else {
+        panic!("expected keyboard a11y Json");
+    };
+    let rules: Vec<_> = value["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["rule"].as_str())
+        .collect();
+    for expected in ["tabindex-positive", "keyboard-unreachable", "dialog-focus-trap"] {
+        assert!(rules.contains(&expected), "missing {expected} in {rules:?}");
+    }
+    assert_eq!(value["violation_count"], rules.len());
 }

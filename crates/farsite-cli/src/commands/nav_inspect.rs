@@ -9,7 +9,11 @@ use farsite_proto::{
 #[derive(Debug, Subcommand)]
 pub enum SessionSubcommand {
     /// List all active isolated sessions and their open tab counts
-    List,
+    List {
+        /// Filter sessions by owner tag
+        #[arg(long)]
+        owner: Option<String>,
+    },
     /// Immediately close a session and release its tabs/browser contexts
     Close { name: Option<String> },
     /// Immediately close every active session and terminate managed browser processes
@@ -194,6 +198,9 @@ pub struct FindArgs {
 
 #[derive(Debug, Args)]
 pub struct EmulateArgs {
+    /// Named device preset (e.g. `iPhone 15`, `Pixel 8`, `iPad Air`, `Desktop Safari`)
+    #[arg(long)]
+    pub device: Option<String>,
     #[arg(long)]
     pub viewport: Option<String>,
     #[arg(long)]
@@ -230,6 +237,29 @@ pub struct EmulateArgs {
     pub media: Option<String>,
     #[arg(long = "cpu-throttle")]
     pub cpu_throttle: Option<f32>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ExtensionSubcommand {
+    /// List loaded browser extension service workers and background pages
+    List,
+    /// Evaluate JavaScript inside a Chrome MV3 extension service worker / background page
+    Eval {
+        /// Expression to evaluate
+        expr: String,
+        /// Optional extension ID or target ID prefix (defaults to first extension target)
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Open a Chrome extension popup page (`chrome-extension://<id>/<path>`) in the active session
+    #[command(name = "open-popup")]
+    OpenPopup {
+        /// Extension ID (32-char Chrome extension ID)
+        extension_id: String,
+        /// Popup HTML path inside the extension (default `popup.html`)
+        #[arg(long)]
+        path: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -313,10 +343,26 @@ pub enum WindowSubcommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliSkillTarget {
+    Claude,
+    Codex,
+    Agents,
+    All,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum SkillSubcommand {
     /// Print the embedded `SKILL.md` teaching coding agents how to use `farsite` via CLI
     Print,
+    /// Install the embedded `SKILL.md` into agent skill directories (`claude`, `codex`, `agents`, or `all`)
+    Install {
+        #[arg(long, value_enum, default_value_t = CliSkillTarget::Agents)]
+        target: CliSkillTarget,
+        /// Optional custom destination directory override
+        #[arg(long)]
+        dir: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -350,6 +396,18 @@ pub enum DaemonSubcommand {
     Status,
     /// Gracefully stop the daemon and all child browser processes
     Stop,
+    /// Tail the rotating daemon log file
+    Logs {
+        /// Number of recent lines to return (default 100)
+        #[arg(long)]
+        lines: Option<usize>,
+    },
+    /// Stop accepting new sessions and wait for active sessions to close before exiting
+    Drain {
+        /// Maximum time in ms to wait for active sessions (default 30000)
+        #[arg(long = "timeout-ms")]
+        timeout_ms: Option<u64>,
+    },
     /// Run the daemon process in the foreground (used internally by auto-start)
     #[command(hide = true)]
     Run,
@@ -478,7 +536,12 @@ pub enum EnvSubcommand {
 
 #[derive(Debug, Subcommand)]
 pub enum StorageStateSubcommand {
-    Save { path: String },
+    Save {
+        path: String,
+        /// Encrypt saved storage state with the local Vault key
+        #[arg(long)]
+        encrypt: bool,
+    },
     Load { path: String },
 }
 

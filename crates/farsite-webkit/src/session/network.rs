@@ -4,7 +4,7 @@ use super::{WebKitNetworkEntry, WebKitStorageState, WebKitTab, diag_err};
 use crate::transport::WebKitError;
 use base64::Engine as _;
 use farsite_net::MockRule;
-use farsite_paint::{RenderedFrame, decode_image_to_frame, encode_frame_as_pdf_with_options};
+use farsite_paint::{RenderedFrame, decode_image_to_frame};
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, DialogAction, EmulateConfig, HttpPolicy, PdfOptions,
     SnapshotRef, WindowOp,
@@ -92,6 +92,13 @@ impl WebKitTab {
     }
 
     pub async fn print_pdf_with_options(&self, opts: &PdfOptions) -> Result<Vec<u8>, WebKitError> {
+        let margins_pt = match opts.margin.as_deref() {
+            Some(spec) => parse_pdf_margins_pt(spec).ok_or_else(|| WebKitError::Protocol {
+                error: "invalid_margin".into(),
+                message: "PDF margin must use one, two, or four CSS lengths".into(),
+            })?,
+            None => [0.0; 4],
+        };
         let mut params = json!({
             "background": opts.print_background,
             "orientation": if opts.landscape { "landscape" } else { "portrait" },
@@ -105,6 +112,14 @@ impl WebKitTab {
             };
             params["page"] = json!({ "width": w, "height": h });
         }
+        if opts.margin.is_some() {
+            params["margin"] = json!({
+                "top": margins_pt[0] as f64 / 72.0 * 2.54,
+                "right": margins_pt[1] as f64 / 72.0 * 2.54,
+                "bottom": margins_pt[2] as f64 / 72.0 * 2.54,
+                "left": margins_pt[3] as f64 / 72.0 * 2.54,
+            });
+        }
         if self.backend.page().is_none()
             && let Ok(val) = self.backend.driver()?.post("/print", params).await
             && let Some(b64) = val.as_str()
@@ -116,7 +131,9 @@ impl WebKitTab {
         let frame = self
             .capture_frame_with_options(self.backend.page().is_some(), None)
             .await?;
-        encode_frame_as_pdf_with_options(&frame, opts.format.as_deref(), opts.landscape, 0.0)
+        farsite_paint::encode_frame_as_pdf_with_margins(
+            &frame, opts.format.as_deref(), opts.landscape, margins_pt,
+        )
             .map_err(|e| WebKitError::Protocol {
                 error: "pdf_error".into(),
                 message: e.to_string(),
@@ -968,6 +985,51 @@ impl WebKitTab {
 
 fn url_host(url: &str) -> Option<String> {
     reqwest::Url::parse(url).ok()?.host_str().map(str::to_owned)
+}
+
+fn parse_pdf_margins_pt(spec: &str) -> Option<[f32; 4]> {
+    let values = spec.split_whitespace().map(parse_margin_length_pt).collect::<Option<Vec<_>>>()?;
+    match values.as_slice() {
+        [all] => Some([*all; 4]),
+        [vertical, horizontal] => Some([*vertical, *horizontal, *vertical, *horizontal]),
+        [top, right, bottom, left] => Some([*top, *right, *bottom, *left]),
+        _ => None,
+    }
+}
+
+fn parse_margin_length_pt(spec: &str) -> Option<f32> {
+    let lower = spec.trim().to_ascii_lowercase();
+    let (number, factor) = if let Some(value) = lower.strip_suffix("in") {
+        (value, 72.0)
+    } else if let Some(value) = lower.strip_suffix("mm") {
+        (value, 72.0 / 25.4)
+    } else if let Some(value) = lower.strip_suffix("cm") {
+        (value, 72.0 / 2.54)
+    } else if let Some(value) = lower.strip_suffix("px") {
+        (value, 0.75)
+    } else if let Some(value) = lower.strip_suffix("pt") {
+        (value, 1.0)
+    } else {
+        (lower.as_str(), 72.0)
+    };
+    let points = number.trim().parse::<f32>().ok()? * factor;
+    (points.is_finite() && points >= 0.0).then_some(points)
+}
+
+#[cfg(test)]
+mod pdf_margin_tests {
+    use super::parse_pdf_margins_pt;
+
+    #[test]
+    fn parses_pdf_margin_units_and_css_shorthand() {
+        assert_eq!(parse_pdf_margins_pt("1"), Some([72.0; 4]));
+        assert_eq!(parse_pdf_margins_pt("10px 2pt"), Some([7.5, 2.0, 7.5, 2.0]));
+        let margins = parse_pdf_margins_pt("1cm 2mm 3pt 4in").unwrap();
+        assert!((margins[0] - 72.0 / 2.54).abs() < 0.001);
+        assert!((margins[1] - (72.0 / 25.4 * 2.0)).abs() < 0.001);
+        assert_eq!(&margins[2..], &[3.0, 288.0]);
+        assert_eq!(parse_pdf_margins_pt("1in 2in 3in"), None);
+    }
 }
 
 fn merge_emulation(base: &mut EmulateConfig, update: &EmulateConfig) {

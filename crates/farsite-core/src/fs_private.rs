@@ -43,7 +43,10 @@ pub fn create_owner_only_dir(path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(path)
+    builder.create(path)?;
+    #[cfg(windows)]
+    restrict_windows_owner_acl(path)?;
+    Ok(())
 }
 
 /// Stage sensitive output in a private sibling, then publish it atomically.
@@ -62,6 +65,8 @@ pub fn write_owner_only_file(path: &Path, bytes: &[u8], create_new: bool) -> std
     }
     let mut file = options.open(&staging)?;
     let result = (|| {
+        #[cfg(windows)]
+        restrict_windows_owner_acl(&staging)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -73,6 +78,10 @@ pub fn write_owner_only_file(path: &Path, bytes: &[u8], create_new: bool) -> std
     })();
     if create_new || result.is_err() {
         let _ = std::fs::remove_file(&staging);
+    }
+    #[cfg(windows)]
+    if result.is_ok() {
+        restrict_windows_owner_acl(path)?;
     }
     result
 }
@@ -124,10 +133,94 @@ pub fn open_socket_lock(socket: &Path, suffix: &str) -> std::io::Result<File> {
     }
     let mut path = socket.as_os_str().to_os_string();
     path.push(suffix);
-    OpenOptions::new()
+    let lock_path = Path::new(&path);
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path)
+        .open(lock_path)?;
+    #[cfg(windows)]
+    restrict_windows_owner_acl(lock_path)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+pub fn restrict_windows_owner_acl(path: &Path) -> std::io::Result<()> {
+    windows_acl::restrict(path)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_acl {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    type Handle = *mut c_void;
+    type Sid = *mut c_void;
+    type Bool = i32;
+    type Dword = u32;
+    #[repr(C)]
+    struct SidAndAttributes { sid: Sid, attributes: Dword }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: Handle, access: Dword, token: *mut Handle) -> Bool;
+        fn GetTokenInformation(token: Handle, class: Dword, buffer: *mut c_void, length: Dword, needed: *mut Dword) -> Bool;
+        fn ConvertSidToStringSidW(sid: Sid, text: *mut *mut u16) -> Bool;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text: *const u16, revision: Dword, descriptor: *mut *mut c_void, size: *mut Dword) -> Bool;
+        fn GetSecurityDescriptorDacl(descriptor: *mut c_void, present: *mut Bool, dacl: *mut *mut c_void, defaulted: *mut Bool) -> Bool;
+        fn SetNamedSecurityInfoW(name: *mut u16, object_type: Dword, information: Dword, owner: Sid, group: Sid, dacl: *mut c_void, sacl: *mut c_void) -> Dword;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> Handle;
+        fn CloseHandle(handle: Handle) -> Bool;
+        fn LocalFree(memory: Handle) -> Handle;
+    }
+
+    pub(super) fn restrict(path: &Path) -> std::io::Result<()> {
+        const TOKEN_QUERY: Dword = 0x0008;
+        const TOKEN_USER: Dword = 1;
+        const SE_FILE_OBJECT: Dword = 1;
+        const ACL_INFO: Dword = 0x0000_0004 | 0x8000_0000;
+        let directory = std::fs::metadata(path)?.is_dir();
+        let fail = || std::io::Error::last_os_error();
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 { return Err(fail()); }
+        let result = (|| {
+            let mut needed = 0;
+            unsafe { GetTokenInformation(token, TOKEN_USER, std::ptr::null_mut(), 0, &mut needed); }
+            if needed == 0 { return Err(fail()); }
+            let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+            let mut buffer = vec![0usize; words];
+            if unsafe { GetTokenInformation(token, TOKEN_USER, buffer.as_mut_ptr().cast(), needed, &mut needed) } == 0 { return Err(fail()); }
+            let user = buffer.as_ptr().cast::<SidAndAttributes>();
+            let mut sid_text = std::ptr::null_mut();
+            if unsafe { ConvertSidToStringSidW((*user).sid, &mut sid_text) } == 0 { return Err(fail()); }
+            let sid = unsafe {
+                let mut len = 0;
+                while *sid_text.add(len) != 0 { len += 1; }
+                std::string::String::from_utf16(std::slice::from_raw_parts(sid_text, len)).map_err(|_| fail())?
+            };
+            unsafe { LocalFree(sid_text.cast()); }
+            let acl = if directory { "D:P(A;OICI;FA;;;" } else { "D:P(A;;FA;;;" };
+            let sddl: Vec<u16> = format!("{acl}{sid})").encode_utf16().chain(Some(0)).collect();
+            let mut descriptor = std::ptr::null_mut();
+            if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) } == 0 { return Err(fail()); }
+            let mut present = 0;
+            let mut defaulted = 0;
+            let mut dacl = std::ptr::null_mut();
+            let got_dacl = unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) };
+            let status = if got_dacl == 0 || present == 0 { 1 } else {
+                let mut name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+                unsafe { SetNamedSecurityInfoW(name.as_mut_ptr(), SE_FILE_OBJECT, ACL_INFO, std::ptr::null_mut(), std::ptr::null_mut(), dacl, std::ptr::null_mut()) }
+            };
+            unsafe { LocalFree(descriptor); }
+            if status == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(status as i32)) }
+        })();
+        unsafe { CloseHandle(token); }
+        result
+    }
 }

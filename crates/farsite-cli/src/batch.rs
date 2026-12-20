@@ -57,39 +57,79 @@ pub fn parse_batch_input(raw: &str) -> Result<Vec<IpcCommand>, CliError> {
 fn parse_batch_line(line: &str) -> Result<IpcCommand, CliError> {
     let invalid = |error: serde_json::Error| CliError::InvalidArgument(error.to_string());
     if line.starts_with('{') {
-        let value: Value = serde_json::from_str(line).map_err(invalid)?;
+        let mut value: Value = serde_json::from_str(line).map_err(invalid)?;
+        let save_as = value
+            .as_object_mut()
+            .and_then(|object| object.remove("save_as"))
+            .and_then(|name| name.as_str().map(ToString::to_string));
         if value.get("command").is_some() {
-            let step: BatchStep = serde_json::from_value(value).map_err(invalid)?;
+            let mut step: BatchStep = serde_json::from_value(value).map_err(invalid)?;
+            if save_as.is_some() {
+                step.options.save_as = save_as;
+            }
             return Ok(IpcCommand::BatchStep(step));
         }
         if contains_ref_variable(&value) {
             return Ok(IpcCommand::BatchStep(BatchStep {
                 command: value,
-                options: BatchStepOptions::default(),
+                options: BatchStepOptions {
+                    save_as,
+                    ..BatchStepOptions::default()
+                },
             }));
         }
         let command: IpcCommand = serde_json::from_value(value).map_err(invalid)?;
-        return wrap_batch_command(command, BatchStepOptions::default());
+        return wrap_batch_command(
+            command,
+            BatchStepOptions {
+                save_as,
+                ..BatchStepOptions::default()
+            },
+        );
     }
 
-    // Clap expects a SnapshotRef at parse time. Temporarily replace only complete
-    // reference arguments, and restore them in the serialized declarative command.
+    // Clap expects a SnapshotRef at parse time. Replace batch variable tokens
+    // temporarily, then restore them in the serialized declarative command.
     let mut argv = vec!["farsite".to_string()];
     let mut replacements = Vec::new();
-    for mut token in split_batch_line(line)? {
-        let (prefix, value) = token.split_once('=').map_or(("", token.as_str()), |(key, value)| {
-            (key, value)
-        });
-        if is_ref_variable(value) {
-            let sentinel = format!("@g{}:e{}", u64::MAX, replacements.len());
-            let variable = value.to_owned();
-            token = if prefix.is_empty() { sentinel.clone() } else { format!("{prefix}={sentinel}") };
-            replacements.push((sentinel, variable));
+    let mut save_as = None;
+    let mut tokens = split_batch_line(line)?.into_iter();
+    while let Some(token) = tokens.next() {
+        if token == "--save-as" {
+            let name = tokens
+                .next()
+                .ok_or_else(|| CliError::InvalidArgument("--save-as requires a name".into()))?;
+            if save_as.replace(name).is_some() {
+                return Err(CliError::InvalidArgument(
+                    "--save-as may be specified once".into(),
+                ));
+            }
+            continue;
+        }
+        if let Some(name) = token.strip_prefix("--save-as=") {
+            if save_as.replace(name.to_string()).is_some() {
+                return Err(CliError::InvalidArgument(
+                    "--save-as may be specified once".into(),
+                ));
+            }
+            continue;
+        }
+        let mut token = token;
+        let (prefix, value) = token
+            .split_once('=')
+            .map_or(("", token.as_str()), |(key, value)| (key, value));
+        if contains_batch_variable(value) {
+            let replaced = encode_variables(value, &mut replacements);
+            token = if prefix.is_empty() {
+                replaced
+            } else {
+                format!("{prefix}={replaced}")
+            };
         }
         argv.push(token);
     }
-    let sub = Cli::try_parse_from(argv)
-        .map_err(|error| CliError::InvalidArgument(error.to_string()))?;
+    let sub =
+        Cli::try_parse_from(argv).map_err(|error| CliError::InvalidArgument(error.to_string()))?;
     let request = sub.to_ipc_request()?;
     let options = BatchStepOptions {
         session: request.options.session,
@@ -97,7 +137,11 @@ fn parse_batch_line(line: &str) -> Result<IpcCommand, CliError> {
         proxy: request.options.proxy,
         mask_untrusted: request.options.mask_untrusted,
         http_policy: request.options.http_policy,
-        engine: if sub.engine.is_some() || matches!(request.command, IpcCommand::Cdp { .. } | IpcCommand::Bidi { .. }) {
+        engine: if sub.engine.is_some()
+            || matches!(
+                request.command,
+                IpcCommand::Cdp { .. } | IpcCommand::Bidi { .. }
+            ) {
             Some(request.options.engine)
         } else {
             None
@@ -107,6 +151,7 @@ fn parse_batch_line(line: &str) -> Result<IpcCommand, CliError> {
         expect: request.options.expect,
         frame: request.options.frame,
         timeout_ms: request.options.timeout_ms,
+        save_as,
     };
     let mut command = serde_json::to_value(request.command).map_err(invalid)?;
     restore_variables(&mut command, &replacements);
@@ -119,15 +164,58 @@ fn wrap_batch_command(command: IpcCommand, options: BatchStepOptions) -> Result<
     Ok(IpcCommand::BatchStep(BatchStep { command, options }))
 }
 
-fn is_ref_variable(value: &str) -> bool {
-    value == "$last_ref" || value.strip_prefix("$step")
-        .and_then(|value| value.strip_suffix(".ref"))
-        .is_some_and(|index| index.parse::<usize>().is_ok_and(|index| index > 0))
+fn contains_batch_variable(value: &str) -> bool {
+    !batch_variable_spans(value).is_empty()
+}
+
+fn batch_variable_spans(value: &str) -> Vec<(usize, usize)> {
+    let bytes = value.as_bytes();
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'$' {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        index += 1;
+        while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+        {
+            index += 1;
+        }
+        if index == start + 1 {
+            continue;
+        }
+        let name = &value[start + 1..index];
+        if name
+            .strip_prefix("step")
+            .is_some_and(|tail| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()))
+            && value[index..].starts_with(".ref")
+        {
+            index += 4;
+        }
+        spans.push((start, index));
+    }
+    spans
+}
+
+fn encode_variables(value: &str, replacements: &mut Vec<(String, String)>) -> String {
+    let mut encoded = String::new();
+    let mut cursor = 0;
+    for (start, end) in batch_variable_spans(value) {
+        encoded.push_str(&value[cursor..start]);
+        let sentinel = format!("@g{}:e{}", u64::MAX, replacements.len());
+        replacements.push((sentinel.clone(), value[start..end].to_string()));
+        encoded.push_str(&sentinel);
+        cursor = end;
+    }
+    encoded.push_str(&value[cursor..]);
+    encoded
 }
 
 fn contains_ref_variable(value: &Value) -> bool {
     match value {
-        Value::String(value) => is_ref_variable(value),
+        Value::String(value) => contains_batch_variable(value),
         Value::Array(values) => values.iter().any(contains_ref_variable),
         Value::Object(values) => values.values().any(contains_ref_variable),
         _ => false,
@@ -137,21 +225,25 @@ fn contains_ref_variable(value: &Value) -> bool {
 fn restore_variables(value: &mut Value, replacements: &[(String, String)]) {
     match value {
         Value::String(raw) => {
-            if let Some((_, original)) = replacements.iter().find(|(sentinel, _)| sentinel == raw) {
-                raw.clone_from(original);
+            for (sentinel, original) in replacements {
+                *raw = raw.replace(sentinel, original);
             }
         }
         Value::Array(values) => {
-            for value in values { restore_variables(value, replacements); }
+            for value in values {
+                restore_variables(value, replacements);
+            }
         }
         Value::Object(values) => {
-            for value in values.values_mut() { restore_variables(value, replacements); }
+            for value in values.values_mut() {
+                restore_variables(value, replacements);
+            }
         }
         _ => {}
     }
 }
 
-fn split_batch_line(line: &str) -> Result<Vec<String>, CliError> {
+pub(crate) fn split_batch_line(line: &str) -> Result<Vec<String>, CliError> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote = None;
@@ -240,4 +332,53 @@ pub(crate) fn parse_timestamp_ms(raw: &str) -> Result<i64, CliError> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe as i64 - 719_468;
     Ok((days * 86_400 + hour * 3_600 + min * 60 + sec) * 1_000 + ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_save_as_is_stored_on_the_step() {
+        let commands = parse_batch_input("find Save --save-as login_btn").unwrap();
+        let IpcCommand::BatchStep(step) = &commands[0] else {
+            panic!("expected batch step")
+        };
+        assert_eq!(step.options.save_as.as_deref(), Some("login_btn"));
+    }
+
+    #[test]
+    fn declarative_save_as_is_stored_on_the_step() {
+        let commands = parse_batch_input(r#"{"command":{"type":"open","url":"https://app.test","headed":false},"save_as":"home"}"#).unwrap();
+        let IpcCommand::BatchStep(step) = &commands[0] else {
+            panic!("expected batch step")
+        };
+        assert_eq!(step.options.save_as.as_deref(), Some("home"));
+    }
+
+    #[test]
+    fn last_url_and_last_text_are_valid_cli_placeholders() {
+        let commands = parse_batch_input("open $last_url\nfind $last_text").unwrap();
+        let IpcCommand::BatchStep(step) = &commands[0] else {
+            panic!("open step")
+        };
+        assert_eq!(step.command["url"], "$last_url");
+        let IpcCommand::BatchStep(step) = &commands[1] else {
+            panic!("find step")
+        };
+        assert_eq!(step.command["query"], "$last_text");
+    }
+
+    #[test]
+    fn named_and_step_variables_are_valid_cli_placeholders() {
+        let commands = parse_batch_input("act $login_btn click\nact $step1.ref click").unwrap();
+        let IpcCommand::BatchStep(step) = &commands[0] else {
+            panic!("named step")
+        };
+        assert_eq!(step.command["target"], "$login_btn");
+        let IpcCommand::BatchStep(step) = &commands[1] else {
+            panic!("indexed step")
+        };
+        assert_eq!(step.command["target"], "$step1.ref");
+    }
 }

@@ -6,6 +6,7 @@ use crate::external_bridge::{
     check_open_preconditions, check_tab_capacity, finish_origin_bootstrap, load_optional_storage_state_checked, origin_bootstrap, register_chrome_tab, resolve_open_profile, tab_list_entries,
 };
 use crate::har::merged_tab_extra_headers;
+use crate::mtls_proxy::{MtlsProxyGuard, start_browser_mtls_proxy};
 use crate::session_state::Session;
 use farsite_cdp::{
     CdpConnection, ChromeLaunchOptions, ChromeProcess, ChromeStorageState, ChromeTab,
@@ -22,6 +23,7 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 pub struct ChromeHost {
     process: Option<ChromeProcess>,
+    mtls_proxy: Option<MtlsProxyGuard>,
     pub(crate) config: LaunchConfig,
     pub disk_cache_dir: Option<PathBuf>,
 }
@@ -41,6 +43,12 @@ impl ChromeHost {
         viewport: (u32, u32),
     ) -> Result<CdpConnection, ActionDiagnostic> {
         if let Some(endpoint) = self.config.connect.as_deref() {
+            if !self.config.client_certificates.is_empty() {
+                return Err(diag_err(
+                    DiagnosticCode::InvalidQuery,
+                    "--connect cannot be combined with --client-cert",
+                ));
+            }
             if let Some((saved, connection)) = &session.chrome_external
                 && saved == endpoint
                 && connection
@@ -76,7 +84,19 @@ impl ChromeHost {
         {
             self.shutdown().await;
         }
+        if let Some(guard) = &self.mtls_proxy {
+            guard.set_policy(session.net.policy());
+        }
         if self.process.is_none() {
+            if self.mtls_proxy.is_none() {
+                self.mtls_proxy = start_browser_mtls_proxy(
+                    self.config.proxy.as_deref(),
+                    &self.config.client_certificates,
+                    self.config.ignore_https_errors,
+                    &session.net.policy(),
+                )
+                .await?;
+            }
             let config = &self.config;
             let launch_opts = ChromeLaunchOptions {
                 headed: config.headed,
@@ -90,11 +110,17 @@ impl ChromeHost {
                     .fake_audio
                     .as_deref()
                     .map(farsite_proto::normalize_os_path),
+                fake_video: config
+                    .fake_video
+                    .as_deref()
+                    .map(farsite_proto::normalize_os_path),
                 disk_cache_dir: self
                     .disk_cache_dir
                     .clone()
                     .or_else(|| ChromeLaunchOptions::default().disk_cache_dir),
-                proxy_server: config.proxy.clone(),
+                proxy_server: config.proxy.clone().or_else(|| {
+                    self.mtls_proxy.as_ref().map(|guard| guard.proxy_url().to_string())
+                }),
                 proxy_bypass: config.proxy_bypass.clone(),
                 ignore_https_errors: config.ignore_https_errors,
                 profile_dir: config.profile_dir.clone(),
@@ -116,6 +142,10 @@ impl ChromeHost {
 
     pub fn has_persistent_profile(&self) -> bool {
         self.config.profile_dir.is_some()
+    }
+
+    pub fn has_extensions(&self) -> bool {
+        !self.config.extensions.is_empty()
     }
 
     pub fn current_cdp(&self, session: &Session) -> Option<CdpConnection> {
@@ -157,11 +187,12 @@ impl ChromeHost {
     }
 
     pub async fn shutdown(&mut self) -> bool {
+        let proxy = self.mtls_proxy.take().is_some();
         if let Some(proc) = self.process.take() {
             proc.close().await;
             return true;
         }
-        false
+        proxy
     }
 }
 
@@ -203,8 +234,10 @@ pub async fn handle_chrome_request(
                 storage.origin = farsite_runtime::url_origin(&url);
             }
             let tab_id = session.alloc_tab_id();
-            let use_default_ctx =
-                session.chrome_external.is_some() || host.lock().await.has_persistent_profile();
+            let use_default_ctx = {
+                let h = host.lock().await;
+                session.chrome_external.is_some() || h.has_persistent_profile() || h.has_extensions()
+            };
             let extra_headers = merged_tab_extra_headers(&session.net, &url);
             let requires_origin = needs_emulation && extra_headers.iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
@@ -277,6 +310,7 @@ pub async fn handle_chrome_request(
                         session.set_tab_emulation(tab_id, &emulation);
                     }
                     if !needs_emulation
+                        && sem_opts != SemanticOptions::default()
                         && let Err(e) = tab.refresh_snapshot(sem_opts).await
                     {
                         tab.close().await;
@@ -474,21 +508,10 @@ pub async fn handle_chrome_request(
             if let Err(diagnostic) = check_tab_capacity(session, max_tabs) {
                 return IpcResponse::Error { diagnostic };
             }
-            let raw = match std::fs::read_to_string(farsite_proto::normalize_os_path(&path)) {
-                Ok(s) => s,
-                Err(e) => {
-                    return IpcResponse::Error {
-                        diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
-                    };
-                }
-            };
-            let st: ChromeStorageState = match serde_json::from_str(&raw) {
-                Ok(v) => v,
-                Err(e) => {
-                    return IpcResponse::Error {
-                        diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
-                    };
-                }
+            let st: ChromeStorageState = match load_optional_storage_state_checked(Some(&path)) {
+                Ok(Some(v)) => v,
+                Ok(None) => return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, "missing storage state") },
+                Err(diagnostic) => return IpcResponse::Error { diagnostic },
             };
             let url = active_chrome_ref(session)
                 .map(|t| t.url().to_string())
@@ -503,8 +526,10 @@ pub async fn handle_chrome_request(
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let tab_id = session.alloc_tab_id();
-            let use_default_ctx =
-                session.chrome_external.is_some() || host.lock().await.has_persistent_profile();
+            let use_default_ctx = {
+                let h = host.lock().await;
+                session.chrome_external.is_some() || h.has_persistent_profile() || h.has_extensions()
+            };
             let extra_headers = merged_tab_extra_headers(&session.net, &url);
             match ChromeTab::open_with_options(
                 cdp,
@@ -569,8 +594,10 @@ pub async fn handle_chrome_request(
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let new_id = session.alloc_tab_id();
-            let use_default_ctx =
-                session.chrome_external.is_some() || host.lock().await.has_persistent_profile();
+            let use_default_ctx = {
+                let h = host.lock().await;
+                session.chrome_external.is_some() || h.has_persistent_profile() || h.has_extensions()
+            };
             let extra_headers = merged_tab_extra_headers(&session.net, &cp.url);
             match ChromeTab::fork_from_checkpoint_with_options(
                 cdp,
@@ -624,8 +651,10 @@ pub async fn handle_chrome_request(
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let new_id = session.alloc_tab_id();
-            let use_default_ctx =
-                session.chrome_external.is_some() || host.lock().await.has_persistent_profile();
+            let use_default_ctx = {
+                let h = host.lock().await;
+                session.chrome_external.is_some() || h.has_persistent_profile() || h.has_extensions()
+            };
             let extra_headers = merged_tab_extra_headers(&session.net, &cp.url);
             match ChromeTab::fork_from_checkpoint_with_options(
                 cdp,
