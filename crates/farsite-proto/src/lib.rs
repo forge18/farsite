@@ -1117,8 +1117,11 @@ impl IpcResponse {
 #[inline(never)]
 fn json_response_failed(value: &serde_json::Value) -> bool {
     use serde_json::Value;
-    let mut pending = Vec::new();
-    pending.push(value);
+    const WRAPPER_KEYS: &[&str] = &[
+        "result", "response", "action", "diff", "metadata", "listen", "wrapped", "steps",
+        "results", "value",
+    ];
+    let mut pending = vec![value];
     while let Some(value) = pending.pop() {
         if let Some(fields) = value.as_object() {
             if fields.get("ok") == Some(&Value::Bool(false))
@@ -1137,9 +1140,15 @@ fn json_response_failed(value: &serde_json::Value) -> bool {
             {
                 return true;
             }
-            pending.extend(fields.values());
+            for key in WRAPPER_KEYS {
+                if let Some(child) = fields.get(*key) {
+                    pending.push(child);
+                }
+            }
         } else if let Some(items) = value.as_array() {
-            for item in items { pending.push(item); }
+            for item in items {
+                pending.push(item);
+            }
         }
     }
     false

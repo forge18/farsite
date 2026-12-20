@@ -421,9 +421,13 @@ try:
                     must_ok(eng_args(e, s) + ["clock", "freeze", "2026-06-01T00:00:00Z"])
                     must_ok(eng_args(e, s) + ["clock", "fast-forward", "3000"])
                     must_ok(eng_args(e, s) + ["clock", "resume"])
-                    must_ok(eng_args(e, s) + ["coverage", "start"])
-                    cov = must_json(eng_args(e, s) + ["coverage", "stop"])["value"]
-                    assert cov["engine"] == e, cov
+                    if e == "chrome":
+                        must_ok(eng_args(e, s) + ["coverage", "start"])
+                        cov = must_json(eng_args(e, s) + ["coverage", "stop"])["value"]
+                        assert cov["engine"] == e, cov
+                    else:
+                        rc_cov, _, out_cov, err_cov = cli(eng_args(e, s) + ["coverage", "start"])
+                        assert rc_cov != 0 and "coverage requires chrome" in (out_cov + err_cov).lower(), (rc_cov, out_cov, err_cov)
                     must_ok(eng_args(e, s) + ["init-script", "add", "window.__preInit='ok99';"])
                     must_ok(eng_args(e, s) + ["reload"])
                     assert "ok99" in must_ok(eng_args(e, s) + ["eval", "window.__preInit"])
@@ -468,6 +472,13 @@ try:
                 s = f"hd-win-{e}"
                 try:
                     must_ok(eng_args(e, s) + ["open", "https://www.python.org", "--headed"])
+                    if e == "webkit":
+                        rc_w, _, out_w, err_w = cli(eng_args(e, s) + ["window", "get"])
+                        assert rc_w != 0 and "unavailable in inspector mode" in (out_w + err_w).lower(), (rc_w, out_w, err_w)
+                        sh = WORKDIR / "headed-win-webkit.png"
+                        must_ok(eng_args(e, s) + ["shot", "--out", str(sh)])
+                        assert sh.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+                        return "headed webkit open + shot + honest window-state error"
                     must_ok(eng_args(e, s) + ["window", "rect", "--x", "50", "--y", "50", "--width", "1024", "--height", "680"])
                     w1 = must_json(eng_args(e, s) + ["window", "get"])["value"]
                     must_ok(eng_args(e, s) + ["window", "maximize"])

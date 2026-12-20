@@ -283,6 +283,7 @@ impl WebKitTab {
         sem_opts: SemanticOptions,
     ) -> Result<&PageSnapshot, WebKitError> {
         self.navigate(url).await?;
+        self.generation += 1;
         self.refresh_snapshot(sem_opts).await
     }
 
@@ -480,7 +481,7 @@ impl WebKitTab {
             self.install_runtime().await?;
         }
         self.execute_sync(PRELOAD_SCRIPT).await?;
-        let next_gen = self.generation + 1;
+        let next_gen = self.generation.max(1);
         let expr = farsite_runtime::collect_snapshot_expr(0, 0.0, 0.0, next_gen, 0);
         let raw = self
             .execute_sync(&format!(
@@ -575,10 +576,12 @@ impl WebKitTab {
     pub async fn back(&mut self, sem_opts: SemanticOptions) -> Result<(), WebKitError> {
         if self.backend.page().is_some() {
             self.history_navigation("Page.goBack").await?;
+            self.generation += 1;
             self.refresh_snapshot(sem_opts).await?;
             return Ok(());
         }
         self.doc_epoch += 1;
+        self.generation += 1;
         let _ = self.backend.driver()?.post("/back", json!({})).await?;
         self.install_runtime().await?;
         self.refresh_snapshot(sem_opts).await?;
@@ -588,10 +591,12 @@ impl WebKitTab {
     pub async fn forward(&mut self, sem_opts: SemanticOptions) -> Result<(), WebKitError> {
         if self.backend.page().is_some() {
             self.history_navigation("Page.goForward").await?;
+            self.generation += 1;
             self.refresh_snapshot(sem_opts).await?;
             return Ok(());
         }
         self.doc_epoch += 1;
+        self.generation += 1;
         let _ = self.backend.driver()?.post("/forward", json!({})).await?;
         self.install_runtime().await?;
         self.refresh_snapshot(sem_opts).await?;
@@ -601,10 +606,12 @@ impl WebKitTab {
     pub async fn reload(&mut self, sem_opts: SemanticOptions) -> Result<(), WebKitError> {
         if self.backend.page().is_some() {
             self.history_navigation("Page.reload").await?;
+            self.generation += 1;
             self.refresh_snapshot(sem_opts).await?;
             return Ok(());
         }
         self.doc_epoch += 1;
+        self.generation += 1;
         let _ = self.backend.driver()?.post("/refresh", json!({})).await?;
         self.install_runtime().await?;
         self.refresh_snapshot(sem_opts).await?;

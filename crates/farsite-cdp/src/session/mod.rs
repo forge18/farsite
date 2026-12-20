@@ -691,9 +691,16 @@ impl ChromeTab {
                         hist.iter()
                             .rev()
                             .find(|e| {
-                                e.status > 0
+                                e.status >= 400
                                     && (e.url.starts_with("http://")
                                         || e.url.starts_with("https://"))
+                            })
+                            .or_else(|| {
+                                hist.iter().rev().find(|e| {
+                                    e.status > 0
+                                        && (e.url.starts_with("http://")
+                                            || e.url.starts_with("https://"))
+                                })
                             })
                     } else {
                         None

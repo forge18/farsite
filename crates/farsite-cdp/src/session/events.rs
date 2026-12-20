@@ -346,6 +346,24 @@ pub(super) fn spawn_event_watcher(
                         }
                     }
                 }
+                "Network.responseReceivedExtraInfo" => {
+                    let req_id = ev.params["requestId"].as_str().unwrap_or("");
+                    let status = ev.params["statusCode"].as_u64().unwrap_or(0) as u16;
+                    if status > 0 {
+                        let mut hist = shared.network_history.lock().await;
+                        if let Some(entry) = hist
+                            .iter_mut()
+                            .rev()
+                            .find(|e| e.request_id == req_id && e.session_id == *sid)
+                            && entry.status == 0
+                        {
+                            entry.status = status;
+                            if status >= 400 {
+                                entry.failed = true;
+                            }
+                        }
+                    }
+                }
                 "Network.loadingFinished" => {
                     let req_id = ev.params["requestId"].as_str().unwrap_or("");
                     shared

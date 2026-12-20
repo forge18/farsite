@@ -166,7 +166,9 @@ pub fn classify_page_health(
     let headings_joined = headings_lc.join(" ");
 
     // 1. Rate limiting (HTTP 429 or explicit rate-limit copy).
-    if http_status == Some(429) {
+    if http_status == Some(429)
+        || (url_lc.starts_with("chrome-error://") && body_lc.contains("http error 429"))
+    {
         return PageHealthReport {
             status: PageHealthStatus::RateLimited,
             confidence: 0.98,
@@ -252,7 +254,10 @@ pub fn classify_page_health(
     }
 
     // 4. Hard or soft 404.
-    if matches!(http_status, Some(404 | 410)) {
+    if matches!(http_status, Some(404 | 410))
+        || (url_lc.starts_with("chrome-error://")
+            && (body_lc.contains("http error 404") || body_lc.contains("http error 410")))
+    {
         return PageHealthReport {
             status: PageHealthStatus::Soft404,
             confidence: 0.98,
