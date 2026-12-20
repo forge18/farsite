@@ -106,8 +106,30 @@ pub struct FirefoxProcess {
 
 impl FirefoxProcess {
     pub async fn launch(opts: FirefoxLaunchOptions) -> Result<Self, BidiError> {
+        let mut last_err = None;
+        for attempt in 0..2 {
+            match Self::launch_once(&opts).await {
+                Ok(proc) => return Ok(proc),
+                Err(err)
+                    if attempt == 0
+                        && matches!(
+                            err,
+                            BidiError::Timeout { ref method, .. } if method == "session.new"
+                        ) =>
+                {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or(BidiError::Closed))
+    }
+
+    async fn launch_once(opts: &FirefoxLaunchOptions) -> Result<Self, BidiError> {
         let exe = opts
             .executable
+            .clone()
             .or_else(find_firefox_binary)
             .ok_or(BidiError::FirefoxNotFound)?;
 
@@ -200,7 +222,7 @@ user_pref("media.navigator.permission.disabled", true);
             .ok_or_else(|| BidiError::Launch("Firefox stderr pipe missing".into()))?;
         let mut reader = BufReader::new(stderr).lines();
 
-        let ws_base = tokio::time::timeout(Duration::from_secs(20), async {
+        let ws_base = tokio::time::timeout(Duration::from_secs(30), async {
             let mut recent = Vec::new();
             while let Ok(Some(line)) = reader.next_line().await {
                 if let Some(pos) = line.find("WebDriver BiDi listening on ") {
@@ -263,12 +285,26 @@ user_pref("media.navigator.permission.disabled", true);
             }
             always_match.insert("proxy".into(), proxy_obj);
         }
-        let _ = bidi
-            .send(
+        let init_res = bidi
+            .send_with_timeout(
                 "session.new",
                 json!({ "capabilities": { "alwaysMatch": always_match } }),
+                Duration::from_secs(10),
             )
-            .await?;
+            .await;
+        if let Err(err) = init_res {
+            if let Some(p) = child.id() {
+                kill_process_group(p);
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if persistent_profile {
+                let _ = std::fs::remove_file(profile_dir.join(".farsite-profile.lock"));
+            } else {
+                let _ = std::fs::remove_dir_all(&profile_dir);
+            }
+            return Err(err);
+        }
         let _ = bidi
             .send(
                 "session.subscribe",
@@ -284,6 +320,26 @@ user_pref("media.navigator.permission.disabled", true);
                 }),
             )
             .await;
+
+        // Wait briefly for Firefox's initial browser window to finish startup before callers
+        // create isolated UserContexts/tabs (avoids a Firefox Fission startup race on Windows
+        // where early tabs can be discarded with `DiscardedBrowsingContextError`).
+        for _ in 0..20 {
+            if let Ok(tree) = bidi
+                .send_with_timeout(
+                    "browsingContext.getTree",
+                    json!({ "maxDepth": 0 }),
+                    Duration::from_secs(2),
+                )
+                .await
+                && tree["contexts"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
 
         Ok(Self {
             child,
@@ -354,10 +410,13 @@ fn kill_process_group(pid: u32) {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
 }

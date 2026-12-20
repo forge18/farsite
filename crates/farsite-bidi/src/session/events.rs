@@ -150,13 +150,27 @@ pub(super) fn spawn_bidi_watcher(
                 }
                 "network.responseCompleted" => {
                     response_completed(&bidi, &shared, &ev.params).await;
-                    farsite_runtime::sat_dec_atomic(&shared.in_flight);
+                    let req_id = ev.params["request"]["request"].as_str().unwrap_or("");
+                    if !req_id.is_empty() {
+                        let mut active = shared.active_requests.lock().await;
+                        active.remove(req_id);
+                        shared.in_flight.store(active.len(), Ordering::SeqCst);
+                    } else {
+                        farsite_runtime::sat_dec_atomic(&shared.in_flight);
+                    }
                 }
                 "network.fetchError" => {
                     let req_id = ev.params["request"]["request"].as_str().unwrap_or("");
+                    if !req_id.is_empty() {
+                        let mut active = shared.active_requests.lock().await;
+                        active.remove(req_id);
+                        shared.in_flight.store(active.len(), Ordering::SeqCst);
+                    }
                     let mut hist = shared.network_history.lock().await;
                     if let Some(entry) = hist.iter_mut().rev().find(|e| e.request_id == req_id) {
-                        farsite_runtime::sat_dec_atomic(&shared.in_flight);
+                        if req_id.is_empty() {
+                            farsite_runtime::sat_dec_atomic(&shared.in_flight);
+                        }
                         entry.failed = true;
                         entry.status = 0;
                         if entry.error_text.is_none() {
@@ -384,8 +398,14 @@ async fn resolve(
 }
 
 async fn before_request(bidi: &BidiConnection, shared: &Arc<SharedBidiState>, params: &Value) {
-    shared.in_flight.fetch_add(1, Ordering::SeqCst);
     let mut entry = request_entry(shared, params);
+    if !entry.request_id.is_empty() {
+        let mut active = shared.active_requests.lock().await;
+        active.insert(entry.request_id.clone());
+        shared.in_flight.store(active.len(), Ordering::SeqCst);
+    } else {
+        shared.in_flight.fetch_add(1, Ordering::SeqCst);
+    }
     entry.realm = shared
         .realms
         .lock()

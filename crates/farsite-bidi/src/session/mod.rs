@@ -67,6 +67,7 @@ struct SharedBidiState {
     context_id: String,
     child_contexts: Mutex<HashSet<String>>,
     in_flight: AtomicUsize,
+    active_requests: Mutex<HashSet<String>>,
     next_net_id: AtomicU64,
     network_history: Mutex<Vec<BidiNetworkEntry>>,
     http_policy: Mutex<HttpPolicy>,
@@ -157,6 +158,48 @@ impl FirefoxTab {
         init_scripts: &[String],
         extra_headers: &[(String, String)],
     ) -> Result<Self, BidiError> {
+        let mut last_err = None;
+        for attempt in 0..2 {
+            match Self::open_with_options_once(
+                bidi.clone(),
+                id,
+                url,
+                viewport,
+                headed,
+                http_policy.clone(),
+                mocks.clone(),
+                initial_storage,
+                use_default_context,
+                init_scripts,
+                extra_headers,
+            )
+            .await
+            {
+                Ok(tab) => return Ok(tab),
+                Err(err) if err.is_transient_context_error() && attempt == 0 => {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or(BidiError::Closed))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_with_options_once(
+        bidi: BidiConnection,
+        id: u64,
+        url: &str,
+        viewport: (u32, u32),
+        headed: bool,
+        http_policy: HttpPolicy,
+        mocks: Vec<MockRule>,
+        initial_storage: Option<&FirefoxStorageState>,
+        use_default_context: bool,
+        init_scripts: &[String],
+        extra_headers: &[(String, String)],
+    ) -> Result<Self, BidiError> {
         if let Err(reason) = http_policy.check("GET", url) {
             return Err(BidiError::Protocol {
                 error: "policy_blocked".into(),
@@ -206,6 +249,7 @@ impl FirefoxTab {
             context_id: context_id.clone(),
             child_contexts: Mutex::new(HashSet::new()),
             in_flight: AtomicUsize::new(0),
+            active_requests: Mutex::new(HashSet::new()),
             next_net_id: AtomicU64::new(1),
             network_history: Mutex::new(Vec::new()),
             http_policy: Mutex::new(http_policy),
@@ -389,7 +433,7 @@ impl FirefoxTab {
             });
         }
         self.bidi
-            .send(
+            .send_context_retry(
                 "browsingContext.navigate",
                 json!({
                     "context": self.context_id,
@@ -469,33 +513,68 @@ impl FirefoxTab {
     pub async fn settle(&self, timeout: Duration) -> Result<(), ActionDiagnostic> {
         let deadline = Instant::now() + timeout;
         let _ = ensure_preload_in_context(&self.bidi, &self.context_id).await;
+        let mut missing_ctx_streak: usize = 0;
         loop {
             let in_flight = self.shared.in_flight.load(Ordering::SeqCst);
-            let quiet_ms = self
+            let eval_res = self
                 .bidi
                 .send_with_timeout(
                     "script.evaluate",
                     json!({
-                        "expression": "typeof globalThis.__farsiteLastMutationAgeMs === 'function' ? globalThis.__farsiteLastMutationAgeMs() : 100",
+                        "expression": "JSON.stringify({ready: document.readyState === 'complete', quiet: typeof globalThis.__farsiteLastMutationAgeMs === 'function' ? globalThis.__farsiteLastMutationAgeMs() : 100})",
                         "target": { "context": self.context_id },
                         "awaitPromise": false,
                         "resultOwnership": "none"
                     }),
                     Duration::from_secs(2),
                 )
-                .await
-                .ok()
-                .and_then(|v| v["result"]["value"].as_u64())
-                .unwrap_or(100);
+                .await;
+            let (doc_ready, quiet_ms) = match eval_res {
+                Ok(v) => {
+                    missing_ctx_streak = 0;
+                    if let Some(raw) = v["result"]["value"].as_str()
+                        && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+                    {
+                        (
+                            parsed["ready"].as_bool().unwrap_or(false),
+                            parsed["quiet"].as_u64().unwrap_or(0),
+                        )
+                    } else if let Some(n) = v["result"]["value"].as_u64() {
+                        (true, n)
+                    } else {
+                        (false, 0)
+                    }
+                }
+                Err(ref err) if err.is_transient_context_error() => {
+                    missing_ctx_streak += 1;
+                    if missing_ctx_streak >= 8 {
+                        let still_alive = self
+                            .bidi
+                            .send_with_timeout(
+                                "browsingContext.getTree",
+                                json!({ "root": self.context_id, "maxDepth": 0 }),
+                                Duration::from_secs(2),
+                            )
+                            .await
+                            .is_ok();
+                        if !still_alive {
+                            return Err(diag_err(DiagnosticCode::Detached, err.to_string()));
+                        }
+                        missing_ctx_streak = 0;
+                    }
+                    (false, 0)
+                }
+                Err(_) => (false, 0),
+            };
 
-            if in_flight == 0 && quiet_ms >= 40 {
+            if doc_ready && in_flight == 0 && quiet_ms >= 40 {
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(ActionDiagnostic {
                     code: DiagnosticCode::SettleTimeout,
                     message: format!(
-                        "Firefox tab did not settle within {}ms (in_flight={in_flight}, quiet_ms={quiet_ms})",
+                        "Firefox tab did not settle within {}ms (ready={doc_ready}, in_flight={in_flight}, quiet_ms={quiet_ms})",
                         timeout.as_millis()
                     ),
                     target: None,
@@ -629,6 +708,7 @@ impl FirefoxTab {
             context_id: context_id.clone(),
             child_contexts: Mutex::new(HashSet::new()),
             in_flight: AtomicUsize::new(0),
+            active_requests: Mutex::new(HashSet::new()),
             next_net_id: AtomicU64::new(1),
             network_history: Mutex::new(Vec::new()),
             http_policy: Mutex::new(http_policy),
@@ -802,7 +882,7 @@ impl FirefoxTab {
     async fn eval_in_target(&self, target: Value, expression: &str) -> Result<String, BidiError> {
         let res = self
             .bidi
-            .send(
+            .send_context_retry(
                 "script.evaluate",
                 json!({
                     "expression": expression,

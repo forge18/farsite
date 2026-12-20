@@ -385,6 +385,18 @@ impl FirefoxTab {
             }
         }
 
+        if matches!(
+            action,
+            ActionOp::Click { .. }
+                | ActionOp::ClickAt { .. }
+                | ActionOp::DoubleClick
+                | ActionOp::Tap
+                | ActionOp::Press { .. }
+        ) {
+            // Brief yield so Firefox registers any triggered form POST or link navigation
+            // in `in_flight` / `document.readyState` before the settle check runs.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
         let _ = self.settle(settle_timeout).await;
         self.generation += 1;
         self.refresh_snapshot(options)
