@@ -1,8 +1,8 @@
 //! *Prune4Web*-style programmatic DOM pruning (`farsite find`).
 //! Scores interactive candidates deterministically in Rust and returns only the top-N snapshot refs.
 
-use crate::graph::SemanticGraph;
-use farsite_proto::{FindHit, FindQuery, NodeState, PageSnapshot, RawNode, Rect, SnapshotRef};
+use crate::{SemanticGraph, TextMatcher, MASKED_PLACEHOLDER};
+use farsite_proto::{ActionDiagnostic, DiagnosticCode, FindHit, FindQuery, NodeState, PageSnapshot, RawNode, Rect, SemanticNode, SnapshotRef};
 use std::collections::HashMap;
 
 /// Score interactive nodes against `query` and return the top `query.limit` hits sorted descending.
@@ -11,6 +11,31 @@ pub fn find_targets(
     graph: &SemanticGraph,
     query: &FindQuery,
 ) -> Vec<FindHit> {
+    find_targets_strict(snapshot, graph, query).unwrap_or_default()
+}
+
+/// Resolve composable filters before applying the result limit.
+#[allow(clippy::result_large_err)]
+pub fn find_targets_strict(
+    snapshot: &PageSnapshot,
+    graph: &SemanticGraph,
+    query: &FindQuery,
+) -> Result<Vec<FindHit>, ActionDiagnostic> {
+    let has_text = compile_filter(query.has_text.as_deref())?;
+    let has_not_text = compile_filter(query.has_not_text.as_deref())?;
+    let include_non_interactive = query.include_non_interactive
+        || query.testid.is_some() || query.role.is_some() || query.has_text.is_some()
+        || query.has_not_text.is_some() || query.level.is_some();
+    let composable = include_non_interactive || query.strict || query.nth.is_some()
+        || query.exact || query.visible_only.is_some() || query.checked.is_some()
+        || query.pressed.is_some() || query.expanded.is_some() || query.disabled.is_some();
+    let expanded = composable.then(|| {
+        let mut grouped: HashMap<_, Vec<SemanticNode>> = HashMap::new();
+        for node in graph.locator_nodes(snapshot, include_non_interactive, query.visible_only) {
+            grouped.entry(node.region_id).or_default().push(node);
+        }
+        grouped
+    });
     let raw_by_id: HashMap<u64, &RawNode> = snapshot.nodes.iter().map(|n| (n.id, n)).collect();
     let q_lower = query.query.trim().to_ascii_lowercase();
     let tokens: Vec<&str> = q_lower
@@ -65,7 +90,11 @@ pub fn find_targets(
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        for node in &entry.nodes {
+        let nodes = match &expanded {
+            Some(grouped) => grouped.get(&entry.summary.id).map_or(&[][..], Vec::as_slice),
+            None => &entry.nodes,
+        };
+        for node in nodes {
             if !node.r#ref.matches_snapshot(snapshot) {
                 continue;
             }
@@ -81,7 +110,36 @@ pub fn find_targets(
             {
                 continue;
             }
-            let name_lower = node.name.as_deref().unwrap_or("").to_ascii_lowercase();
+            let Some(raw_node) = raw else { continue };
+            let node_name = node.name.as_deref().unwrap_or("");
+            let text = if node_name == MASKED_PLACEHOLDER {
+                MASKED_PLACEHOLDER
+            } else {
+                &raw_node.text
+            };
+            if composable && !q_lower.is_empty() {
+                let matches = |actual: &str| {
+                    if query.exact {
+                        actual.trim() == query.query.trim()
+                    } else {
+                        actual.to_ascii_lowercase().contains(&q_lower)
+                    }
+                };
+                if !matches(node_name) && !matches(text) {
+                    continue;
+                }
+            }
+            if has_text.as_ref().is_some_and(|matcher| !matcher.contains(text, false))
+                || has_not_text.as_ref().is_some_and(|matcher| matcher.contains(text, false))
+                || query.level.is_some_and(|level| crate::schema::heading_level(raw_node) != Some(level))
+                || !state_matches(raw_node, query.checked, NodeState::Checked)
+                || !state_matches(raw_node, query.pressed, NodeState::Pressed)
+                || !state_matches(raw_node, query.expanded, NodeState::Expanded)
+                || !state_matches(raw_node, query.disabled, NodeState::Disabled)
+            {
+                continue;
+            }
+            let name_lower = node_name.to_ascii_lowercase();
             let val_lower = node.value.as_deref().unwrap_or("").to_ascii_lowercase();
             let role_lower = node.role.to_ascii_lowercase();
             let attr_blob = raw.map(searchable_attrs).unwrap_or_default();
@@ -91,7 +149,13 @@ pub fn find_targets(
                     .and_then(|r| r.attr("aria-label"))
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if !name_lower.contains(lf) && !aria_lbl.contains(lf) {
+                let matches = if query.exact {
+                    let expected = query.label.as_deref().unwrap_or("").trim();
+                    node_name.trim() == expected || raw_node.attr("aria-label") == Some(expected)
+                } else {
+                    name_lower.contains(lf) || aria_lbl.contains(lf)
+                };
+                if !matches {
                     continue;
                 }
             }
@@ -100,16 +164,25 @@ pub fn find_targets(
                     .and_then(|r| r.attr("placeholder"))
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if !ph.contains(pf) {
+                let matches = if query.exact {
+                    raw_node.attr("placeholder") == query.placeholder.as_deref().map(str::trim)
+                } else {
+                    ph.contains(pf)
+                };
+                if !matches {
                     continue;
                 }
             }
             if let Some(ref tf) = testid_filter {
-                let tid = raw
-                    .and_then(|r| r.attr("data-testid").or_else(|| r.attr("data-test-id")))
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if tid != *tf {
+                let matches = raw_node.attr("data-testid").or_else(|| raw_node.attr("data-test-id"))
+                    .is_some_and(|tid| {
+                        if query.exact {
+                            Some(tid) == query.testid.as_deref().map(str::trim)
+                        } else {
+                            tid.eq_ignore_ascii_case(tf)
+                        }
+                    });
+                if !matches {
                     continue;
                 }
             }
@@ -118,7 +191,12 @@ pub fn find_targets(
                     .and_then(|r| r.attr("alt"))
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if !alt.contains(af) {
+                let matches = if query.exact {
+                    raw_node.attr("alt") == query.alt.as_deref().map(str::trim)
+                } else {
+                    alt.contains(af)
+                };
+                if !matches {
                     continue;
                 }
             }
@@ -127,7 +205,12 @@ pub fn find_targets(
                     .and_then(|r| r.attr("title"))
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if !ti.contains(tif) {
+                let matches = if query.exact {
+                    raw_node.attr("title") == query.title.as_deref().map(str::trim)
+                } else {
+                    ti.contains(tif)
+                };
+                if !matches {
                     continue;
                 }
             }
@@ -192,7 +275,7 @@ pub fn find_targets(
                 }
             }
 
-            let mut score = 0.0_f32;
+            let mut score = if composable { 4.0_f32 } else { 0.0_f32 };
             let mut reasons: Vec<String> = Vec::new();
             if has_locator_filter {
                 score += 10.0;
@@ -207,7 +290,7 @@ pub fn find_targets(
 
             if q_lower.is_empty() {
                 score += 1.0;
-                reasons.push("interactive".to_string());
+                reasons.push(if include_non_interactive { "locator" } else { "interactive" }.to_string());
             } else {
                 if !name_lower.is_empty() && name_lower == q_lower {
                     score += 12.0;
@@ -269,7 +352,7 @@ pub fn find_targets(
                 reasons.push("active modal".to_string());
             }
 
-            if score > 0.0 {
+            if composable || score > 0.0 {
                 hits.push(FindHit {
                     r#ref: node.r#ref,
                     role: node.role.clone(),
@@ -292,8 +375,50 @@ pub fn find_targets(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.r#ref.node_id.cmp(&b.r#ref.node_id))
     });
+    if let Some(nth) = query.nth {
+        let indices: HashMap<_, _> = snapshot.nodes.iter().enumerate()
+            .map(|(index, node)| (node.id, index)).collect();
+        hits.sort_by_key(|hit| indices.get(&hit.r#ref.node_id).copied());
+        let index = if nth < 0 {
+            hits.len().checked_sub(nth.unsigned_abs() as usize)
+        } else {
+            Some(nth as usize)
+        };
+        return Ok(index.and_then(|index| hits.get(index).cloned()).into_iter().collect());
+    }
+    if query.strict && hits.len() > 1 {
+        let matches = hits.iter().map(|hit| {
+            format!("{} {} {:?}", hit.r#ref, hit.role, hit.name.as_deref().unwrap_or(""))
+        }).collect::<Vec<_>>().join(", ");
+        return Err(ActionDiagnostic {
+            code: DiagnosticCode::AmbiguousMatch,
+            message: format!("strict locator matched {} elements: {matches}", hits.len()),
+            target: None,
+            blocking_ref: None,
+            suggested_ref: None,
+        });
+    }
     hits.truncate(limit);
-    hits
+    Ok(hits)
+}
+
+#[allow(clippy::result_large_err)]
+fn compile_filter(pattern: Option<&str>) -> Result<Option<TextMatcher<'_>>, ActionDiagnostic> {
+    pattern.map(TextMatcher::new).transpose().map_err(|message| ActionDiagnostic {
+        code: DiagnosticCode::InvalidQuery,
+        message,
+        target: None,
+        blocking_ref: None,
+        suggested_ref: None,
+    })
+}
+
+fn state_matches(node: &RawNode, expected: Option<bool>, state: NodeState) -> bool {
+    expected.is_none_or(|expected| {
+        let mixed = matches!(state, NodeState::Checked | NodeState::Pressed)
+            && node.states.contains(&NodeState::Mixed);
+        !mixed && node.states.contains(&state) == expected
+    })
 }
 
 fn searchable_attrs(raw: &RawNode) -> String {

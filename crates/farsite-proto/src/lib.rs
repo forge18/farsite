@@ -405,6 +405,8 @@ pub enum DiagnosticCode {
     Disabled,
     Detached,
     StaleRef,
+    AmbiguousMatch,
+    InvalidQuery,
     NoListener,
     LoopDetected,
     BlockedByGuardrail,
@@ -962,7 +964,11 @@ pub enum IpcCommand {
     Sw { op: SwOp },
     A11y(A11yOptions),
     WebAuthn { op: WebAuthnOp },
-    Assert { op: AssertOp },
+    Assert {
+        op: AssertOp,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
     Trace { op: TraceOp },
     Install { browser: EngineKind },
     InstallList,

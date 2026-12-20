@@ -163,6 +163,30 @@ pub struct FindQuery {
     pub near_px: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adaptive_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_not_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_only: Option<bool>,
+    #[serde(default)]
+    pub exact: bool,
+    #[serde(default)]
+    pub strict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nth: Option<i32>,
+    #[serde(default)]
+    pub include_non_interactive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
 }
 
 fn default_find_limit() -> usize {
@@ -189,6 +213,18 @@ impl Default for FindQuery {
             near: None,
             near_px: None,
             adaptive_key: None,
+            has_text: None,
+            has_not_text: None,
+            visible_only: None,
+            exact: false,
+            strict: false,
+            nth: None,
+            include_non_interactive: false,
+            level: None,
+            checked: None,
+            pressed: None,
+            expanded: None,
+            disabled: None,
         }
     }
 }
