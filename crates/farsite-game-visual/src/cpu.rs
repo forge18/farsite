@@ -192,8 +192,10 @@ pub fn diff_baseline(
                 let mut count = 0usize;
                 for (i, (ep, ap)) in expected
                     .rgba
-                    .chunks_exact(4)
-                    .zip(actual.rgba.chunks_exact(4))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(actual.rgba.as_chunks::<4>().0.iter())
                     .enumerate()
                 {
                     let delta = ep
@@ -243,7 +245,7 @@ pub fn diff_baseline(
                 let mut rgba = vec![0u8; needed];
                 for (i, (&changed, act)) in diff_mask
                     .iter()
-                    .zip(actual.rgba.chunks_exact(4))
+                    .zip(actual.rgba.as_chunks::<4>().0.iter())
                     .enumerate()
                 {
                     let o = i * 4;
@@ -436,10 +438,12 @@ impl CpuTileDiffEngine {
                             continue;
                         }
                         for (((c, p1), p2), a) in c_row
-                            .chunks_exact(4)
-                            .zip(p1_row.chunks_exact(4))
-                            .zip(p2_row.chunks_exact(4))
-                            .zip(a_row.chunks_exact(4))
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(p1_row.as_chunks::<4>().0.iter())
+                            .zip(p2_row.as_chunks::<4>().0.iter())
+                            .zip(a_row.as_chunks::<4>().0.iter())
                         {
                             if !row_same_p1 && perceptual_delta_u8(c, p1) > delta_threshold {
                                 stat.adjacent_changed += 1;

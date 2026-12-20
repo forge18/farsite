@@ -190,8 +190,10 @@ pub fn decode_sdb_utf16_string(buf: &[u8], pos: &mut usize) -> Option<String> {
     let raw = &buf[*pos..*pos + byte_len];
     *pos += byte_len;
     let units: Vec<u16> = raw
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     Some(String::from_utf16_lossy(&units))
 }
