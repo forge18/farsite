@@ -676,16 +676,62 @@ impl DaemonState {
                 });
             }
             IpcCommand::InstallUpdate { browser } => {
-                return Some(IpcResponse::Error {
-                    diagnostic: diag_err(
-                        DiagnosticCode::Detached,
-                        format!("install --update for {browser:?} pending worker implementation"),
-                    ),
+                return Some(match browser {
+                    EngineKind::Chrome => match farsite_cdp::update_chrome().await {
+                        Ok(info) => IpcResponse::Json {
+                            value: serde_json::to_value(info).unwrap_or_default(),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                        },
+                    },
+                    EngineKind::Firefox => match farsite_bidi::update_firefox().await {
+                        Ok(info) => IpcResponse::Json {
+                            value: serde_json::to_value(info).unwrap_or_default(),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                        },
+                    },
+                    EngineKind::Webkit => match farsite_webkit::update_webkit_binary().await {
+                        Ok(path) => IpcResponse::Json {
+                            value: serde_json::json!({
+                                "browser": "webkit",
+                                "status": "updated",
+                                "path": path.display().to_string(),
+                            }),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                        },
+                    },
                 });
             }
-            IpcCommand::InstallClean { .. } => {
+            IpcCommand::InstallClean { browser } => {
+                let mut removed = Vec::new();
+                let clean_chrome = browser.is_none() || *browser == Some(EngineKind::Chrome);
+                let clean_firefox = browser.is_none() || *browser == Some(EngineKind::Firefox);
+                let clean_webkit = browser.is_none() || *browser == Some(EngineKind::Webkit);
+                if clean_chrome {
+                    match farsite_cdp::clean_chrome_cache() {
+                        Ok(paths) => removed.extend(paths),
+                        Err(e) => return Some(IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()) }),
+                    }
+                }
+                if clean_firefox {
+                    match farsite_bidi::clean_firefox_cache() {
+                        Ok(paths) => removed.extend(paths),
+                        Err(e) => return Some(IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()) }),
+                    }
+                }
+                if clean_webkit {
+                    match farsite_webkit::clean_webkit_cache() {
+                        Ok(paths) => removed.extend(paths),
+                        Err(e) => return Some(IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()) }),
+                    }
+                }
                 return Some(IpcResponse::Json {
-                    value: serde_json::json!({"removed": []}),
+                    value: serde_json::json!({"removed": removed, "count": removed.len()}),
                 });
             }
             IpcCommand::Install { browser } => {
