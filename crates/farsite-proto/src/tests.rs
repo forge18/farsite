@@ -12,6 +12,8 @@ fn response_failure_finds_wrapped_expectation_and_batch_failures() {
     ] {
         assert!(IpcResponse::Json { value }.is_failure());
     }
+    let net_list = json!({"requests": [{"id": 1, "url": "https://example.com/favicon.ico", "failed": true, "status": 0}]});
+    assert!(!IpcResponse::Json { value: net_list }.is_failure());
 }
 
 #[test]

@@ -110,11 +110,13 @@ impl WebKitTab {
                         return Err(transport(format!("WebKit navigation failed: {error}")));
                     }
                 }
+                let in_flight_empty = page.state.lock().unwrap().in_flight.is_empty();
                 let tree = page.target("Page.getResourceTree", json!({})).await;
                 if let Ok(tree) = tree
                     && loader.is_none_or(|l| {
                         l.is_empty() || tree["frameTree"]["frame"]["loaderId"].as_str() == Some(l)
                     })
+                    && (loader.is_some() || in_flight_empty)
                     && let Ok(ready) = page.evaluate("document.readyState", None, true).await
                     && ready == "complete"
                 {
@@ -266,7 +268,7 @@ impl WebKitTab {
     ) -> Result<&PageSnapshot, WebKitError> {
         let page = self.inspector_page()?.clone();
         page.finish_storage_restore().await?;
-        let next = self.generation + 1;
+        let next = self.generation.max(1);
         let raw = page
             .evaluate(&collect_snapshot_expr(0, 0.0, 0.0, next, 0), None, true)
             .await?;
@@ -407,7 +409,7 @@ impl WebKitTab {
             last_dialog: Default::default(),
             url: "about:blank".into(),
             viewport: self.viewport,
-            generation: 0,
+            generation: 1,
             snapshot: self.snapshot.clone(),
             graph: self.graph.clone(),
             semantic_options: self.semantic_options,

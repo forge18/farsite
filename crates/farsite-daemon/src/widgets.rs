@@ -105,13 +105,61 @@ fn resolve_form_field_op(
         limit: usize::MAX,
         ..FindQuery::default()
     });
-    let matches: Vec<_> = controls.iter().filter(|hit| {
-        let raw = by_id.get(&hit.r#ref.node_id);
-        let attr_match = raw.is_some_and(|node| ["name", "id"].iter()
-            .any(|attr| node.attr(attr).is_some_and(|v| v.eq_ignore_ascii_case(&needle))));
-        let name_match = hit.name.as_ref().is_some_and(|name| name.to_ascii_lowercase().contains(&needle));
-        attr_match || name_match
-    }).map(|hit| hit.r#ref).collect();
+    let is_fillable = |node: &RawNode| {
+        (node.tag == "input"
+            && !node.attr("type").is_some_and(|t| {
+                matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "submit" | "button" | "reset" | "image" | "hidden"
+                )
+            }))
+            || matches!(node.tag.as_str(), "textarea" | "select")
+            || node.is_content_editable
+            || matches!(
+                node.role.as_str(),
+                "textbox"
+                    | "searchbox"
+                    | "combobox"
+                    | "listbox"
+                    | "checkbox"
+                    | "radio"
+                    | "spinbutton"
+                    | "slider"
+                    | "switch"
+            )
+    };
+    let fillable: Vec<_> = controls
+        .iter()
+        .filter(|hit| by_id.get(&hit.r#ref.node_id).is_some_and(|n| is_fillable(n)))
+        .collect();
+    let pool: Vec<_> = if fillable.is_empty() {
+        controls.iter().collect()
+    } else {
+        fillable
+    };
+    let attr_matches: Vec<_> = pool
+        .iter()
+        .filter(|hit| {
+            by_id.get(&hit.r#ref.node_id).is_some_and(|node| {
+                ["name", "id"]
+                    .iter()
+                    .any(|attr| node.attr(attr).is_some_and(|v| v.eq_ignore_ascii_case(&needle)))
+            })
+        })
+        .map(|hit| hit.r#ref)
+        .collect();
+    let matches: Vec<_> = if !attr_matches.is_empty() {
+        attr_matches
+    } else {
+        pool.iter()
+            .filter(|hit| {
+                hit.name
+                    .as_ref()
+                    .is_some_and(|name| name.to_ascii_lowercase().contains(&needle))
+            })
+            .map(|hit| hit.r#ref)
+            .collect()
+    };
     let matches = if matches.is_empty() {
         find_targets(snap, graph, &FindQuery {
             query: key.to_string(), region: Some(form_region), limit: 2, ..FindQuery::default()

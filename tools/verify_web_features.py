@@ -66,12 +66,25 @@ FIXTURES = {
   class Vec3 {
     constructor(x=0,y=0,z=0){ this.x=x; this.y=y; this.z=z; }
     clone(){ return new Vec3(this.x, this.y, this.z); }
-    distanceTo(o){ return Math.hypot(this.x-o.x, this.y-o.y, this.z-o.z); }
-    project(cam){
-      const dz = Math.max(0.5, cam.position.z - this.z);
-      return new Vec3(this.x / dz, this.y / dz, Math.min(0.95, dz / 20));
+    set(x,y,z){ this.x=x; this.y=y; this.z=z; return this; }
+    toArray(){ return [this.x, this.y, this.z]; }
+    setFromMatrixPosition(m){ const e=m.elements; this.x=e[12]; this.y=e[13]; this.z=e[14]; return this; }
+    lerp(v, a){ this.x += (v.x - this.x)*a; this.y += (v.y - this.y)*a; this.z += (v.z - this.z)*a; return this; }
+    applyMatrix4(m){
+      const e = m.elements, x = this.x, y = this.y, z = this.z;
+      const w = 1 / (e[3]*x + e[7]*y + e[11]*z + e[15]);
+      this.x = (e[0]*x + e[4]*y + e[8]*z + e[12]) * w;
+      this.y = (e[1]*x + e[5]*y + e[9]*z + e[13]) * w;
+      this.z = (e[2]*x + e[6]*y + e[10]*z + e[14]) * w;
+      return this;
     }
+    distanceTo(o){ return Math.hypot(this.x-o.x, this.y-o.y, this.z-o.z); }
   }
+  const transMat = (x, y, z) => ({ elements: [1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1] });
+  const perspMat = (fovDeg, aspect, near, far) => {
+    const f = 1 / Math.tan((fovDeg * Math.PI / 180) / 2), nf = 1 / (near - far);
+    return { elements: [f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0] };
+  };
   class Box3 {
     constructor(){ this.min = new Vec3(); this.max = new Vec3(); }
     setFromObject(obj){
@@ -83,9 +96,9 @@ FIXTURES = {
     isEmpty(){ return false; }
   }
   class Raycaster {
+    constructor(){ this.layers = { mask: 1 }; }
     setFromCamera(ndc, cam){ this.ndc = ndc; this.cam = cam; }
     intersectObjects(children){
-      // Return meshes near the ray sorted closest to camera first.
       return children
         .filter(m => m.visible !== false && Math.abs((m.position.x / (this.cam.position.z - m.position.z)) - this.ndc.x) < 0.25)
         .sort((a, b) => (this.cam.position.z - a.position.z) - (this.cam.position.z - b.position.z))
@@ -93,10 +106,21 @@ FIXTURES = {
     }
   }
   window.THREE = { Vector2: Vec2, Vector3: Vec3, Box3, Raycaster };
-  const frontWall = { name: 'FrontWall', type: 'Mesh', isMesh: true, visible: true, matrixWorld: true, position: new Vec3(0, 0, 2), userData: { role: 'blocker' }, children: [] };
-  const hiddenChest = { name: 'HiddenChest', type: 'Mesh', isMesh: true, visible: true, matrixWorld: true, position: new Vec3(0, 0, -2), userData: { loot: 'gold' }, children: [] };
-  const sideLamp = { name: 'SideLamp', type: 'Mesh', isMesh: true, visible: true, matrixWorld: true, position: new Vec3(2, 0, 0), userData: {}, children: [] };
-  window.__THREE_CAMERA__ = { isCamera: true, position: new Vec3(0, 0, 6), updateMatrixWorld(){} };
+  const mesh = (name, x, y, z, userData) => ({
+    name, type: 'Mesh', isMesh: true, visible: true,
+    position: new Vec3(x, y, z), matrixWorld: transMat(x, y, z),
+    getWorldPosition(t){ return t.set(this.position.x, this.position.y, this.position.z); },
+    userData, children: [],
+  });
+  const frontWall = mesh('FrontWall', 0, 0, 2, { role: 'blocker' });
+  const hiddenChest = mesh('HiddenChest', 0, 0, -2, { loot: 'gold' });
+  const sideLamp = mesh('SideLamp', 2, 0, 0, {});
+  window.__THREE_CAMERA__ = {
+    isCamera: true, isPerspectiveCamera: true, near: 0.1, far: 100, layers: { mask: 1 },
+    position: new Vec3(0, 0, 6), matrixWorldInverse: transMat(0, 0, -6),
+    projectionMatrix: perspMat(60, 400 / 300, 0.1, 100),
+    getWorldPosition(t){ return t.set(0, 0, 6); }, updateMatrixWorld(){},
+  };
   window.__THREE_SCENE__ = { isScene: true, children: [frontWall, hiddenChest, sideLamp], updateMatrixWorld(){} };
 </script>
 </body></html>""",

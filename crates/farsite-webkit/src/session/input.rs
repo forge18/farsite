@@ -186,7 +186,17 @@ impl WebKitTab {
         if let Err(e) = res {
             return Err(diag_err(DiagnosticCode::Detached, e.to_string()));
         }
+        if matches!(
+            action,
+            ActionOp::Click { .. }
+                | ActionOp::ClickAt { .. }
+                | ActionOp::Tap
+                | ActionOp::Press { .. }
+        ) {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
         self.settle(settle_timeout).await?;
+        self.generation += 1;
         let dialog_msg = match self.backend.page() {
             Some(page) => page.state.lock().unwrap().last_dialog.clone(),
             None => self.last_dialog.lock().unwrap().clone(),

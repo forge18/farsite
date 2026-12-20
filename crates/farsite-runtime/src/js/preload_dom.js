@@ -2914,7 +2914,7 @@
     };
     const cast = ndc => {
       if (raycaster) {
-        raycaster.layers.mask = camera.layers.mask;
+        if (raycaster.layers && camera.layers) raycaster.layers.mask = camera.layers.mask;
         raycaster.setFromCamera(ndc, camera);
         return raycaster.intersectObjects(scene.children, true);
       }
