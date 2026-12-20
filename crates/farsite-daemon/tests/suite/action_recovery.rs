@@ -5,7 +5,7 @@
 //! 4. Vault origin binding (HMAC-authenticated `bound_origin`) + UCM v2 a11y-divergence masking
 
 
-use crate::common::shared_daemon;
+use crate::common::{SessionGuard, shared_daemon};
 use farsite_daemon::vault::{
     VaultResolveError, vault_generate_totp_for_origin, vault_resolve_secret_for_origin,
     vault_set_totp_with_origin, vault_set_with_origin,
@@ -126,9 +126,7 @@ async fn page_health_classifies_obstacles_and_omits_ready_from_map() {
     }
 }
 
-#[tokio::test]
-async fn probe_refs_point_and_box_work_bidirectionally() {
-    let sb = TestSandbox::new("agent_probe");
+async fn open_probe_page() -> (SessionGuard, SnapshotRef) {
     let mut daemon = shared_daemon("agent_probe").await;
     let base = spawn_reliability_server().await;
 
@@ -144,6 +142,13 @@ async fn probe_refs_point_and_box_work_bidirectionally() {
     };
     let save_ref: SnapshotRef = hits_val["hits"][0]["ref"].as_str().unwrap().parse().unwrap();
 
+    (daemon, save_ref)
+}
+
+#[tokio::test]
+async fn probe_refs_returns_png_and_base64() {
+    let sb = TestSandbox::new("agent_probe");
+    let (mut daemon, save_ref) = open_probe_page().await;
     // 1. Refs micro-crop strip written to sandbox PNG + base64.
     let strip_path = sb.file("probe_strip.png");
     let IpcResponse::Json { value: strip } = daemon
@@ -164,7 +169,11 @@ async fn probe_refs_point_and_box_work_bidirectionally() {
     assert_eq!(strip["count"], 1);
     assert!(strip_path.exists());
     assert!(strip["base64"].as_str().is_some_and(|s| s.len() > 20));
+}
 
+#[tokio::test]
+async fn probe_point_returns_matching_ref() {
+    let (mut daemon, save_ref) = open_probe_page().await;
     // 2. Reverse hit-test at Save Draft button center (80, 48).
     let IpcResponse::Json { value: pt } = daemon
         .handle_request(req("p1", IpcCommand::Probe(ProbeOp::Point { x: 80.0, y: 48.0 })))
@@ -180,7 +189,11 @@ async fn probe_refs_point_and_box_work_bidirectionally() {
         .filter_map(|h| h["ref"].as_str())
         .collect();
     assert!(hit_refs.contains(&save_ref.to_string().as_str()), "expected {save_ref} in {hit_refs:?}");
+}
 
+#[tokio::test]
+async fn probe_box_returns_interactive_refs() {
+    let (mut daemon, _) = open_probe_page().await;
     // 3. Spatial box covering both buttons returns both visible interactive refs.
     let IpcResponse::Json { value: bx } = daemon
         .handle_request(req(
@@ -195,14 +208,19 @@ async fn probe_refs_point_and_box_work_bidirectionally() {
     assert!(bx["count"].as_u64().unwrap() >= 2);
 }
 
-#[tokio::test]
-async fn inline_expect_verifies_pass_and_flags_failure() {
+async fn open_expect_page() -> SessionGuard {
     let mut daemon = shared_daemon("agent_expect").await;
     let base = spawn_reliability_server().await;
 
     let _ = daemon
         .handle_request(req("e1", IpcCommand::Open { url: format!("{base}/ready"), headed: false }))
         .await;
+    daemon
+}
+
+#[tokio::test]
+async fn inline_expect_verifies_pass() {
+    let mut daemon = open_expect_page().await;
     let IpcResponse::Json { value: hits_val } = daemon
         .handle_request(req("e1", IpcCommand::Find(FindQuery { query: "Save".into(), ..FindQuery::default() })))
         .await
@@ -238,7 +256,11 @@ async fn inline_expect_verifies_pass_and_flags_failure() {
     assert_eq!(diff.expectations.len(), 6);
     assert!(diff.expectations.iter().all(|e| e.passed), "expected all pass: {:?}", diff.expectations);
     assert!(diff.format_compact().contains("expect PASS text~Saved successfully"));
+}
 
+#[tokio::test]
+async fn inline_expect_flags_failure() {
+    let mut daemon = open_expect_page().await;
     // Failing `--expect` attaches failure outcome + BlockedByGuardrail diagnostic.
     let IpcResponse::Json { value: del_hits } = daemon
         .handle_request(req("e1", IpcCommand::Find(FindQuery { query: "Delete".into(), ..FindQuery::default() })))
@@ -266,8 +288,8 @@ async fn inline_expect_verifies_pass_and_flags_failure() {
     assert_eq!(fail_diag.as_ref().map(|d| d.code), Some(DiagnosticCode::BlockedByGuardrail));
 }
 
-#[tokio::test]
-async fn vault_origin_binding_and_ucm_v2_a11y_divergence() {
+#[test]
+fn vault_origin_binding_and_integrity() {
     let sb = TestSandbox::new("agent_vault_ucm");
     let vp = sb.file("vault.json");
 
@@ -293,7 +315,10 @@ async fn vault_origin_binding_and_ucm_v2_a11y_divergence() {
     std::fs::write(&vp, tampered).unwrap();
     let tamper_err = vault_resolve_secret_for_origin(&vp, "bank_pw", Some("https://evil.example.com")).unwrap_err();
     assert!(tamper_err.to_string().contains("integrity check failed"), "got: {tamper_err}");
+}
 
+#[tokio::test]
+async fn ucm_v2_masks_injected_aria_labels() {
     // UCM v2: under --mask-untrusted, injected aria-label is masked while benign aria-label survives.
     let mut daemon = shared_daemon("agent_vault_ucm").await;
     let base = spawn_reliability_server().await;

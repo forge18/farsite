@@ -86,7 +86,7 @@ async fn start_workbench_server() -> String {
 }
 
 #[tokio::test]
-async fn chrome_tabs_and_auto_popup_capture() {
+async fn chrome_hover_reveals_menu_and_waits() {
     let base = start_workbench_server().await;
     let mut daemon = shared_daemon("phase9_tabs").await;
     let opts = RequestOptions::default();
@@ -114,6 +114,17 @@ async fn chrome_tabs_and_auto_popup_capture() {
         panic!("expected Chrome Wait json");
     };
     assert_eq!(value["satisfied"], true);
+}
+
+#[tokio::test]
+async fn chrome_tabs_and_auto_popup_capture() {
+    let base = start_workbench_server().await;
+    let mut daemon = shared_daemon("phase9_tabs").await;
+    let opts = RequestOptions::default();
+
+    let _ = daemon
+        .handle_request(req(IpcCommand::Open { url: base.clone(), headed: false }, opts.clone()))
+        .await;
 
     let sso = find_first_ref(&mut daemon, &opts, "Sign in with SSO").await;
     let IpcResponse::Diff { diff, .. } = daemon

@@ -1,5 +1,5 @@
 
-use crate::common::shared_daemon;
+use crate::common::{SessionGuard, shared_daemon};
 use farsite_proto::{
     ClockOp, IpcCommand, IpcRequest, IpcResponse, NetOp, RequestOptions,
 };
@@ -61,8 +61,7 @@ const CLOCK_HTML: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
-#[tokio::test]
-async fn chrome_virtual_clock_freeze_pending_next_fast_forward_and_resume() {
+async fn open_clock_page() -> (SessionGuard, RequestOptions) {
     let base = start_clock_har_server().await;
     let mut daemon = shared_daemon("phase10_clock_chrome").await;
     let opts = RequestOptions::default();
@@ -77,6 +76,10 @@ async fn chrome_virtual_clock_freeze_pending_next_fast_forward_and_resume() {
         })
         .await;
 
+    (daemon, opts)
+}
+
+async fn freeze_clock(daemon: &mut SessionGuard, opts: &RequestOptions) -> serde_json::Value {
     // Freeze at exact epoch 1_767_225_600_000 (2026-01-01T00:00:00Z).
     let IpcResponse::Json { value } = daemon
         .handle_request(IpcRequest {
@@ -91,9 +94,10 @@ async fn chrome_virtual_clock_freeze_pending_next_fast_forward_and_resume() {
     else {
         panic!("expected Json from clock freeze");
     };
-    assert_eq!(value["frozen"], true);
-    assert_eq!(value["now_ms"], 1_767_225_600_000_i64);
+    value
+}
 
+async fn schedule_timers(daemon: &mut SessionGuard, opts: &RequestOptions) {
     // Schedule two timers at +5000ms and +12000ms.
     let _ = daemon
         .handle_request(IpcRequest {
@@ -103,7 +107,30 @@ async fn chrome_virtual_clock_freeze_pending_next_fast_forward_and_resume() {
             options: opts.clone(),
         })
         .await;
+}
 
+async fn next_timer(daemon: &mut SessionGuard, opts: &RequestOptions) -> serde_json::Value {
+    // Jump cleanly to next timer (+5000ms).
+    let IpcResponse::Json { value } = daemon
+        .handle_request(IpcRequest {
+            command: IpcCommand::Clock { op: ClockOp::Next },
+            options: opts.clone(),
+        })
+        .await
+    else {
+        panic!("expected Json from clock next");
+    };
+    value
+}
+
+#[tokio::test]
+async fn chrome_virtual_clock_freeze_pending() {
+    let (mut daemon, opts) = open_clock_page().await;
+    let value = freeze_clock(&mut daemon, &opts).await;
+    assert_eq!(value["frozen"], true);
+    assert_eq!(value["now_ms"], 1_767_225_600_000_i64);
+
+    schedule_timers(&mut daemon, &opts).await;
     // Inspect pending timers without guessing durations.
     let IpcResponse::Json { value } = daemon
         .handle_request(IpcRequest {
@@ -118,17 +145,14 @@ async fn chrome_virtual_clock_freeze_pending_next_fast_forward_and_resume() {
     };
     assert_eq!(value["timers"].as_array().unwrap().len(), 2);
     assert_eq!(value["timers"][0]["due_in_ms"], 5000);
+}
 
-    // Jump cleanly to next timer (+5000ms).
-    let IpcResponse::Json { value } = daemon
-        .handle_request(IpcRequest {
-            command: IpcCommand::Clock { op: ClockOp::Next },
-            options: opts.clone(),
-        })
-        .await
-    else {
-        panic!("expected Json from clock next");
-    };
+#[tokio::test]
+async fn chrome_virtual_clock_next_timer() {
+    let (mut daemon, opts) = open_clock_page().await;
+    freeze_clock(&mut daemon, &opts).await;
+    schedule_timers(&mut daemon, &opts).await;
+    let value = next_timer(&mut daemon, &opts).await;
     assert_eq!(value["jumped_ms"], 5000);
     assert_eq!(value["fired"], 1);
     assert_eq!(value["pending_timers"], 1);
@@ -137,7 +161,14 @@ async fn chrome_virtual_clock_freeze_pending_next_fast_forward_and_resume() {
         options: opts.clone(),
     }).await else { panic!("expected clock eval after next"); };
     assert_eq!(content, r#"["t1:1767225605000"]"#);
+}
 
+#[tokio::test]
+async fn chrome_virtual_clock_fast_forward_and_resume() {
+    let (mut daemon, opts) = open_clock_page().await;
+    freeze_clock(&mut daemon, &opts).await;
+    schedule_timers(&mut daemon, &opts).await;
+    next_timer(&mut daemon, &opts).await;
     // Fast-forward +10000ms fires the remaining +7000ms timer cleanly.
     let IpcResponse::Json { value } = daemon
         .handle_request(IpcRequest {
@@ -184,9 +215,7 @@ async fn chrome_virtual_clock_freeze_pending_next_fast_forward_and_resume() {
     assert_eq!(value["frozen"], false);
 }
 
-#[tokio::test]
-async fn chrome_har_export_scrubs_pii_and_replays_ignoring_volatile_params() {
-    let sb = TestSandbox::new("phase10_har_chrome");
+async fn record_scrubbed_har(sb: &TestSandbox) -> (SessionGuard, String, std::path::PathBuf, serde_json::Value) {
     let base = start_clock_har_server().await;
     let mut daemon = shared_daemon("phase10_har_chrome").await;
     let opts = RequestOptions {
@@ -222,13 +251,25 @@ async fn chrome_har_export_scrubs_pii_and_replays_ignoring_volatile_params() {
     else {
         panic!("expected Json from Har export");
     };
+    (daemon, base, har_path, value)
+}
+
+#[tokio::test]
+async fn chrome_har_export_scrubs_pii() {
+    let sb = TestSandbox::new("phase10_har_chrome");
+    let (_daemon, _base, har_path, value) = record_scrubbed_har(&sb).await;
     assert_eq!(value["scrub_pii"], true);
     let har_raw = std::fs::read_to_string(&har_path).unwrap();
     assert!(!har_raw.contains("super-secret-token"));
     assert!(!har_raw.contains("secret-cookie"));
     assert!(!har_raw.contains("alice@example.com"));
     assert!(!har_raw.contains("eyJhbGci"));
+}
 
+#[tokio::test]
+async fn chrome_har_replay_ignores_volatile_params() {
+    let sb = TestSandbox::new("phase10_har_chrome");
+    let (mut daemon, base, har_path, _) = record_scrubbed_har(&sb).await;
     // Replay into a fresh strict-offline session with different ts/utm_source query params!
     let replay_opts = RequestOptions {
         session: Some("offline-replay".into()),

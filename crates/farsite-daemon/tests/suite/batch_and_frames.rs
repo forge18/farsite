@@ -2,7 +2,7 @@
 //! `find --css` / `--xpath`, `frames` + `--frame <id>` scoping.
 
 
-use crate::common::{shared_daemon, req};
+use crate::common::{SessionGuard, shared_daemon, req};
 use farsite_proto::EngineKind;
 use farsite_proto::{IpcCommand, IpcResponse, RegionId, RequestOptions};
 use farsite_testkit::{start_http_server};
@@ -32,7 +32,7 @@ async fn start_frames_server() -> String {
 }
 
 #[tokio::test]
-async fn batch_pipelines_commands_and_short_circuits_on_error() {
+async fn batch_pipelines_commands() {
     let mut daemon = shared_daemon("p12-batch-chrome").await;
     let base = start_frames_server().await;
 
@@ -86,6 +86,20 @@ async fn batch_pipelines_commands_and_short_circuits_on_error() {
         .expect("frames");
     assert_eq!(frames[0]["frame_id"], 0);
     assert_eq!(frames[0]["is_main"], true);
+}
+
+#[tokio::test]
+async fn batch_short_circuits_on_error() {
+    let mut daemon = shared_daemon("p12-batch-chrome").await;
+    let base = start_frames_server().await;
+
+    let open = daemon
+        .handle_request(req(
+            IpcCommand::Open { url: format!("{base}/batch"), headed: false },
+            RequestOptions::default(),
+        ))
+        .await;
+    assert!(matches!(open, IpcResponse::Map(_)));
 
     let bad_batch = daemon
         .handle_request(req(
@@ -126,8 +140,7 @@ async fn batch_pipelines_commands_and_short_circuits_on_error() {
     }
 }
 
-#[tokio::test]
-async fn chrome_frames_scoped_eval_and_selector_find() {
+async fn open_chrome_frames() -> (SessionGuard, u64) {
 
     let mut daemon = shared_daemon("p12-live-frames").await;
     let base = start_frames_server().await;
@@ -160,6 +173,12 @@ async fn chrome_frames_scoped_eval_and_selector_find() {
         .and_then(|f| f["frame_id"].as_u64())
         .expect("child frame_id");
 
+    (daemon, child_id)
+}
+
+#[tokio::test]
+async fn chrome_frames_scoped_eval() {
+    let (mut daemon, child_id) = open_chrome_frames().await;
     let top_val = daemon
         .handle_request(req(
             IpcCommand::Eval {
@@ -188,7 +207,11 @@ async fn chrome_frames_scoped_eval_and_selector_find() {
         IpcResponse::Text { content } => assert_eq!(content, "inside_iframe_42"),
         other => panic!("unexpected child frame eval: {other:?}"),
     }
+}
 
+#[tokio::test]
+async fn chrome_frames_scoped_css_find() {
+    let (mut daemon, child_id) = open_chrome_frames().await;
     let css_child = daemon
         .handle_request(req(
             IpcCommand::FindSelector {
@@ -210,7 +233,11 @@ async fn chrome_frames_scoped_eval_and_selector_find() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["frame_id"], child_id);
     assert!(hits[0]["text"].as_str().unwrap_or("").contains("Pay Inside Frame"));
+}
 
+#[tokio::test]
+async fn chrome_frames_main_xpath_find() {
+    let (mut daemon, _) = open_chrome_frames().await;
     let xpath_main = daemon
         .handle_request(req(
             IpcCommand::FindSelector {
@@ -228,5 +255,4 @@ async fn chrome_frames_scoped_eval_and_selector_find() {
     let xhits = value["hits"].as_array().expect("xhits");
     assert_eq!(xhits.len(), 1);
     assert_eq!(xhits[0]["text"], "Outer Shell");
-
 }

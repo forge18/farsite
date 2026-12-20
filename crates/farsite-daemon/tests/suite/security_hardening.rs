@@ -97,8 +97,8 @@ fn tts_blocks_flag_injection_from_untrusted_speech() {
     assert!(ok_bytes.len() > 44 && &ok_bytes[0..4] == b"RIFF");
 }
 
-#[tokio::test]
-async fn vault_uses_random_nonces_owner_perms_and_redacts_dry_run() {
+#[test]
+fn vault_uses_random_nonces_owner_perms_and_detects_tampering() {
     let sb = TestSandbox::new("sec_vault_crypto");
     let vp = sb.path().join("vault.json");
     vault_set(&vp, "db_pass", "S3cr3t!VaultValue").unwrap();
@@ -125,9 +125,11 @@ async fn vault_uses_random_nonces_owner_perms_and_redacts_dry_run() {
     tampered["entries"]["db_pass"]["ciphertext_b64"] = serde_json::json!("AAAA");
     std::fs::write(&vp, serde_json::to_string(&tampered).unwrap()).unwrap();
     assert!(vault_resolve_secret(&vp, "db_pass").is_err());
+}
 
+fn password_snapshot() -> PageSnapshot {
     // Positive: `--dry-run` on `ActionOp::Type` and `VaultOp::Fill` never echoes plaintext secrets.
-    let snap = PageSnapshot {
+    PageSnapshot {
         engine: EngineKind::Chrome,
         url: "https://app.test".into(),
         title: "Login".into(),
@@ -158,7 +160,12 @@ async fn vault_uses_random_nonces_owner_perms_and_redacts_dry_run() {
         dirty_ids: vec![],
         removed_refs: vec![],
         active_dialog: None,
-    };
+    }
+}
+
+#[test]
+fn dry_run_type_redacts_plaintext() {
+    let snap = password_snapshot();
     let dry = RequestOptions {
         dry_run: true,
         ..RequestOptions::default()
@@ -175,7 +182,11 @@ async fn vault_uses_random_nonces_owner_perms_and_redacts_dry_run() {
     .expect("dry run diagnostic");
     assert!(diag.message.contains("[REDACTED]"));
     assert!(!diag.message.contains("TopSecretPwd99"));
+}
 
+#[tokio::test]
+async fn dry_run_vault_fill_redacts_plaintext() {
+    let dry = RequestOptions { dry_run: true, ..RequestOptions::default() };
     let mut daemon = shared_daemon("sec_vault_crypto").await;
     let resp = daemon
         .handle_request(IpcRequest {

@@ -82,10 +82,8 @@ async fn session_detach_removes_session_cleanly() {
     daemon.shutdown().await;
 }
 
-#[tokio::test]
-async fn chrome_connect_and_detach_keeps_external_browser_alive() {
+async fn connect_external_chrome(sandbox: &TestSandbox) -> (farsite_daemon::DaemonState, farsite_cdp::ChromeProcess) {
 
-    let sandbox = TestSandbox::new("p12-live-connect");
     let base = start_html_server(
         "<html><head><title>Attached External Chrome</title></head><body><h1>Hello External</h1></body></html>",
     )
@@ -99,7 +97,7 @@ async fn chrome_connect_and_detach_keeps_external_browser_alive() {
     .expect("launch external Chrome");
     let ws_url = ext_chrome.ws_url().to_string();
 
-    let mut daemon = standalone_daemon(&sandbox);
+    let mut daemon = standalone_daemon(sandbox);
     let opts = RequestOptions {
         session: Some("ext".into()),
         connect: Some(ws_url),
@@ -117,6 +115,13 @@ async fn chrome_connect_and_detach_keeps_external_browser_alive() {
         .await;
     assert!(matches!(open, IpcResponse::Map(_)), "open failed: {open:?}");
 
+    (daemon, ext_chrome)
+}
+
+#[tokio::test]
+async fn chrome_connect_navigates_external_browser() {
+    let sandbox = TestSandbox::new("p12-live-connect");
+    let (mut daemon, ext_chrome) = connect_external_chrome(&sandbox).await;
     let title = daemon
         .handle_request(req(
             IpcCommand::Eval {
@@ -133,6 +138,14 @@ async fn chrome_connect_and_detach_keeps_external_browser_alive() {
         other => panic!("unexpected eval response: {other:?}"),
     }
 
+    daemon.shutdown().await;
+    ext_chrome.close().await;
+}
+
+#[tokio::test]
+async fn chrome_connect_and_detach_keeps_external_browser_alive() {
+    let sandbox = TestSandbox::new("p12-live-connect");
+    let (mut daemon, ext_chrome) = connect_external_chrome(&sandbox).await;
     let det = daemon
         .handle_request(req(
             IpcCommand::SessionDetach {
@@ -158,6 +171,62 @@ async fn chrome_connect_and_detach_keeps_external_browser_alive() {
     ext_chrome.close().await;
 }
 
+async fn open_persistent_profile(sandbox: &TestSandbox, profile_dir: &std::path::Path, base: &str) -> farsite_daemon::DaemonState {
+    let mut daemon = standalone_daemon(sandbox);
+    let opts = RequestOptions {
+        engine: EngineKind::Chrome,
+        profile_dir: Some(profile_dir.display().to_string()),
+        ..RequestOptions::default()
+    };
+    let open = daemon
+        .handle_request(req(
+            IpcCommand::Open {
+                url: format!("{base}/app"),
+                headed: false,
+            },
+            opts,
+        ))
+        .await;
+    assert!(matches!(open, IpcResponse::Map(_)), "profile open: {open:?}");
+
+    daemon
+}
+
+#[tokio::test]
+async fn chrome_persistent_profile_dir_opens_and_writes_local_storage() {
+
+    let sandbox = TestSandbox::new("p12-live-profile");
+    let profile_dir = sandbox.path().join("user-profile");
+    let base = start_html_server(
+        "<html><head><title>Profile Test</title></head><body><p>Ready</p></body></html>",
+    )
+    .await;
+
+    let mut daemon = open_persistent_profile(&sandbox, &profile_dir, &base).await;
+    let _ = daemon
+        .handle_request(req(
+            IpcCommand::Eval {
+                expression: "localStorage.setItem('persist_token', 'saved_across_restart'); 'ok'"
+                    .into(),
+            },
+            RequestOptions::default(),
+        ))
+        .await;
+    let got = daemon
+        .handle_request(req(
+            IpcCommand::Eval {
+                expression: "localStorage.getItem('persist_token')".into(),
+            },
+            RequestOptions::default(),
+        ))
+        .await;
+    match got {
+        IpcResponse::Text { content } => assert_eq!(content, "saved_across_restart"),
+        other => panic!("expected persisted localStorage token, got {other:?}"),
+    }
+    daemon.shutdown().await;
+}
+
 #[tokio::test]
 async fn chrome_persistent_profile_dir_retains_local_storage() {
 
@@ -168,66 +237,30 @@ async fn chrome_persistent_profile_dir_retains_local_storage() {
     )
     .await;
 
-    {
-        let mut daemon1 = standalone_daemon(&sandbox);
-        let opts1 = RequestOptions {
-            engine: EngineKind::Chrome,
-            profile_dir: Some(profile_dir.display().to_string()),
-            ..RequestOptions::default()
-        };
-        let open1 = daemon1
-            .handle_request(req(
-                IpcCommand::Open {
-                    url: format!("{base}/app"),
-                    headed: false,
-                },
-                opts1,
-            ))
-            .await;
-        assert!(matches!(open1, IpcResponse::Map(_)), "run1 open: {open1:?}");
+    let mut daemon = open_persistent_profile(&sandbox, &profile_dir, &base).await;
+    let _ = daemon
+        .handle_request(req(
+            IpcCommand::Eval {
+                expression: "localStorage.setItem('persist_token', 'saved_across_restart'); 'ok'"
+                    .into(),
+            },
+            RequestOptions::default(),
+        ))
+        .await;
+    daemon.shutdown().await;
 
-        let _ = daemon1
-            .handle_request(req(
-                IpcCommand::Eval {
-                    expression: "localStorage.setItem('persist_token', 'saved_across_restart'); 'ok'"
-                        .into(),
-                },
-                RequestOptions::default(),
-            ))
-            .await;
-        daemon1.shutdown().await;
+    let mut daemon = open_persistent_profile(&sandbox, &profile_dir, &base).await;
+    let got = daemon
+        .handle_request(req(
+            IpcCommand::Eval {
+                expression: "localStorage.getItem('persist_token')".into(),
+            },
+            RequestOptions::default(),
+        ))
+        .await;
+    match got {
+        IpcResponse::Text { content } => assert_eq!(content, "saved_across_restart"),
+        other => panic!("expected persisted localStorage token, got {other:?}"),
     }
-
-    {
-        let mut daemon2 = standalone_daemon(&sandbox);
-        let opts2 = RequestOptions {
-            engine: EngineKind::Chrome,
-            profile_dir: Some(profile_dir.display().to_string()),
-            ..RequestOptions::default()
-        };
-        let open2 = daemon2
-            .handle_request(req(
-                IpcCommand::Open {
-                    url: format!("{base}/app"),
-                    headed: false,
-                },
-                opts2,
-            ))
-            .await;
-        assert!(matches!(open2, IpcResponse::Map(_)), "run2 open: {open2:?}");
-
-        let got = daemon2
-            .handle_request(req(
-                IpcCommand::Eval {
-                    expression: "localStorage.getItem('persist_token')".into(),
-                },
-                RequestOptions::default(),
-            ))
-            .await;
-        match got {
-            IpcResponse::Text { content } => assert_eq!(content, "saved_across_restart"),
-            other => panic!("expected persisted localStorage token, got {other:?}"),
-        }
-        daemon2.shutdown().await;
-    }
+    daemon.shutdown().await;
 }
