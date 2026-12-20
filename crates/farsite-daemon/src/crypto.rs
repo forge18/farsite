@@ -121,6 +121,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Create private directories without widening or changing ancestor permissions.
 pub fn create_owner_only_dir(path: &std::path::Path) -> std::io::Result<()> {
+    reject_symlink_path(path)?;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -138,6 +139,7 @@ pub fn write_owner_only_file(
     bytes: &[u8],
     create_new: bool,
 ) -> std::io::Result<()> {
+    reject_symlink_path(path)?;
     use std::io::Write;
     let nonce = hex_encode(&random_bytes::<16>().map_err(std::io::Error::other)?);
     let staging = path.with_file_name(format!(".farsite-{nonce}.tmp"));
@@ -163,6 +165,32 @@ pub fn write_owner_only_file(
         let _ = std::fs::remove_file(&staging);
     }
     result
+}
+
+pub fn reject_symlink_path(path: &std::path::Path) -> std::io::Result<()> {
+    for component in path
+        .ancestors()
+        .filter(|component| !component.as_os_str().is_empty())
+    {
+        match std::fs::symlink_metadata(component) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                #[cfg(target_os = "macos")]
+                if component == std::path::Path::new("/tmp")
+                    || component == std::path::Path::new("/var")
+                {
+                    continue;
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to access symlinked path",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -195,5 +223,44 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn owner_only_writes_reject_symlinks_without_touching_targets() {
+        let sandbox = farsite_testkit::TestSandbox::new("private-symlink");
+        let target_file = sandbox.path().join("target-file");
+        std::fs::write(&target_file, b"preserved").unwrap();
+        let file_link = sandbox.path().join("file-link");
+        let target_dir = sandbox.path().join("target-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        let dir_link = sandbox.path().join("dir-link");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target_file, &file_link).unwrap();
+            std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(&target_file, &file_link).unwrap();
+            std::os::windows::fs::symlink_dir(&target_dir, &dir_link).unwrap();
+        }
+        assert_eq!(
+            write_owner_only_file(&file_link, b"changed", false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            write_owner_only_file(&dir_link.join("escaped"), b"changed", false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            create_owner_only_dir(&dir_link).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"preserved");
+        assert!(std::fs::read_dir(target_dir).unwrap().next().is_none());
     }
 }

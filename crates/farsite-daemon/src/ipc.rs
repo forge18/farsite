@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet, LocalSet};
 
@@ -33,6 +33,10 @@ pub struct WireRequest {
     pub caller_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
 }
 
 impl From<IpcRequest> for WireRequest {
@@ -42,6 +46,8 @@ impl From<IpcRequest> for WireRequest {
             request,
             caller_cwd: None,
             timeout_ms,
+            protocol_version: Some(farsite_proto::IPC_PROTOCOL_VERSION),
+            client_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         }
     }
 }
@@ -331,23 +337,19 @@ async fn serve_connection<R, W>(
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut lines = BufReader::new(reader).lines();
+    let mut lines = BufReader::new(reader);
     if let Some(expected) = required_auth_token {
-        let Ok(Some(first_line)) = lines.next_line().await else {
+        let Ok(WireLine::Line(first_line)) = read_wire_line(&mut lines).await else {
             return;
         };
+        let first_line = String::from_utf8_lossy(&first_line);
         let supplied = first_line.trim().strip_prefix("AUTH ").unwrap_or("");
         if !crate::crypto::constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
-            let err = IpcResponse::Error {
-                diagnostic: ActionDiagnostic {
-                    code: DiagnosticCode::BlockedByGuardrail,
-                    message: "unauthorized IPC connection".into(),
-                    target: None,
-                    blocking_ref: None,
-                    suggested_ref: None,
-                },
-            };
-            let encoded = serde_json::to_string(&err).unwrap_or_default();
+            let encoded = serde_json::to_string(&error_response(
+                DiagnosticCode::BlockedByGuardrail,
+                "unauthorized IPC connection",
+            ))
+            .unwrap_or_default();
             let _ = writer.write_all(format!("{encoded}\n").as_bytes()).await;
             return;
         }
@@ -357,45 +359,54 @@ async fn serve_connection<R, W>(
         let line = if let Some(line) = pending.pop_front() {
             line
         } else {
-            let Ok(Some(line)) = lines.next_line().await else {
-                break;
-            };
-            line
+            match read_wire_line(&mut lines).await {
+                Ok(WireLine::Line(line)) => WireLine::Line(line),
+                Ok(WireLine::TooLarge) => WireLine::TooLarge,
+                Ok(WireLine::Eof) | Err(_) => break,
+            }
         };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let resp = match serde_json::from_str::<WireRequest>(&line) {
-            Ok(request) => {
-                let (reply_tx, mut reply_rx) = oneshot::channel();
-                if tx
-                    .send(EngineJob {
-                        request,
-                        reply: reply_tx,
-                    })
-                    .is_err()
-                {
-                    error_response(DiagnosticCode::Detached, "engine actor unavailable")
-                } else {
-                    loop {
-                        tokio::select! {
-                            result = &mut reply_rx => {
-                                break result.unwrap_or_else(|_| error_response(DiagnosticCode::Detached, "engine dropped response"));
-                            }
-                            next = lines.next_line() => match next {
-                                Ok(Some(line)) => pending.push_back(line),
-                                _ => return, // Dropping the reply receiver cancels the engine job.
+        let response = match line {
+            WireLine::TooLarge => error_response(
+                DiagnosticCode::InvalidQuery,
+                format!("IPC request exceeds maximum size of {MAX_IPC_LINE_BYTES} bytes"),
+            ),
+            WireLine::Line(line) if line.iter().all(u8::is_ascii_whitespace) => continue,
+            WireLine::Line(line) => match serde_json::from_slice::<WireRequest>(&line) {
+                Ok(request) => {
+                    if let Some(response) = protocol_version_error(&request) {
+                        response
+                    } else {
+                        let (reply_tx, mut reply_rx) = oneshot::channel();
+                        if tx
+                            .send(EngineJob {
+                                request,
+                                reply: reply_tx,
+                            })
+                            .is_err()
+                        {
+                            error_response(DiagnosticCode::Detached, "engine actor unavailable")
+                        } else {
+                            loop {
+                                tokio::select! {
+                                    result = &mut reply_rx => break result.unwrap_or_else(|_| error_response(DiagnosticCode::Detached, "engine dropped response")),
+                                    next = read_wire_line(&mut lines) => match next {
+                                        Ok(WireLine::Line(line)) => pending.push_back(WireLine::Line(line)),
+                                        Ok(WireLine::TooLarge) => pending.push_back(WireLine::TooLarge),
+                                        Ok(WireLine::Eof) | Err(_) => return,
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
-            Err(err) => error_response(
-                DiagnosticCode::Detached,
-                format!("malformed IPC request: {err}"),
-            ),
+                Err(err) => error_response(
+                    DiagnosticCode::InvalidQuery,
+                    format!("malformed IPC request: {err}"),
+                ),
+            },
+            WireLine::Eof => break,
         };
-        let encoded = serde_json::to_string(&resp).unwrap_or_default();
+        let encoded = serde_json::to_string(&response).unwrap_or_default();
         if writer
             .write_all(format!("{encoded}\n").as_bytes())
             .await
@@ -404,6 +415,69 @@ async fn serve_connection<R, W>(
             break;
         }
     }
+}
+
+const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+enum WireLine {
+    Eof,
+    Line(Vec<u8>),
+    TooLarge,
+}
+
+async fn read_wire_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<WireLine> {
+    let mut line = Vec::new();
+    let mut too_large = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if too_large {
+                WireLine::TooLarge
+            } else if line.is_empty() {
+                WireLine::Eof
+            } else {
+                WireLine::Line(line)
+            });
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let consumed = newline.map_or(available.len(), |index| index + 1);
+        let payload_len = consumed - usize::from(newline.is_some());
+        if !too_large {
+            if line.len().saturating_add(payload_len) > MAX_IPC_LINE_BYTES {
+                too_large = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(&available[..consumed]);
+            }
+        }
+        reader.consume(consumed);
+        if newline.is_some() {
+            return Ok(if too_large {
+                WireLine::TooLarge
+            } else {
+                WireLine::Line(line)
+            });
+        }
+    }
+}
+
+fn protocol_version_error(request: &WireRequest) -> Option<IpcResponse> {
+    let version = request.protocol_version?;
+    if version == farsite_proto::IPC_PROTOCOL_VERSION
+        || matches!(
+            request.request.command,
+            IpcCommand::DaemonStop | IpcCommand::DaemonStatus
+        )
+    {
+        return None;
+    }
+    Some(error_response(
+        DiagnosticCode::InvalidQuery,
+        format!(
+            "IPC protocol version mismatch: client v{version} != daemon v{}; run 'farsite daemon stop' to restart",
+            farsite_proto::IPC_PROTOCOL_VERSION
+        ),
+    ))
 }
 
 fn error_response(code: DiagnosticCode, message: impl Into<String>) -> IpcResponse {
@@ -423,6 +497,7 @@ async fn run_job(state: &DaemonState, mut job: EngineJob) {
         mut request,
         caller_cwd,
         timeout_ms,
+        ..
     } = job.request;
     if let Some(cwd) = caller_cwd {
         crate::daemon::resolve_request_paths(&mut request, &cwd);
@@ -439,6 +514,64 @@ async fn run_job(state: &DaemonState, mut job: EngineJob) {
 #[cfg(unix)]
 async fn endpoint_is_live(socket: &Path) -> bool {
     tokio::net::UnixStream::connect(socket).await.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wire(command: IpcCommand, version: u32) -> WireRequest {
+        WireRequest {
+            request: IpcRequest {
+                command,
+                options: Default::default(),
+            },
+            caller_cwd: None,
+            timeout_ms: None,
+            protocol_version: Some(version),
+            client_version: None,
+        }
+    }
+
+    #[test]
+    fn protocol_mismatch_blocks_regular_commands_but_allows_daemon_controls() {
+        let mismatch = protocol_version_error(&wire(IpcCommand::Map, 1)).unwrap();
+        assert!(
+            matches!(mismatch, IpcResponse::Error { diagnostic } if diagnostic.code == DiagnosticCode::InvalidQuery && diagnostic.message.contains("client v1"))
+        );
+        assert!(protocol_version_error(&wire(IpcCommand::DaemonStatus, 1)).is_none());
+        assert!(protocol_version_error(&wire(IpcCommand::DaemonStop, 1)).is_none());
+    }
+
+    #[tokio::test]
+    async fn malformed_and_oversized_lines_recover_for_later_requests() {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(server_io);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_connection(reader, writer, tx, None));
+        let actor = tokio::spawn(async move { let job = rx.recv().await.unwrap(); let _ = job.reply.send(IpcResponse::Json { value: serde_json::json!({"active_sessions": 0}) }); });
+        let (mut client_read, mut client_write) = tokio::io::split(client_io);
+        let reader_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(&mut client_read).lines();
+            let first = serde_json::from_str::<IpcResponse>(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let second = serde_json::from_str::<IpcResponse>(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let third = serde_json::from_str::<IpcResponse>(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            (first, second, third)
+        });
+        client_write.write_all(b"{malformed}\n").await.unwrap();
+        client_write.write_all(&vec![b'x'; MAX_IPC_LINE_BYTES + 1]).await.unwrap();
+        client_write.write_all(b"\n").await.unwrap();
+        let request = serde_json::to_vec(&wire(IpcCommand::DaemonStatus, farsite_proto::IPC_PROTOCOL_VERSION)).unwrap();
+        client_write.write_all(&request).await.unwrap();
+        client_write.write_all(b"\n").await.unwrap();
+        let (first, second, third) = reader_task.await.unwrap();
+        assert!(matches!(first, IpcResponse::Error { .. }));
+        assert!(matches!(second, IpcResponse::Error { .. }));
+        assert!(matches!(third, IpcResponse::Json { .. }));
+        drop(client_write);
+        server.await.unwrap();
+        actor.await.unwrap();
+    }
 }
 
 #[cfg(not(unix))]

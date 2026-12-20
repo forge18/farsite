@@ -8,7 +8,7 @@ use farsite_daemon::guardrails::check_snapshot_action_guardrail;
 use farsite_daemon::listen::parse_stt_command_argv;
 use farsite_daemon::speech::synthesize_speech_wav;
 use farsite_daemon::vault::{vault_resolve_secret, vault_set};
-use farsite_daemon::{DaemonConfig, DaemonServer, default_socket_path};
+use farsite_daemon::{DaemonConfig, DaemonServer, default_socket_path, ipc::WireRequest};
 use farsite_net::{NetClient, NetError, NetTransportConfig};
 use farsite_proto::{
     ActionOp, DiagnosticCode, EngineKind, HttpPolicy, IpcCommand, IpcRequest, IpcResponse, NetOp,
@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use std::io::{BufRead, BufReader, Write};
 
 async fn spawn_http_server(
     handler: impl Fn(String, String) -> String + Send + Sync + 'static,
@@ -356,4 +357,32 @@ async fn http_auth_stays_on_pinned_origin_and_net_inspect_redacts_headers() {
     assert!(!dumped.contains("leak-check-99"));
     assert!(!dumped.contains("topsecretcookie"));
     assert!(dumped.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn live_ipc_socket_recovers_from_malformed_wire_and_rejects_version_mismatch() {
+    let sandbox = TestSandbox::new("sec_ipc_wire");
+    let socket = sandbox.path().join("daemon.sock");
+    let server = DaemonServer::start(&socket, DaemonConfig::default()).await.unwrap();
+    let socket_for_client = socket.clone();
+    let (malformed, status, mismatch) = tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        let stream = std::os::unix::net::UnixStream::connect(&socket_for_client).unwrap();
+        #[cfg(not(unix))]
+        let stream = { let raw = std::fs::read_to_string(&socket_for_client).unwrap(); let mut parts = raw.split_whitespace(); let addr = parts.next().unwrap(); let token = parts.next().unwrap(); let mut stream = std::net::TcpStream::connect(addr).unwrap(); writeln!(stream, "AUTH {token}").unwrap(); stream };
+        let mut reader = BufReader::new(stream);
+        let mut exchange = |line: &[u8]| { reader.get_mut().write_all(line).unwrap(); let mut response = String::new(); reader.read_line(&mut response).unwrap(); serde_json::from_str::<IpcResponse>(&response).unwrap() };
+        let malformed = exchange(b"{bad json}\n");
+        let status = exchange(format!("{}\n", serde_json::to_string(&WireRequest::from(IpcRequest { command: IpcCommand::DaemonStatus, options: Default::default() })).unwrap()).as_bytes());
+        let mut wire = WireRequest::from(IpcRequest { command: IpcCommand::Map, options: Default::default() });
+        wire.protocol_version = Some(farsite_proto::IPC_PROTOCOL_VERSION + 1);
+        let mismatch = exchange(format!("{}\n", serde_json::to_string(&wire).unwrap()).as_bytes());
+        (malformed, status, mismatch)
+    }).await.unwrap();
+    assert!(matches!(malformed, IpcResponse::Error { .. }));
+    let IpcResponse::Json { value } = status else { panic!("expected daemon status") };
+    assert_eq!(value["protocol_version"], farsite_proto::IPC_PROTOCOL_VERSION);
+    assert!(value["daemon_version"].as_str().is_some());
+    assert!(matches!(mismatch, IpcResponse::Error { diagnostic } if diagnostic.code == DiagnosticCode::InvalidQuery));
+    drop(server);
 }

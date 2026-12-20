@@ -2,12 +2,17 @@
 
 use crate::{CliError, DaemonTransport};
 use farsite_daemon::ipc::{WireRequest, open_socket_lock};
-use farsite_proto::{IpcRequest, IpcResponse};
+use farsite_proto::{IpcCommand, IpcRequest, IpcResponse, RequestOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+type SocketStream = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type SocketStream = std::net::TcpStream;
 
 pub struct SocketTransport {
     socket_path: PathBuf,
@@ -63,6 +68,73 @@ impl SocketTransport {
         )))
     }
 
+    fn connect_stream(&self, request: &IpcRequest) -> Result<SocketStream, CliError> {
+        let timeout = Duration::from_millis(
+            request
+                .options
+                .timeout_ms
+                .unwrap_or(300_000)
+                .saturating_add(5_000),
+        );
+        #[cfg(unix)]
+        let stream = SocketStream::connect(&self.socket_path).map_err(|e| {
+            CliError::Transport(format!("connect {}: {e}", self.socket_path.display()))
+        })?;
+        #[cfg(not(unix))]
+        let mut stream = {
+            let raw = std::fs::read_to_string(&self.socket_path)
+                .map_err(|e| CliError::Transport(format!("read socket addr: {e}")))?;
+            let mut parts = raw.split_whitespace();
+            let addr = parts
+                .next()
+                .ok_or_else(|| CliError::Transport("empty daemon socket endpoint file".into()))?;
+            let token = parts.next();
+            let mut stream = SocketStream::connect(addr)
+                .map_err(|e| CliError::Transport(format!("connect {addr}: {e}")))?;
+            if let Some(token) = token {
+                stream
+                    .write_all(format!("AUTH {token}\n").as_bytes())
+                    .map_err(|e| CliError::Transport(format!("write auth token: {e}")))?;
+            }
+            stream
+        };
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| CliError::Transport(format!("set read timeout: {e}")))?;
+        Ok(stream)
+    }
+
+    fn send_with_recovery(&self, request: &IpcRequest) -> Result<IpcResponse, CliError> {
+        self.ensure_daemon_running()?;
+        let mut stream = self.connect_stream(request)?;
+        let response = exchange(&mut stream, request)?;
+        if !is_protocol_mismatch(&response) {
+            return Ok(response);
+        }
+        let status = exchange(&mut stream, &daemon_command(IpcCommand::DaemonStatus))?;
+        let active_sessions = match status {
+            IpcResponse::Json { value } => value["active_sessions"].as_u64(),
+            _ => None,
+        };
+        if active_sessions != Some(0) || !self.auto_start {
+            return Ok(response);
+        }
+        let _ = exchange(&mut stream, &daemon_command(IpcCommand::DaemonStop))?;
+        drop(stream);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.can_connect() {
+            if Instant::now() >= deadline {
+                return Err(CliError::Transport(
+                    "timed out stopping incompatible daemon".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.ensure_daemon_running()?;
+        let mut stream = self.connect_stream(request)?;
+        exchange(&mut stream, request)
+    }
+
     #[cfg(unix)]
     fn can_connect(&self) -> bool {
         std::os::unix::net::UnixStream::connect(&self.socket_path).is_ok()
@@ -81,69 +153,36 @@ impl SocketTransport {
 }
 
 impl DaemonTransport for SocketTransport {
-    #[cfg(unix)]
     fn send(&self, request: &IpcRequest) -> Result<IpcResponse, CliError> {
-        self.ensure_daemon_running()?;
-        let mut stream =
-            std::os::unix::net::UnixStream::connect(&self.socket_path).map_err(|e| {
-                CliError::Transport(format!("connect {}: {e}", self.socket_path.display()))
-            })?;
-        let line = encode_request(request)?;
-        stream
-            .write_all(format!("{line}\n").as_bytes())
-            .map_err(|e| CliError::Transport(format!("write request: {e}")))?;
-        stream
-            .flush()
-            .map_err(|e| CliError::Transport(format!("flush request: {e}")))?;
-
-        stream.set_read_timeout(Some(Duration::from_millis(
-            request.options.timeout_ms.unwrap_or(300_000).saturating_add(5_000),
-        ))).map_err(|e| CliError::Transport(format!("set read timeout: {e}")))?;
-        let mut reader = BufReader::new(stream);
-        let mut resp_line = String::new();
-        reader
-            .read_line(&mut resp_line)
-            .map_err(|e| CliError::Transport(format!("read response: {e}")))?;
-        serde_json::from_str(&resp_line)
-            .map_err(|e| CliError::Transport(format!("parse response: {e}")))
+        self.send_with_recovery(request)
     }
+}
 
-    #[cfg(not(unix))]
-    fn send(&self, request: &IpcRequest) -> Result<IpcResponse, CliError> {
-        self.ensure_daemon_running()?;
-        let raw = std::fs::read_to_string(&self.socket_path)
-            .map_err(|e| CliError::Transport(format!("read socket addr: {e}")))?;
-        let mut parts = raw.split_whitespace();
-        let addr = parts
-            .next()
-            .ok_or_else(|| CliError::Transport("empty daemon socket endpoint file".into()))?;
-        let token = parts.next();
-        let mut stream = std::net::TcpStream::connect(addr)
-            .map_err(|e| CliError::Transport(format!("connect {addr}: {e}")))?;
-        if let Some(tok) = token {
-            stream
-                .write_all(format!("AUTH {tok}\n").as_bytes())
-                .map_err(|e| CliError::Transport(format!("write auth token: {e}")))?;
-        }
-        let line = encode_request(request)?;
-        stream
-            .write_all(format!("{line}\n").as_bytes())
-            .map_err(|e| CliError::Transport(format!("write request: {e}")))?;
-        stream
-            .flush()
-            .map_err(|e| CliError::Transport(format!("flush request: {e}")))?;
+fn exchange(stream: &mut SocketStream, request: &IpcRequest) -> Result<IpcResponse, CliError> {
+    let line = encode_request(request)?;
+    stream
+        .write_all(format!("{line}\n").as_bytes())
+        .map_err(|e| CliError::Transport(format!("write request: {e}")))?;
+    stream
+        .flush()
+        .map_err(|e| CliError::Transport(format!("flush request: {e}")))?;
+    let mut reader = BufReader::new(stream);
+    let mut response = String::new();
+    reader
+        .read_line(&mut response)
+        .map_err(|e| CliError::Transport(format!("read response: {e}")))?;
+    serde_json::from_str(&response).map_err(|e| CliError::Transport(format!("parse response: {e}")))
+}
 
-        stream.set_read_timeout(Some(Duration::from_millis(
-            request.options.timeout_ms.unwrap_or(300_000).saturating_add(5_000),
-        ))).map_err(|e| CliError::Transport(format!("set read timeout: {e}")))?;
-        let mut reader = BufReader::new(stream);
-        let mut resp_line = String::new();
-        reader
-            .read_line(&mut resp_line)
-            .map_err(|e| CliError::Transport(format!("read response: {e}")))?;
-        serde_json::from_str(&resp_line)
-            .map_err(|e| CliError::Transport(format!("parse response: {e}")))
+fn daemon_command(command: IpcCommand) -> IpcRequest {
+    IpcRequest {
+        command,
+        options: RequestOptions::default(),
     }
+}
+
+fn is_protocol_mismatch(response: &IpcResponse) -> bool {
+    matches!(response, IpcResponse::Error { diagnostic } if diagnostic.message.starts_with("IPC protocol version mismatch:"))
 }
 
 fn encode_request(request: &IpcRequest) -> Result<String, CliError> {
@@ -153,6 +192,8 @@ fn encode_request(request: &IpcRequest) -> Result<String, CliError> {
         request: request.clone(),
         caller_cwd: Some(farsite_proto::format_display_path(&cwd)),
         timeout_ms: request.options.timeout_ms,
+        protocol_version: Some(farsite_proto::IPC_PROTOCOL_VERSION),
+        client_version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
     serde_json::to_string(&wire).map_err(|e| CliError::Transport(format!("serialize request: {e}")))
 }
@@ -360,6 +401,7 @@ mod tests {
         let encoded: serde_json::Value = serde_json::from_str(&encode_request(&request).unwrap()).unwrap();
         assert_eq!(encoded["timeout_ms"], 1200);
         assert_eq!(encoded["options"]["timeout_ms"], 1200);
+        assert_eq!(encoded["protocol_version"], farsite_proto::IPC_PROTOCOL_VERSION);
+        assert_eq!(encoded["client_version"], env!("CARGO_PKG_VERSION"));
     }
-
 }

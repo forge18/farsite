@@ -412,6 +412,8 @@ impl DaemonState {
             .filter_map(|h| h.try_lock().ok()?.pid())
             .collect();
         serde_json::json!({
+            "daemon_version": env!("CARGO_PKG_VERSION"),
+            "protocol_version": farsite_proto::IPC_PROTOCOL_VERSION,
             "daemon_pid": std::process::id(),
             "uptime_secs": self.started_at.elapsed().as_secs(),
             "rss_bytes": current_process_rss_bytes(),
