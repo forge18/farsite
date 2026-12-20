@@ -100,6 +100,7 @@ impl Cli {
             http_policy,
             extensions: self.extensions.iter().map(|p| norm_path(p)).collect(),
             fake_audio: self.fake_audio.as_deref().map(norm_path),
+            fake_video: self.fake_video.as_deref().map(norm_path),
             capture,
             listen,
             proxy: self.proxy.clone(),
@@ -706,6 +707,8 @@ impl Cli {
                     .animations
                     .as_deref()
                     .is_some_and(|a| a.eq_ignore_ascii_case("disabled")),
+                clip: s.clip.as_deref().map(parse_clip_rect).transpose()?,
+                omit_background: s.omit_background,
             }),
             Commands::DiffShot(d) => IpcCommand::DiffShot {
                 baseline: norm_path(&d.baseline),
@@ -735,15 +738,26 @@ impl Cli {
                     MediaSubcommand::Rate { target, value } => MediaOp::Rate { target: *target, value: *value },
                 },
             },
-            Commands::Pdf(p) => IpcCommand::Pdf(PdfOptions {
-                path: norm_path(&p.path),
-                format: p.format.clone(),
-                landscape: p.landscape,
-                print_background: !p.no_background,
-                margin: p.margin.clone(),
-                header_template: p.header_template.clone(),
-                footer_template: p.footer_template.clone(),
-            }),
+            Commands::Pdf(p) => {
+                if let Some(scale) = p.scale
+                    && (!scale.is_finite() || !(0.1..=2.0).contains(&scale))
+                {
+                    return Err(CliError::InvalidArgument(format!(
+                        "invalid --scale '{scale}': expected a number between 0.1 and 2.0"
+                    )));
+                }
+                IpcCommand::Pdf(PdfOptions {
+                    path: norm_path(&p.path),
+                    format: p.format.clone(),
+                    landscape: p.landscape,
+                    print_background: !p.no_background,
+                    margin: p.margin.clone(),
+                    header_template: p.header_template.clone(),
+                    footer_template: p.footer_template.clone(),
+                    page_ranges: p.page_ranges.clone(),
+                    scale: p.scale,
+                })
+            }
             Commands::Har { path, scrub_pii } => IpcCommand::Har {
                 path: norm_path(path),
                 scrub_pii: *scrub_pii,
@@ -769,10 +783,12 @@ impl Cli {
                 wcag,
                 check_pixels,
                 diff,
+                check_keyboard,
             } => IpcCommand::A11y(A11yOptions {
                 wcag: (*wcag).into(),
                 check_pixels: *check_pixels,
                 diff: *diff,
+                check_keyboard: *check_keyboard,
             }),
             Commands::Webauthn { op } => net_assert::convert_webauthn(op),
             Commands::Assert(a) => net_assert::convert_assert(a.negate, &a.op, self.timeout)?,
@@ -785,6 +801,10 @@ impl Cli {
                     TraceSubcommand::Inspect { path, failures } => TraceOp::Inspect {
                         path: norm_path(path),
                         failures_only: *failures,
+                    },
+                    TraceSubcommand::View { path, out } => TraceOp::View {
+                        path: norm_path(path),
+                        out: norm_path(out),
                     },
                 },
             },
@@ -857,6 +877,32 @@ impl Cli {
 
         Ok(IpcRequest { options, command })
     }
+}
+
+fn parse_clip_rect(raw: &str) -> Result<(u32, u32, u32, u32), CliError> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(CliError::InvalidArgument(format!(
+            "invalid --clip '{raw}': expected x,y,width,height"
+        )));
+    }
+    let parse_u32 = |s: &str| {
+        s.parse::<u32>().map_err(|_| {
+            CliError::InvalidArgument(format!("invalid --clip '{raw}': expected non-negative integers"))
+        })
+    };
+    let (x, y, w, h) = (
+        parse_u32(parts[0])?,
+        parse_u32(parts[1])?,
+        parse_u32(parts[2])?,
+        parse_u32(parts[3])?,
+    );
+    if w == 0 || h == 0 {
+        return Err(CliError::InvalidArgument(format!(
+            "invalid --clip '{raw}': width and height must be positive"
+        )));
+    }
+    Ok((x, y, w, h))
 }
 
 fn absolute_path(raw: &str) -> Result<String, CliError> {

@@ -234,7 +234,8 @@ fn parse_enterprise_flags_and_sw_block() {
 
 #[test]
 fn parse_accessibility_and_count_assertion() {
-    assert_eq!(parse_req(&["a11y", "--wcag", "aaa", "--check-pixels", "--diff"]).command, IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aaa, check_pixels: true, diff: true }));
+    assert_eq!(parse_req(&["a11y", "--wcag", "aaa", "--check-pixels", "--diff"]).command, IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aaa, check_pixels: true, diff: true, check_keyboard: false }));
+    assert_eq!(parse_req(&["a11y", "--check-keyboard"]).command, IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aa, check_pixels: false, diff: false, check_keyboard: true }));
     assert_eq!(parse_req(&["assert", "count", "Add to cart", "3"]).command, IpcCommand::Assert { op: AssertOp::Count { query: "Add to cart".into(), expected: 3 }, timeout_ms: None });
 }
 
@@ -250,6 +251,13 @@ fn parse_extract_schema_and_trace_commands() {
     assert!(matches!(ext.command, IpcCommand::Extract { region: RegionId(0), schema: Some(_), .. }));
     let tr = parse_req(&["trace", "inspect", "run.json", "--failures"]);
     assert!(matches!(tr.command, IpcCommand::Trace { op: TraceOp::Inspect { failures_only: true, .. } }));
+    let tv = parse_req(&["trace", "view", "run.json", "--out", "report.html"]);
+    assert!(matches!(tv.command, IpcCommand::Trace { op: TraceOp::View { .. } }));
+    let sh = parse_req(&["--fake-video", "cam.y4m", "shot", "--clip", "10,20,300,200", "--omit-background"]);
+    assert!(sh.options.fake_video.is_some());
+    assert_eq!(sh.command, IpcCommand::Shot(ShotOptions { clip: Some((10, 20, 300, 200)), omit_background: true, ..ShotOptions::default() }));
+    let pdf = parse_req(&["pdf", "out.pdf", "--page-ranges", "1-2", "--scale", "0.75"]);
+    assert_eq!(pdf.command, IpcCommand::Pdf(PdfOptions { page_ranges: Some("1-2".into()), scale: Some(0.75), ..PdfOptions::from_path("out.pdf") }));
 }
 
 #[test]
