@@ -127,7 +127,7 @@ async fn collect_traverses_all_pages_of_paginated_list() {
     };
     let list_r = lmap.regions.iter().find(|r| r.kind == RegionKind::List).unwrap().id;
     let IpcResponse::Json { value } = state
-        .handle_request(session_req("list", Default::default(), IpcCommand::Collect { list: list_r, limit: Some(15) }))
+        .handle_request(session_req("list", Default::default(), IpcCommand::Collect { list: list_r, limit: Some(15), out: None, format: None, schema: None }))
         .await
     else {
         panic!("expected JSON from collect");

@@ -366,6 +366,8 @@ pub enum CliExtractFormat {
     Md,
     Json,
     Table,
+    Csv,
+    Jsonl,
 }
 
 impl From<CliExtractFormat> for ExtractFormat {
@@ -374,8 +376,47 @@ impl From<CliExtractFormat> for ExtractFormat {
             CliExtractFormat::Md => Self::Md,
             CliExtractFormat::Json => Self::Json,
             CliExtractFormat::Table => Self::Table,
+            CliExtractFormat::Csv => Self::Csv,
+            CliExtractFormat::Jsonl => Self::Jsonl,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub enum CliExportFormat {
+    #[default]
+    Auto,
+    Jsonl,
+    Csv,
+    Json,
+}
+
+impl From<CliExportFormat> for farsite_proto::ExportFormat {
+    fn from(value: CliExportFormat) -> Self {
+        match value {
+            CliExportFormat::Auto => Self::Auto,
+            CliExportFormat::Jsonl => Self::Jsonl,
+            CliExportFormat::Csv => Self::Csv,
+            CliExportFormat::Json => Self::Json,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CassetteSubcommand {
+    /// Start recording session HTTP/GraphQL exchanges to a cassette file
+    Record { path: String },
+    /// Stop recording and flush scrubbed cassette entries to disk
+    Stop,
+    /// Replay recorded HTTP/GraphQL responses offline (`--passthrough` disables strict abort)
+    Replay {
+        path: String,
+        /// Allow unrecorded requests to pass through instead of aborting offline
+        #[arg(long)]
+        passthrough: bool,
+    },
+    /// Show active cassette recording/replay status and unmatched requests
+    Status,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

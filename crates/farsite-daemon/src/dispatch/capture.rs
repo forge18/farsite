@@ -54,6 +54,7 @@ pub(super) async fn dispatch_capture_cmd(
             threshold,
             out,
             base64,
+            ..
         } => {
             let norm_base = farsite_proto::normalize_os_path(baseline);
             let base_bytes = match std::fs::read(&norm_base) {

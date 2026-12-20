@@ -57,13 +57,16 @@ pub(crate) fn check_request_guardrail(req: &farsite_proto::IpcRequest) -> Option
         IpcCommand::Tabs | IpcCommand::Map | IpcCommand::Zoom { .. }
         | IpcCommand::FindSelector { .. } | IpcCommand::Frames
         | IpcCommand::Get { .. } | IpcCommand::Is { .. } | IpcCommand::Query { .. }
-        | IpcCommand::Extract { .. } | IpcCommand::ScanJs { .. } | IpcCommand::ApiList
+        | IpcCommand::ScanJs { .. } | IpcCommand::ApiList
         | IpcCommand::DomInspect { .. } | IpcCommand::Workers | IpcCommand::Perf
         | IpcCommand::Vitals | IpcCommand::Read { .. } | IpcCommand::Links { .. }
-        | IpcCommand::AuditSecurity | IpcCommand::Crawl { .. } | IpcCommand::Diag
+        | IpcCommand::AuditSecurity | IpcCommand::AuditUi { .. } | IpcCommand::Crawl { .. } | IpcCommand::Diag
         | IpcCommand::Targets | IpcCommand::Scene { .. } | IpcCommand::A11y(_)
         | IpcCommand::SessionList | IpcCommand::DaemonStatus
         | IpcCommand::InstallList => true,
+        IpcCommand::Extract { out, .. } => out.is_none(),
+        IpcCommand::Collect { out, .. } => out.is_none(),
+        IpcCommand::Cassette { op } => matches!(op, CassetteOp::Status),
         IpcCommand::Find(query) => query.adaptive_key.is_none(),
         IpcCommand::Assert { op, .. } => {
             let mut op = op;

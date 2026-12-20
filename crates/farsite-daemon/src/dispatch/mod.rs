@@ -76,7 +76,8 @@ async fn dispatch_unified(
         | IpcCommand::Bidi { .. }
         | IpcCommand::Workers
         | IpcCommand::WorkerEval { .. }
-        | IpcCommand::Env { .. } => net::dispatch_net_cmd(session, engine, req).await,
+        | IpcCommand::Env { .. }
+        | IpcCommand::Cassette { .. } => net::dispatch_net_cmd(session, engine, req).await,
         IpcCommand::Map
         | IpcCommand::Zoom { .. }
         | IpcCommand::Find(_)
@@ -89,6 +90,7 @@ async fn dispatch_unified(
         | IpcCommand::Read { .. }
         | IpcCommand::Links { .. }
         | IpcCommand::AuditSecurity
+        | IpcCommand::AuditUi { .. }
         | IpcCommand::Memory { .. }
         | IpcCommand::Assert { .. }
         | IpcCommand::A11y(_)

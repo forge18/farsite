@@ -1310,9 +1310,15 @@ fn resolve_command_paths(command: &mut IpcCommand, resolve: &impl Fn(&mut String
         | IpcCommand::Speech { wav_out: out, .. }
         | IpcCommand::AddStyleTag { path: out, .. }
         | IpcCommand::AddScriptTag { path: out, .. }
+        | IpcCommand::Extract { out, .. }
+        | IpcCommand::Collect { out, .. }
+        | IpcCommand::Handoff { save_state: out, .. }
         | IpcCommand::Net {
             op: NetOp::Intercept { body_file: out, .. },
         } => optional(out),
+        IpcCommand::Cassette {
+            op: farsite_proto::CassetteOp::Record { path } | farsite_proto::CassetteOp::Replay { path, .. },
+        } => resolve(path),
         _ => {}
     }
 }
@@ -1345,7 +1351,9 @@ fn resolve_batch_json_paths(value: &mut serde_json::Value, resolve: &impl Fn(&mu
             (value, "out")
         }
         "speech" => (value, "wav_out"),
-        "env" | "video" => (&mut value["op"], "path"),
+        "extract" | "collect" => (value, "out"),
+        "handoff" => (value, "save_state"),
+        "env" | "video" | "cassette" => (&mut value["op"], "path"),
         "trace" => {
             let op = &mut value["op"];
             let field = if op["op"] == "stop" { "out" } else { "path" };

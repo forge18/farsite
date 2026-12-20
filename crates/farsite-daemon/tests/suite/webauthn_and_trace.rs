@@ -51,7 +51,7 @@ async fn chrome_a11y_and_zero_llm_schema_extraction() {
     let schema = r#"{"type":"object","properties":{"title":{"type":"string"},"price":{"type":"number"},"perks":{"type":"array"},"coupon":{"type":"string"}},"required":["title","price","coupon"]}"#;
     let IpcResponse::Json { value } = daemon
         .handle_request(req(
-            IpcCommand::Extract { region: main_id, format: ExtractFormat::Json, schema: Some(schema.into()) },
+            IpcCommand::Extract { region: main_id, format: ExtractFormat::Json, schema: Some(schema.into()), out: None },
             opts,
         ))
         .await

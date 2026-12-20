@@ -374,6 +374,12 @@ pub enum Commands {
         /// Auto-save / self-heal target ref using an adaptive fingerprint key
         #[arg(long)]
         adaptive: Option<String>,
+        /// Wait for and adopt a popup opened by this action (OAuth/SSO flow)
+        #[arg(long = "wait-popup")]
+        wait_popup: bool,
+        /// Timeout in ms to wait for a popup when `--wait-popup` is set (default 5000)
+        #[arg(long = "popup-timeout")]
+        popup_timeout: Option<u64>,
         #[command(subcommand)]
         op: ActSubcommand,
     },
@@ -406,20 +412,9 @@ pub enum Commands {
     /// Set a date picker control to an ISO date (YYYY-MM-DD)
     SetDate { target: SnapshotRef, iso_date: String },
     /// Extract structured content from a region
-    Extract {
-        region: RegionId,
-        #[arg(long, value_enum, default_value_t = CliExtractFormat::Md)]
-        format: CliExtractFormat,
-        /// Optional JSON Schema (inline JSON or `@file.json`) for deterministic zero-LLM extraction
-        #[arg(long)]
-        schema: Option<String>,
-    },
+    Extract(Box<ExtractArgs>),
     /// Collect items from a paginated or virtualized list region
-    Collect {
-        list: RegionId,
-        #[arg(long)]
-        limit: Option<usize>,
-    },
+    Collect(Box<CollectArgs>),
     /// Inspect or mock network traffic
     Net(Box<NetArgs>),
     /// Register a network interception route
@@ -546,6 +541,20 @@ pub enum Commands {
     /// Audit security headers (CSP, HSTS, XFO, nosniff), mixed content, CORS, and cookie flags
     #[command(name = "audit-security")]
     AuditSecurity,
+    /// Token-free UI layout audit (overflow, clipped text, overlapping interactive targets, broken images/fonts, contrast)
+    #[command(name = "audit-ui")]
+    AuditUi {
+        /// Skip WCAG contrast checks
+        #[arg(long = "no-contrast")]
+        no_contrast: bool,
+    },
+    /// Human-in-the-loop handoff: open current session headed until gate/login clears, then return control
+    Handoff(Box<HandoffArgs>),
+    /// GraphQL-aware offline network cassette (`cassette record|stop|replay|status`)
+    Cassette {
+        #[command(subcommand)]
+        op: CassetteSubcommand,
+    },
     /// Inspect JS heap, DOM node count, event listeners, and detached-DOM leaks (supports baseline diffs)
     Memory {
         #[arg(long = "set-baseline")]
@@ -605,15 +614,7 @@ pub enum Commands {
         op: MediaSubcommand,
     },
     /// Perceptual visual diff against a baseline screenshot, mapped back to @g:e refs
-    DiffShot {
-        baseline: String,
-        #[arg(long, default_value_t = 0.1)]
-        threshold: f32,
-        #[arg(long)]
-        out: Option<String>,
-        #[arg(long)]
-        base64: bool,
-    },
+    DiffShot(Box<DiffShotArgs>),
     /// Bidirectional visual/spatial probe: micro-crop candidate refs, reverse hit-test `--at x,y`, or query `--box x,y,w,h`
     Probe(Box<ProbeArgs>),
     /// Export page to PDF across Chrome, Firefox, and WebKit
@@ -696,6 +697,65 @@ pub enum Commands {
 }
 
 #[derive(Debug, Args)]
+pub struct ExtractArgs {
+    pub region: RegionId,
+    #[arg(long, value_enum, default_value_t = CliExtractFormat::Md)]
+    pub format: CliExtractFormat,
+    /// Optional JSON Schema (inline JSON or `@file.json`) for deterministic zero-LLM extraction
+    #[arg(long)]
+    pub schema: Option<String>,
+    /// Stream extracted output to disk and return compact metadata + sample
+    #[arg(long)]
+    pub out: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct CollectArgs {
+    pub list: RegionId,
+    #[arg(long)]
+    pub limit: Option<usize>,
+    /// Stream collected rows to disk (`.jsonl`, `.csv`, `.json`) and return compact summary + sample
+    #[arg(long)]
+    pub out: Option<String>,
+    /// Output format when `--out` is set (`auto`, `jsonl`, `csv`, `json`)
+    #[arg(long, value_enum)]
+    pub format: Option<CliExportFormat>,
+    /// Optional JSON Schema (inline JSON or `@file.json`) to validate collected rows
+    #[arg(long)]
+    pub schema: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffArgs {
+    /// Optional URL glob that must match before handoff completes
+    #[arg(long = "until-url")]
+    pub until_url: Option<String>,
+    /// Require `page_health` to become `ready` (default true; pass `--no-wait-ready` with `--until-url`)
+    #[arg(long = "no-wait-ready")]
+    pub no_wait_ready: bool,
+    /// Keep the session headed after handoff instead of returning to headless
+    #[arg(long = "keep-headed")]
+    pub keep_headed: bool,
+    /// Optional path to save updated storage state JSON (`0o600`) after handoff
+    #[arg(long = "save-state")]
+    pub save_state: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DiffShotArgs {
+    pub baseline: String,
+    #[arg(long, default_value_t = 0.1)]
+    pub threshold: f32,
+    #[arg(long)]
+    pub out: Option<String>,
+    #[arg(long)]
+    pub base64: bool,
+    /// Mask dynamic element refs on both baseline and current frames before diffing (repeatable)
+    #[arg(long = "mask")]
+    pub mask: Vec<SnapshotRef>,
+}
+
+#[derive(Debug, Args)]
 pub struct WaitArgs {
     #[arg(long = "ref")]
     pub target: Option<SnapshotRef>,
@@ -718,6 +778,15 @@ pub struct WaitArgs {
     /// Optional required HTTP status code when using `--response`
     #[arg(long = "status")]
     pub response_status: Option<u16>,
+    /// Scope `--changed` semantic watching to a specific region (e.g. r1)
+    #[arg(long)]
+    pub region: Option<RegionId>,
+    /// Wait until the page (or `--region`) mutates semantically and settles
+    #[arg(long)]
+    pub changed: bool,
+    /// Quiet period in ms after mutation before `--changed` is satisfied (default 300ms)
+    #[arg(long = "settle")]
+    pub settle_ms: Option<u64>,
     /// Race all supplied conditions and return as soon as any one matches
     #[arg(long)]
     pub any: bool,

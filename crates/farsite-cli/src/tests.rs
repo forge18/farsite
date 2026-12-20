@@ -144,7 +144,7 @@ fn parse_diff_shot_emulate_and_os_path_normalization() {
     assert!(matches!(mixed.command, IpcCommand::Shot(ref so) if so.out.as_deref() == Some(expected.as_str())));
 
     let diff = parse_req(&["diff-shot", "base.png", "--threshold", "0.05", "--base64"]);
-    assert_eq!(diff.command, IpcCommand::DiffShot { baseline: "base.png".into(), threshold: 0.05, out: None, base64: true });
+    assert_eq!(diff.command, IpcCommand::DiffShot { baseline: "base.png".into(), threshold: 0.05, out: None, base64: true, mask: vec![] });
 
     let emu = parse_req(&["--profile", "firefox", "--device", "iphone-15", "emulate", "--viewport", "393x852", "--dpr", "3"]);
     assert_eq!((emu.options.profile, emu.options.device.as_deref()), (Some(BrowserProfile::Firefox), Some("iphone-15")));
@@ -671,4 +671,31 @@ fn batch_global_engine_flags_keep_commands_and_output_paths() {
     let IpcCommand::BatchStep(step) = &shot[0] else { panic!("batch step") };
     assert_eq!(step.options.engine, Some(EngineKind::Chrome));
     assert_eq!(step.command["out"], "b.png");
+}
+
+#[test]
+fn parse_agent_workflow_commands_and_flags() {
+    assert!(matches!(
+        parse_req(&["handoff", "--until-url", "**/home", "--keep-headed", "--save-state", "s.json"]).command,
+        IpcCommand::Handoff { until_url: Some(_), wait_ready: true, return_headless: false, save_state: Some(_), .. }
+    ));
+    assert!(matches!(
+        parse_req(&["wait", "--region", "r3", "--changed", "--settle", "500"]).command,
+        IpcCommand::Wait(w) if w.region == Some(RegionId(3)) && w.changed && w.settle_ms == 500
+    ));
+    assert!(matches!(
+        parse_req(&["collect", "r2", "--out", "rows.csv", "--format", "csv"]).command,
+        IpcCommand::Collect { list: RegionId(2), out: Some(_), format: Some(farsite_proto::ExportFormat::Csv), .. }
+    ));
+    let pop = parse_req(&["act", "@g1:e2", "--wait-popup", "--popup-timeout", "8000", "click"]);
+    assert!(pop.options.wait_popup && pop.options.popup_timeout_ms == Some(8000));
+    assert!(matches!(parse_req(&["audit-ui", "--no-contrast"]).command, IpcCommand::AuditUi { check_contrast: false }));
+    assert!(matches!(
+        parse_req(&["diff-shot", "base.png", "--mask", "@g1:e5"]).command,
+        IpcCommand::DiffShot { mask, .. } if mask.len() == 1
+    ));
+    assert!(matches!(
+        parse_req(&["cassette", "replay", "api.json", "--passthrough"]).command,
+        IpcCommand::Cassette { op: farsite_proto::CassetteOp::Replay { strict: false, .. } }
+    ));
 }

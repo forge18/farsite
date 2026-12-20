@@ -143,7 +143,7 @@ async fn optimized_shot_base64_and_diff_shot_roundtrip() {
         .handle_request(session_req(
             "s",
             Default::default(),
-            IpcCommand::DiffShot { baseline: base_png.display().to_string(), threshold: 0.1, out: None, base64: false },
+            IpcCommand::DiffShot { baseline: base_png.display().to_string(), threshold: 0.1, out: None, base64: false, mask: vec![] },
         ))
         .await
     else {

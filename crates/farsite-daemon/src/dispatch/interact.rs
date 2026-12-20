@@ -540,7 +540,7 @@ pub(super) async fn dispatch_interact_cmd(
             })
         }
 
-        IpcCommand::Collect { list, limit } => {
+        IpcCommand::Collect { list, limit, .. } => {
             let mut popups = Vec::new();
             let result = {
                 let mut tab = match EngineTab::from_session(session, engine) {

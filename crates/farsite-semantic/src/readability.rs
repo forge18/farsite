@@ -709,7 +709,7 @@ pub fn extract_region(
 
     match format {
         ExtractFormat::Md => IpcResponse::Text { content: root_text },
-        ExtractFormat::Json | ExtractFormat::Table => {
+        ExtractFormat::Json | ExtractFormat::Table | ExtractFormat::Csv | ExtractFormat::Jsonl => {
             if entry.summary.kind == RegionKind::Table {
                 let mut children: std::collections::HashMap<u64, Vec<u64>> =
                     std::collections::HashMap::new();

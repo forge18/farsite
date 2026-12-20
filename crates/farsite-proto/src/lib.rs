@@ -476,6 +476,33 @@ pub enum ExtractFormat {
     Md,
     Json,
     Table,
+    Csv,
+    Jsonl,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    #[default]
+    Auto,
+    Jsonl,
+    Csv,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CassetteOp {
+    Record {
+        path: String,
+    },
+    Stop,
+    Replay {
+        path: String,
+        #[serde(default = "default_true_flag")]
+        strict: bool,
+    },
+    Status,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -758,6 +785,10 @@ pub struct RequestOptions {
     pub expect: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub wait_popup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -894,8 +925,19 @@ pub enum IpcCommand {
         format: ExtractFormat,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        out: Option<String>,
     },
-    Collect { list: RegionId, limit: Option<usize> },
+    Collect {
+        list: RegionId,
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        out: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<ExportFormat>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<String>,
+    },
     Net { op: NetOp },
     ScanJs {
         endpoints: bool,
@@ -979,6 +1021,25 @@ pub enum IpcCommand {
         include_sitemap: bool,
     },
     AuditSecurity,
+    AuditUi {
+        #[serde(default = "default_true_flag")]
+        check_contrast: bool,
+    },
+    Handoff {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_url: Option<String>,
+        #[serde(default = "default_true_flag")]
+        wait_ready: bool,
+        #[serde(default = "default_handoff_timeout_ms")]
+        timeout_ms: u64,
+        #[serde(default = "default_true_flag")]
+        return_headless: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_state: Option<String>,
+    },
+    Cassette {
+        op: CassetteOp,
+    },
     Memory {
         #[serde(default)]
         set_baseline: bool,
@@ -1024,6 +1085,8 @@ pub enum IpcCommand {
         threshold: f32,
         out: Option<String>,
         base64: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mask: Vec<SnapshotRef>,
     },
     Pdf(PdfOptions),
     Har {
@@ -1075,6 +1138,10 @@ fn default_crawl_max_pages() -> usize {
 
 fn default_crawl_max_depth() -> usize {
     2
+}
+
+fn default_handoff_timeout_ms() -> u64 {
+    300_000
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
