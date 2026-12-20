@@ -570,7 +570,7 @@ pub(super) async fn dispatch_interact_cmd(
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
         }
-        IpcCommand::ExportRecipe { path } => {
+        IpcCommand::ExportRecipe { path, .. } => {
             let norm = farsite_proto::normalize_os_path(path);
             Some(match export_recipe_to_path(&session.trace, &norm) {
                 Ok(recipe) => IpcResponse::Json {

@@ -1431,7 +1431,7 @@ fn resolve_command_paths(command: &mut IpcCommand, resolve: &impl Fn(&mut String
         IpcCommand::StorageStateSave { path }
         | IpcCommand::StorageStateLoad { path }
         | IpcCommand::Har { path, .. }
-        | IpcCommand::ExportRecipe { path }
+        | IpcCommand::ExportRecipe { path, .. }
         | IpcCommand::Replay { path }
         | IpcCommand::Env {
             op: EnvOp::Load { path },
@@ -1460,7 +1460,7 @@ fn resolve_command_paths(command: &mut IpcCommand, resolve: &impl Fn(&mut String
             op: FileChooserOp::Set { paths },
         } => paths.iter_mut().for_each(resolve),
         IpcCommand::Download {
-            op: DownloadOp::Trigger { out, .. },
+            op: DownloadOp::Trigger { out, .. } | DownloadOp::Wait { out, .. },
         }
         | IpcCommand::Probe(ProbeOp::Refs { out, .. })
         | IpcCommand::Speech { wav_out: out, .. }

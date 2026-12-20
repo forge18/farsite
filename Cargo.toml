@@ -31,18 +31,18 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 # Internal workspace crates
-farsite-proto = { path = "crates/farsite-proto" }
-farsite-runtime = { path = "crates/farsite-runtime" }
-farsite-net = { path = "crates/farsite-net" }
-farsite-paint = { path = "crates/farsite-paint" }
-farsite-semantic = { path = "crates/farsite-semantic" }
-farsite-cache = { path = "crates/farsite-cache" }
-farsite-scan = { path = "crates/farsite-scan" }
-farsite-cdp = { path = "crates/farsite-cdp" }
-farsite-bidi = { path = "crates/farsite-bidi" }
-farsite-webkit = { path = "crates/farsite-webkit" }
-farsite-daemon = { path = "crates/farsite-daemon" }
-farsite-testkit = { path = "crates/farsite-testkit" }
+farsite-proto = { version = "0.1.0", path = "crates/farsite-proto" }
+farsite-runtime = { version = "0.1.0", path = "crates/farsite-runtime" }
+farsite-net = { version = "0.1.0", path = "crates/farsite-net" }
+farsite-paint = { version = "0.1.0", path = "crates/farsite-paint" }
+farsite-semantic = { version = "0.1.0", path = "crates/farsite-semantic" }
+farsite-cache = { version = "0.1.0", path = "crates/farsite-cache" }
+farsite-scan = { version = "0.1.0", path = "crates/farsite-scan" }
+farsite-cdp = { version = "0.1.0", path = "crates/farsite-cdp" }
+farsite-bidi = { version = "0.1.0", path = "crates/farsite-bidi" }
+farsite-webkit = { version = "0.1.0", path = "crates/farsite-webkit" }
+farsite-daemon = { version = "0.1.0", path = "crates/farsite-daemon" }
+farsite-testkit = { version = "0.1.0", path = "crates/farsite-testkit" }
 
 # Core utilities
 base64 = "0.22"
