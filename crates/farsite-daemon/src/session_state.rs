@@ -24,6 +24,7 @@ use crate::webkit_bridge::WebKitHost;
 
 pub struct Session {
     pub id: String,
+    pub owner: Option<String>,
     pub net: NetClient,
     pub(crate) chrome_hosts: HashMap<String, Arc<Mutex<ChromeHost>>>,
     pub(crate) firefox_hosts: HashMap<String, Arc<Mutex<FirefoxHost>>>,
@@ -70,6 +71,7 @@ impl Session {
         let net = NetClient::new().map_err(|e| format!("failed to init NetClient: {e}"))?;
         Ok(Self {
             id,
+            owner: None,
             net,
             chrome_hosts: HashMap::new(),
             firefox_hosts: HashMap::new(),

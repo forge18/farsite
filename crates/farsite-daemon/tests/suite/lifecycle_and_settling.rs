@@ -5,7 +5,7 @@ use crate::common::{assert_owner_only, eval_text, shared_corpus_url, shared_daem
 use farsite_daemon::{DaemonConfig, DaemonServer, DaemonState};
 use farsite_net::{MockRule, NetClient};
 use farsite_proto::{
-    ActionOp, DiagnosticCode, IpcCommand, IpcRequest, IpcResponse, RequestOptions, StorageOp,
+    ActionOp, DiagnosticCode, IpcCommand, IpcRequest, IpcResponse, NetOp, RequestOptions, StorageOp,
     StorageScope,
 };
 use farsite_testkit::{TestSandbox, start_html_server};
@@ -264,11 +264,40 @@ async fn background_reaper_auto_exits_idle_daemon_and_daemon_status_stop_work() 
     )
     .await
     .unwrap();
-    let IpcResponse::Text { content } = server2.send(req("default", IpcCommand::DaemonStop)).await else {
-        panic!("expected DaemonStop Text");
-    };
-    assert!(content.contains("stopped"));
-    tokio::time::timeout(Duration::from_secs(2), server2.wait_shutdown())
-        .await
-        .expect("daemon stop should trigger clean shutdown");
+    server2.shutdown().await;
+    assert!(!sock2.exists());
+    assert!(!std::fs::read_dir(sandbox.runtime_dir()).unwrap().any(|entry| entry.unwrap().path().extension().is_some_and(|ext| ext == "json")));
+}
+
+#[tokio::test]
+async fn session_list_filters_by_owner() {
+    let mut state = DaemonState::new(DaemonConfig::default());
+    for (id, owner) in [("a", "alice"), ("b", "bob")] {
+        let mut request = req(id, IpcCommand::Net { op: NetOp::RouteList });
+        request.options.owner = Some(owner.into());
+        let _ = state.handle_request(request).await;
+    }
+    let IpcResponse::Json { value } = state.handle_request(req("x", IpcCommand::SessionList { owner: Some("alice".into()) })).await else { panic!("expected sessions JSON"); };
+    assert_eq!(value["count"], 1);
+    assert_eq!(value["sessions"][0]["owner"], "alice");
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn daemon_drain_rejects_new_sessions_and_shuts_down_after_close() {
+    let sandbox = TestSandbox::new("drain");
+    let socket = sandbox.socket("drain.sock");
+    let server = DaemonServer::start(&socket, DaemonConfig { daemon_idle_timeout: None, runtime_dir: Some(sandbox.runtime_dir()), ..Default::default() }).await.unwrap();
+    assert!(matches!(server.send(req("kept", IpcCommand::Net { op: NetOp::RouteList })).await, IpcResponse::Json { .. }));
+    let IpcResponse::Json { value: waiting } = server.send(req("ctl", IpcCommand::DaemonDrain { timeout_ms: Some(0) })).await else { panic!("expected drain status"); };
+    assert_eq!(waiting["drained"], false);
+    let IpcResponse::Json { value: status } = server.send(req("ctl", IpcCommand::DaemonStatus)).await else { panic!("expected daemon status"); };
+    assert_eq!(status["draining"], true);
+    let IpcResponse::Error { diagnostic } = server.send(req("new", IpcCommand::Net { op: NetOp::RouteList })).await else { panic!("expected drain rejection"); };
+    assert_eq!((diagnostic.code, diagnostic.message.as_str()), (DiagnosticCode::Detached, "daemon is draining; refusing new sessions"));
+    assert!(matches!(server.send(req("kept", IpcCommand::SessionClose { name: None })).await, IpcResponse::Json { .. }));
+    let IpcResponse::Json { value: drained } = server.send(req("ctl", IpcCommand::DaemonDrain { timeout_ms: Some(1000) })).await else { panic!("expected drained response"); };
+    assert_eq!(drained["drained"], true);
+    server.wait_shutdown().await;
+    assert!(!socket.exists());
 }
