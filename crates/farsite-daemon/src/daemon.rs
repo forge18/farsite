@@ -70,6 +70,7 @@ pub(crate) struct LaunchConfig {
     pub connect: Option<String>,
     pub extensions: Vec<String>,
     pub fake_audio: Option<String>,
+    pub fake_video: Option<String>,
     pub ignore_https_errors: bool,
     pub client_certificates: Vec<ClientCertificate>,
 }
@@ -83,6 +84,7 @@ impl std::hash::Hash for LaunchConfig {
         self.connect.hash(state);
         self.extensions.hash(state);
         self.fake_audio.hash(state);
+        self.fake_video.hash(state);
         self.ignore_https_errors.hash(state);
         for cert in &self.client_certificates {
             cert.origin.hash(state);
@@ -109,6 +111,7 @@ impl LaunchConfig {
             connect: options.connect.clone(),
             extensions: options.extensions.clone(),
             fake_audio: options.fake_audio.clone(),
+            fake_video: options.fake_video.clone(),
             ignore_https_errors: options.ignore_https_errors,
             client_certificates: options.client_certificates.clone(),
         }
@@ -969,7 +972,9 @@ impl DaemonState {
                     }
                 }
                 TraceOp::Stop { out } => stop_trace_session(session, &session_id, out).await,
-                TraceOp::Inspect { .. } => inspect_trace_op(op).expect("trace inspection response"),
+                TraceOp::Inspect { .. } | TraceOp::View { .. } => {
+                    inspect_trace_op(op).expect("trace inspection or viewer response")
+                }
             };
         }
         if let IpcCommand::Batch {
@@ -1644,6 +1649,7 @@ pub(crate) fn resolve_request_paths(req: &mut IpcRequest, caller_cwd: &str) {
     optional(&mut req.options.profile_dir);
     optional(&mut req.options.state_path);
     optional(&mut req.options.fake_audio);
+    optional(&mut req.options.fake_video);
     req.options.extensions.iter_mut().for_each(resolve);
     for cert in &mut req.options.client_certificates {
         optional(&mut cert.cert_path);
@@ -1716,6 +1722,12 @@ fn resolve_command_paths(command: &mut IpcCommand, resolve: &impl Fn(&mut String
         | IpcCommand::Video {
             op: farsite_proto::VideoOp::Start { path, .. },
         } => resolve(path),
+        IpcCommand::Trace {
+            op: TraceOp::View { path, out },
+        } => {
+            resolve(path);
+            resolve(out);
+        }
         IpcCommand::Act {
             action: ActionOp::UploadFiles { paths },
             ..

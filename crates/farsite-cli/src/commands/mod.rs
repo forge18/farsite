@@ -87,6 +87,10 @@ pub struct Cli {
     #[arg(long = "fake-audio", global = true)]
     pub fake_audio: Option<String>,
 
+    /// Feed a Y4M/MJPEG video file into Chrome's fake camera (`getUserMedia` video) or enable fake streams on Firefox
+    #[arg(long = "fake-video", global = true)]
+    pub fake_video: Option<String>,
+
     /// Attach an optimized inline screenshot to the command response
     #[arg(long = "shot", global = true)]
     pub shot: bool,
@@ -626,7 +630,7 @@ pub enum Commands {
         #[command(subcommand)]
         op: SwSubcommand,
     },
-    /// Zero-JS Rust WCAG accessibility audit with optional rendered-pixel contrast & diffing
+    /// Zero-JS Rust WCAG accessibility audit with optional rendered-pixel contrast, keyboard audit, & diffing
     A11y {
         #[arg(long, value_enum, default_value_t = CliWcagLevel::Aa)]
         wcag: CliWcagLevel,
@@ -634,6 +638,9 @@ pub enum Commands {
         check_pixels: bool,
         #[arg(long)]
         diff: bool,
+        /// Check keyboard tab order, unreachable interactive controls, and modal focus traps
+        #[arg(long = "check-keyboard")]
+        check_keyboard: bool,
     },
     /// WebAuthn / Passkey virtual authenticator (`webauthn enable|add-credential|list|clear`)
     Webauthn {
@@ -926,6 +933,12 @@ pub struct ShotArgs {
     /// Control CSS animations during capture (`allow` or `disabled`)
     #[arg(long = "animations")]
     pub animations: Option<String>,
+    /// Crop screenshot to a pixel rectangle `x,y,width,height`
+    #[arg(long)]
+    pub clip: Option<String>,
+    /// Capture transparent background instead of default white (PNG/WebP)
+    #[arg(long = "omit-background")]
+    pub omit_background: bool,
 }
 
 #[derive(Debug, Args)]
@@ -964,6 +977,12 @@ pub struct PdfArgs {
     pub header_template: Option<String>,
     #[arg(long = "footer-template")]
     pub footer_template: Option<String>,
+    /// Page ranges to print (e.g. `1-3,5`)
+    #[arg(long = "page-ranges")]
+    pub page_ranges: Option<String>,
+    /// Scale factor for PDF rendering (`0.1` to `2.0`)
+    #[arg(long)]
+    pub scale: Option<f32>,
 }
 
 #[derive(Debug, Args)]

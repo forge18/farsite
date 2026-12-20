@@ -184,6 +184,8 @@ pub struct A11yOptions {
     pub check_pixels: bool,
     #[serde(default)]
     pub diff: bool,
+    #[serde(default)]
+    pub check_keyboard: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,6 +438,10 @@ pub enum TraceOp {
         path: String,
         #[serde(default)]
         failures_only: bool,
+    },
+    View {
+        path: String,
+        out: String,
     },
 }
 

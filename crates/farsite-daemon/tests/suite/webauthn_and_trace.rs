@@ -39,7 +39,7 @@ async fn chrome_a11y_and_zero_llm_schema_extraction() {
 
     let IpcResponse::Json { value } = daemon
         .handle_request(req(
-            IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aa, check_pixels: true, diff: false }),
+            IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aa, check_pixels: true, diff: false, check_keyboard: false }),
             opts.clone(),
         ))
         .await
@@ -113,7 +113,7 @@ async fn chrome_webauthn_virtual_authenticator_and_pixel_a11y() {
     assert_eq!((&en["enabled"], &added["rp_id"], &listed["count"], &cleared["cleared"]), (&serde_json::json!(true), &serde_json::json!("localhost"), &serde_json::json!(1), &serde_json::json!(true)));
 
     let IpcResponse::Json { value } = daemon
-        .handle_request(req(IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aa, check_pixels: true, diff: false }), opts))
+        .handle_request(req(IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aa, check_pixels: true, diff: false, check_keyboard: false }), opts))
         .await
     else {
         panic!("expected Chrome pixel a11y Json");
