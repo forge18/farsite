@@ -1,7 +1,8 @@
 //! Deterministic ARIA YAML snapshot rendering/diffing and zero-LLM JSON Schema extraction.
 
-use crate::graph::SemanticGraph;
-use farsite_proto::{NodeState, PageSnapshot, RawNode, RegionId};
+use crate::graph::{SemanticGraph, effective_role, safe_name_value, MASKED_PLACEHOLDER};
+use crate::TextMatcher;
+use farsite_proto::{NodeState, PageSnapshot, RawNode, RegionId, RegionKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -12,36 +13,165 @@ pub struct AriaSnapshotDiff {
     pub diff_lines: Vec<String>,
 }
 
-/// Render a deterministic, compact YAML-style ARIA snapshot for a region.
+/// Compact ARIA data retained independently of the interactive zoom view.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AriaTree {
+    nodes: HashMap<u64, AriaNode>,
+    children: HashMap<u64, Vec<u64>>,
+}
+
+#[derive(Debug, Clone)]
+struct AriaNode {
+    role: String,
+    name: Option<String>,
+    attributes: String,
+    text: String,
+    value: Option<String>,
+    hidden: bool,
+}
+
+impl AriaTree {
+    pub(crate) fn from_nodes(nodes: &[RawNode], mask_untrusted: bool) -> Self {
+        let mut tree = Self::default();
+        for raw in nodes {
+            if let Some(parent) = raw.parent_id {
+                tree.children.entry(parent).or_default().push(raw.id);
+            }
+        }
+        for raw in nodes {
+            let (name, value) = safe_name_value(raw, mask_untrusted);
+            let masked = name.as_deref() == Some(MASKED_PLACEHOLDER);
+            let text = if tree.children.contains_key(&raw.id) {
+                String::new()
+            } else if masked {
+                MASKED_PLACEHOLDER.to_string()
+            } else {
+                raw.text.clone()
+            };
+            tree.nodes.insert(raw.id, AriaNode {
+                role: effective_role(raw).to_string(),
+                name,
+                attributes: aria_attributes(raw),
+                text,
+                value,
+                hidden: raw.states.contains(&NodeState::Hidden)
+                    || raw.attr("aria-hidden") == Some("true") || raw.opacity <= 0.0
+                    || (mask_untrusted && raw.is_visually_hidden()),
+            });
+        }
+        tree
+    }
+
+    fn render(&self, id: u64, depth: usize, root: Option<(&str, Option<&str>)>) -> String {
+        let Some(node) = self.nodes.get(&id) else { return String::new() };
+        if node.hidden || depth > 512 {
+            return String::new();
+        }
+        let (role, name) = root.unwrap_or((&node.role, node.name.as_deref()));
+        let generic = matches!(role, "generic" | "none" | "presentation");
+        let child_depth = if generic { depth } else { depth + 1 };
+        let children: String = self.children.get(&id).into_iter().flatten()
+            .map(|child| self.render(*child, child_depth, None)).collect();
+        let indent = "  ".repeat(depth);
+        if generic {
+            if children.is_empty() && !node.text.trim().is_empty()
+                && !self.children.contains_key(&id)
+            {
+                return format!("{indent}- text: {}\n", yaml_string(&node.text));
+            }
+            return children;
+        }
+        let mut label = role.to_string();
+        if let Some(name) = name.filter(|name| !name.is_empty()) {
+            label.push(' ');
+            label.push_str(&yaml_string(name));
+        }
+        label.push_str(&node.attributes);
+        // Keep labels with YAML-significant characters valid as single scalars.
+        if label.contains(": ") || label.contains(" #") || label.ends_with(':') {
+            label = yaml_string(&label);
+        }
+        if !children.is_empty() {
+            format!("{indent}- {label}:\n{children}")
+        } else if let Some(value) = &node.value {
+            format!("{indent}- {label}: {}\n", yaml_string(value))
+        } else if name.is_none() && !node.text.trim().is_empty() && !self.children.contains_key(&id) {
+            format!("{indent}- {label}: {}\n", yaml_string(&node.text))
+        } else {
+            format!("{indent}- {label}\n")
+        }
+    }
+}
+
+/// Render a deterministic, hierarchical YAML ARIA snapshot for a region.
 pub fn render_aria_snapshot_yaml(graph: &SemanticGraph, region: RegionId) -> Option<String> {
     let entry = graph.region_entry(region)?;
+    let fallback_role = match entry.summary.kind {
+        RegionKind::Nav => "navigation",
+        RegionKind::Aside => "complementary",
+        RegionKind::Header => "banner",
+        RegionKind::Footer => "contentinfo",
+        RegionKind::Section => "region",
+        RegionKind::Main => "main",
+        RegionKind::Form => "form",
+        RegionKind::Dialog => "dialog",
+        RegionKind::Table => "table",
+        RegionKind::List => "list",
+        RegionKind::Toolbar => "toolbar",
+    };
+    let Some(root) = graph.aria_tree.nodes.get(&entry.raw_node_id) else {
+        return Some(format!("- {fallback_role}\n"));
+    };
+    let fallback = matches!(root.role.as_str(), "generic" | "none" | "presentation")
+        .then_some((fallback_role, entry.summary.label.as_deref()));
+    Some(graph.aria_tree.render(entry.raw_node_id, 0, fallback))
+}
+
+pub(crate) fn heading_level(node: &RawNode) -> Option<u8> {
+    node.aria_level
+        .or_else(|| node.attr("aria-level").and_then(|value| value.parse().ok()))
+        .or_else(|| {
+            let level = node.tag.strip_prefix('h')?.parse::<u8>().ok()?;
+            (1..=6).contains(&level).then_some(level)
+        })
+        .or_else(|| (node.role == "heading").then_some(2))
+}
+
+fn aria_attributes(node: &RawNode) -> String {
     let mut out = String::new();
-    let kind = format!("{:?}", entry.summary.kind).to_ascii_lowercase();
-    if let Some(ref lbl) = entry.summary.label {
-        out.push_str(&format!("- {kind} \"{}\":\n", escape_yaml(lbl)));
-    } else {
-        out.push_str(&format!("- {kind}:\n"));
+    if let Some(level) = heading_level(node) {
+        out.push_str(&format!(" [level={level}]"));
     }
-    for node in &entry.nodes {
-        let mut line = format!("  - {}", node.role);
-        if let Some(ref name) = node.name {
-            line.push_str(&format!(" \"{}\"", escape_yaml(name)));
-        }
-        if let Some(ref val) = node.value {
-            line.push_str(&format!(" [value=\"{}\"]", escape_yaml(val)));
-        }
-        if !node.states.is_empty() {
-            let st: Vec<String> = node
-                .states
-                .iter()
-                .map(|s| format!("{s:?}").to_ascii_lowercase())
-                .collect();
-            line.push_str(&format!(" [{}]", st.join(",")));
-        }
-        line.push('\n');
-        out.push_str(&line);
+    if node.attr("aria-checked") == Some("mixed")
+        || (node.states.contains(&NodeState::Mixed) && node.attr("aria-pressed") != Some("mixed"))
+    {
+        out.push_str(" [checked=mixed]");
+    } else if node.states.contains(&NodeState::Checked) {
+        out.push_str(" [checked]");
     }
-    Some(out)
+    if node.states.contains(&NodeState::Disabled) {
+        out.push_str(" [disabled]");
+    }
+    if node.states.contains(&NodeState::Expanded) {
+        out.push_str(" [expanded]");
+    } else if node.attr("aria-expanded") == Some("false") {
+        out.push_str(" [expanded=false]");
+    }
+    if node.attr("aria-pressed") == Some("mixed") {
+        out.push_str(" [pressed=mixed]");
+    } else if node.states.contains(&NodeState::Pressed) {
+        out.push_str(" [pressed]");
+    } else if node.attr("aria-pressed") == Some("false") {
+        out.push_str(" [pressed=false]");
+    }
+    if node.states.contains(&NodeState::Selected) {
+        out.push_str(" [selected]");
+    }
+    out
+}
+
+fn yaml_string(text: &str) -> String {
+    serde_json::to_string(text).expect("strings always serialize")
 }
 
 /// Compare an approved ARIA snapshot baseline against the current rendered snapshot (`+`/`-` diff).
@@ -58,7 +188,7 @@ pub fn diff_aria_snapshots(baseline: &str, current: &str) -> AriaSnapshotDiff {
     let max_len = base_lines.len().max(cur_lines.len());
     for i in 0..max_len {
         match (base_lines.get(i), cur_lines.get(i)) {
-            (Some(b), Some(c)) if b == c => {}
+            (Some(b), Some(c)) if aria_line_matches(b, c) => {}
             (Some(b), Some(c)) => {
                 diff_lines.push(format!("- {b}"));
                 diff_lines.push(format!("+ {c}"));
@@ -69,9 +199,45 @@ pub fn diff_aria_snapshots(baseline: &str, current: &str) -> AriaSnapshotDiff {
         }
     }
     AriaSnapshotDiff {
-        matched: false,
+        matched: diff_lines.is_empty(),
         diff_lines,
     }
+}
+
+// Slash-delimited names and text can match dynamic values while indentation, roles,
+// and state attributes remain part of the comparison.
+fn aria_line_matches(baseline: &str, current: &str) -> bool {
+    if baseline == current {
+        return true;
+    }
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut start = None;
+    for (idx, ch) in baseline.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if ch == '/' && !quoted {
+            start = Some(idx);
+            break;
+        }
+    }
+    let Some(start) = start else { return false };
+    let Some(end) = baseline[start + 1..].rfind('/').map(|idx| start + 1 + idx) else {
+        return false;
+    };
+    let flags_end = baseline[end + 1..].find(|ch: char| !ch.is_ascii_alphabetic())
+        .map_or(baseline.len(), |idx| end + 1 + idx);
+    let Some(actual) = current.strip_prefix(&baseline[..start])
+        .and_then(|text| text.strip_suffix(&baseline[flags_end..])) else {
+        return false;
+    };
+    let decoded = serde_json::from_str::<String>(actual).unwrap_or_else(|_| actual.to_string());
+    TextMatcher::regex(&baseline[start..flags_end])
+        .is_ok_and(|matcher| matcher.matches(&decoded))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -320,8 +486,4 @@ fn normalize_key(s: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
-}
-
-fn escape_yaml(s: &str) -> String {
-    s.replace('"', "\\\"")
 }

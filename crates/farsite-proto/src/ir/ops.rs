@@ -212,6 +212,9 @@ pub enum AssertOp {
     Text {
         needle: String,
     },
+    TextRegex {
+        pattern: String,
+    },
     Url {
         pattern: String,
     },
@@ -248,6 +251,17 @@ pub enum AssertOp {
         target: SnapshotRef,
         property: String,
         expected: String,
+    },
+    Class {
+        target: SnapshotRef,
+        class_name: String,
+        exact: bool,
+    },
+    Focused {
+        target: SnapshotRef,
+    },
+    Editable {
+        target: SnapshotRef,
     },
     Checked {
         target: SnapshotRef,

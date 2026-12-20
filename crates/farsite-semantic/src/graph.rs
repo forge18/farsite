@@ -64,6 +64,8 @@ pub struct SemanticGraph {
     regions: Vec<RegionEntry>,
     region_by_id: HashMap<RegionId, usize>,
     page_health: PageHealthReport,
+    options: SemanticOptions,
+    pub(crate) aria_tree: crate::schema::AriaTree,
 }
 
 impl SemanticGraph {
@@ -309,6 +311,8 @@ impl SemanticGraph {
             regions,
             region_by_id,
             page_health,
+            options,
+            aria_tree: crate::schema::AriaTree::from_nodes(&snapshot.nodes, options.mask_untrusted),
         }
     }
 
@@ -356,6 +360,111 @@ impl SemanticGraph {
     pub fn regions(&self) -> &[RegionEntry] {
         &self.regions
     }
+
+    /// Search the uncollapsed DOM within the graph's currently scoped regions.
+    pub(crate) fn locator_nodes(
+        &self,
+        snapshot: &PageSnapshot,
+        include_non_interactive: bool,
+        visibility: Option<bool>,
+    ) -> Vec<SemanticNode> {
+        if (self.generation, self.tab_id, self.doc_epoch)
+            != (snapshot.generation, snapshot.tab_id, snapshot.doc_epoch)
+        {
+            return Vec::new();
+        }
+        let by_id: HashMap<_, _> = snapshot.nodes.iter().map(|node| (node.id, node)).collect();
+        let region_indices: HashMap<_, _> = self.regions.iter().enumerate()
+            .map(|(idx, entry)| (entry.raw_node_id, idx)).collect();
+        let scoped = self.options.scope_active_modal
+            && self.regions.iter().any(|entry| entry.is_active_modal);
+        let must_be_visible = self.options.mask_untrusted || visibility != Some(false);
+        let strict_visibility = self.options.mask_untrusted || visibility == Some(true);
+        let mut candidates = Vec::new();
+        for raw in &snapshot.nodes {
+            if must_be_visible
+                && (is_hidden_in_snapshot(raw.id, &by_id, strict_visibility)
+                    || (visibility == Some(true) && raw.is_visually_hidden()))
+            {
+                continue;
+            }
+            let role = effective_role(raw);
+            if !include_non_interactive && !is_interactive(raw, role) {
+                continue;
+            }
+            let region_idx = match find_enclosing_region_raw(raw.id, &by_id, &region_indices) {
+                Some(idx) => idx,
+                None if scoped => continue,
+                None => 0,
+            };
+            let Some(entry) = self.regions.get(region_idx) else {
+                continue;
+            };
+            let (name, value) = safe_name_value(raw, self.options.mask_untrusted);
+            candidates.push(SemanticNode {
+                r#ref: snapshot.node_ref(raw.id),
+                role: role.to_string(),
+                name,
+                value,
+                states: raw.states.clone(),
+                rect: raw.rect.unwrap_or(Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }),
+                occluded_by: raw.occluded_by,
+                listeners: raw.listeners.clone(),
+                region_id: entry.summary.id,
+            });
+        }
+        candidates
+    }
+}
+
+pub(crate) fn effective_role(node: &RawNode) -> &str {
+    if node.role != "generic" && !node.role.is_empty() {
+        return &node.role;
+    }
+    if node.is_content_editable {
+        return "textbox";
+    }
+    match node.tag.as_str() {
+        "ul" | "ol" => "list",
+        "li" => "listitem",
+        "img" => "img",
+        "tr" => "row",
+        "td" => "cell",
+        "th" => "columnheader",
+        "thead" | "tbody" | "tfoot" => "rowgroup",
+        "section" if node.name.is_some() || node.attr("aria-label").is_some() => "region",
+        _ => "generic",
+    }
+}
+
+fn is_interactive(node: &RawNode, role: &str) -> bool {
+    node.is_content_editable
+        || node.attr("contenteditable").is_some_and(|value| {
+            value.is_empty() || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("plaintext-only")
+        })
+        || node.tag.eq_ignore_ascii_case("summary")
+        || INTERACTIVE_ROLES.contains(&role)
+        || node.listeners.iter().any(|listener| {
+            matches!(listener.as_str(), "click" | "mousedown" | "pointerdown")
+        })
+}
+
+pub(crate) fn safe_name_value(node: &RawNode, mask_untrusted: bool) -> (Option<String>, Option<String>) {
+    if mask_untrusted && (node.untrusted_content || has_suspicious_a11y_divergence(node)) {
+        return (
+            Some(MASKED_PLACEHOLDER.to_string()),
+            node.value.as_ref().map(|_| MASKED_PLACEHOLDER.to_string()),
+        );
+    }
+    let password = node.tag.eq_ignore_ascii_case("input")
+        && node.attr("type").is_some_and(|ty| ty.eq_ignore_ascii_case("password"));
+    let value = if password {
+        node.value.as_ref().map(|_| "[REDACTED]".to_string())
+    } else {
+        node.value.clone()
+    };
+    (node.name.clone().or_else(|| node.attr("aria-label").map(str::to_string)), value)
 }
 
 /// Detect repeating role sequences in a region (e.g., 20 identical product cards) and collapse

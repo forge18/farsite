@@ -1,13 +1,14 @@
 //! Web-first assertions (`assert`), single-value getters (`get`), boolean state checks (`is`),
 //! and PDF margin parsing shared across all three browser engines.
 
+use crate::engine_tab::EngineTab;
 use crate::wait::url_matches_glob;
 use farsite_proto::{
     ActionDiagnostic, AssertOp, DiagnosticCode, ExpectationOutcome, FindQuery, GetProp, IsState,
     NodeState, PageSnapshot, RawNode, SnapshotRef,
 };
 use farsite_semantic::{
-    SemanticGraph, audit_snapshot, diff_aria_snapshots, find_targets, render_aria_snapshot_yaml,
+    SemanticGraph, TextMatcher, audit_snapshot, diff_aria_snapshots, find_targets, render_aria_snapshot_yaml,
 };
 use serde_json::{Value, json};
 
@@ -17,17 +18,13 @@ pub fn evaluate_assert(
     graph: &SemanticGraph,
 ) -> Result<Value, ActionDiagnostic> {
     match op {
-        AssertOp::Text { needle } => {
-            let found = snapshot.nodes.iter().any(|n| {
-                !n.states.contains(&NodeState::Hidden)
-                    && (n.text.contains(needle.as_str())
-                        || n.name
-                            .as_deref()
-                            .is_some_and(|nm| nm.contains(needle.as_str()))
-                        || n.value
-                            .as_deref()
-                            .is_some_and(|v| v.contains(needle.as_str())))
-            });
+        AssertOp::Text { needle } | AssertOp::TextRegex { pattern: needle } => {
+            let matcher = if matches!(op, AssertOp::TextRegex { .. }) {
+                TextMatcher::regex(needle)
+            } else {
+                TextMatcher::new(needle)
+            }.map_err(invalid_pattern)?;
+            let found = snapshot_matches_visible_text(snapshot, &matcher);
             Ok(json!({
                 "passed": found,
                 "assert": "text",
@@ -54,12 +51,8 @@ pub fn evaluate_assert(
             }))
         }
         AssertOp::Visible { target } => {
-            let vis = snapshot.nodes.iter().any(|n| {
-                n.id == target.node_id
-                    && !n.states.contains(&NodeState::Hidden)
-                    && !n.offscreen
-                    && n.opacity > 0.0
-            });
+            let node = assertion_target(snapshot, *target)?;
+            let vis = !node.is_visually_hidden();
             Ok(json!({
                 "passed": vis,
                 "assert": "visible",
@@ -67,7 +60,7 @@ pub fn evaluate_assert(
                 "detail": if vis {
                     format!("{target} is visible")
                 } else {
-                    format!("{target} is hidden, offscreen, or detached")
+                    format!("{target} is hidden or offscreen")
                 },
             }))
         }
@@ -169,13 +162,9 @@ pub fn evaluate_assert(
             }))
         }
         AssertOp::Value { target, expected } => {
-            let actual = snapshot
-                .nodes
-                .iter()
-                .find(|n| n.id == target.node_id)
-                .and_then(|n| n.value.clone())
-                .unwrap_or_default();
-            let passed = actual == *expected;
+            let node = assertion_target(snapshot, *target)?;
+            let actual = node.value.as_deref().unwrap_or_default();
+            let passed = TextMatcher::new(expected).map_err(invalid_pattern)?.matches(actual);
             Ok(json!({
                 "passed": passed,
                 "assert": "value",
@@ -189,13 +178,13 @@ pub fn evaluate_assert(
             name,
             expected,
         } => {
-            let actual = snapshot
-                .nodes
-                .iter()
-                .find(|n| n.id == target.node_id)
-                .and_then(|n| n.attr(name).map(ToString::to_string));
+            let node = assertion_target(snapshot, *target)?;
+            let actual = node.attr(name);
             let passed = match expected {
-                Some(want) => actual.as_deref() == Some(want.as_str()),
+                Some(want) => {
+                    let matcher = TextMatcher::new(want).map_err(invalid_pattern)?;
+                    actual.is_some_and(|value| matcher.matches(value))
+                }
                 None => actual.is_some(),
             };
             Ok(json!({
@@ -207,42 +196,55 @@ pub fn evaluate_assert(
                 "actual": actual,
             }))
         }
-        AssertOp::Css {
-            target,
-            property,
-            expected,
-        } => {
-            let actual = snapshot
-                .nodes
-                .iter()
-                .find(|n| n.id == target.node_id)
-                .and_then(|n| {
-                    n.attr("style").and_then(|st| {
-                        st.split(';').find_map(|decl| {
-                            let (k, v) = decl.split_once(':')?;
-                            k.trim()
-                                .eq_ignore_ascii_case(property)
-                                .then(|| v.trim().to_string())
-                        })
-                    })
+        AssertOp::Css { target, .. } => {
+            assertion_target(snapshot, *target)?;
+            Err(ActionDiagnostic {
+                code: DiagnosticCode::InvalidQuery,
+                message: "CSS assertions require a live computed style".into(),
+                target: Some(*target),
+                blocking_ref: None,
+                suggested_ref: None,
+            })
+        }
+        AssertOp::Class { target, class_name, exact } => {
+            let node = assertion_target(snapshot, *target)?;
+            let actual = node.attr("class").unwrap_or_default();
+            let passed = if *exact {
+                actual.split_ascii_whitespace().eq(class_name.split_ascii_whitespace())
+            } else {
+                class_name.split_ascii_whitespace().all(|name| {
+                    actual.split_ascii_whitespace().any(|token| token == name)
                 })
-                .unwrap_or_default();
-            let passed = actual.eq_ignore_ascii_case(expected.trim());
+            };
             Ok(json!({
                 "passed": passed,
-                "assert": "css",
+                "assert": "class",
                 "target": target,
-                "property": property,
-                "expected": expected,
+                "expected": class_name,
                 "actual": actual,
+                "exact": exact,
+            }))
+        }
+        AssertOp::Focused { target } => {
+            let focused = assertion_target(snapshot, *target)?.states.contains(&NodeState::Focused);
+            Ok(json!({
+                "passed": focused,
+                "assert": "focused",
+                "target": target,
+                "actual": focused,
+            }))
+        }
+        AssertOp::Editable { target } => {
+            let editable = is_editable(assertion_target(snapshot, *target)?);
+            Ok(json!({
+                "passed": editable,
+                "assert": "editable",
+                "target": target,
+                "actual": editable,
             }))
         }
         AssertOp::Checked { target } => {
-            let checked = snapshot
-                .nodes
-                .iter()
-                .find(|n| n.id == target.node_id)
-                .is_some_and(|n| n.states.contains(&NodeState::Checked));
+            let checked = assertion_target(snapshot, *target)?.states.contains(&NodeState::Checked);
             Ok(json!({
                 "passed": checked,
                 "assert": "checked",
@@ -251,11 +253,7 @@ pub fn evaluate_assert(
             }))
         }
         AssertOp::Enabled { target } => {
-            let enabled = snapshot
-                .nodes
-                .iter()
-                .find(|n| n.id == target.node_id)
-                .is_some_and(|n| !n.states.contains(&NodeState::Disabled));
+            let enabled = !assertion_target(snapshot, *target)?.states.contains(&NodeState::Disabled);
             Ok(json!({
                 "passed": enabled,
                 "assert": "enabled",
@@ -306,6 +304,113 @@ pub fn evaluate_assert(
             Ok(res)
         }
     }
+}
+
+fn assertion_target(snapshot: &PageSnapshot, target: SnapshotRef) -> Result<&RawNode, ActionDiagnostic> {
+    if !target.matches_snapshot(snapshot) {
+        return Err(ActionDiagnostic {
+            code: DiagnosticCode::StaleRef,
+            message: format!("ref {target} is stale (current document t{}:d{}:g{})",
+                snapshot.tab_id, snapshot.doc_epoch, snapshot.generation),
+            target: Some(target),
+            blocking_ref: None,
+            suggested_ref: None,
+        });
+    }
+    snapshot.nodes.iter().find(|node| node.id == target.node_id).ok_or_else(|| detached_assertion(target))
+}
+
+fn detached_assertion(target: SnapshotRef) -> ActionDiagnostic {
+    ActionDiagnostic {
+        code: DiagnosticCode::Detached,
+        message: format!("ref {target} is detached or no longer exists"),
+        target: Some(target),
+        blocking_ref: None,
+        suggested_ref: None,
+    }
+}
+
+fn invalid_pattern(message: String) -> ActionDiagnostic {
+    ActionDiagnostic {
+        code: DiagnosticCode::InvalidQuery,
+        message,
+        target: None,
+        blocking_ref: None,
+        suggested_ref: None,
+    }
+}
+
+fn is_editable(node: &RawNode) -> bool {
+    if node.states.iter().any(|state| matches!(state, NodeState::Disabled | NodeState::Readonly | NodeState::Inert))
+        || node.attr("disabled").is_some() || node.attr("readonly").is_some()
+        || node.attr("aria-readonly") == Some("true")
+    {
+        return false;
+    }
+    node.is_content_editable
+        || node.attr("contenteditable").is_some_and(|value| {
+            value.is_empty() || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("plaintext-only")
+        })
+        || matches!(node.tag.as_str(), "textarea" | "select")
+        || (node.tag == "input" && !matches!(
+            node.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(),
+            "button" | "submit" | "reset" | "image" | "hidden" | "file" | "checkbox" | "radio"
+        ))
+}
+
+/// Evaluate assertions with live engine data, querying arbitrary CSS properties by
+/// DOM identity rather than parsing the inline style attribute.
+pub async fn evaluate_assert_with_computed_style(
+    op: &AssertOp,
+    snapshot: &PageSnapshot,
+    tab: &mut EngineTab<'_>,
+    vitals: Option<&Value>,
+    route_hits: &std::collections::BTreeMap<String, usize>,
+) -> Result<Value, ActionDiagnostic> {
+    let mut inner = op;
+    let mut negated = false;
+    let mut has_not = false;
+    while let AssertOp::Not { inner: nested } = inner {
+        inner = nested;
+        negated = !negated;
+        has_not = true;
+    }
+    let AssertOp::Css { target, property, expected } = inner else {
+        return evaluate_assert_with_extras(op, snapshot, tab.graph(), vitals, route_hits);
+    };
+    let node = assertion_target(snapshot, *target)?;
+    let (_, local_id) = farsite_runtime::split_frame_node_id(target.node_id);
+    let property_json = serde_json::to_string(property).expect("strings always serialize");
+    let expression = format!(
+        "(()=>{{const el=globalThis.__farsiteNodeById({local_id});\
+        return JSON.stringify(el && el.isConnected ? getComputedStyle(el).getPropertyValue({property_json}) : null);}})()"
+    );
+    let raw = match tab {
+        EngineTab::WebKit(tab) => tab.eval_in_frame(node.frame_id, &expression).await
+            .map_err(|error| ActionDiagnostic {
+                code: DiagnosticCode::Detached,
+                message: error.to_string(),
+                target: Some(*target),
+                blocking_ref: None,
+                suggested_ref: None,
+            })?,
+        tab => tab.eval_js(&expression, Some(node.frame_id), std::time::Duration::ZERO).await?,
+    };
+    let actual = serde_json::from_str::<String>(&raw).map_err(|_| detached_assertion(*target))?;
+    let passed = actual == expected.trim();
+    let mut result = json!({
+        "passed": passed ^ negated,
+        "assert": "css",
+        "target": target,
+        "property": property,
+        "expected": expected,
+        "actual": actual,
+    });
+    if has_not {
+        result["negated"] = Value::Bool(true);
+    }
+    Ok(result)
 }
 
 /// Evaluate `AssertOp` with live vitals and route-hit counts supplied by the active engine.
@@ -620,6 +725,53 @@ fn snapshot_contains_visible_text(snapshot: &PageSnapshot, needle: &str) -> bool
     })
 }
 
+fn snapshot_matches_visible_text(snapshot: &PageSnapshot, matcher: &TextMatcher<'_>) -> bool {
+    use std::collections::{HashMap, HashSet};
+    let by_id: HashMap<_, _> = snapshot.nodes.iter().map(|node| (node.id, node)).collect();
+    let mut hidden = HashSet::new();
+    let mut visible_text: HashMap<_, _> = HashMap::new();
+    // Raw text contains descendant text, including visually hidden descendants.
+    // Remove each outermost hidden subtree's text from its visible ancestors.
+    for node in &snapshot.nodes {
+        if !node.states.contains(&NodeState::Hidden) && node.opacity > 0.0 {
+            continue;
+        }
+        let mut parent = node.parent_id;
+        let mut ancestors = Vec::new();
+        while let Some(ancestor) = parent.and_then(|id| by_id.get(&id).copied()) {
+            if ancestors.len() >= 512 { break; }
+            if ancestor.states.contains(&NodeState::Hidden) || ancestor.opacity <= 0.0 {
+                hidden.insert(node.id);
+                break;
+            }
+            ancestors.push(ancestor);
+            parent = ancestor.parent_id;
+        }
+        if !hidden.contains(&node.id) && !node.text.is_empty() {
+            for ancestor in ancestors {
+                let text = visible_text.entry(ancestor.id).or_insert_with(|| ancestor.text.clone());
+                *text = text.replacen(&node.text, "", 1);
+            }
+        }
+        hidden.insert(node.id);
+    }
+    snapshot.nodes.iter().any(|node| {
+        let mut parent = Some(node.id);
+        let mut depth = 0;
+        while let Some(id) = parent {
+            if hidden.contains(&id) || depth >= 512 {
+                return false;
+            }
+            parent = by_id.get(&id).and_then(|ancestor| ancestor.parent_id);
+            depth += 1;
+        }
+        let text = visible_text.get(&node.id).map_or(node.text.as_str(), String::as_str);
+        matcher.contains(text, true)
+            || node.name.as_deref().is_some_and(|name| matcher.contains(name, true))
+            || node.value.as_deref().is_some_and(|value| matcher.contains(value, true))
+    })
+}
+
 fn node_matches_simple_css(node: &RawNode, selector: &str) -> bool {
     let sel = selector.trim();
     if sel.is_empty() {
@@ -684,5 +836,56 @@ mod tests {
         let out = evaluate_expectations(&exprs, &snap, &graph, &net);
         assert!(out[..8].iter().all(|o| o.passed));
         assert!(!out[8].passed);
+    }
+}
+
+#[cfg(test)]
+mod assertion_tests {
+    //! Prevent success on a missing ref or text hidden by its ancestor.
+    use super::*;
+    use farsite_semantic::SemanticOptions;
+
+    fn fixture() -> PageSnapshot {
+        serde_json::from_value(json!({
+            "url": "about:blank", "title": "", "engine": "chrome",
+            "generation": 2, "tab_id": 3, "doc_epoch": 4, "viewport": [800, 600],
+            "nodes": [{
+                "id": 1, "tag": "input", "role": "textbox", "opacity": 1.0,
+                "offscreen": false, "untrusted_content": false
+            }]
+        })).unwrap()
+    }
+
+    #[test]
+    fn empty_value_cannot_pass_for_detached_or_stale_target() {
+        let snapshot = fixture();
+        let graph = SemanticGraph::from_snapshot(&snapshot, SemanticOptions::default());
+        for (target, code) in [
+            (snapshot.node_ref(9), DiagnosticCode::Detached),
+            (SnapshotRef::new(1, 1), DiagnosticCode::StaleRef),
+            (SnapshotRef { tab_id: Some(9), ..snapshot.node_ref(1) }, DiagnosticCode::StaleRef),
+        ] {
+            let value = AssertOp::Value { target, expected: String::new() };
+            assert_eq!(evaluate_assert(&value, &snapshot, &graph).unwrap_err().code, code);
+            let negated = AssertOp::Not { inner: Box::new(value) };
+            assert_eq!(evaluate_assert(&negated, &snapshot, &graph).unwrap_err().code, code);
+        }
+    }
+
+    #[test]
+    fn regex_text_skips_hidden_subtrees_and_their_aggregate_text() {
+        let mut snapshot = fixture();
+        snapshot.nodes[0].text = "Ready Secret 42".into();
+        let mut child = snapshot.nodes[0].clone();
+        child.id = 2;
+        child.parent_id = Some(1);
+        child.text = "Secret 42".into();
+        child.opacity = 0.0;
+        snapshot.nodes.push(child);
+        let graph = SemanticGraph::from_snapshot(&snapshot, SemanticOptions::default());
+        for (needle, expected) in [("/secret \\d+/i", false), ("/ready/i", true)] {
+            let op = AssertOp::Text { needle: needle.into() };
+            assert_eq!(evaluate_assert(&op, &snapshot, &graph).unwrap()["passed"], expected);
+        }
     }
 }
