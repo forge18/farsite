@@ -237,7 +237,9 @@ pub(crate) fn load_optional_storage_state_checked(
         let norm = farsite_proto::normalize_os_path(path);
         let raw = std::fs::read_to_string(&norm)
             .map_err(|e| bridge_diag(DiagnosticCode::Detached, format!("read storage state '{path}': {e}")))?;
-        serde_json::from_str(&raw)
+        let plain = crate::vault::decrypt_storage_state_if_encrypted(&raw)
+            .map_err(|e| bridge_diag(DiagnosticCode::Detached, format!("decrypt storage state '{path}': {e}")))?;
+        serde_json::from_str(&plain)
             .map_err(|e| bridge_diag(DiagnosticCode::Detached, format!("parse storage state '{path}': {e}")))
     }).transpose()
 }

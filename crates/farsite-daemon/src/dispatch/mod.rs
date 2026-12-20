@@ -62,8 +62,7 @@ async fn dispatch_unified(
             Some(storage::dispatch_storage(session, engine, *scope, op, &req.options).await)
         }
         IpcCommand::StorageStateSave { path, encrypt } => {
-            let _ = encrypt;
-            Some(storage::dispatch_storage_state_save(session, engine, path).await)
+            Some(storage::dispatch_storage_state_save(session, engine, path, *encrypt).await)
         }
         IpcCommand::Pdf(_) | IpcCommand::DiffShot { .. } | IpcCommand::Probe(_) | IpcCommand::Media { .. } => {
             capture::dispatch_capture_cmd(session, engine, req, sem_opts).await
