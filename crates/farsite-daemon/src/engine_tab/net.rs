@@ -887,6 +887,9 @@ pub(crate) fn http_har_json(net: &NetClient) -> Value {
             body_base64: (e.body.len() <= 512 * 1024 && std::str::from_utf8(&e.body).is_err())
                 .then(|| base64::engine::general_purpose::STANDARD.encode(&e.body)),
             duration_ms: Some(e.duration_ms),
+            started_date_time: None,
+            request_post_data: e.request_body.clone(),
+            timings: None,
         })
         .collect();
     let mut har = farsite_runtime::build_har_json("farsite", &entries);
