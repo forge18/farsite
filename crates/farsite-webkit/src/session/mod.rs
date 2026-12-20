@@ -67,6 +67,9 @@ impl WebKitNetworkEntry {
                 self.body_base64
             },
             duration_ms: None,
+            started_date_time: None,
+            request_post_data: self.request_body,
+            timings: None,
         }
     }
 }
