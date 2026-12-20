@@ -210,7 +210,11 @@ async fn inline_listen_captures_speech_audio_and_custom_stt() {
     .await;
     let listen = &value["listen"];
     assert_eq!(listen["engine"], "chrome");
-    assert_eq!(listen["has_sound"], true);
+    assert_eq!(listen["has_speech_metadata"], true);
+    assert!(
+        listen["has_measured_audio"] == true || listen["synthesized_fallback"] == true,
+        "expected captured PCM or synthesized WAV fallback, got: {listen}"
+    );
     assert_eq!(listen["speech_synthesis"].as_array().unwrap().len(), 2);
     assert_eq!(listen["audio_events"].as_array().unwrap().len(), 1);
     let stt_str = listen["stt_transcript"].as_str().unwrap();

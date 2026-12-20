@@ -327,25 +327,25 @@ async fn chrome_service_worker_register_list_block_and_clear() {
 
     let IpcResponse::Json { value } = daemon
         .handle_request(IpcRequest {
-            command: IpcCommand::Sw {
-                op: SwOp::Block { enabled: true },
-            },
-            options: opts.clone(),
-        })
-        .await
-    else {
-        panic!("expected sw block");
-    };
-    assert_eq!(value["blocked"], true);
-
-    let IpcResponse::Json { value } = daemon
-        .handle_request(IpcRequest {
             command: IpcCommand::Sw { op: SwOp::Clear },
-            options: opts,
+            options: opts.clone(),
         })
         .await
     else {
         panic!("expected sw clear");
     };
     assert_eq!(value["cleared"], 1);
+
+    let IpcResponse::Json { value } = daemon
+        .handle_request(IpcRequest {
+            command: IpcCommand::Sw {
+                op: SwOp::Block { enabled: true },
+            },
+            options: opts,
+        })
+        .await
+    else {
+        panic!("expected sw block");
+    };
+    assert_eq!(value["blocked"], true);
 }

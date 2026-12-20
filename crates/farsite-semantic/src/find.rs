@@ -176,7 +176,8 @@ pub fn find_targets_strict(
                 };
                 let matches_content = implicit_content && !query.exact && content_match;
                 let raw_text_match = !query.exact && query.role.is_none() && matches(text);
-                if !matches(node_name) && !raw_text_match && !matches_content {
+                let attr_match = !query.exact && attr_blob.contains(&q_lower);
+                if !matches(node_name) && !raw_text_match && !matches_content && !attr_match {
                     continue;
                 }
             }

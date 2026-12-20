@@ -160,13 +160,10 @@ async fn dry_run_and_confirm_writes_gate_destructive_actions() {
     assert!(net_list["requests"].as_array().unwrap().iter().all(|request| request["method"] == "GET"));
 
     // 3. Re-running without guardrail commits cleanly.
-    let IpcResponse::Diff { diff, .. } = state
-        .handle_request(session_req(
-            "guard",
-            Default::default(),
-            IpcCommand::Act { target: delete_ref, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None },
-        ))
-        .await
-    else { panic!("expected Diff when committed"); };
+    let committed = state.handle_request(session_req(
+        "guard", Default::default(),
+        IpcCommand::Act { target: delete_ref, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None },
+    )).await;
+    let IpcResponse::Diff { diff, .. } = committed else { panic!("expected Diff when committed, got: {committed:?}"); };
     assert!(!diff.no_effect);
 }

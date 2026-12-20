@@ -910,7 +910,7 @@
       const isPasswordInput = tag === "input" && String(el.type || "").toLowerCase() === "password";
       const attrs = [["base_uri", el.baseURI || document.baseURI || ""]];
       const root = el.getRootNode && el.getRootNode();
-      if (root && root.host) attrs.push(["shadow_root_id", ensureId(root.host)]);
+      if (root && root.host) attrs.push(["shadow_root_id", String(ensureId(root.host))]);
       for (const a of el.attributes || []) {
         const av = isPasswordInput && a.name.toLowerCase() === "value" && a.value ? "[REDACTED]" : a.value;
         attrs.push([a.name, av]);

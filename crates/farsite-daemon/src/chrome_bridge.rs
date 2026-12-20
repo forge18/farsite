@@ -172,7 +172,7 @@ pub async fn handle_chrome_request(
 ) -> IpcResponse {
     let sem_opts = SemanticOptions {
         mask_untrusted: req.options.mask_untrusted,
-        scope_active_modal: true,
+        scope_active_modal: false,
         collapse_repeating: true,
     };
 

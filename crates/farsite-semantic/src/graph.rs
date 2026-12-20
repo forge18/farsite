@@ -672,6 +672,7 @@ fn classify_region_raw(
         .or_else(|| {
             first_heading_text_raw(node.id, node_by_id, children_by_parent, mask_untrusted)
         })
+        .or_else(|| node.name.as_deref().and_then(non_empty))
         .map(|s| truncate_str(&s, 60));
 
     let hint = match kind {

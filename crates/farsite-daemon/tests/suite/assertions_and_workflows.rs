@@ -81,6 +81,7 @@ async fn network_wait_and_inspect_parity() {
         daemon.handle_request(req(IpcCommand::Open { url: format!("{base}/"), headed: false }, opts.clone())).await,
         IpcResponse::Map(_)
     ));
+    let _ = daemon.handle_request(req(IpcCommand::Eval { expression: "setTimeout(() => fetch('/api/items'), 80); 'ok'".into() }, opts.clone())).await;
     let IpcResponse::Json { value: waited } = daemon
         .handle_request(req(
             IpcCommand::Wait(WaitSpec {

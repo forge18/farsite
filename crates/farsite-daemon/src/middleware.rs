@@ -299,7 +299,7 @@ pub(crate) async fn verify_live_vault_target(
     let frame = farsite_runtime::split_frame_node_id(target.node_id).0;
     tab.refresh_snapshot_checked(SemanticOptions {
         mask_untrusted: req.options.mask_untrusted,
-        scope_active_modal: true,
+        scope_active_modal: false,
         collapse_repeating: true,
     }).await?;
     let refreshed = tab.snapshot();
@@ -365,7 +365,7 @@ pub(crate) async fn execute_verified_vault_fill(
     }
     let sem_opts = farsite_semantic::SemanticOptions {
         mask_untrusted: req.options.mask_untrusted,
-        scope_active_modal: true,
+        scope_active_modal: false,
         collapse_repeating: true,
     };
     if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
