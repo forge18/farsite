@@ -1,7 +1,7 @@
 //! Consolidated daemon lifecycle, settling heuristics, concurrent session TTL reaping,
 //! NetClient ring-buffer cap, and background reaper tests.
 
-use crate::common::{assert_owner_only, eval_text, shared_corpus_url, shared_daemon};
+use crate::common::{assert_owner_only, eval_text, shared_corpus_url, shared_daemon, standalone_daemon};
 use farsite_daemon::{DaemonConfig, DaemonServer, DaemonState};
 use farsite_net::{MockRule, NetClient};
 use farsite_proto::{
@@ -19,6 +19,31 @@ fn req(session: &str, command: IpcCommand) -> IpcRequest {
         },
         command,
     }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn kill_browser_process(pid: u32) -> bool {
+    unsafe extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
+    i32::try_from(pid).is_ok_and(|pid| unsafe { kill(pid, 9) == 0 })
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn kill_browser_process(pid: u32) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if process.is_null() { return false; }
+    let killed = unsafe { TerminateProcess(process, 1) != 0 };
+    unsafe { CloseHandle(process); }
+    killed
 }
 
 #[tokio::test]
@@ -180,6 +205,23 @@ async fn settling_waits_for_async_fetch_and_reports_timeout_when_stuck() {
     else { panic!("expected settle diagnostic"); };
     assert_eq!(diagnostic.code, DiagnosticCode::SettleTimeout);
     short_state.shutdown().await;
+}
+
+#[tokio::test]
+async fn chrome_recovers_cleanly_after_browser_process_crash() {
+    let sandbox = TestSandbox::new("crash-rec");
+    let url = start_html_server("<main><h1>Crash recovery</h1></main>").await;
+    let mut daemon = standalone_daemon(&sandbox);
+    assert!(matches!(daemon.handle_request(req("crash", IpcCommand::Open { url: url.clone(), headed: false })).await, IpcResponse::Map(_)));
+    let IpcResponse::Json { value: status } = daemon.handle_request(req("crash", IpcCommand::DaemonStatus)).await else { panic!("expected DaemonStatus"); };
+    let pid = u32::try_from(status["chrome_pids"][0].as_u64().expect("managed Chrome pid")).expect("pid fits u32");
+    assert!(kill_browser_process(pid), "failed to kill managed Chrome pid {pid}");
+    let failed = tokio::time::timeout(Duration::from_secs(5), daemon.handle_request(req("crash", IpcCommand::Eval { expression: "document.title".into() }))).await.expect("dead browser request must not hang");
+    assert!(matches!(failed, IpcResponse::Error { .. }), "expected clean dead-browser error: {failed:?}");
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(15), daemon.handle_request(req("crash", IpcCommand::Open { url, headed: false }))).await.expect("relaunch must not hang"), IpcResponse::Map(_)));
+    daemon.handle_request(req("crash", IpcCommand::SessionClose { name: None })).await;
+    let IpcResponse::Json { value: final_status } = daemon.handle_request(req("crash", IpcCommand::DaemonStatus)).await else { panic!("expected final DaemonStatus"); };
+    assert!(final_status["chrome_pids"].as_array().unwrap().is_empty(), "browser processes remain: {final_status}");
 }
 
 #[tokio::test]

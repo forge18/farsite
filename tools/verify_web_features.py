@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Targeted end-to-end verification for the 6 modern web-gap closures in farsite:
+"""Targeted local-browser verification for current web features and agent workflows:
 1. Live CDP `targets` + `attach-target` against an already-open Chromium window (Electron/WebView2/CEF/Android/MAUI attach path)
 2. `farsite scene` across D3/SVG `__data__`, Phaser 3, Three.js (3D->2D projection + raycast `occluded_by`), custom `__farsiteScene()`, and `webglcontextlost` in `diag`
 3. Deterministic `requestAnimationFrame` stepping via `farsite clock step`
 4. Modern inputs: React-style native prototype value setter, `contenteditable` `beforeinput`/`input`, and inner scrollable container `scroll --ref`
 5. `storage indexeddb` and `storage cache` (`list`, `delete`, `clear`)
-6. Chrome `<a href>` link click navigation + `back`/`forward` on a real public site
+6. Local `<a href>` link click navigation + `back`/`forward`
+7. Changed waits, private extracts, popup handoff, UI audits, masked screenshot diffs,
+   and GraphQL cassette replay across all installed engines
 """
 from __future__ import annotations
 
@@ -195,10 +197,30 @@ FIXTURES = {
   };
 </script>
 </body></html>""",
+    "/wait-changed": """<!doctype html><html><body><main><p id="status">Initial</p></main>
+<script>window.startMutation=()=>setTimeout(()=>document.querySelector('#status').textContent='Settled',300);</script>
+</body></html>""",
+    "/extract": """<!doctype html><html><body><main><table><thead><tr><th>Product</th><th>Price</th></tr></thead>
+<tbody><tr><td>Widget</td><td>10</td></tr><tr><td>Gadget</td><td>20</td></tr></tbody></table></main></body></html>""",
+    "/popup": """<!doctype html><html><body><main><button onclick="window.open('/popup-target','_blank')">Open popup</button></main></body></html>""",
+    "/popup-target": """<!doctype html><html><body><h1>Popup target</h1></body></html>""",
+    "/audit-ui": """<!doctype html><html><body><main>
+<div style="width:1600px">overflow</div><div style="width:20px;white-space:nowrap;overflow:hidden">clipped text</div>
+<button style="position:absolute;left:20px;top:80px;width:100px;height:50px">One</button>
+<button style="position:absolute;left:40px;top:90px;width:100px;height:50px">Two</button><img src="/missing.png">
+</main></body></html>""",
+    "/diff-shot": """<!doctype html><html><body><main><div id="counter" style="position:absolute;left:40px;top:40px;width:220px;height:100px;background:#eee;font:48px Arial">0000</div></main></body></html>""",
+    "/graphql": """<!doctype html><html><body><main>GraphQL cassette fixture</main>
+<script>window.runQueries=async()=>Promise.all(['GetProfile','GetInventory'].map(operationName=>fetch('/graphql?operation='+operationName,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer graphql-fixture-secret'},body:JSON.stringify({operationName,query:'query '+operationName+' { value }',variables:{b:2,a:1}})}).then(response=>response.json())));</script>
+</body></html>""",
+    "/links": """<!doctype html><html><body><main><a href="/travel">Travel</a></main></body></html>""",
+    "/travel": """<!doctype html><html><body><main><h1>Travel</h1></main></body></html>""",
 }
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    graphql_posts = 0
+
     def do_GET(self):
         body = FIXTURES.get(self.path, "<!doctype html><html><body>404</body></html>")
         status = 200 if self.path in FIXTURES else 404
@@ -206,6 +228,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self):
+        if self.path.split("?", 1)[0] != "/graphql":
+            self.send_error(404)
+            return
+        type(self).graphql_posts += 1
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        operation = body.get("operationName", "Unknown")
+        raw = json.dumps({"data": {"value": operation}}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Set-Cookie", "session=graphql-fixture-secret")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -253,6 +290,11 @@ def main() -> int:
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     results: list[tuple[str, bool, str]] = []
+    inventory = run_json(["install", "--list"])
+    installed_engines = {
+        browser.get("engine") for browser in inventory.get("browsers", [])
+        if browser.get("installed") is True
+    }
 
     def check(name: str, fn):
         try:
@@ -322,10 +364,16 @@ def main() -> int:
             finally:
                 shutil.rmtree(udir, ignore_errors=True)
 
-    check("cdp_targets_and_attach_existing_window", test_cdp_attach_target)
+    if "chrome" in installed_engines:
+        check("cdp_targets_and_attach_existing_window", test_cdp_attach_target)
+    else:
+        print("  SKIP  cdp_targets_and_attach_existing_window: Chrome is not installed")
 
     # 2-5. Run modern web-gap tests on BOTH Chrome and Firefox
     for eng in ("chrome", "firefox"):
+        if eng not in installed_engines:
+            print(f"  SKIP  {eng}_existing_web_gap_checks: engine is not installed")
+            continue
         sess = f"wg-{eng}-{os.getpid()}"
         try:
             def test_scenes(e=eng, s=sess):
@@ -413,29 +461,124 @@ def main() -> int:
         finally:
             run_cli(["--session", sess, "session", "close"])
 
-    # 6. Chrome `<a href>` real-website click navigation + back/forward
-    def test_chrome_real_link_nav():
+    # 6. Verify the six agent workflows locally on each installed browser.
+    for eng in ("chrome", "firefox", "webkit"):
+        if eng not in installed_engines:
+            print(f"  SKIP  {eng}_six_agent_workflows: engine is not installed")
+            continue
+        sess = f"wg-new-{eng}-{os.getpid()}"
+
+        def test_wait_changed(e=eng, s=sess):
+            mapped = run_json(["--session", s, "--engine", e, "open", f"{base}/wait-changed"])
+            region = next(r["id"] for r in mapped["regions"] if r["kind"] == "main")
+            run_json(["--session", s, "--engine", e, "eval", "window.startMutation()"])
+            waited = run_json(["--session", s, "--engine", e, "wait", "--region", str(region), "--changed", "--settle", "200", "--timeout", "3000"])
+            assert waited["satisfied"] is True and waited["changed_at_ms"] is not None, waited
+            settled = run_json(["--session", s, "--engine", e, "eval", "document.querySelector('#status').textContent"])
+            assert "Settled" in settled["content"], settled
+            return f"region={region} settled_after_change=True"
+
+        check(f"{eng}_wait_region_changed_settle", test_wait_changed)
+
+        def test_extract_csv_out(e=eng, s=sess):
+            mapped = run_json(["--session", s, "--engine", e, "open", f"{base}/extract"])
+            region = next(r["id"] for r in mapped["regions"] if r["kind"] == "table")
+            with tempfile.TemporaryDirectory(prefix=f"farsite-extract-{e}-") as directory:
+                path = os.path.join(directory, "products.csv")
+                summary = run_json(["--session", s, "--engine", e, "extract", str(region), "--format", "csv", "--out", path])
+                assert "items" not in summary and len(summary.get("sample", [])) <= 3, summary
+                with open(path, encoding="utf-8") as exported:
+                    csv = exported.read()
+                assert "Widget" in csv and "Gadget" in csv, csv
+                if os.name == "posix":
+                    assert os.stat(path).st_mode & 0o777 == 0o600, oct(os.stat(path).st_mode & 0o777)
+            return f"region={region} compact_summary=True csv_private=True"
+
+        check(f"{eng}_extract_csv_out", test_extract_csv_out)
+
+        def test_popup_returns_to_opener(e=eng, s=sess):
+            opened = run_json(["--session", s, "--engine", e, "open", f"{base}/popup"])
+            found = run_json(["--session", s, "--engine", e, "find", "Open popup", "--role", "button"])
+            action = run_json(["--session", s, "--engine", e, "act", found["hits"][0]["ref"], "--wait-popup", "click"])
+            popup = action["popup_tab_id"]
+            closed = run_json(["--session", s, "--engine", e, "tab", "close", str(popup)])
+            assert closed["active_tab"] == opened["tab_id"], closed
+            return f"popup={popup} active_opener={closed['active_tab']}"
+
+        check(f"{eng}_act_wait_popup_returns_to_opener", test_popup_returns_to_opener)
+
+        def test_audit_ui(e=eng, s=sess):
+            run_json(["--session", s, "--engine", e, "open", f"{base}/audit-ui"])
+            audit = run_json(["--session", s, "--engine", e, "audit-ui", "--no-contrast"])
+            rules = {item.get("rule") for item in audit.get("violations", [])}
+            expected = {"horizontal-overflow", "clipped-text", "overlapping-targets", "broken-image"}
+            assert audit.get("clean") is False and expected <= rules, audit
+            return f"clean=False violations={sorted(expected)}"
+
+        check(f"{eng}_audit_ui_layout_and_resource_failures", test_audit_ui)
+
+        def test_diff_shot_mask(e=eng, s=sess):
+            run_json(["--session", s, "--engine", e, "open", f"{base}/diff-shot"])
+            with tempfile.TemporaryDirectory(prefix=f"farsite-diff-{e}-") as directory:
+                path = os.path.join(directory, "baseline.png")
+                run_json(["--session", s, "--engine", e, "shot", "--out", path])
+                run_json(["--session", s, "--engine", e, "eval", "document.querySelector('#counter').textContent='9999'"])
+                target = run_json(["--session", s, "--engine", e, "find", "--css", "#counter"])["hits"][0]["ref"]
+                diff = run_json(["--session", s, "--engine", e, "diff-shot", path, "--threshold", "0", "--mask", target])
+                assert diff["match"] is True and diff["masked_count"] == 1, diff
+            return "counter_changed=True masked_match=True"
+
+        check(f"{eng}_diff_shot_masks_dynamic_counter", test_diff_shot_mask)
+
+        def test_graphql_cassette(e=eng, s=sess):
+            run_json(["--session", s, "--engine", e, "open", f"{base}/graphql"])
+            with tempfile.TemporaryDirectory(prefix=f"farsite-cassette-{e}-") as directory:
+                path = os.path.join(directory, "graphql.json")
+                run_json(["--session", s, "--engine", e, "cassette", "record", path])
+                recorded = run_json(["--session", s, "--engine", e, "eval", "window.runQueries()"])
+                assert "GetProfile" in recorded["content"] and "GetInventory" in recorded["content"], recorded
+                stopped = run_json(["--session", s, "--engine", e, "cassette", "stop"])
+                assert stopped["entries"] == 2, stopped
+                expected_graphql = 0 if e == "webkit" else 2
+                assert stopped["graphql_entries"] == expected_graphql, stopped
+                with open(path, encoding="utf-8") as cassette:
+                    contents = cassette.read()
+                assert "graphql-fixture-secret" not in contents, "Authorization secret was not scrubbed"
+                if os.name == "posix":
+                    assert os.stat(path).st_mode & 0o777 == 0o600, oct(os.stat(path).st_mode & 0o777)
+                posts = Handler.graphql_posts
+                run_json(["--session", s, "--engine", e, "cassette", "replay", path])
+                replayed = run_json(["--session", s, "--engine", e, "eval", "window.runQueries()"])
+                assert "GetProfile" in replayed["content"] and "GetInventory" in replayed["content"], replayed
+                assert Handler.graphql_posts == posts, "GraphQL replay reached the local server"
+            return f"graphql_posts=2 graphql_signatures={stopped['graphql_entries']} authorization_scrubbed=True permissions=0600 offline_replay=True"
+
+        check(f"{eng}_graphql_cassette_record_scrub_replay", test_graphql_cassette)
+        run_cli(["--session", sess, "session", "close"])
+
+    # Local link and history checks avoid an external site dependency.
+    def test_chrome_local_link_nav():
         sess = f"wg-chrome-nav-{os.getpid()}"
         try:
-            m0 = run_json(["--session", sess, "open", "https://books.toscrape.com/"])
-            assert "Books to Scrape" in m0.get("title", ""), m0
+            m0 = run_json(["--session", sess, "open", f"{base}/links"])
             f = run_json(["--session", sess, "find", "Travel", "--role", "link"])
             href_ref = f["hits"][0]["ref"]
             run_json(["--session", sess, "act", href_ref, "click"])
             m1 = run_json(["--session", sess, "map"])
-            assert "travel" in m1.get("url", "").lower(), m1
+            assert m1.get("url", "").endswith("/travel"), m1
             mb = run_json(["--session", sess, "back"])
-            assert mb.get("url", "").rstrip("/") == "https://books.toscrape.com", mb
+            assert mb.get("url", "").endswith("/links"), mb
             mf = run_json(["--session", sess, "forward"])
-            assert "travel" in mf.get("url", "").lower(), mf
+            assert mf.get("url", "").endswith("/travel"), mf
             return f"navigated={m1['url']} back+forward=ok"
         finally:
             run_cli(["--session", sess, "session", "close"])
 
-    check("chrome_real_website_link_click_and_history", test_chrome_real_link_nav)
+    if "chrome" in installed_engines:
+        check("chrome_local_link_click_and_history", test_chrome_local_link_nav)
 
     # 7. Headed Chrome smoke check for new `scene` + `scroll --ref` (when DISPLAY or macOS)
-    if platform.system() == "Darwin" or os.environ.get("DISPLAY"):
+    if "chrome" in installed_engines and (platform.system() == "Darwin" or os.environ.get("DISPLAY")):
         def test_chrome_headed_scene():
             sess = f"wg-headed-{os.getpid()}"
             try:
