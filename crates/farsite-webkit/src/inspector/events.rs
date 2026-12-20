@@ -111,6 +111,10 @@ impl Browser {
                 let Some(target) = info["targetId"].as_str() else {
                     return;
                 };
+                if matches!(info["type"].as_str(), Some("worker" | "shared-worker")) {
+                    page.add_target_worker(target, info).await;
+                    return;
+                }
                 if info["type"] != "page" && info["type"] != "frame" {
                     if info["isPaused"] == true {
                         let _ = page
@@ -120,7 +124,14 @@ impl Browser {
                     return;
                 }
                 let provisional = info["isProvisional"] == true;
-                let settings = page.state.lock().unwrap().settings.clone();
+                let settings = {
+                    let mut state = page.state.lock().unwrap();
+                    state.targets.insert(target.to_string());
+                    if info["type"] == "frame" {
+                        state.frame_targets.insert(target.to_string());
+                    }
+                    state.settings.clone()
+                };
                 let result = page
                     .initialize_target(target, &settings, info["isPaused"] == true, provisional)
                     .await;
@@ -138,6 +149,12 @@ impl Browser {
             "Target.didCommitProvisionalTarget" => {
                 let mut state = page.state.lock().unwrap();
                 if let Some(target) = params["newTargetId"].as_str() {
+                    if let Some(old) = params["oldTargetId"].as_str() {
+                        state.targets.remove(old);
+                        state.contexts.retain(|(t, _), _| t != old);
+                        state.in_flight.retain(|(t, _)| t != old);
+                        state.workers.retain(|_, w| w.target != old);
+                    }
                     state.target = target.to_string();
                     state.epoch += 1;
                     state.loader.clear();
@@ -149,6 +166,13 @@ impl Browser {
                 let target = params["targetId"].as_str().unwrap_or("");
                 let mut state = page.state.lock().unwrap();
                 state.contexts.retain(|(t, _), _| t != target);
+                state.targets.remove(target);
+                state.frame_targets.remove(target);
+                state.workers.retain(|_, worker| worker.target != target);
+                state.in_flight.retain(|(t, _)| t != target);
+                state.effective_requests.retain(|(t, _), _| t != target);
+                state.response_bypassed.retain(|(t, _)| t != target);
+                state.request_documents.retain(|(t, _), _| t != target);
                 if state.target == target && params["crashed"] == true {
                     state.error = Some("WebKit target crashed".into());
                 }
@@ -214,7 +238,7 @@ impl Page {
         paused: bool,
         provisional: bool,
     ) -> Result<(), WebKitError> {
-        for domain in ["Page", "Runtime", "Network", "Console"] {
+        for domain in ["Page", "Runtime", "Network", "Console", "Worker"] {
             self.pipe
                 .target(&self.id, target, &format!("{domain}.enable"), json!({}))
                 .await?;
@@ -223,8 +247,16 @@ impl Page {
             .target(
                 &self.id,
                 target,
+                "Runtime.addBinding",
+                json!({"name":super::storage::STORAGE_BINDING}),
+            )
+            .await?;
+        self.pipe
+            .target(
+                &self.id,
+                target,
                 "Page.setBootstrapScript",
-                json!({"source":settings.bootstrap}),
+                json!({"source":self.bootstrap_source()}),
             )
             .await?;
         self.pipe
@@ -279,6 +311,14 @@ impl Page {
             .await?;
         self.apply_target_emulation(target, &settings.emulation)
             .await?;
+        self.pipe
+            .target(
+                &self.id,
+                target,
+                "Page.setScreenSizeOverride",
+                json!({"width":settings.viewport.0,"height":settings.viewport.1}),
+            )
+            .await?;
         if !provisional {
             self.proxy("Dialog.enable", json!({})).await?;
             self.proxy("Emulation.setActiveAndFocused", json!({"active":true}))
@@ -309,7 +349,7 @@ impl Page {
         if let Some(ua) = &cfg.user_agent {
             commands.push(("Page.overrideUserAgent", json!({"value":ua})));
         }
-        if let Some(touch) = cfg.has_touch {
+        if let Some(touch) = cfg.has_touch.or(cfg.is_mobile) {
             commands.push(("Page.setTouchEmulationEnabled", json!({"enabled":touch})));
         }
         if let Some(timezone) = &cfg.timezone {
@@ -323,17 +363,66 @@ impl Page {
         }
         if let Some(scheme) = &cfg.color_scheme {
             let value = match scheme.as_str() {
-                "dark" => "Dark",
-                "light" => "Light",
-                _ => "NoPreference",
+                "dark" => Some("Dark"),
+                "light" => Some("Light"),
+                "no-preference" => Some("NoPreference"),
+                "no-override" => None,
+                _ => {
+                    return Err(crate::pipe::transport(format!(
+                        "unsupported WebKit color scheme {scheme}"
+                    )));
+                }
             };
-            commands.push((
-                "Page.overrideUserPreference",
-                json!({"name":"PrefersColorScheme","value":value}),
-            ));
+            let mut params = json!({"name":"PrefersColorScheme"});
+            if let Some(value) = value {
+                params["value"] = json!(value);
+            }
+            commands.push(("Page.overrideUserPreference", params));
         }
         if let Some(reduced) = cfg.reduced_motion {
             commands.push(("Page.overrideUserPreference", json!({"name":"PrefersReducedMotion","value":if reduced {"Reduce"} else {"NoPreference"}})));
+        }
+        if let Some(contrast) = &cfg.prefers_contrast {
+            let value = match contrast.as_str() {
+                "more" => Some("More"),
+                "no-preference" => Some("NoPreference"),
+                "no-override" => None,
+                _ => {
+                    return Err(crate::pipe::transport(format!(
+                        "unsupported WebKit contrast preference {contrast}"
+                    )));
+                }
+            };
+            let mut params = json!({"name":"PrefersContrast"});
+            if let Some(value) = value {
+                params["value"] = json!(value);
+            }
+            commands.push(("Page.overrideUserPreference", params));
+        }
+        if let Some(colors) = &cfg.forced_colors {
+            let params = match colors.as_str() {
+                "active" => json!({"forcedColors":"Active"}),
+                "none" => json!({"forcedColors":"None"}),
+                "no-override" => json!({}),
+                _ => {
+                    return Err(crate::pipe::transport(format!(
+                        "unsupported WebKit forced colors {colors}"
+                    )));
+                }
+            };
+            commands.push(("Page.setForcedColors", params));
+        }
+        if let Some(throttle) = &cfg.throttle {
+            let (latency, bandwidth) = match throttle.to_ascii_lowercase().as_str() {
+                "slow-3g" | "slow3g" => (400, 50 * 1024),
+                "fast-3g" | "3g" | "fast3g" => (150, 180 * 1024),
+                "4g" | "lte" => (40, 1500 * 1024),
+                _ => (0, 0),
+            };
+            commands.push((
+                "Network.setEmulatedConditions",
+                json!({"latency":latency,"bandwidth":bandwidth}),
+            ));
         }
         for (method, params) in commands {
             self.pipe.target(&self.id, target, method, params).await?;
@@ -345,6 +434,23 @@ impl Page {
         let params = &event["params"];
         let method = event["method"].as_str().unwrap_or("");
         match method {
+            "Worker.workerCreated" => self.add_worker(target, params).await,
+            "Worker.workerTerminated" | "Worker.workerDestroyed" => {
+                self.state.lock().unwrap().workers.retain(|_, worker| {
+                    !(worker.target == target
+                        && worker.worker_id == params["workerId"].as_str().unwrap_or(""))
+                });
+            }
+            "Runtime.bindingCalled" => self.storage_consumed(params).await,
+            "Runtime.executionContextDestroyed" => {
+                if let Some(id) = params["executionContextId"].as_i64() {
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .contexts
+                        .retain(|(t, _), context| t != target || *context != id);
+                }
+            }
             "Runtime.executionContextCreated" => {
                 let context = &params["context"];
                 if context["type"] == "normal"
@@ -356,6 +462,7 @@ impl Page {
                         .unwrap()
                         .contexts
                         .insert((target.to_string(), frame.to_string()), id);
+                    self.changed.notify_waiters();
                 }
             }
             "Page.frameNavigated" => {
@@ -370,11 +477,7 @@ impl Page {
                         state.chooser = None;
                     }
                 }
-                if let Some(frame) = frame["id"].as_str() {
-                    state
-                        .contexts
-                        .remove(&(target.to_string(), frame.to_string()));
-                }
+
                 self.changed.notify_one();
             }
             "Page.frameDetached" => {

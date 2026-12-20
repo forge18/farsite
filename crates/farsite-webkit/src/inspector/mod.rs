@@ -2,7 +2,10 @@
 
 mod events;
 mod network;
+mod storage;
 mod upstream;
+mod workers;
+pub(crate) use upstream::cookie_matches;
 
 use crate::pipe::{Pipe, transport};
 use crate::session::WebKitNetworkEntry;
@@ -10,7 +13,7 @@ use crate::transport::WebKitError;
 use farsite_net::RouteInterceptor;
 use farsite_proto::{DialogAction, EmulateConfig, HttpPolicy};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -34,6 +37,12 @@ pub(crate) struct PageState {
     pub target: String,
     pub ready: bool,
     pub error: Option<String>,
+    pub targets: HashSet<String>,
+    pub frame_targets: HashSet<String>,
+    pub storage_origins: BTreeMap<String, farsite_runtime::state::OriginStorageState>,
+    pub storage_restores: BTreeMap<String, farsite_runtime::state::OriginStorageState>,
+    pub restore_generation: u64,
+    workers: BTreeMap<String, workers::Worker>,
     pub contexts: HashMap<(String, String), i64>,
     pub frame_ids: HashMap<String, u64>,
     pub epoch: u64,
@@ -47,11 +56,28 @@ pub(crate) struct PageState {
     pub requests: BTreeMap<u64, WebKitNetworkEntry>,
     pub request_ids: HashMap<(String, String), u64>,
     pub next_request: u64,
+    pub in_flight: HashSet<(String, String)>,
+    pub effective_requests: HashMap<(String, String), Value>,
+    pub response_bypassed: HashSet<(String, String)>,
     pub chooser: Option<(String, String)>,
     pub mouse: (i32, i32),
     pub buttons: u8,
     pub modifiers: u8,
     pub downloads: Vec<Value>,
+}
+
+impl PageState {
+    pub fn context_for_frame(&self, frame: &str) -> Option<(String, i64)> {
+        self.contexts
+            .get(&(self.target.clone(), frame.to_string()))
+            .map(|context| (self.target.clone(), *context))
+            .or_else(|| {
+                self.contexts
+                    .iter()
+                    .find(|((target, id), _)| self.frame_targets.contains(target) && id == frame)
+                    .map(|((target, _), context)| (target.clone(), *context))
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -61,6 +87,7 @@ pub(crate) struct Page {
     pub pipe: Arc<Pipe>,
     pub state: Mutex<PageState>,
     pub changed: Notify,
+    bootstrap_lock: AsyncMutex<()>,
 }
 
 impl Page {
@@ -70,11 +97,18 @@ impl Page {
             context,
             pipe,
             changed: Notify::new(),
+            bootstrap_lock: AsyncMutex::new(()),
             state: Mutex::new(PageState {
                 settings,
                 target: String::new(),
                 ready: false,
                 error: None,
+                targets: HashSet::new(),
+                frame_targets: HashSet::new(),
+                storage_origins: BTreeMap::new(),
+                storage_restores: BTreeMap::new(),
+                restore_generation: 0,
+                workers: BTreeMap::new(),
                 contexts: HashMap::new(),
                 frame_ids: HashMap::new(),
                 epoch: 1,
@@ -88,6 +122,9 @@ impl Page {
                 requests: BTreeMap::new(),
                 request_ids: HashMap::new(),
                 next_request: 1,
+                in_flight: HashSet::new(),
+                effective_requests: HashMap::new(),
+                response_bypassed: HashSet::new(),
                 chooser: None,
                 mouse: (0, 0),
                 buttons: 0,
@@ -122,20 +159,31 @@ impl Page {
         by_value: bool,
     ) -> Result<Value, WebKitError> {
         let target = self.state.lock().unwrap().target.clone();
+        self.evaluate_on_target(&target, expr, context, by_value)
+            .await
+    }
+
+    pub async fn evaluate_on_target(
+        &self,
+        target: &str,
+        expr: &str,
+        context: Option<i64>,
+        by_value: bool,
+    ) -> Result<Value, WebKitError> {
         let mut params = json!({"expression":expr,"returnByValue":false,"emulateUserGesture":true});
         if let Some(id) = context {
             params["contextId"] = json!(id);
         }
         let mut value = self
             .pipe
-            .target(&self.id, &target, "Runtime.evaluate", params)
+            .target(&self.id, target, "Runtime.evaluate", params)
             .await?;
         if value["result"]["className"] == "Promise" || value["result"]["subtype"] == "promise" {
             value = self
                 .pipe
                 .target(
                     &self.id,
-                    &target,
+                    target,
                     "Runtime.awaitPromise",
                     json!({
                         "promiseObjectId":value["result"]["objectId"],"returnByValue":by_value
@@ -157,14 +205,14 @@ impl Page {
             return Ok(v.clone());
         }
         if let Some(id) = obj["objectId"].as_str() {
-            let result = self.pipe.target(&self.id, &target, "Runtime.callFunctionOn", json!({
+            let result = self.pipe.target(&self.id, target, "Runtime.callFunctionOn", json!({
                 "objectId":id,"functionDeclaration":"function(){return this}","returnByValue":true
             })).await?;
             let _ = self
                 .pipe
                 .target(
                     &self.id,
-                    &target,
+                    target,
                     "Runtime.releaseObject",
                     json!({"objectId":id}),
                 )
@@ -364,3 +412,6 @@ pub(crate) fn unregister(key: &str) {
         browsers.remove(key);
     }
 }
+
+#[cfg(test)]
+mod test_support;

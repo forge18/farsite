@@ -343,19 +343,20 @@ impl WebKitTab {
     async fn upload_files(&mut self, nid: u64, paths: &[String]) -> Result<(), WebKitError> {
         let (frame, local) = farsite_runtime::split_frame_node_id(nid);
         if let Some(page) = &self.page {
-            let context = if frame == 0 {
-                None
+            let (target, context) = if frame == 0 {
+                (page.state.lock().unwrap().target.clone(), None)
             } else {
-                Some(self.frame_context(frame).await?)
+                let (target, context) = self.frame_context(frame).await?;
+                (target, Some(context))
             };
             let obj = page
-                .evaluate(
+                .evaluate_on_target(
+                    &target,
                     &format!("globalThis.__farsiteNodeById({local})"),
                     context,
                     false,
                 )
                 .await?;
-            let target = page.state.lock().unwrap().target.clone();
             let object = obj["objectId"]
                 .as_str()
                 .ok_or_else(|| crate::pipe::transport("file input detached"))?;
@@ -384,7 +385,7 @@ impl WebKitTab {
     async fn wd_click(&self, x: i32, y: i32, button: u8, count: u8) -> Result<(), WebKitError> {
         if self.page.is_some() {
             return self
-                .native_click(
+                .inspector_click(
                     x,
                     y,
                     ["left", "middle", "right"]
@@ -474,7 +475,7 @@ impl WebKitTab {
 
     pub async fn mouse(&self, op: &MouseOp) -> Result<(), WebKitError> {
         if self.page.is_some() {
-            return self.native_mouse(op).await;
+            return self.inspector_mouse(op).await;
         }
         let btn_code = |b: &str| match b.to_ascii_lowercase().as_str() {
             "right" => 2,
@@ -572,7 +573,7 @@ impl WebKitTab {
 
     pub async fn key_event(&self, kind: &str, key: &str) -> Result<(), WebKitError> {
         if self.page.is_some() {
-            return self.native_key(kind, key).await;
+            return self.inspector_key(kind, key).await;
         }
         let val = wd_key_value(key);
         let _ = self

@@ -38,6 +38,25 @@ pub struct WebKitNetworkEntry {
     pub failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
+}
+
+impl WebKitNetworkEntry {
+    pub(crate) fn into_har_entry(self) -> farsite_runtime::HarNetEntry {
+        farsite_runtime::HarNetEntry {
+            method: self.method,
+            url: self.url,
+            status: self.status,
+            http_version: "HTTP/1.1".into(),
+            mime_type: self.mime_type,
+            request_headers: self.request_headers,
+            response_headers: self.response_headers,
+            body_text: self.body,
+            body_base64: self.body_base64,
+            duration_ms: None,
+        }
+    }
 }
 
 pub type WebKitStorageState = farsite_runtime::BrowserStorageState;
@@ -182,7 +201,7 @@ impl WebKitTab {
                     }
                     tab.set_storage_bootstrap(st).await?;
                     tab.navigate(url).await?;
-                    tab.update_bootstrap().await?;
+                    tab.page.as_ref().unwrap().finish_storage_restore().await?;
                 } else {
                     tab.navigate(url).await?;
                     tab.apply_storage_state(st).await?;
@@ -236,8 +255,15 @@ impl WebKitTab {
         cp: &WebKitCheckpoint,
         sem_opts: SemanticOptions,
     ) -> Result<&PageSnapshot, WebKitError> {
-        self.navigate(&cp.url).await?;
-        self.apply_storage_state(&cp.storage).await?;
+        if self.page.is_some() {
+            for cookie in &cp.storage.cookies {
+                self.set_cookie_raw(cookie).await?;
+            }
+            self.set_storage_bootstrap(&cp.storage).await?;
+        } else {
+            self.navigate(&cp.url).await?;
+            self.apply_storage_state(&cp.storage).await?;
+        }
         self.navigate(&cp.url).await?;
         self.refresh_snapshot(sem_opts).await
     }
@@ -247,13 +273,9 @@ impl WebKitTab {
             return Err(WebKitError::Transport(reason));
         }
         if let Some(page) = &self.page {
-            let source = {
-                let mut state = page.state.lock().unwrap();
-                state.navigation_error = None;
-                state.settings.bootstrap.clone()
-            };
-            page.target("Page.setBootstrapScript", json!({"source":source}))
-                .await?;
+            let _ = page.capture_origins().await;
+            page.state.lock().unwrap().navigation_error = None;
+            page.install_bootstrap().await?;
             let result = page
                 .pipe
                 .root(
@@ -309,16 +331,16 @@ impl WebKitTab {
             .iter()
             .filter(|m| m.stage == farsite_proto::InterceptStage::Request)
             .map(|m| {
-                json!({
+                Ok::<_, WebKitError>(json!({
                     "url_pattern": m.url_pattern,
                     "action": m.action,
                     "status": m.status,
                     "content_type": m.content_type,
-                    "body": String::from_utf8_lossy(&m.body),
+                    "body": std::str::from_utf8(&m.body).map_err(|_| crate::pipe::transport("binary routing requires the inspector backend"))?,
                     "delay_ms": m.delay_ms,
-                })
+                }))
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         let resp_rules: Vec<Value> = self
             .mocks
             .iter()
@@ -381,7 +403,7 @@ impl WebKitTab {
 
     pub async fn eval(&mut self, expression: &str) -> Result<String, WebKitError> {
         if let Some(page) = &self.page {
-            return Self::native_eval(page, expression, None).await;
+            return Self::inspector_eval(page, expression, None).await;
         }
         let expr_json = serde_json::to_string(expression).unwrap_or_else(|_| "\"\"".into());
         let val = if expression.trim_start().starts_with("(async") || expression.contains(".then(")
@@ -417,8 +439,8 @@ impl WebKitTab {
             return self.eval(expression).await;
         }
         if let Some(page) = &self.page {
-            let context = self.frame_context(frame_id).await?;
-            return Self::native_eval(page, expression, Some(context)).await;
+            let (target, context) = self.frame_context(frame_id).await?;
+            return Self::inspector_eval(page, expression, Some((&target, context))).await;
         }
         let url_hint = self
             .snapshot
@@ -500,7 +522,7 @@ impl WebKitTab {
         sem_opts: SemanticOptions,
     ) -> Result<&PageSnapshot, WebKitError> {
         if self.page.is_some() {
-            return self.refresh_native_snapshot(sem_opts).await;
+            return self.refresh_inspector_snapshot(sem_opts).await;
         }
         let _ = self.execute_sync(PRELOAD_SCRIPT).await;
         let next_gen = self.generation + 1;

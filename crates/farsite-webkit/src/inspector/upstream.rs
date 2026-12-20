@@ -1,11 +1,12 @@
 //! A single upstream request for body-dependent response mutations and origin
 //! restrictions. The inspector does not pause automatic HTTP redirects.
 
-use super::{Page, events::headers_object, network::headers};
+use super::{
+    Page,
+    network::{fulfillment, headers, mutate_response},
+};
 use crate::{pipe::transport, transport::WebKitError};
-use base64::Engine;
-use farsite_net::{MockRule, RouteInterceptor};
-use farsite_proto::HttpPolicy;
+use farsite_proto::{HttpPolicy, InterceptAction};
 use reqwest::{Client, Method, Url};
 use serde_json::{Value, json};
 
@@ -45,7 +46,7 @@ impl Page {
             .context_call("Playwright.getAllCookies", json!({}))
             .await?;
         let mut cookies = result["cookies"].as_array().cloned().unwrap_or_default();
-        cookies.retain(|c| cookie_matches(c, &url));
+        cookies.retain(|c| cookie_matches(c, &url, 1000.0));
         cookies.sort_by_key(|c| std::cmp::Reverse(c["path"].as_str().unwrap_or("/").len()));
         let cookie = cookies
             .iter()
@@ -63,12 +64,12 @@ impl Page {
         &self,
         client: &Client,
         policy: &HttpPolicy,
-        rule: Option<&MockRule>,
         target: &str,
         rid: &str,
         req: &Value,
-        mut request_headers: Value,
+        original_url: &str,
     ) -> Result<Value, WebKitError> {
+        let mut request_headers = req["headers"].clone();
         let mut method = req["method"]
             .as_str()
             .unwrap_or("GET")
@@ -92,11 +93,6 @@ impl Page {
         }
         if self.state.lock().unwrap().settings.emulation.offline == Some(true) {
             return Err(transport("WebKit is offline"));
-        }
-        if let Some(rule) = rule
-            && rule.delay_ms > 0
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(rule.delay_ms)).await;
         }
         for hop in 0..=10 {
             policy
@@ -152,13 +148,23 @@ impl Page {
                 url = next;
                 continue;
             }
+            let mut final_request = req.clone();
+            final_request["method"] = json!(method.as_str());
+            final_request["url"] = json!(url.as_str());
+            let rule = self.match_upstream_response(&final_request, url.as_str(), original_url);
+            if let Some(rule) = &rule {
+                if rule.delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(rule.delay_ms)).await;
+                }
+                if rule.action == InterceptAction::Abort {
+                    return Err(transport("response route aborted"));
+                }
+            }
             let mime = response
                 .headers()
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or_else(|| {
-                    rule.map_or("application/octet-stream", |r| r.content_type.as_str())
-                })
+                .unwrap_or("application/octet-stream")
                 .to_string();
             let hdrs: Vec<_> = response
                 .headers()
@@ -172,21 +178,18 @@ impl Page {
                 .map_err(|e| transport(e.to_string()))?
                 .to_vec();
             let (status, hdrs, bytes) = if let Some(rule) = rule {
-                let mutated = RouteInterceptor::apply_response_mutation(rule, status, hdrs, bytes);
+                let mutated = mutate_response(&rule, status, hdrs, bytes);
                 (mutated.status, mutated.headers, mutated.body)
             } else {
                 (status, hdrs, bytes)
             };
-            return Ok(
-                json!({"content":base64::engine::general_purpose::STANDARD.encode(bytes),"base64Encoded":true,
-                "mimeType":mime,"status":status,"statusText":reqwest::StatusCode::from_u16(status).ok().and_then(|s|s.canonical_reason()).unwrap_or("OK"),"headers":headers_object(&hdrs)}),
-            );
+            return Ok(fulfillment(status, &mime, &hdrs, &bytes));
         }
         Err(transport("intercepted request exceeded redirect limit"))
     }
 }
 
-fn cookie_matches(cookie: &Value, url: &reqwest::Url) -> bool {
+pub(crate) fn cookie_matches(cookie: &Value, url: &reqwest::Url, expiry_scale: f64) -> bool {
     let host = url.host_str().unwrap_or("");
     let domain = cookie["domain"].as_str().unwrap_or("");
     let domain_match = if let Some(domain) = domain.strip_prefix('.') {
@@ -203,12 +206,15 @@ fn cookie_matches(cookie: &Value, url: &reqwest::Url) -> bool {
             .path()
             .strip_prefix(path)
             .is_some_and(|rest| path.ends_with('/') || rest.starts_with('/'));
-    let expires = cookie["expires"].as_f64().unwrap_or(-1.0);
+    let expires = cookie["expires"]
+        .as_f64()
+        .or_else(|| cookie["expiry"].as_f64())
+        .unwrap_or(-1.0);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64()
-        * 1000.0;
+        * expiry_scale;
     domain_match
         && path_match
         && (cookie["secure"] != true || url.scheme() == "https")
