@@ -7,7 +7,6 @@ use farsite_cli::{Cli, SocketTransport, run_with_transport};
 mod core_commands;
 #[path = "suite/cross_engine.rs"]
 mod cross_engine;
-#[cfg(feature = "live-chrome")]
 #[path = "suite/runtime_dom.rs"]
 mod runtime_dom;
 #[path = "suite/trace_and_recipe_replay.rs"]

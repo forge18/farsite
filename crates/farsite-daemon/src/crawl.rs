@@ -263,6 +263,25 @@ async fn crawl_get(
     net.get(url).await
 }
 
+async fn crawl_fetch_single_hop(
+    net: &NetClient,
+    url: &str,
+    restrict_origin: bool,
+) -> Result<NetResponse, NetError> {
+    let previous = net.policy();
+    previous.check("GET", url).map_err(NetError::PolicyBlocked)?;
+    let _guard = if restrict_origin {
+        let origin = crawl_origin(url).ok_or_else(|| NetError::Redirect("invalid HTTP URL".into()))?;
+        let mut scoped = previous.clone();
+        scoped.allow_origins = vec![origin];
+        net.set_policy(scoped);
+        Some(CrawlOriginGuard { net, previous })
+    } else {
+        None
+    };
+    net.fetch_single_hop("GET", url, &[], None).await
+}
+
 enum CrawlFetchError {
     Robots(String),
     Other(String, String),
@@ -291,7 +310,11 @@ async fn fetch_crawl_page(
         }
         // Prevent the transport following a cross-origin redirect without
         // either the caller's permitted origin or a fresh robots check.
-        let response = crawl_get(net, &url, allowed_origin.is_some() || respect_robots).await;
+        let response = crawl_fetch_single_hop(
+            net,
+            &url,
+            allowed_origin.is_some() || respect_robots,
+        ).await;
         if let Some(entry) = robots.get_mut(&origin) {
             entry.next_fetch = Instant::now()
                 + Duration::from_secs_f64(entry.rules.crawl_delay_secs.unwrap_or_default());

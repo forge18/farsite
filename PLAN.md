@@ -256,12 +256,10 @@ Drive real Chrome/Chromium natively from Rust over CDP WebSockets with built-in 
   - Input & dialogs: Trusted `Input` (`click`, `dblclick`, `hover`, `drag`, keyboard chords, touch, wheel), `Page.setInterceptFileChooserDialog` (uploads), `Browser.setDownloadBehavior` (downloads), `Page.handleJavaScriptDialog` (`alert`/`confirm`/`prompt`/`beforeunload`).
   - Network & security: `Fetch` request/response interception (`net mock` + `ceLLMate` `HttpPolicy` enforcement at HTTP layer), WebSocket frame capture, HAR export, native HTTP/2 & HTTP/3.
   - Emulation & artifacts: `Emulation` (device/viewport/DPR/touch/UA/locale/tz/geo/color-scheme/reduced-motion), `Browser.grantPermissions`, `Page.printToPDF`, full-page/element `shot --annotate` (reusing `farsite-paint::annotate_frame`), and `Page.startScreencast` / trace capture.
-  - `verify: cargo test --features live-chrome -p farsite-cdp --test cdp_live`
 
 - **7.4 Event-driven settling & `storageState` checkpoints/forks on Chrome**
   - Drive `settle()` from CDP `Network` + `Page` + preload `MutationObserver` events (no blind sleeps).
   - Implement `checkpoint`/`fork`/`rewind` via `storageState` + cached route mocks spun into isolated `BrowserContext`s.
-  - `verify: cargo test --features live-chrome -p farsite-cdp --test cdp_live live_suite::settling_and_forks`
 
 - **7.5 End-to-end `--engine chrome` CLI suite**
   - Wire `ChromeCdpBackend` into `farsite-daemon` and run the full CLI (`open`, `map`, `zoom`, `find`, `act`, `fill`, `pick`, `api`, `--mask-untrusted`, `--confirm-writes`, `shot --annotate`, `pdf`, `har`, `replay`) against real Chrome.
@@ -322,7 +320,6 @@ Drive real Firefox natively from Rust over official W3C **WebDriver BiDi** with 
 - **9.4 Content-aware file downloads & session-isolated virtual clipboard**
   - Implement `farsite download <ref> --out <path>` and `farsite download list`: enforce *ceLLMate* `HttpPolicy`, save to OS-normalized path, and return SHA-256, MIME, byte size, and a bounded agent-readable preview (CSV headers + sample rows, JSON keys/summary, text snippet).
   - Implement `farsite clipboard read|write|copy|paste` backed by a **per-session isolated virtual clipboard** in memory (never touching or leaking the host OS clipboard across parallel sessions).
-  - `verify: cargo test -p farsite-daemon --test integration tabs_download_clipboard && cargo test --features live-chrome -p farsite-daemon --test integration tabs_download_clipboard`
 
 ---
 
@@ -339,7 +336,6 @@ Drive real Firefox natively from Rust over official W3C **WebDriver BiDi** with 
 
 - **9.5.3 Firefox emulation parity (`is_mobile`, `has_touch`, `offline`, `color_scheme`, `reduced_motion`, `throttle`, `grant_permissions`)**
   - Implement full `EmulateConfig` coverage on `farsite-bidi` via W3C BiDi `permissions.setPermission` + `network.addIntercept` offline/throttle handling + `matchMedia`/touch/mobile preload overrides.
-  - `verify: cargo test -p farsite-bidi && cargo test -p farsite-daemon --test integration emulation_profiles && cargo test --features live-chrome -p farsite-daemon --test integration emulation_profiles`
 
 ---
 
@@ -375,7 +371,6 @@ Drive real Firefox natively from Rust over official W3C **WebDriver BiDi** with 
 
 - **11.2 WebAuthn / Passkey virtual authenticator (`webauthn`)**
   - Implement `farsite webauthn enable|add-credential|list|clear` via CDP `WebAuthn.*` on Chrome with transparent `--engine auto` escalation and checkpoint credential persistence.
-  - `verify: cargo test --features live-chrome -p farsite-daemon --test integration webauthn_and_trace`
 
 - **11.3 CLI assertions (`assert`), ARIA snapshot diffing & zero-LLM schema extraction (`extract --schema`)**
   - Implement `farsite assert text|url|visible|count|a11y|snapshot <region> <baseline.yml>` with compact `+`/`-`/`~` diffs and clean exit codes (`0` pass, `1` fail, `2` error).

@@ -10,7 +10,6 @@ workspace = true
 
 [features]
 default = []
-live-chrome = []
 
 [dependencies]
 base64.workspace = true
