@@ -422,14 +422,10 @@ pub async fn handle_webkit_request(
             if let Err(diagnostic) = check_tab_capacity(session, max_tabs) {
                 return IpcResponse::Error { diagnostic };
             }
-            let norm = farsite_proto::normalize_os_path(&path);
-            let raw = match std::fs::read_to_string(&norm) {
-                Ok(r) => r,
-                Err(e) => return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()) },
-            };
-            let st: WebKitStorageState = match serde_json::from_str(&raw) {
-                Ok(v) => v,
-                Err(e) => return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()) },
+            let st: WebKitStorageState = match load_optional_storage_state_checked(Some(&path)) {
+                Ok(Some(v)) => v,
+                Ok(None) => return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, "missing storage state") },
+                Err(diagnostic) => return IpcResponse::Error { diagnostic },
             };
             let url = active_wk_ref(session).map(|t| t.url().to_string()).unwrap_or_else(|_| "about:blank".into());
             let client = match host

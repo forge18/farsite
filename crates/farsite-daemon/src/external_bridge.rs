@@ -178,9 +178,7 @@ pub fn resolve_open_profile(
 
 /// Best-effort load of `--state <auth.json>` for initial tab open.
 pub fn load_optional_storage_state(state_path: Option<&str>) -> Option<BrowserStorageState> {
-    state_path
-        .and_then(|p| std::fs::read_to_string(farsite_proto::normalize_os_path(p)).ok())
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+    load_optional_storage_state_checked(state_path).ok().flatten()
 }
 
 /// Construct a local, intercepted document on the destination origin. Only use

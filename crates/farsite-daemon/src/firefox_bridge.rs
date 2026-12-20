@@ -422,21 +422,10 @@ pub async fn handle_firefox_request(
             if let Err(diagnostic) = check_tab_capacity(session, max_tabs) {
                 return IpcResponse::Error { diagnostic };
             }
-            let raw = match std::fs::read_to_string(farsite_proto::normalize_os_path(&path)) {
-                Ok(s) => s,
-                Err(e) => {
-                    return IpcResponse::Error {
-                        diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
-                    };
-                }
-            };
-            let st: FirefoxStorageState = match serde_json::from_str(&raw) {
-                Ok(v) => v,
-                Err(e) => {
-                    return IpcResponse::Error {
-                        diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
-                    };
-                }
+            let st: FirefoxStorageState = match load_optional_storage_state_checked(Some(&path)) {
+                Ok(Some(v)) => v,
+                Ok(None) => return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, "missing storage state") },
+                Err(diagnostic) => return IpcResponse::Error { diagnostic },
             };
             let url = active_ff_ref(session)
                 .map(|t| t.url().to_string())
