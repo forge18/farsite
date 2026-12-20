@@ -171,6 +171,21 @@ pub(super) async fn dispatch_capture_cmd(
     }
 }
 
+fn can_passthrough_chrome_png(tab: &EngineTab<'_>, opts: &ShotOptions) -> bool {
+    matches!(tab, EngineTab::Chrome(_))
+        && opts.format == ShotFormat::Png
+        && !opts.filmstrip
+        && !opts.annotate
+        && opts.mask.is_empty()
+        && opts.target_ref.is_none()
+        && opts.clip.is_none()
+        && !opts.full_page
+        && !opts.disable_animations
+        && !opts.omit_background
+        && opts.max_width.is_none()
+        && !opts.base64
+}
+
 pub(super) async fn dispatch_shot(
     session: &mut Session,
     engine: EngineKind,
@@ -182,21 +197,58 @@ pub(super) async fn dispatch_shot(
         Err(d) => return IpcResponse::Error { diagnostic: d },
     };
     let eng = tab.engine_name();
-    let shot = match tab.capture_shot(opts).await {
-        Ok(s) => s,
-        Err(d) => return IpcResponse::Error { diagnostic: d },
-    };
-    let optimized =
-        match encode_shot_frame(&shot, opts) {
-            Ok(o) => o,
-            Err(e) => {
-                return IpcResponse::Error {
-                    diagnostic: diag(
-                        DiagnosticCode::Detached,
-                        format!("image encode failed: {e}"),
-                    ),
-                };
+    let (optimized, annotated_count, frame_count, tab_id, generation) =
+        if can_passthrough_chrome_png(&tab, opts)
+            && let EngineTab::Chrome(chrome) = &tab
+        {
+            match chrome.capture_encoded_png().await {
+                Ok((bytes, width, height)) => {
+                    let len = bytes.len();
+                    (
+                        farsite_paint::OptimizedImage {
+                            bytes,
+                            mime: "image/png".to_string(),
+                            format: ShotFormat::Png,
+                            width,
+                            height,
+                            original_bytes: len,
+                            encoded_bytes: len,
+                        },
+                        0,
+                        1,
+                        chrome.id,
+                        chrome.generation(),
+                    )
+                }
+                Err(e) => {
+                    return IpcResponse::Error {
+                        diagnostic: diag(DiagnosticCode::Detached, e.to_string()),
+                    };
+                }
             }
+        } else {
+            let shot = match tab.capture_shot(opts).await {
+                Ok(s) => s,
+                Err(d) => return IpcResponse::Error { diagnostic: d },
+            };
+            let optimized = match encode_shot_frame(&shot, opts) {
+                Ok(o) => o,
+                Err(e) => {
+                    return IpcResponse::Error {
+                        diagnostic: diag(
+                            DiagnosticCode::Detached,
+                            format!("image encode failed: {e}"),
+                        ),
+                    };
+                }
+            };
+            (
+                optimized,
+                shot.annotated_count,
+                shot.frame_count,
+                shot.tab_id,
+                shot.generation,
+            )
         };
     let ext = match optimized.format {
         ShotFormat::Png => "png",
@@ -210,8 +262,7 @@ pub(super) async fn dispatch_shot(
             .map(farsite_proto::normalize_os_path)
             .unwrap_or_else(|| {
                 std::env::temp_dir().join(format!(
-                    "farsite-{eng}-{session_name}-t{}-g{}.{ext}",
-                    shot.tab_id, shot.generation
+                    "farsite-{eng}-{session_name}-t{tab_id}-g{generation}.{ext}"
                 ))
             });
         if let Some(parent) = out_path.parent() {
@@ -236,9 +287,9 @@ pub(super) async fn dispatch_shot(
         "format": optimized.format,
         "mime": optimized.mime,
         "bytes": optimized.encoded_bytes,
-        "annotated_targets": shot.annotated_count,
+        "annotated_targets": annotated_count,
         "filmstrip": opts.filmstrip,
-        "frame_count": shot.frame_count,
+        "frame_count": frame_count,
     });
     if let Some(p) = saved_path {
         payload["path"] = Value::String(p);

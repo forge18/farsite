@@ -119,6 +119,7 @@ async fn dispatch_unified(
         | IpcCommand::Speech { .. }
         | IpcCommand::Attach { .. }
         | IpcCommand::Detach { .. }
+        | IpcCommand::Goto { .. }
         | IpcCommand::Back
         | IpcCommand::Forward
         | IpcCommand::Reload

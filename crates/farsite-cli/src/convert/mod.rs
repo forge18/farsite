@@ -127,6 +127,7 @@ impl Cli {
                 url: url.clone(),
                 headed: *headed,
             },
+            Commands::Goto { url } => IpcCommand::Goto { url: url.clone() },
             Commands::Back => IpcCommand::Back,
             Commands::Forward => IpcCommand::Forward,
             Commands::Reload => IpcCommand::Reload,
@@ -837,9 +838,9 @@ impl Cli {
                 }
             }
             Commands::Doctor => IpcCommand::Doctor,
-            Commands::Completions { .. } | Commands::Skill { .. } => {
+            Commands::Completions { .. } | Commands::Skill { .. } | Commands::Stdio => {
                 return Err(CliError::Transport(
-                    "completions and skill commands execute locally, not over IPC".into(),
+                    "completions, skill, and stdio commands execute locally, not over IPC".into(),
                 ));
             }
             Commands::Checkpoint { name } => IpcCommand::Checkpoint { name: name.clone() },

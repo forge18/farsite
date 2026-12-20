@@ -84,6 +84,22 @@ fn main() {
         return;
     }
 
+    if matches!(cli.command, Commands::Stdio) {
+        let transport = SocketTransport::new(socket, true).persistent();
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        if let Err(err) = farsite_cli::stdio::run_stdio_loop(
+            &cli,
+            &transport,
+            stdin.lock(),
+            stdout.lock(),
+        ) {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // `daemon status|stop|drain` should not auto-start a brand-new daemon just to inspect/stop it.
     let auto_start = !matches!(
         cli.command,

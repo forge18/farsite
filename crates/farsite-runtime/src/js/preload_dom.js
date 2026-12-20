@@ -1043,6 +1043,28 @@
     return OrigDate.now() - lastMutationTs;
   };
 
+  globalThis.__farsiteWaitQuiet = function (quietMs, maxWaitMs) {
+    const quiet = Number(quietMs) || 25;
+    const budget = Math.max(10, Number(maxWaitMs) || 100);
+    return new Promise((resolve) => {
+      const start = OrigDate.now();
+      function check() {
+        const ready = document.readyState === "complete";
+        const age = OrigDate.now() - lastMutationTs;
+        if (ready && age >= quiet) {
+          return resolve(JSON.stringify({ ready: true, installed: true, quiet: age }));
+        }
+        const elapsed = OrigDate.now() - start;
+        if (elapsed >= budget) {
+          return resolve(JSON.stringify({ ready, installed: true, quiet: age }));
+        }
+        const remaining = ready ? Math.max(1, quiet - age) : 8;
+        origSetTimeout(check, Math.min(remaining, Math.max(1, budget - elapsed)));
+      }
+      check();
+    });
+  };
+
   globalThis.__farsiteLocate = function (localId) {
     const wr = byId.get(Number(localId));
     const el = wr ? wr.deref() : null;
@@ -1093,7 +1115,7 @@
         if (!equal) moved = true;
         stable = equal ? stable + 1 : 0;
         previous = next;
-        if (stable >= 2) return finish(true);
+        if (stable >= (moved ? 2 : 1)) return finish(true);
         frame = origRAF(sample);
       }
       frame = origRAF(sample);

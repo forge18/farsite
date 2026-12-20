@@ -324,6 +324,18 @@ pub(super) async fn dispatch_interact_cmd(
                 Err(d) => IpcResponse::Error { diagnostic: d },
             },
         ),
+        IpcCommand::Goto { url } => {
+            let mut tab = match EngineTab::from_session(session, engine) {
+                Ok(t) => t,
+                Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
+            };
+            Some(
+                match tab.navigate_to(url, settle_timeout, sem_opts).await {
+                    Ok(map) => IpcResponse::Map(map),
+                    Err(d) => IpcResponse::Error { diagnostic: d },
+                },
+            )
+        }
         IpcCommand::Back | IpcCommand::Forward | IpcCommand::Reload => {
             let delta = match req.command {
                 IpcCommand::Back => -1,

@@ -6,6 +6,7 @@ pub mod completions;
 pub mod config;
 pub mod convert;
 pub mod format;
+pub mod stdio;
 pub mod transport;
 
 pub use batch::parse_batch_input;
@@ -13,7 +14,7 @@ pub use commands::*;
 pub use format::{
     apply_output_budget, format_response, format_response_with_fields, project_json_fields,
 };
-pub use transport::SocketTransport;
+pub use transport::{PersistentSocketTransport, SocketTransport};
 
 use farsite_proto::{IpcRequest, IpcResponse};
 use base64::Engine as _;

@@ -870,6 +870,7 @@ pub enum ExtensionOp {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcCommand {
     Open { url: String, headed: bool },
+    Goto { url: String },
     Back,
     Forward,
     Reload,

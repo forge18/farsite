@@ -279,6 +279,8 @@ pub enum Commands {
         #[arg(long = "state")]
         state: Option<String>,
     },
+    /// Navigate the active tab in place to a URL without opening a new tab
+    Goto { url: String },
     /// Navigate back in tab history
     Back,
     /// Navigate forward in tab history
@@ -679,6 +681,8 @@ pub enum Commands {
     },
     /// Inspect browsers, daemon health, permissions, and runtime libraries
     Doctor,
+    /// Stream persistent newline-delimited CLI or JSON commands over stdin/stdout (zero spawn per call)
+    Stdio,
     /// Generate shell completion script (`completions bash|zsh|fish|powershell`)
     Completions {
         #[arg(value_enum)]

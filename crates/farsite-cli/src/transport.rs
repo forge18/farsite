@@ -7,6 +7,7 @@ use farsite_core::{
 };
 use farsite_daemon::ipc::WireRequest;
 use farsite_proto::{IpcCommand, IpcRequest, IpcResponse, RequestOptions};
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -26,6 +27,13 @@ impl SocketTransport {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    pub fn persistent(self) -> PersistentSocketTransport {
+        PersistentSocketTransport {
+            inner: self,
+            stream: RefCell::new(None),
+        }
     }
 
     fn ensure_daemon_running(&self) -> Result<(), CliError> {
@@ -111,6 +119,43 @@ impl SocketTransport {
 impl DaemonTransport for SocketTransport {
     fn send(&self, request: &IpcRequest) -> Result<IpcResponse, CliError> {
         self.send_with_recovery(request)
+    }
+}
+
+/// Persistent single-connection daemon transport for `farsite stdio` (zero reconnect or spawn per call).
+pub struct PersistentSocketTransport {
+    inner: SocketTransport,
+    stream: RefCell<Option<LocalSocketStream>>,
+}
+
+impl PersistentSocketTransport {
+    fn send_on_cached(&self, request: &IpcRequest) -> Result<IpcResponse, CliError> {
+        let mut slot = self.stream.borrow_mut();
+        if slot.is_none() {
+            self.inner.ensure_daemon_running()?;
+            *slot = Some(self.inner.connect_stream(request)?);
+        }
+        let stream = slot.as_mut().expect("stream connected");
+        match exchange(stream, request) {
+            Ok(resp) if !is_protocol_mismatch(&resp) => Ok(resp),
+            Ok(_) | Err(_) => {
+                *slot = None;
+                drop(slot);
+                let resp = self.inner.send_with_recovery(request)?;
+                if !is_protocol_mismatch(&resp)
+                    && let Ok(fresh) = self.inner.connect_stream(request)
+                {
+                    *self.stream.borrow_mut() = Some(fresh);
+                }
+                Ok(resp)
+            }
+        }
+    }
+}
+
+impl DaemonTransport for PersistentSocketTransport {
+    fn send(&self, request: &IpcRequest) -> Result<IpcResponse, CliError> {
+        self.send_on_cached(request)
     }
 }
 

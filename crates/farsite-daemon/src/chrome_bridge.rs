@@ -294,6 +294,7 @@ pub async fn handle_chrome_request(
                         session.set_tab_emulation(tab_id, &emulation);
                     }
                     if !needs_emulation
+                        && sem_opts != SemanticOptions::default()
                         && let Err(e) = tab.refresh_snapshot(sem_opts).await
                     {
                         tab.close().await;

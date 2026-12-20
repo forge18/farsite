@@ -162,8 +162,10 @@ fn mock_result(req: &Value, current_url: &str) -> Value {
             let expression = req["params"]["expression"].as_str().unwrap();
             let value = if expression == "document.readyState" {
                 "complete".into()
-            } else if expression.starts_with("JSON.stringify({ready:") {
-                json!({ "ready": true, "quiet": 100 }).to_string()
+            } else if expression.starts_with("JSON.stringify({ready:")
+                || expression.contains("__farsiteWaitQuiet")
+            {
+                json!({ "ready": true, "installed": true, "quiet": 100 }).to_string()
             } else if expression.contains("await globalThis.__farsiteStorageRestorePromise") {
                 farsite_runtime::url_origin(current_url)
             } else if expression.contains("const out = { origin: location.origin") {
