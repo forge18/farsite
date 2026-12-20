@@ -389,8 +389,22 @@ pub(super) async fn dispatch_interact_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            Some(match tab.emulate(cfg, sem_opts).await {
-                Ok(value) => IpcResponse::Json { value },
+            let status = tab.emulation_status(cfg);
+            if status["emulated"] == false {
+                return Some(IpcResponse::Json { value: status });
+            }
+            // Do not install marker variables that claim to emulate unsupported fields.
+            let mut supported = serde_json::to_value(cfg).expect("emulation serializes");
+            if let Some(fields) = supported.as_object_mut() {
+                for name in status["unsupported"].as_array().into_iter().flatten() {
+                    if let Some(name) = name.as_str() {
+                        fields.remove(name);
+                    }
+                }
+            }
+            let supported = serde_json::from_value(supported).expect("valid emulation config");
+            Some(match tab.emulate(&supported, sem_opts).await {
+                Ok(_) => IpcResponse::Json { value: status },
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
         }
@@ -553,11 +567,6 @@ pub(super) async fn dispatch_interact_cmd(
         }
         IpcCommand::Replay { path } => {
             let norm = farsite_proto::normalize_os_path(path);
-            if req.options.dry_run
-                && let Some(diagnostic) = check_command_guardrail(&req.options, "replay")
-            {
-                return Some(IpcResponse::Error { diagnostic });
-            }
             Some(
                 match replay_recipe_from_path(
                     session,

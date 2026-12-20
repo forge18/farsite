@@ -7,6 +7,7 @@ use farsite_proto::{
     RecipeStep, RegionSummary, SemanticNode, SnapshotRef, TargetFingerprint,
 };
 use farsite_semantic::{SemanticGraph, SemanticOptions};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -218,12 +219,15 @@ pub fn record_step_from_graph(
         ActionOp::KeyUp { key } => (format!("keyup:{key}"), None),
         ActionOp::Tap => ("tap".to_string(), None),
         ActionOp::Swipe { .. } => ("swipe".to_string(), None),
-        ActionOp::Type { .. } => ("type".to_string(), Some("input_value".to_string())),
-        ActionOp::Select { .. } | ActionOp::SelectMultiple { .. } => ("select".to_string(), Some("option_value".to_string())),
+        ActionOp::Type { clear, .. } => (
+            if *clear { "type-clear" } else { "type" }.to_string(),
+            Some("input_value".to_string()),
+        ),
+        ActionOp::Select { .. } => ("select".to_string(), Some("option_value".to_string())),
+        ActionOp::SelectMultiple { .. } => ("select-multiple".to_string(), Some("option_values".to_string())),
         ActionOp::Scroll { .. } => ("scroll".to_string(), None),
-        ActionOp::Upload { .. } | ActionOp::UploadFiles { .. } => {
-            ("upload".to_string(), Some("file_path".to_string()))
-        }
+        ActionOp::Upload { .. } => ("upload".to_string(), Some("file_path".to_string())),
+        ActionOp::UploadFiles { .. } => ("upload-files".to_string(), Some("file_paths".to_string())),
     };
 
     Some(RecordedStep {
@@ -251,6 +255,15 @@ pub fn export_recipe_to_path(
         suggested_ref: None,
     })?;
 
+    if steps.iter().any(|step| step.origin != first.origin) {
+        return Err(ActionDiagnostic {
+            code: DiagnosticCode::BlockedByGuardrail,
+            message: "cannot export a recipe spanning multiple origins".into(),
+            target: None,
+            blocking_ref: None,
+            suggested_ref: None,
+        });
+    }
     let recipe = Recipe {
         version: 1,
         origin: first.origin.clone(),
@@ -298,8 +311,20 @@ pub struct ReplayReport {
     pub fallback_reason: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+struct ReplayInput {
+    #[serde(flatten)]
+    recipe: Recipe,
+    #[serde(default)]
+    params: BTreeMap<String, String>,
+}
+
 /// Load and parse a [`Recipe`] JSON file from disk.
 pub fn load_recipe_from_path(path: &Path) -> Result<Recipe, ActionDiagnostic> {
+    Ok(load_replay_input(path)?.recipe)
+}
+
+fn load_replay_input(path: &Path) -> Result<ReplayInput, ActionDiagnostic> {
     let raw = std::fs::read_to_string(path).map_err(|e| ActionDiagnostic {
         code: DiagnosticCode::Detached,
         message: format!("read recipe '{}': {e}", path.display()),
@@ -351,7 +376,69 @@ pub fn step_action_to_op(action: &str) -> Option<ActionOp> {
     }
 }
 
-/// Execute a verified [`Recipe`] across any engine adapter, failing closed with `fallback_reason` on drift.
+/// Resolve placeholders once, failing before dispatch if a required parameter is missing.
+fn substitute(input: &str, params: &BTreeMap<String, String>) -> Result<String, String> {
+    let mut rest = input;
+    while let Some((_, after)) = rest.split_once("{{") {
+        let (key, tail) = after.split_once("}}").ok_or("unterminated recipe parameter")?;
+        if !params.contains_key(key.trim()) {
+            return Err(format!("missing recipe parameter '{}'", key.trim()));
+        }
+        rest = tail;
+    }
+    Ok(crate::api_tools::interpolate_vars(input, params))
+}
+
+fn parameterized_op(step: &RecipeStep, params: &BTreeMap<String, String>) -> Result<ActionOp, String> {
+    let (action, inline) = step.action.split_once(':').unwrap_or((&step.action, ""));
+    let value = || {
+        if let Some(slot) = &step.param_slot {
+            if slot.contains("{{") {
+                substitute(slot, params)
+            } else {
+                params.get(slot).cloned().ok_or_else(|| format!("missing recipe parameter '{slot}'"))
+            }
+        } else if step.action.contains(':') {
+            substitute(inline, params)
+        } else {
+            Err(format!("missing parameter slot for '{action}'"))
+        }
+    };
+    match action {
+        "type" | "type-clear" => Ok(ActionOp::Type {
+            text: value()?,
+            clear: action == "type-clear",
+        }),
+        "select" => Ok(ActionOp::Select { value: value()? }),
+        "upload" => Ok(ActionOp::Upload {
+            path: farsite_proto::format_display_path(&farsite_proto::normalize_os_path(&value()?)),
+        }),
+        "press" | "keydown" | "keyup" if step.action.contains(':') => {
+            step_action_to_op(&format!("{action}:{}", substitute(inline, params)?))
+                .ok_or_else(|| format!("unsupported replay action '{action}'"))
+        }
+        _ => step_action_to_op(&step.action)
+            .ok_or_else(|| format!("unsupported replay action '{action}'")),
+    }
+}
+
+fn replay_origin(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
+}
+
+impl ReplayReport {
+    fn failed(steps_completed: usize, total_steps: usize, reason: impl Into<String>) -> Self {
+        Self {
+            replayed: false,
+            steps_completed,
+            total_steps,
+            fallback_reason: Some(reason.into()),
+        }
+    }
+}
+
+/// Execute a verified recipe, rechecking the live origin and policy before each action.
 #[allow(clippy::too_many_arguments)]
 pub async fn replay_recipe_from_path(
     session: &mut crate::session_state::Session,
@@ -363,65 +450,114 @@ pub async fn replay_recipe_from_path(
     max_tabs: usize,
     default_viewport: (u32, u32),
 ) -> Result<ReplayReport, ActionDiagnostic> {
-    let recipe = load_recipe_from_path(path)?;
-    EngineTab::from_session(session, engine)?;
-
+    let ReplayInput { recipe, mut params } = load_replay_input(path)?;
+    params.extend(session.env_vars.clone());
     let total_steps = recipe.steps.len();
-    for (idx, step) in recipe.steps.iter().enumerate() {
-        let region_pairs: Vec<(RegionSummary, Vec<SemanticNode>)> =
-            EngineTab::from_session(session, engine)?
-                .graph()
-                .regions()
-                .iter()
-                .map(|r| (r.summary.clone(), r.nodes.clone()))
-                .collect();
+    let Some(origin) = replay_origin(&recipe.origin) else {
+        return Ok(ReplayReport::failed(0, total_steps, "invalid recipe origin"));
+    };
+    if total_steps == 0 {
+        return Ok(ReplayReport::failed(0, total_steps, "empty recipe"));
+    }
+    if req.options.dry_run {
+        return Ok(ReplayReport::failed(0, total_steps, "DRY_RUN: blocked replay"));
+    }
 
-        let matched_ref = match resolve_target_fingerprint(&region_pairs, &step.target) {
+    let initial_route = if recipe.route_template.contains("{{") {
+        match substitute(&recipe.route_template, &params) {
+            Ok(route) => Some(route),
+            Err(reason) => return Ok(ReplayReport::failed(0, total_steps, reason)),
+        }
+    } else {
+        None
+    };
+
+    // Session variables override optional recipe parameters. Resolve every step
+    // before dispatch so a missing value cannot leave a partially executed recipe.
+    let mut prepared = Vec::with_capacity(total_steps);
+    for (idx, step) in recipe.steps.iter().enumerate() {
+        let resolved = (|| {
+            let op = parameterized_op(step, &params)?;
+            let mut target = step.target.clone();
+            target.name = target.name.as_deref().map(|name| substitute(name, &params)).transpose()?;
+            let expected = step.expected_url_pattern.as_deref()
+                .map(|pattern| substitute(pattern, &params)).transpose()?;
+            Ok::<_, String>((op, target, expected))
+        })();
+        match resolved {
+            Ok(step) => prepared.push(step),
+            Err(reason) => return Ok(ReplayReport::failed(0, total_steps, format!("step {idx}: {reason}"))),
+        }
+    }
+
+    let policy = session.net.policy();
+    for (idx, (op, target, expected)) in prepared.iter().enumerate() {
+        let mut tab = match EngineTab::from_session(session, engine) {
+            Ok(tab) => tab,
+            Err(d) => return Ok(ReplayReport::failed(idx, total_steps, d.message)),
+        };
+        if let Err(d) = tab.refresh_snapshot_checked(sem_opts).await {
+            return Ok(ReplayReport::failed(idx, total_steps, d.message));
+        }
+        let current_url = tab.url();
+        if replay_origin(&current_url).as_deref() != Some(&origin) {
+            return Ok(ReplayReport::failed(idx, total_steps, format!("step {idx}: recipe origin mismatch")));
+        }
+        if idx == 0 && let Some(route) = &initial_route
+            && !crate::wait::url_matches_glob(&current_url, route)
+        {
+            return Ok(ReplayReport::failed(0, total_steps, "parameterized route did not match"));
+        }
+        if let Err(reason) = policy.check("GET", &current_url) {
+            return Ok(ReplayReport::failed(idx, total_steps, reason));
+        }
+        let region_pairs: Vec<(RegionSummary, Vec<SemanticNode>)> = tab.graph()
+            .regions()
+            .iter()
+            .map(|r| (r.summary.clone(), r.nodes.clone()))
+            .collect();
+        let matched_ref = match resolve_target_fingerprint(&region_pairs, target) {
             RecipeMatch::Matched(sref) => sref,
             RecipeMatch::FallbackRequired { reason } => {
-                return Ok(ReplayReport {
-                    replayed: false,
-                    steps_completed: idx,
-                    total_steps,
-                    fallback_reason: Some(format!("step {idx}: {reason}")),
-                });
+                return Ok(ReplayReport::failed(idx, total_steps, format!("step {idx}: {reason}")));
             }
         };
 
-        let Some(op) = step_action_to_op(&step.action) else {
-            return Ok(ReplayReport {
-                replayed: false,
-                steps_completed: idx,
-                total_steps,
-                fallback_reason: Some(format!("unsupported replay action '{}'", step.action)),
-            });
+        let target_url = crate::middleware::resolve_target_frame_url(
+            &tab.snapshot(), matched_ref, req.options.frame,
+        );
+        let Some(target_url) = target_url.filter(|url| replay_origin(url).as_deref() == Some(&origin)) else {
+            return Ok(ReplayReport::failed(idx, total_steps, format!("step {idx}: target frame origin mismatch")));
         };
+        if let Err(reason) = policy.check("GET", &target_url) {
+            return Ok(ReplayReport::failed(idx, total_steps, reason));
+        }
 
         let response = crate::dispatch::interact::dispatch_act(
-            session,
-            engine,
-            req,
-            matched_ref,
-            &op,
-            None,
-            sem_opts,
-            settle_timeout,
-            max_tabs,
+            session, engine, req, matched_ref, op, None, sem_opts, settle_timeout, max_tabs,
             default_viewport,
         )
         .await;
-        if let IpcResponse::Error { diagnostic: d }
-        | IpcResponse::Diff {
-            diagnostic: Some(d),
-            ..
-        } = response
+        match response {
+            IpcResponse::Error { diagnostic } | IpcResponse::Diff { diagnostic: Some(diagnostic), .. } => {
+                return Ok(ReplayReport::failed(idx, total_steps, format!("step {idx}: {}", diagnostic.message)));
+            }
+            IpcResponse::Diff { .. } => {}
+            _ => return Ok(ReplayReport::failed(idx, total_steps, format!("step {idx}: unexpected action response"))),
+        }
+        let tab = match EngineTab::from_session(session, engine) {
+            Ok(tab) => tab,
+            Err(d) => return Ok(ReplayReport::failed(idx, total_steps, d.message)),
+        };
+        let url = tab.url();
+        if replay_origin(&url).as_deref() != Some(&origin) {
+            return Ok(ReplayReport::failed(idx, total_steps, format!("step {idx}: navigation left recipe origin")));
+        }
+        if let Some(pattern) = expected
+            && !crate::wait::url_matches_glob(&url, pattern)
+            && normalize_route(&url).1 != *pattern
         {
-            return Ok(ReplayReport {
-                replayed: false,
-                steps_completed: idx,
-                total_steps,
-                fallback_reason: Some(format!("step {idx}: {}", d.message)),
-            });
+            return Ok(ReplayReport::failed(idx, total_steps, format!("step {idx}: expected URL pattern did not match")));
         }
     }
 
@@ -431,4 +567,47 @@ pub async fn replay_recipe_from_path(
         total_steps,
         fallback_reason: None,
     })
+}
+
+
+#[cfg(test)]
+mod tests {
+    //! Missing values and an origin mismatch must not cause unintended writes.
+    use super::*;
+
+    #[test]
+    fn missing_recipe_param_fails_before_typing_and_values_are_not_expanded_twice() {
+        let params = BTreeMap::from([("name".into(), "{{other}}".into())]);
+        assert_eq!(substitute("Hello {{name}}", &params).unwrap(), "Hello {{other}}");
+        assert!(substitute("{{missing}}", &params).is_err());
+        assert!(substitute("\u{7b}\u{7b}name", &params).is_err());
+    }
+
+    #[test]
+    fn recorded_type_and_url_parameters_are_resolved() {
+        let recipe = serde_json::json!({
+            "version": 1, "origin": "https://example.test", "route_template": "/",
+            "params": {"name": "Alice", "id": "42"},
+            "steps": [{
+                "action": "type-clear:Hello {{name}}",
+                "target": {"region_kind": "form", "role": "textbox"},
+                "expected_url_pattern": "/users/{{id}}"
+            }]
+        });
+        let input: ReplayInput = serde_json::from_value(recipe).unwrap();
+        let step = &input.recipe.steps[0];
+        assert_eq!(
+            parameterized_op(step, &input.params).unwrap(),
+            ActionOp::Type { text: "Hello Alice".into(), clear: true },
+        );
+        assert_eq!(substitute(step.expected_url_pattern.as_deref().unwrap(), &input.params).unwrap(), "/users/42");
+    }
+
+    #[test]
+    fn replay_origin_verification_uses_scheme_host_and_port() {
+        assert_eq!(replay_origin("https://EXAMPLE.test:443/a"), Some("https://example.test".into()));
+        assert_ne!(replay_origin("https://example.test:444/a"), replay_origin("https://example.test/a"));
+        assert_ne!(replay_origin("http://example.test/a"), replay_origin("https://example.test/a"));
+        assert_eq!(replay_origin("file:///example.test"), None);
+    }
 }

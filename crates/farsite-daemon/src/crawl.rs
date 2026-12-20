@@ -8,7 +8,12 @@ use farsite_semantic::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
+use tokio::time::Instant;
+use url::Url;
+
+const MAX_CRAWL_DELAY_SECS: f64 = 30.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct RobotsRules {
@@ -30,6 +35,8 @@ impl RobotsRules {
         let mut wildcard_allow = Vec::new();
         let mut wildcard_disallow = Vec::new();
         let mut specific_matched = false;
+        let mut specific_delay: Option<f64> = None;
+        let mut wildcard_delay: Option<f64> = None;
 
         for raw_line in body.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -58,7 +65,7 @@ impl RobotsRules {
                     seen_directive = true;
                     let is_specific = active_agents
                         .iter()
-                        .any(|a| a != "*" && ua_low.contains(a.as_str()));
+                        .any(|a| !a.is_empty() && a != "*" && ua_low.contains(a.as_str()));
                     let is_wild = active_agents.iter().any(|a| a == "*");
                     if is_specific {
                         specific_matched = true;
@@ -78,9 +85,14 @@ impl RobotsRules {
                 "crawl-delay" => {
                     seen_directive = true;
                     if let Ok(d) = val.parse::<f64>()
-                        && d >= 0.0
+                        && d.is_finite() && d >= 0.0
                     {
-                        out.crawl_delay_secs = Some(d);
+                        if active_agents.iter().any(|a| !a.is_empty() && a != "*" && ua_low.contains(a.as_str())) {
+                            specific_matched = true;
+                            specific_delay = Some(specific_delay.map_or(d, |old| old.max(d)));
+                        } else if active_agents.iter().any(|a| a == "*") {
+                            wildcard_delay = Some(wildcard_delay.map_or(d, |old| old.max(d)));
+                        }
                     }
                 }
                 _ => {}
@@ -90,9 +102,11 @@ impl RobotsRules {
         if specific_matched {
             out.allow = specific_allow;
             out.disallow = specific_disallow;
+            out.crawl_delay_secs = specific_delay;
         } else {
             out.allow = wildcard_allow;
             out.disallow = wildcard_disallow;
+            out.crawl_delay_secs = wildcard_delay;
         }
         out
     }
@@ -186,6 +200,36 @@ pub struct CrawledPage {
     pub content: String,
 }
 
+struct OriginRobots {
+    rules: RobotsRules,
+    next_fetch: Instant,
+}
+
+async fn robots_for_origin<'a>(
+    net: &NetClient,
+    cache: &'a mut HashMap<String, OriginRobots>,
+    origin: &str,
+) -> &'a mut OriginRobots {
+    match cache.entry(origin.to_owned()) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let rules = fetch_robots(net, origin).await;
+            entry.insert(OriginRobots { rules, next_fetch: Instant::now() })
+        }
+    }
+}
+
+fn crawl_origin(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
+}
+
+fn crawl_allowed(rules: &RobotsRules, url: &str) -> bool {
+    // A delay exceeding the crawl's wait budget makes this origin unavailable.
+    rules.crawl_delay_secs.is_none_or(|delay| delay <= MAX_CRAWL_DELAY_SECS)
+        && rules.is_allowed(&path_and_query(url))
+}
+
 pub async fn run_polite_crawl(
     net: &NetClient,
     start_url: &str,
@@ -196,15 +240,10 @@ pub async fn run_polite_crawl(
     format: ReadFormat,
 ) -> Value {
     let cap = max_pages.clamp(1, 200);
-    let origin = url_origin(start_url);
-    let robots = if respect_robots
-        && let Some(ref orig) = origin
-    {
-        fetch_robots(net, orig).await
-    } else {
-        RobotsRules::default()
-    };
-
+    let origin = crawl_origin(start_url);
+    let mut robots = HashMap::new();
+    // Bound all candidates, including unavailable hosts, HTTP errors and robots denials.
+    let attempt_limit = cap * 2;
     let mut visited: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     let canonical_start = strip_fragment(start_url);
@@ -215,27 +254,63 @@ pub async fn run_polite_crawl(
     let mut skipped_by_robots: Vec<String> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
 
-    while let Some((url, depth)) = queue.pop_front() {
+    for _ in 0..attempt_limit {
         if pages.len() >= cap {
             break;
         }
+        let Some((url, depth)) = queue.pop_front() else { break };
+        let Some(page_origin) = crawl_origin(&url) else {
+            errors.push(json!({ "url": url, "depth": depth, "error": "invalid HTTP URL" }));
+            continue;
+        };
         if respect_robots {
-            let pq = path_and_query(&url);
-            if !robots.is_allowed(&pq) {
+            let entry = robots_for_origin(net, &mut robots, &page_origin).await;
+            if !crawl_allowed(&entry.rules, &url) {
                 skipped_by_robots.push(url);
                 continue;
             }
+            tokio::time::sleep_until(entry.next_fetch).await;
         }
-        match net.get(&url).await {
+        let response = net.get(&url).await;
+        if let Some(entry) = robots.get_mut(&page_origin) {
+            entry.next_fetch = Instant::now()
+                + Duration::from_secs_f64(entry.rules.crawl_delay_secs.unwrap_or_default());
+        }
+        match response {
             Ok(resp) => {
+                let final_url = strip_fragment(&resp.final_url);
+                let Some(final_origin) = crawl_origin(&final_url) else {
+                    errors.push(json!({ "url": url, "depth": depth, "error": "invalid redirect URL" }));
+                    continue;
+                };
+                if same_origin && origin.as_deref() != Some(&final_origin) {
+                    errors.push(json!({ "url": url, "depth": depth, "error": "cross-origin redirect" }));
+                    continue;
+                }
+                if respect_robots && final_url != url {
+                    let entry = robots_for_origin(net, &mut robots, &final_origin).await;
+                    if let Some(delay) = entry.rules.crawl_delay_secs
+                        && delay <= MAX_CRAWL_DELAY_SECS
+                    {
+                        entry.next_fetch = Instant::now() + Duration::from_secs_f64(delay);
+                    }
+                    if !crawl_allowed(&entry.rules, &final_url) {
+                        skipped_by_robots.push(final_url);
+                        continue;
+                    }
+                }
+                if resp.status >= 400 {
+                    errors.push(json!({ "url": final_url, "depth": depth, "status": resp.status, "error": "HTTP error" }));
+                    continue;
+                }
                 let html = resp.text();
                 let (report, links) =
-                    extract_html_readability_and_links(&resp.final_url, &html, format, same_origin);
+                    extract_html_readability_and_links(&final_url, &html, format, same_origin);
                 if depth < max_depth {
                     for link in &links {
                         let next_url = strip_fragment(&link.href);
                         if same_origin
-                            && origin.as_deref() != url_origin(&next_url).as_deref()
+                            && origin.as_deref() != crawl_origin(&next_url).as_deref()
                         {
                             continue;
                         }
@@ -245,7 +320,7 @@ pub async fn run_polite_crawl(
                     }
                 }
                 pages.push(CrawledPage {
-                    url: resp.final_url,
+                    url: final_url,
                     depth,
                     status: resp.status,
                     title: report.title,
@@ -357,8 +432,10 @@ async fn check_single_link(net: &NetClient, url: &str) -> (Option<u16>, bool, Op
 async fn fetch_robots(net: &NetClient, origin: &str) -> RobotsRules {
     let url = format!("{origin}/robots.txt");
     match net.get(&url).await {
-        Ok(resp) if resp.status < 400 => RobotsRules::parse(&resp.text(), "farsite"),
-        _ => RobotsRules::default(),
+        Ok(resp) if (200..300).contains(&resp.status) => RobotsRules::parse(&resp.text(), "farsite"),
+        // RFC 9309: 4xx is unavailable; server/network failures are unreachable.
+        Ok(resp) if (400..500).contains(&resp.status) => RobotsRules::default(),
+        _ => RobotsRules { disallow: vec!["/".into()], ..RobotsRules::default() },
     }
 }
 
@@ -367,10 +444,34 @@ fn strip_fragment(url: &str) -> String {
 }
 
 fn path_and_query(url: &str) -> String {
-    if let Some((_, rest)) = url.split_once("://")
-        && let Some(pos) = rest.find('/')
-    {
-        return rest[pos..].to_string();
+    let Ok(parsed) = Url::parse(url) else { return "/".into() };
+    match parsed.query() {
+        Some(query) => format!("{}?{query}", parsed.path()),
+        None => parsed.path().to_string(),
     }
-    "/".to_string()
+}
+
+
+#[cfg(test)]
+mod tests {
+    //! Incorrect origin or delay parsing can send requests to prohibited pages.
+    use super::*;
+
+    #[test]
+    fn crawl_delay_is_selected_for_the_crawler_and_bounded() {
+        let rules = RobotsRules::parse(
+            "User-agent: *\nCrawl-delay: 1\nUser-agent: farsite\nCrawl-delay: 2.5\nUser-agent: other\nCrawl-delay: 999",
+            "farsite",
+        );
+        assert_eq!(rules.crawl_delay_secs, Some(2.5));
+        assert!(crawl_allowed(&rules, "https://example.test/a"));
+        let rules = RobotsRules::parse("User-agent: *\nCrawl-delay: 1000", "farsite");
+        assert!(!crawl_allowed(&rules, "https://example.test/a"));
+    }
+
+    #[test]
+    fn robots_path_includes_query_even_without_explicit_slash() {
+        assert_eq!(path_and_query("https://example.test?secret=1#fragment"), "/?secret=1");
+        assert_eq!(crawl_origin("https://EXAMPLE.test:443/a"), Some("https://example.test".into()));
+    }
 }
