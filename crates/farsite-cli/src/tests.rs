@@ -148,6 +148,35 @@ fn parse_diff_shot_emulate_and_os_path_normalization() {
 }
 
 #[test]
+fn parse_named_device_emulation_and_overrides() {
+    let request = parse_req(&[
+        "emulate", "--device", "iPhone 15", "--landscape", "true", "--dpr", "2.5", "--touch", "true",
+    ]);
+    let IpcCommand::Emulate(config) = request.command else { panic!("expected emulate"); };
+    assert_eq!(config.device.as_deref(), Some("iPhone 15"));
+    assert_eq!((config.landscape, config.dpr, config.has_touch), (Some(true), Some(2.5), Some(true)));
+}
+
+#[test]
+fn parse_har_replay_options() {
+    let request = parse_req(&[
+        "har-replay", "trace.har", "--ignore-params", "ts,utm_*", "--scrub-pii", "--strict",
+    ]);
+    assert!(matches!(request.command, IpcCommand::Net { op: NetOp::ReplayHar { path, ignore_params, scrub_pii: true, strict: true } }
+        if path.ends_with("trace.har") && ignore_params == ["ts", "utm_*"]));
+}
+
+#[test]
+fn parse_extension_commands() {
+    assert_eq!(parse_req(&["extension", "list"]).command,
+        IpcCommand::Extension { op: ExtensionOp::List });
+    assert_eq!(parse_req(&["extension", "eval", "1 + 1", "--target", "abc"]).command,
+        IpcCommand::Extension { op: ExtensionOp::Eval { target: Some("abc".into()), expr: "1 + 1".into() } });
+    assert_eq!(parse_req(&["extension", "open-popup", "abc123", "--path", "pages/popup.html"]).command,
+        IpcCommand::Extension { op: ExtensionOp::OpenPopup { extension_id: "abc123".into(), path: Some("pages/popup.html".into()) } });
+}
+
+#[test]
 fn parse_pointer_keyboard_and_wait_commands() {
     assert!(matches!(parse_req(&["act", "@g1:e2", "hover"]).command, IpcCommand::Act { action: ActionOp::Hover, .. }));
     assert!(matches!(parse_req(&["act", "@g1:e2", "drag-to", "@g1:e9"]).command, IpcCommand::Act { action: ActionOp::DragTo { .. }, .. }));

@@ -7,6 +7,7 @@ use crate::js_shims::{
     build_tag_inject_js, sw_js_expression, ws_js_expression,
 };
 use crate::page_audit::{heal_adaptive_target, record_adaptive_target};
+use crate::profiles::{resolve_device_preset, supported_device_presets};
 use crate::session_state::Session;
 use crate::speech::{build_speech_emit_js, synthesize_speech_wav};
 use crate::trace::{export_recipe_to_path, record_step_from_graph, replay_recipe_from_path};
@@ -15,7 +16,7 @@ use crate::widgets::{
     execute_fill_with_popups, execute_pick_with_popups, execute_set_date_with_popups, CollectReport,
 };
 use farsite_proto::{
-    ActionOp, DiagnosticCode, EngineKind, InitScriptOp, IpcCommand, IpcRequest, IpcResponse,
+    ActionOp, DiagnosticCode, EmulateConfig, EngineKind, InitScriptOp, IpcCommand, IpcRequest, IpcResponse,
     NodeState, SnapshotRef,
 };
 use farsite_runtime::KeyDispatchMode;
@@ -23,6 +24,31 @@ use farsite_semantic::{SemanticOptions, compute_diff_from_snapshot};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
+
+fn overlay_emulate_config(mut base: EmulateConfig, overrides: &EmulateConfig) -> EmulateConfig {
+    base.viewport = overrides.viewport.or(base.viewport);
+    base.dpr = overrides.dpr.or(base.dpr);
+    base.is_mobile = overrides.is_mobile.or(base.is_mobile);
+    base.has_touch = overrides.has_touch.or(base.has_touch);
+    base.user_agent = overrides.user_agent.clone().or(base.user_agent);
+    base.locale = overrides.locale.clone().or(base.locale);
+    base.timezone = overrides.timezone.clone().or(base.timezone);
+    base.geolocation = overrides.geolocation.or(base.geolocation);
+    base.offline = overrides.offline.or(base.offline);
+    base.landscape = overrides.landscape.or(base.landscape);
+    base.color_scheme = overrides.color_scheme.clone().or(base.color_scheme);
+    base.reduced_motion = overrides.reduced_motion.or(base.reduced_motion);
+    base.throttle = overrides.throttle.clone().or(base.throttle);
+    if !overrides.grant_permissions.is_empty() {
+        base.grant_permissions.clone_from(&overrides.grant_permissions);
+    }
+    base.clear_permissions = overrides.clear_permissions;
+    base.prefers_contrast = overrides.prefers_contrast.clone().or(base.prefers_contrast);
+    base.forced_colors = overrides.forced_colors.clone().or(base.forced_colors);
+    base.media = overrides.media.clone().or(base.media);
+    base.cpu_throttle = overrides.cpu_throttle.or(base.cpu_throttle);
+    base
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch_interact_cmd(
@@ -379,16 +405,35 @@ pub(super) async fn dispatch_interact_cmd(
             }
         }),
         IpcCommand::Emulate(cfg) => {
+            let resolved = if let Some(name) = cfg.device.as_deref() {
+                let Some(mut profile) = resolve_device_preset(name) else {
+                    return Some(IpcResponse::Error {
+                        diagnostic: diag(
+                            DiagnosticCode::InvalidQuery,
+                            format!(
+                                "unknown device preset '{name}'; supported presets: {}",
+                                supported_device_presets().join(", ")
+                            ),
+                        ),
+                    });
+                };
+                if let Some(landscape) = cfg.landscape {
+                    profile.set_landscape(landscape);
+                }
+                overlay_emulate_config(profile.to_emulate_config(), cfg)
+            } else {
+                cfg.clone()
+            };
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            let status = tab.emulation_status(cfg);
+            let status = tab.emulation_status(&resolved);
             if status["emulated"] == false {
                 return Some(IpcResponse::Json { value: status });
             }
             // Do not install marker variables that claim to emulate unsupported fields.
-            let mut supported = serde_json::to_value(cfg).expect("emulation serializes");
+            let mut supported = serde_json::to_value(&resolved).expect("emulation serializes");
             if let Some(fields) = supported.as_object_mut() {
                 for name in status["unsupported"].as_array().into_iter().flatten() {
                     if let Some(name) = name.as_str() {

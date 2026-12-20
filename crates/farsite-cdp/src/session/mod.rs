@@ -441,6 +441,108 @@ impl ChromeTab {
         &self.session_id
     }
 
+    pub async fn extension_targets(&self) -> Result<Vec<Value>, CdpError> {
+        let response = self.cdp.send(None, "Target.getTargets", json!({})).await?;
+        Ok(response["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|target| {
+                let url = target["url"].as_str().unwrap_or_default();
+                let target_type = target["type"].as_str().unwrap_or_default();
+                if !url.starts_with("chrome-extension://")
+                    && !matches!(target_type, "service_worker" | "background_page")
+                {
+                    return None;
+                }
+                let target_id = target["targetId"].as_str()?;
+                let extension_id = url
+                    .strip_prefix("chrome-extension://")
+                    .and_then(|url| url.split('/').next())
+                    .filter(|id| !id.is_empty());
+                Some(json!({
+                    "target_id": target_id,
+                    "type": target_type,
+                    "url": url,
+                    "title": target["title"].as_str().unwrap_or_default(),
+                    "extension_id": extension_id,
+                }))
+            })
+            .collect())
+    }
+
+    pub async fn eval_in_target(&self, target_id: &str, expr: &str) -> Result<String, CdpError> {
+        let attached = self
+            .cdp
+            .send(
+                None,
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+            )
+            .await?;
+        let session_id = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| CdpError::Protocol {
+                code: -1,
+                message: "missing sessionId from Target.attachToTarget".into(),
+            })?;
+        let result = async {
+            let response = self
+                .cdp
+                .send(
+                    Some(session_id),
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expr,
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                    }),
+                )
+                .await?;
+            if let Some(exception) = response.get("exceptionDetails") {
+                return Err(CdpError::Protocol {
+                    code: -32000,
+                    message: exception["text"]
+                        .as_str()
+                        .or_else(|| exception["exception"]["description"].as_str())
+                        .unwrap_or("extension evaluation failed")
+                        .to_owned(),
+                });
+            }
+            let result = &response["result"];
+            let value = match result.get("value") {
+                Some(value) => value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string()),
+                None => result["unserializableValue"]
+                    .as_str()
+                    .unwrap_or("undefined")
+                    .to_owned(),
+            };
+            Ok(value)
+        }
+        .await;
+        let detached = self
+            .cdp
+            .send(
+                None,
+                "Target.detachFromTarget",
+                json!({ "sessionId": session_id }),
+            )
+            .await;
+        match result {
+            Err(error) => {
+                let _ = detached;
+                Err(error)
+            }
+            Ok(value) => {
+                detached?;
+                Ok(value)
+            }
+        }
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
