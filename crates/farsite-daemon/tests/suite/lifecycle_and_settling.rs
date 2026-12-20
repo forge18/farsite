@@ -1,14 +1,14 @@
 //! Consolidated daemon lifecycle, settling heuristics, concurrent session TTL reaping,
 //! NetClient ring-buffer cap, and background reaper tests.
 
-use crate::common::shared_corpus_url;
+use crate::common::{assert_owner_only, eval_text, shared_corpus_url, shared_daemon};
 use farsite_daemon::{DaemonConfig, DaemonServer, DaemonState};
 use farsite_net::{MockRule, NetClient};
 use farsite_proto::{
     ActionOp, DiagnosticCode, IpcCommand, IpcRequest, IpcResponse, RequestOptions, StorageOp,
     StorageScope,
 };
-use farsite_testkit::{TestSandbox};
+use farsite_testkit::{TestSandbox, start_html_server};
 use std::time::Duration;
 
 fn req(session: &str, command: IpcCommand) -> IpcRequest {
@@ -65,6 +65,26 @@ async fn max_tabs_per_session_and_session_close_enforced() {
     else { panic!("expected Json"); };
     assert_eq!((&closed["closed"], &closed["active_sessions"]), (&serde_json::json!(true), &serde_json::json!(0)));
     state.shutdown().await;
+}
+
+#[tokio::test]
+async fn chrome_handoff_waits_for_login_redirect_and_returns_storage_headless() {
+    let sandbox = TestSandbox::new("handoff");
+    let base = start_html_server(r#"<title>Account</title><main>Authentication is processing</main><script>document.cookie='auth=preserved; path=/';if(location.pathname==='/home')document.querySelector('main').innerHTML='<h1>Welcome to your account dashboard</h1><button>Continue</button>';else setTimeout(()=>location.href='/home',300)</script>"#).await;
+    let saved = sandbox.path().join("storage.json");
+    let mut daemon = shared_daemon("handoff").await;
+    let opts = RequestOptions::default();
+    daemon.handle_request(IpcRequest { command: IpcCommand::Open { url: base, headed: false }, options: opts.clone() }).await;
+    let response = daemon.handle_request(IpcRequest {
+        command: IpcCommand::Handoff { until_url: Some("**/home".into()), wait_ready: true, timeout_ms: 5000, return_headless: true, save_state: Some(saved.to_string_lossy().into_owned()) },
+        options: opts.clone(),
+    }).await;
+    let IpcResponse::Json { value } = response else { panic!("expected handoff JSON, got {response:?}"); };
+    assert_eq!(value["handed_off"], true);
+    assert_eq!(value["returned_headless"], true);
+    assert!(value["url"].as_str().unwrap().ends_with("/home"));
+    assert_owner_only(&saved);
+    assert!(eval_text(&mut daemon, &opts, "document.cookie").await.contains("auth=preserved"));
 }
 
 #[tokio::test]

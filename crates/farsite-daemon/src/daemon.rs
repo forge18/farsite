@@ -18,7 +18,7 @@ use crate::trace_bundle::TraceRecorder;
 use crate::webkit_bridge::{WebKitHost, handle_webkit_request};
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, EngineKind, FilmstripStart, IpcCommand, IpcRequest,
-    IpcResponse, TraceOp,
+    IpcResponse, TabOp, TraceOp,
 };
 use farsite_semantic::SemanticOptions;
 use std::collections::HashMap;
@@ -787,7 +787,8 @@ impl DaemonState {
         // retain the source tab even when the action adopts a popup.
         let inline_tab_id = if matches!(req.command,
             IpcCommand::Open { .. } | IpcCommand::Tab { .. } | IpcCommand::AttachTarget { .. }
-            | IpcCommand::Fork { .. } | IpcCommand::Rewind { .. } | IpcCommand::StorageStateLoad { .. })
+            | IpcCommand::Fork { .. } | IpcCommand::Rewind { .. } | IpcCommand::StorageStateLoad { .. }
+            | IpcCommand::Handoff { .. })
         {
             None
         } else {
@@ -871,12 +872,167 @@ impl DaemonState {
         resp
     }
 
+    async fn handle_handoff(&self, session: &mut Session, req: &IpcRequest) -> IpcResponse {
+        let IpcCommand::Handoff { until_url, wait_ready, timeout_ms, return_headless, save_state } = &req.command else {
+            unreachable!()
+        };
+        if let Err(diagnostic) = crate::handoff::validate_handoff_args(until_url.as_deref(), *wait_ready, *timeout_ms) {
+            return IpcResponse::Error { diagnostic };
+        }
+        if let Err(diagnostic) = apply_session_policy_and_transport(session, req).await {
+            return IpcResponse::Error { diagnostic };
+        }
+        let engine = req.options.engine;
+        let (old_tab_id, url, initial_state) = {
+            let mut tab = match crate::engine_tab::EngineTab::from_session(session, engine) {
+                Ok(tab) => tab,
+                Err(diagnostic) => return IpcResponse::Error { diagnostic },
+            };
+            let url = tab.url();
+            let state = match tab.export_storage_state_json().await {
+                Ok(state) => state,
+                Err(diagnostic) => return IpcResponse::Error { diagnostic },
+            };
+            (tab.tab_id(), url, state)
+        };
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_path = std::env::temp_dir().join(format!("farsite-handoff-{}-{nonce}.json", std::process::id()));
+        let state_bytes = match serde_json::to_vec(&initial_state) {
+            Ok(bytes) => bytes,
+            Err(error) => return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, error.to_string()) },
+        };
+        if let Err(error) = crate::crypto::write_owner_only_file(&temp_path, &state_bytes, true) {
+            return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, format!("write handoff state: {error}")) };
+        }
+        let result = self.run_handoff(
+            session, req, old_tab_id, url, &temp_path, until_url.as_deref(), *wait_ready,
+            *timeout_ms, *return_headless, save_state.clone(),
+        ).await;
+        let _ = std::fs::remove_file(temp_path);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_handoff(
+        &self,
+        session: &mut Session,
+        req: &IpcRequest,
+        old_tab_id: u64,
+        url: String,
+        state_path: &std::path::Path,
+        until_url: Option<&str>,
+        wait_ready: bool,
+        timeout_ms: u64,
+        return_headless: bool,
+        save_state: Option<String>,
+    ) -> IpcResponse {
+        let handoff_started = Instant::now();
+        let engine = req.options.engine;
+        if let Err(diagnostic) = session.close_tab(engine, Some(old_tab_id)).await {
+            return IpcResponse::Error { diagnostic };
+        }
+        let mut options = req.options.clone();
+        options.state_path = Some(state_path.to_string_lossy().into_owned());
+        options.frame = None;
+        let opened = Box::pin(self.handle_request_inner(session, IpcRequest {
+            command: IpcCommand::Open { url: url.clone(), headed: true },
+            options: options.clone(),
+        })).await;
+        if let IpcResponse::Error { diagnostic } = opened {
+            return IpcResponse::Error { diagnostic };
+        }
+        let sem_opts = SemanticOptions {
+            mask_untrusted: options.mask_untrusted,
+            scope_active_modal: false,
+            collapse_repeating: true,
+        };
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let (final_url, health, updated_state) = loop {
+            let (current_url, current_health) = {
+                let mut tab = match crate::engine_tab::EngineTab::from_session(session, engine) {
+                    Ok(tab) => tab,
+                    Err(_) => return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, "handoff window closed before completion") },
+                };
+                if tab.refresh_snapshot_checked(sem_opts).await.is_err() {
+                    return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, "handoff window closed before completion") };
+                }
+                (tab.url(), tab.graph().page_health().clone())
+            };
+            if crate::handoff::handoff_satisfied(&current_url, &current_health, until_url, wait_ready) {
+                let state = match crate::engine_tab::EngineTab::from_session(session, engine) {
+                    Ok(mut tab) => match tab.export_storage_state_json().await {
+                        Ok(state) => state,
+                        Err(diagnostic) => return IpcResponse::Error { diagnostic },
+                    },
+                    Err(diagnostic) => return IpcResponse::Error { diagnostic },
+                };
+                break (current_url, current_health, state);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::SettleTimeout, format!("handoff timed out at {current_url} with health {}", current_health.status)) };
+            }
+            tokio::time::sleep(Duration::from_millis(150).min(remaining)).await;
+        };
+        if let Some(path) = &save_state {
+            let path = farsite_proto::normalize_os_path(path);
+            let bytes = match serde_json::to_vec_pretty(&updated_state) {
+                Ok(bytes) => bytes,
+                Err(error) => return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, error.to_string()) },
+            };
+            if let Err(error) = crate::crypto::write_owner_only_file(&path, &bytes, false) {
+                return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, format!("save handoff state: {error}")) };
+            }
+        }
+        if return_headless {
+            let bytes = match serde_json::to_vec(&updated_state) {
+                Ok(bytes) => bytes,
+                Err(error) => return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, error.to_string()) },
+            };
+            if let Err(error) = crate::crypto::write_owner_only_file(state_path, &bytes, false) {
+                return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, format!("stage returned storage state: {error}")) };
+            }
+            let headed_id = match crate::engine_tab::EngineTab::from_session(session, engine) {
+                Ok(tab) => tab.tab_id(),
+                Err(diagnostic) => return IpcResponse::Error { diagnostic },
+            };
+            if let Err(diagnostic) = session.close_tab(engine, Some(headed_id)).await {
+                return IpcResponse::Error { diagnostic };
+            }
+            let opened = Box::pin(self.handle_request_inner(session, IpcRequest {
+                command: IpcCommand::Open { url: final_url.clone(), headed: false },
+                options,
+            })).await;
+            if let IpcResponse::Error { diagnostic } = opened {
+                return IpcResponse::Error { diagnostic };
+            }
+        }
+        IpcResponse::Json { value: serde_json::json!({
+            "handed_off": true,
+            "url": final_url,
+            "health": health,
+            "elapsed_ms": handoff_started.elapsed().as_millis() as u64,
+            "returned_headless": return_headless,
+            "saved_state": save_state,
+        }) }
+    }
+
     async fn handle_request_inner(&self, session: &mut Session, req: IpcRequest) -> IpcResponse {
         let (vp_w, vp_h) = self.config.default_viewport;
         let max_tabs = self.config.max_tabs_per_session;
         let settle_timeout = self.config.settle_timeout;
 
         match &req.command {
+            IpcCommand::Handoff { .. } => return self.handle_handoff(session, &req).await,
+            IpcCommand::Tab { op: TabOp::Close { tab } } => {
+                return match session.close_tab(req.options.engine, *tab).await {
+                    Ok(value) => IpcResponse::Json { value },
+                    Err(diagnostic) => IpcResponse::Error { diagnostic },
+                };
+            }
             IpcCommand::Listen(opts) => {
                 start_active_listen(session, req.options.engine, true).await;
                 return match collect_active_listen(session, req.options.engine, opts).await {

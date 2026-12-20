@@ -15,6 +15,26 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 impl<'a> EngineTab<'a> {
+    pub async fn close_by_id(session: &mut Session, engine: farsite_proto::EngineKind, id: u64) -> bool {
+        match engine {
+            farsite_proto::EngineKind::Chrome => {
+                let Some(tab) = session.chrome_tabs.remove(&id) else { return false; };
+                session.borrowed_chrome_tabs.remove(&id);
+                tab.close().await;
+            }
+            farsite_proto::EngineKind::Firefox => {
+                let Some(tab) = session.firefox_tabs.remove(&id) else { return false; };
+                tab.close().await;
+            }
+            farsite_proto::EngineKind::Webkit => {
+                let Some(tab) = session.webkit_tabs.remove(&id) else { return false; };
+                tab.close().await;
+            }
+        }
+        session.masked_tabs.remove(&id);
+        true
+    }
+
     pub async fn act(
         &mut self,
         target: SnapshotRef,
@@ -78,7 +98,16 @@ impl<'a> EngineTab<'a> {
         max_tabs: usize,
         default_viewport: (u32, u32),
     ) -> Option<u64> {
-        let mut last_id = None;
+        Self::adopt_popup_targets(session, popups, max_tabs, default_viewport).await.into_iter().last()
+    }
+
+    pub async fn adopt_popup_targets(
+        session: &mut Session,
+        popups: Vec<PopupTarget>,
+        max_tabs: usize,
+        default_viewport: (u32, u32),
+    ) -> Vec<u64> {
+        let mut adopted = Vec::new();
         let chrome_source = session.active_chrome_tab;
         let firefox_source = session.active_firefox_tab;
         for popup in popups {
@@ -111,7 +140,7 @@ impl<'a> EngineTab<'a> {
                         }
                         copy_popup_config(session, new_id, chrome_source);
                         register_chrome_tab(session, new_id, ptab, false);
-                        last_id = Some(new_id);
+                        adopted.push(new_id);
                     }
                 }
                 PopupTarget::Firefox {
@@ -139,7 +168,7 @@ impl<'a> EngineTab<'a> {
                         }
                         copy_popup_config(session, new_id, firefox_source);
                         register_firefox_tab(session, new_id, ptab);
-                        last_id = Some(new_id);
+                        adopted.push(new_id);
                     }
                 }
                 PopupTarget::WebKit {
@@ -147,24 +176,24 @@ impl<'a> EngineTab<'a> {
                     proxy_id,
                 } => {
                     let new_id = session.alloc_tab_id();
-                    let adopted = if let Some(src) = session.webkit_tabs.get(&source_tab_id) {
+                    let popup_tab = if let Some(src) = session.webkit_tabs.get(&source_tab_id) {
                         src.adopt_popup(new_id, &proxy_id).await.ok()
                     } else {
                         None
                     };
-                    if let Some(mut ptab) = adopted {
+                    if let Some(mut ptab) = popup_tab {
                         if configure_popup(session, EngineTab::WebKit(&mut ptab), Some(source_tab_id), true).await.is_err() {
                             ptab.close().await;
                             continue;
                         }
                         copy_popup_config(session, new_id, Some(source_tab_id));
                         register_webkit_tab(session, new_id, ptab);
-                        last_id = Some(new_id);
+                        adopted.push(new_id);
                     }
                 }
             }
         }
-        last_id
+        adopted
     }
 
     pub async fn press_page_key(

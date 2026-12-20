@@ -20,6 +20,7 @@ pub mod export;
 pub mod external_bridge;
 pub mod firefox_bridge;
 pub mod guardrails;
+pub mod handoff;
 pub mod har;
 pub mod ipc;
 pub mod js_shims;
