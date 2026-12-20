@@ -35,7 +35,11 @@ pub async fn try_dispatch_unified(
     );
     // Assertions manage their own retry deadline so the final failed assertion survives.
     if let Some(ms) = req.options.timeout_ms.filter(|ms| *ms > 0)
-        && !matches!(req.command, IpcCommand::Assert { .. })
+        && !matches!(req.command,
+            IpcCommand::Assert { .. } | IpcCommand::Net { op: farsite_proto::NetOp::Mock { .. }
+                | farsite_proto::NetOp::Intercept { .. } | farsite_proto::NetOp::Unroute { .. }
+                | farsite_proto::NetOp::HeadersSet { .. } | farsite_proto::NetOp::HeadersClear
+                | farsite_proto::NetOp::ReplayHar { .. } })
     {
         tokio::time::timeout(Duration::from_millis(ms), dispatch).await.unwrap_or_else(|_| {
             Some(IpcResponse::Error {
@@ -64,12 +68,12 @@ async fn dispatch_unified(
             Some(capture::dispatch_query(session, engine, include, sem_opts).await)
         }
         IpcCommand::Wait(spec) => {
-            Some(interact::dispatch_wait(session, engine, spec, sem_opts).await)
+            Some(crate::wait::dispatch_wait_in_frame(session, engine, spec, sem_opts, req.options.frame).await)
         }
         IpcCommand::Clipboard { op } => {
             Some(storage::dispatch_clipboard(session, engine, op, settle_timeout, sem_opts).await)
         }
-        IpcCommand::Download { op } => Some(net::dispatch_download(session, engine, op).await),
+        IpcCommand::Download { op } => Some(net::dispatch_download(session, engine, op, settle_timeout, sem_opts, max_tabs, default_viewport).await),
         IpcCommand::Storage { scope, op } => {
             Some(storage::dispatch_storage(session, engine, *scope, op, &req.options).await)
         }
@@ -147,21 +151,9 @@ async fn dispatch_unified(
         | IpcCommand::Collect { .. }
         | IpcCommand::ExportRecipe { .. }
         | IpcCommand::Replay { .. } => {
-            let response = interact::dispatch_interact_cmd(
-                session,
-                engine,
-                req,
-                sem_opts,
-                settle_timeout,
-                max_tabs,
-                default_viewport,
-            )
-            .await;
-            match response {
-                Some(response) if matches!(req.command, IpcCommand::Eval { .. }) =>
-                    Some(attach_command_expectations(session, engine, &req.options.expect, response).await),
-                response => response,
-            }
+            interact::dispatch_interact_cmd(
+                session, engine, req, sem_opts, settle_timeout, max_tabs, default_viewport,
+            ).await
         }
         _ => None,
     }
@@ -307,6 +299,107 @@ pub fn batch_response_failed(response: &IpcResponse) -> bool {
     }
 }
 
+/// Network cursors are captured before dispatch, including inactive tabs that a command
+/// might activate. A newly opened tab has no earlier events to exclude.
+#[derive(Default)]
+pub(crate) struct CommandExpectations {
+    cursors: std::collections::HashMap<u64, u64>,
+    deadline: Option<tokio::time::Instant>,
+    before: Option<(u64, farsite_semantic::SemanticGraph, String)>,
+}
+
+impl CommandExpectations {
+    pub(crate) async fn capture(session: &mut Session, options: &RequestOptions) -> Self {
+        let mut scope = Self {
+            deadline: options.timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms)),
+            ..Self::default()
+        };
+        for mut tab in crate::engine_tab::EngineTab::all_tabs(session) {
+            scope.cursors.insert(tab.tab_id(), tab.network_events_after(0).await.0);
+        }
+        if options.expect.iter().any(|expr| !network_expectation(expr))
+            && let Ok(tab) = crate::engine_tab::EngineTab::from_session(session, options.engine)
+        {
+            scope.before = Some((tab.tab_id(), tab.graph().clone(), tab.url()));
+        }
+        scope
+    }
+
+    pub(crate) async fn attach(
+        self, session: &mut Session, engine: EngineKind, expressions: &[String], response: IpcResponse,
+    ) -> IpcResponse {
+        if expressions.is_empty() || matches!(response, IpcResponse::Error { .. }) {
+            return response;
+        }
+        let masked_tabs = session.masked_tabs.clone();
+        let mut tab = match crate::engine_tab::EngineTab::from_session(session, engine) {
+            Ok(tab) => tab,
+            Err(diagnostic) => return IpcResponse::Error { diagnostic },
+        };
+        let cursor = self.cursors.get(&tab.tab_id()).copied().unwrap_or(0);
+        let net = tab.completed_network_events_after(cursor).await;
+        let mut expectations = crate::assertions::evaluate_expectations(
+            expressions, &tab.snapshot(), tab.graph(), &net,
+        );
+        while expectations.iter().any(|outcome| !outcome.passed)
+            && let Some(deadline) = self.deadline
+            && tokio::time::Instant::now() < deadline
+        {
+            let refresh_dom = expectations.iter().any(|outcome| !outcome.passed && !network_expectation(&outcome.expr));
+            let poll = async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if refresh_dom {
+                    tab.refresh_snapshot_checked(SemanticOptions {
+                        mask_untrusted: masked_tabs.contains(&tab.tab_id()),
+                        scope_active_modal: true,
+                        collapse_repeating: true,
+                    }).await?;
+                }
+                let net = tab.completed_network_events_after(cursor).await;
+                Ok::<_, ActionDiagnostic>(crate::assertions::evaluate_expectations(
+                    expressions, &tab.snapshot(), tab.graph(), &net,
+                ))
+            };
+            match tokio::time::timeout_at(deadline, poll).await {
+                Ok(Ok(outcomes)) => expectations = outcomes,
+                Ok(Err(diagnostic)) => return IpcResponse::Error { diagnostic },
+                Err(_) => break,
+            }
+        }
+        let failure = expectations.iter().any(|outcome| !outcome.passed)
+            .then(|| diag(DiagnosticCode::BlockedByGuardrail, "--expect failed"));
+        if let IpcResponse::Diff { mut diff, diagnostic } = response {
+            if diff.to_gen != tab.generation() && diff.popup_opened.is_none()
+                && let Some((id, before, url)) = &self.before
+                && *id == tab.tab_id()
+            {
+                diff = farsite_semantic::compute_diff_from_snapshot(&tab.snapshot(), before, tab.graph(), url);
+            }
+            diff.expectations = expectations;
+            return IpcResponse::Diff { diff, diagnostic: diagnostic.or(failure) };
+        }
+        let mut value = match response {
+            IpcResponse::Map(map) => {
+                let map = if map.generation != tab.generation() { tab.graph().region_map() } else { map };
+                serde_json::json!({"result": map, "text": map.format_compact()})
+            },
+            IpcResponse::Text { content } => serde_json::json!({"text": content}),
+            IpcResponse::Json { value } => serde_json::json!({"result": value}),
+            other => serde_json::json!({"result": other}),
+        };
+        value["expectations"] = serde_json::json!(expectations);
+        if let Some(failure) = failure {
+            value["diagnostic"] = serde_json::json!(failure);
+        }
+        IpcResponse::Json { value }
+    }
+}
+
+fn network_expectation(expr: &str) -> bool {
+    let expr = expr.trim();
+    expr.starts_with("net-ok:") || expr.eq_ignore_ascii_case("no-net-error")
+}
+
 /// Attach postconditions to commands that return a map or text, including open and eval.
 pub async fn attach_command_expectations(
     session: &mut Session,
@@ -314,31 +407,7 @@ pub async fn attach_command_expectations(
     expressions: &[String],
     response: IpcResponse,
 ) -> IpcResponse {
-    use serde_json::json;
-    if expressions.is_empty() || matches!(response, IpcResponse::Error { .. }) {
-        return response;
-    }
-    let mut tab = match crate::engine_tab::EngineTab::from_session(session, engine) {
-        Ok(tab) => tab,
-        Err(diagnostic) => return IpcResponse::Error { diagnostic },
-    };
-    let snapshot = tab.snapshot();
-    let net_events = tab.network_events().await;
-    let expectations = crate::assertions::evaluate_expectations(
-        expressions, &snapshot, tab.graph(), &net_events,
-    );
-    let response = match response {
-        IpcResponse::Map(map) => json!({"result": map, "text": map.format_compact()}),
-        IpcResponse::Text { content } => json!({"text": content}),
-        IpcResponse::Json { value } => json!({"result": value}),
-        other => json!({"result": other}),
-    };
-    let mut value = response;
-    value["expectations"] = json!(expectations);
-    if expectations.iter().any(|outcome| !outcome.passed) {
-        value["diagnostic"] = json!(diag(DiagnosticCode::BlockedByGuardrail, "--expect failed"));
-    }
-    IpcResponse::Json { value }
+    CommandExpectations::default().attach(session, engine, expressions, response).await
 }
 
 #[cfg(test)]

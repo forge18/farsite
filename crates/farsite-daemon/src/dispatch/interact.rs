@@ -1,23 +1,20 @@
 //! Unified cross-engine user interactions, waits, navigation, scripts, widgets, speech, and recipes.
 
 use super::{diag, engine_label, resolve_tag_text};
-use crate::assertions::evaluate_expectations;
 use crate::engine_tab::EngineTab;
-use crate::guardrails::{check_command_guardrail, check_snapshot_action_guardrail};
+use crate::guardrails::check_snapshot_action_guardrail;
 use crate::js_shims::{
-    build_tag_inject_js, clock_js_expression, sw_js_expression, ws_js_expression,
+    build_tag_inject_js, sw_js_expression, ws_js_expression,
 };
 use crate::page_audit::{heal_adaptive_target, record_adaptive_target};
 use crate::session_state::Session;
 use crate::speech::{build_speech_emit_js, synthesize_speech_wav};
 use crate::trace::{export_recipe_to_path, record_step_from_graph, replay_recipe_from_path};
-use crate::wait::{WaitProbe, build_wait_timeout_diagnostic, evaluate_wait, js_eval_is_truthy};
 use crate::widgets::{
-    clear_blocking_overlays, execute_collect, execute_fill, execute_pick, execute_set_date,
+    clear_blocking_overlays, execute_collect_detailed, execute_fill_with_popups, execute_pick_with_popups, execute_set_date_with_popups,
 };
 use farsite_proto::{
     DiagnosticCode, EngineKind, InitScriptOp, IpcCommand, IpcRequest, IpcResponse, SnapshotRef,
-    WaitSpec,
 };
 use farsite_runtime::KeyDispatchMode;
 use farsite_semantic::{SemanticOptions, compute_diff_from_snapshot};
@@ -34,26 +31,6 @@ pub(super) async fn dispatch_interact_cmd(
     max_tabs: usize,
     default_viewport: (u32, u32),
 ) -> Option<IpcResponse> {
-    let guarded_command = match &req.command {
-        IpcCommand::Press { .. } | IpcCommand::KeyDown { .. } | IpcCommand::KeyUp { .. } => {
-            "keyboard input"
-        }
-        IpcCommand::TypeFocused { .. } => "focused typing",
-        IpcCommand::Mouse { op: farsite_proto::MouseOp::Click { .. } | farsite_proto::MouseOp::DoubleClick { .. } } => "mouse input",
-        IpcCommand::Touch { .. } => "touch input",
-        IpcCommand::FileChooser { op: farsite_proto::FileChooserOp::Set { .. } } => "file chooser",
-        IpcCommand::Pick { .. } => "pick",
-        IpcCommand::SetDate { .. } => "set-date",
-        IpcCommand::Collect { .. } => "collect",
-        IpcCommand::Eval { .. } => "eval",
-        IpcCommand::Fill { .. } => "fill",
-        _ => "",
-    };
-    if !guarded_command.is_empty()
-        && let Some(diagnostic) = check_command_guardrail(&req.options, guarded_command)
-    {
-        return Some(IpcResponse::Error { diagnostic });
-    }
     match &req.command {
         IpcCommand::Window { op } => {
             let mut tab = match EngineTab::from_session(session, engine) {
@@ -76,8 +53,12 @@ pub(super) async fn dispatch_interact_cmd(
                 _ => unreachable!(),
             };
             if result.is_ok() {
-                let _ = tab.settle(settle_timeout).await;
-                tab.refresh_snapshot(sem_opts).await;
+                if let Err(diagnostic) = tab.settle(settle_timeout).await {
+                    return Some(IpcResponse::Error { diagnostic });
+                }
+                if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+                    return Some(IpcResponse::Error { diagnostic });
+                }
             }
             let popups = tab.drain_popups().await;
             let popup = EngineTab::open_popup_targets(session, popups, max_tabs, default_viewport).await;
@@ -107,12 +88,16 @@ pub(super) async fn dispatch_interact_cmd(
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
             let res = if let Some(t) = target {
-                let (_, local_id) = farsite_runtime::split_frame_node_id(t.node_id);
+                let snapshot = tab.snapshot();
+                if !t.matches_snapshot(&snapshot) || !snapshot.nodes.iter().any(|node| node.id == t.node_id) {
+                    return Some(IpcResponse::Error { diagnostic: diag(DiagnosticCode::StaleRef, format!("stale scroll ref {t}")) });
+                }
+                let (frame, local_id) = farsite_runtime::split_frame_node_id(t.node_id);
                 {
                     let expr = format!(
                         "globalThis.__farsiteScrollContainer ? globalThis.__farsiteScrollContainer({local_id}, {dx}, {dy}) : JSON.stringify({{ok:false,error:'scroll helper unavailable'}})"
                     );
-                    tab.eval_js(&expr, None, Duration::from_millis(500))
+                    tab.eval_js(&expr, Some(frame), Duration::from_millis(500))
                         .await
                         .map(|raw| {
                             serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "raw": raw }))
@@ -123,7 +108,9 @@ pub(super) async fn dispatch_interact_cmd(
             };
             Some(match res {
                 Ok(value) => {
-                    tab.refresh_snapshot(sem_opts).await;
+                    if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+                        return Some(IpcResponse::Error { diagnostic });
+                    }
                     IpcResponse::Json { value }
                 }
                 Err(d) => IpcResponse::Error { diagnostic: d },
@@ -136,7 +123,9 @@ pub(super) async fn dispatch_interact_cmd(
             };
             Some(match tab.scroll_into_view(*target).await {
                 Ok(value) => {
-                    tab.refresh_snapshot(sem_opts).await;
+                    if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+                        return Some(IpcResponse::Error { diagnostic });
+                    }
                     IpcResponse::Json { value }
                 }
                 Err(d) => IpcResponse::Error { diagnostic: d },
@@ -187,19 +176,10 @@ pub(super) async fn dispatch_interact_cmd(
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
         }
-        IpcCommand::Clock { op } => {
-            let js = clock_js_expression(op);
-            let mut tab = match EngineTab::from_session(session, engine) {
-                Ok(t) => t,
-                Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
-            };
-            Some(match tab.eval_js(&js, None, settle_timeout).await {
-                Ok(raw) => IpcResponse::Json {
-                    value: serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "result": raw })),
-                },
-                Err(d) => IpcResponse::Error { diagnostic: d },
-            })
-        }
+        IpcCommand::Clock { op } => Some(match session.apply_clock_operation(engine, op, settle_timeout).await {
+            Ok(value) => IpcResponse::Json { value },
+            Err(diagnostic) => IpcResponse::Error { diagnostic },
+        }),
         IpcCommand::Sw { op } => {
             let js = sw_js_expression(op);
             let mut tab = match EngineTab::from_session(session, engine) {
@@ -258,7 +238,9 @@ pub(super) async fn dispatch_interact_cmd(
             let js = ws_js_expression(op).unwrap_or_else(|| "null".into());
             Some(match tab.eval_js(&js, None, settle_timeout).await {
                 Ok(raw) => {
-                    tab.refresh_snapshot(sem_opts).await;
+                    if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+                        return Some(IpcResponse::Error { diagnostic });
+                    }
                     IpcResponse::Json {
                         value: serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "raw": raw })),
                     }
@@ -291,7 +273,9 @@ pub(super) async fn dispatch_interact_cmd(
             if let Err(d) = tab.eval_js(&js, None, settle_timeout).await {
                 return Some(IpcResponse::Error { diagnostic: d });
             }
-            tab.refresh_snapshot(sem_opts).await;
+            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+                return Some(IpcResponse::Error { diagnostic });
+            }
             let after_snap = tab.snapshot();
             let diff = compute_diff_from_snapshot(&after_snap, &before, tab.graph(), &prev_url);
             Some(IpcResponse::Diff {
@@ -341,8 +325,10 @@ pub(super) async fn dispatch_interact_cmd(
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
             let result = tab.eval_js(expression, req.options.frame, settle_timeout).await;
-            if result.is_ok() {
-                tab.refresh_snapshot(sem_opts).await;
+            if result.is_ok()
+                && let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await
+            {
+                return Some(IpcResponse::Error { diagnostic });
             }
             let popups = tab.drain_popups().await;
             EngineTab::open_popup_targets(session, popups, max_tabs, default_viewport).await;
@@ -353,11 +339,13 @@ pub(super) async fn dispatch_interact_cmd(
         }
         IpcCommand::InitScript { op } => Some(match op {
             InitScriptOp::Add { script } => {
+                for mut tab in EngineTab::all_tabs(session) {
+                    if let Err(diagnostic) = tab.add_init_script_checked(script).await {
+                        return Some(IpcResponse::Error { diagnostic });
+                    }
+                }
                 session.init_scripts.push(script.clone());
                 let count = session.init_scripts.len();
-                if let Ok(mut tab) = EngineTab::from_session(session, engine) {
-                    tab.add_init_script(script).await;
-                }
                 IpcResponse::Json {
                     value: json!({ "added": true, "count": count, "engine": engine_label(engine) }),
                 }
@@ -369,16 +357,19 @@ pub(super) async fn dispatch_interact_cmd(
                 }),
             },
             InitScriptOp::Clear => {
+                let clocks = session.tab_clock.clone();
+                for mut tab in EngineTab::all_tabs(session) {
+                    if let Err(diagnostic) = tab.clear_init_scripts_checked().await {
+                        return Some(IpcResponse::Error { diagnostic });
+                    }
+                    if let Some(ts) = clocks.get(&tab.tab_id()) {
+                        let script = format!("globalThis.__farsiteInitialClock={{frozen:true,nowMs:{ts}}};globalThis.__farsiteClock?.freeze({ts});");
+                        if let Err(diagnostic) = tab.add_init_script_checked(&script).await {
+                            return Some(IpcResponse::Error { diagnostic });
+                        }
+                    }
+                }
                 session.init_scripts.clear();
-                for tab in session.chrome_tabs.values_mut() {
-                    let _ = tab.clear_init_scripts().await;
-                }
-                for tab in session.firefox_tabs.values_mut() {
-                    let _ = tab.clear_init_scripts().await;
-                }
-                for tab in session.webkit_tabs.values_mut() {
-                    tab.clear_init_scripts();
-                }
                 IpcResponse::Json {
                     value: json!({ "cleared": true, "count": 0 }),
                 }
@@ -403,8 +394,12 @@ pub(super) async fn dispatch_interact_cmd(
                 }
             }
             let supported = serde_json::from_value(supported).expect("valid emulation config");
+            let id = tab.tab_id();
             Some(match tab.emulate(&supported, sem_opts).await {
-                Ok(_) => IpcResponse::Json { value: status },
+                Ok(_) => {
+                    session.set_tab_emulation(id, &supported);
+                    IpcResponse::Json { value: status }
+                },
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
         }
@@ -413,7 +408,9 @@ pub(super) async fn dispatch_interact_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
+            let id = tab.tab_id();
             tab.set_dialog_policy(*action, prompt.clone()).await;
+            session.set_tab_dialog_policy(id, *action, prompt.clone());
             Some(IpcResponse::Json {
                 value: json!({ "action": action, "prompt": prompt }),
             })
@@ -446,8 +443,7 @@ pub(super) async fn dispatch_interact_cmd(
             Some(match res {
                 Ok((mut diff, diagnostic)) => {
                     diff.popup_opened = popup;
-                    attach_expectations(session, engine, &req.options.expect, diff, diagnostic)
-                        .await
+                    IpcResponse::Diff { diff, diagnostic }
                 }
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
@@ -462,8 +458,7 @@ pub(super) async fn dispatch_interact_cmd(
             };
             Some(match res {
                 Ok(IpcResponse::Diff { diff, diagnostic }) => {
-                    attach_expectations(session, engine, &req.options.expect, diff, diagnostic)
-                        .await
+                    IpcResponse::Diff { diff, diagnostic }
                 }
                 Ok(other) => other,
                 Err(d) => IpcResponse::Error { diagnostic: d },
@@ -489,68 +484,81 @@ pub(super) async fn dispatch_interact_cmd(
             .await,
         ),
         IpcCommand::Fill { form, fields } => {
+            let mut popups = Vec::new();
             let res = {
                 let mut tab = match EngineTab::from_session(session, engine) {
                     Ok(t) => t,
                     Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
                 };
-                execute_fill(&mut tab, *form, fields, settle_timeout, sem_opts).await
+                execute_fill_with_popups(&mut tab, *form, fields, settle_timeout, sem_opts, &mut popups).await
             };
+            let popup = EngineTab::open_popup_targets(session, popups, max_tabs, default_viewport).await;
             Some(match res {
-                Ok(diff) => {
-                    attach_expectations(session, engine, &req.options.expect, diff, None).await
+                Ok(mut diff) => {
+                    diff.popup_opened = popup;
+                    IpcResponse::Diff { diff, diagnostic: None }
                 }
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
         }
+
         IpcCommand::Pick { target, value } => {
+            let mut popups = Vec::new();
             let res = {
                 let mut tab = match EngineTab::from_session(session, engine) {
                     Ok(t) => t,
                     Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
                 };
-                execute_pick(&mut tab, *target, value, settle_timeout, sem_opts).await
+                execute_pick_with_popups(&mut tab, *target, value, settle_timeout, sem_opts, &mut popups).await
             };
+            let popup = EngineTab::open_popup_targets(session, popups, max_tabs, default_viewport).await;
             Some(match res {
-                Ok(diff) => {
-                    attach_expectations(session, engine, &req.options.expect, diff, None).await
+                Ok(mut diff) => {
+                    diff.popup_opened = popup;
+                    IpcResponse::Diff { diff, diagnostic: None }
                 }
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
         }
+
         IpcCommand::SetDate { target, iso_date } => {
+            let mut popups = Vec::new();
             let res = {
                 let mut tab = match EngineTab::from_session(session, engine) {
                     Ok(t) => t,
                     Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
                 };
-                execute_set_date(&mut tab, *target, iso_date, settle_timeout, sem_opts).await
+                execute_set_date_with_popups(&mut tab, *target, iso_date, settle_timeout, sem_opts, &mut popups).await
             };
+            let popup = EngineTab::open_popup_targets(session, popups, max_tabs, default_viewport).await;
             Some(match res {
-                Ok(diff) => {
-                    attach_expectations(session, engine, &req.options.expect, diff, None).await
+                Ok(mut diff) => {
+                    diff.popup_opened = popup;
+                    IpcResponse::Diff { diff, diagnostic: None }
                 }
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
         }
+
         IpcCommand::Collect { list, limit } => {
-            let mut tab = match EngineTab::from_session(session, engine) {
-                Ok(t) => t,
-                Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
+            let mut popups = Vec::new();
+            let result = {
+                let mut tab = match EngineTab::from_session(session, engine) {
+                    Ok(t) => t,
+                    Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
+                };
+                execute_collect_detailed(&mut tab, *list, *limit, settle_timeout, sem_opts, &mut popups).await
             };
-            Some(
-                match execute_collect(&mut tab, *list, *limit, settle_timeout, sem_opts).await {
-                    Ok((items, pages)) => IpcResponse::Json {
-                        value: json!({
-                            "region": list,
-                            "pages_traversed": pages,
-                            "count": items.len(),
-                            "items": items,
-                        }),
-                    },
-                    Err(d) => IpcResponse::Error { diagnostic: d },
-                },
-            )
+            let popup = EngineTab::open_popup_targets(session, popups, max_tabs, default_viewport).await;
+            Some(match result {
+                Ok(report) => IpcResponse::Json { value: json!({
+                    "region": list, "pages_traversed": report.pages_traversed,
+                    "count": report.items.len(), "items": report.items,
+                    "complete": report.complete, "stop_reason": report.stop_reason,
+                    "popup_opened": popup,
+                }) },
+                Err(d) => IpcResponse::Error { diagnostic: d },
+            })
         }
         IpcCommand::ExportRecipe { path } => {
             let norm = farsite_proto::normalize_os_path(path);
@@ -680,7 +688,14 @@ pub(crate) async fn dispatch_act(
     };
 
     let (rec, mut out) = outcome;
-    if let Some(step) = rec {
+    if let Some(mut step) = rec
+        && out.diagnostic.is_none()
+        && let Ok(tab) = EngineTab::from_session(session, engine)
+    {
+        let (origin, route) = farsite_cache::normalize_route(&tab.url());
+        if origin == step.origin && route != step.route_template {
+            step.step.expected_url_pattern = Some(route);
+        }
         session.trace.push(step);
     }
     if !out.popups.is_empty()
@@ -689,117 +704,5 @@ pub(crate) async fn dispatch_act(
     {
         out.diff.popup_opened = Some(new_id);
     }
-    attach_expectations(
-        session,
-        engine,
-        &req.options.expect,
-        out.diff,
-        out.diagnostic,
-    )
-    .await
-}
-
-async fn attach_expectations(
-    session: &mut Session,
-    engine: EngineKind,
-    exprs: &[String],
-    mut diff: farsite_proto::SemanticDiff,
-    mut diagnostic: Option<farsite_proto::ActionDiagnostic>,
-) -> IpcResponse {
-    if exprs.is_empty() {
-        return IpcResponse::Diff { diff, diagnostic };
-    }
-
-    if let Ok(mut tab) = EngineTab::from_session(session, engine) {
-        let snap = tab.snapshot();
-        let net_events = tab.network_events().await;
-        let outcomes = evaluate_expectations(exprs, &snap, tab.graph(), &net_events);
-        let failed: Vec<String> = outcomes
-            .iter()
-            .filter(|o| !o.passed)
-            .map(|o| format!("{} ({})", o.expr, o.detail))
-            .collect();
-        diff.expectations = outcomes;
-        if !failed.is_empty() && diagnostic.is_none() {
-            diagnostic = Some(diag(
-                DiagnosticCode::BlockedByGuardrail,
-                format!("--expect failed: {}", failed.join("; ")),
-            ));
-        }
-    }
-    IpcResponse::Diff { diff, diagnostic }
-}
-
-pub(super) async fn dispatch_wait(
-    session: &mut Session,
-    engine: EngineKind,
-    spec: &WaitSpec,
-    sem_opts: SemanticOptions,
-) -> IpcResponse {
-    let mut tab = match EngineTab::from_session(session, engine) {
-        Ok(t) => t,
-        Err(d) => return IpcResponse::Error { diagnostic: d },
-    };
-    let start = Instant::now();
-    let deadline = start + Duration::from_millis(spec.timeout_ms.max(1));
-    loop {
-        tab.refresh_snapshot(sem_opts).await;
-        let fn_truthy = match spec.fn_expr.as_deref() {
-            Some(expr) => Some(
-                tab.eval_js(expr, None, Duration::from_millis(250))
-                    .await
-                    .map(|r| js_eval_is_truthy(&r))
-                    .unwrap_or(false),
-            ),
-            None => None,
-        };
-        let net_events = tab.network_events().await;
-        let snap = tab.snapshot();
-        let probe = WaitProbe {
-            snapshot: &snap,
-            graph: tab.graph(),
-            fn_result_truthy: fn_truthy,
-            in_flight_requests: tab.in_flight_count(),
-            network_events: &net_events,
-        };
-        let eval = evaluate_wait(spec, &probe);
-        if eval.satisfied {
-            return IpcResponse::Json {
-                value: json!({
-                    "satisfied": true,
-                    "any": spec.any,
-                    "matched_by": eval.matched_by,
-                    "elapsed_ms": start.elapsed().as_millis() as u64,
-                    "url": tab.url(),
-                    "generation": tab.generation(),
-                }),
-            };
-        }
-        if Instant::now() >= deadline {
-            let diag_json = tab.diagnostics().await;
-            let js_errors: Vec<String> = diag_json["js_errors"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let last_failed = tab.last_failed_request().await;
-            let last_dialog = tab.last_dialog_message().await;
-            let timeout_diag = build_wait_timeout_diagnostic(
-                spec,
-                &eval.pending,
-                &tab.url(),
-                tab.graph(),
-                &js_errors,
-                last_failed.as_deref(),
-                last_dialog.as_deref(),
-            );
-            return IpcResponse::Error {
-                diagnostic: timeout_diag,
-            };
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    IpcResponse::Diff { diff: out.diff, diagnostic: out.diagnostic }
 }

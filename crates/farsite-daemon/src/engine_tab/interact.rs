@@ -78,6 +78,8 @@ impl<'a> EngineTab<'a> {
         default_viewport: (u32, u32),
     ) -> Option<u64> {
         let mut last_id = None;
+        let chrome_source = session.active_chrome_tab;
+        let firefox_source = session.active_firefox_tab;
         for popup in popups {
             if session.total_tab_count() >= max_tabs {
                 break;
@@ -90,7 +92,7 @@ impl<'a> EngineTab<'a> {
                     attached,
                 } => {
                     let new_id = session.alloc_tab_id();
-                    if let Ok(ptab) = ChromeTab::attach_existing_target(
+                    if let Ok(mut ptab) = ChromeTab::attach_existing_target(
                         cdp,
                         new_id,
                         ctx_id,
@@ -102,9 +104,11 @@ impl<'a> EngineTab<'a> {
                     )
                     .await
                     {
-                        if session.active_chrome_tab.is_some_and(|id| session.masked_tabs.contains(&id)) {
-                            session.masked_tabs.insert(new_id);
+                        if configure_popup(session, EngineTab::Chrome(&mut ptab), chrome_source, false).await.is_err() {
+                            ptab.close().await;
+                            continue;
                         }
+                        copy_popup_config(session, new_id, chrome_source);
                         session.chrome_tabs.insert(new_id, ptab);
                         session.active_chrome_tab = Some(new_id);
                         last_id = Some(new_id);
@@ -117,7 +121,7 @@ impl<'a> EngineTab<'a> {
                     attached,
                 } => {
                     let new_id = session.alloc_tab_id();
-                    if let Ok(ptab) = FirefoxTab::attach_existing_context(
+                    if let Ok(mut ptab) = FirefoxTab::attach_existing_context(
                         bidi,
                         new_id,
                         user_context,
@@ -129,9 +133,11 @@ impl<'a> EngineTab<'a> {
                     )
                     .await
                     {
-                        if session.active_firefox_tab.is_some_and(|id| session.masked_tabs.contains(&id)) {
-                            session.masked_tabs.insert(new_id);
+                        if configure_popup(session, EngineTab::Firefox(&mut ptab), firefox_source, false).await.is_err() {
+                            ptab.close().await;
+                            continue;
                         }
+                        copy_popup_config(session, new_id, firefox_source);
                         session.firefox_tabs.insert(new_id, ptab);
                         session.active_firefox_tab = Some(new_id);
                         last_id = Some(new_id);
@@ -147,10 +153,12 @@ impl<'a> EngineTab<'a> {
                     } else {
                         None
                     };
-                    if let Some(ptab) = adopted {
-                        if session.active_webkit_tab.is_some_and(|id| session.masked_tabs.contains(&id)) {
-                            session.masked_tabs.insert(new_id);
+                    if let Some(mut ptab) = adopted {
+                        if configure_popup(session, EngineTab::WebKit(&mut ptab), Some(source_tab_id), true).await.is_err() {
+                            ptab.close().await;
+                            continue;
                         }
+                        copy_popup_config(session, new_id, Some(source_tab_id));
                         session.webkit_tabs.insert(new_id, ptab);
                         session.active_webkit_tab = Some(new_id);
                         last_id = Some(new_id);
@@ -189,7 +197,7 @@ impl<'a> EngineTab<'a> {
                     KeyDispatchMode::Up => t.key_event("keyUp", key).await,
                 };
                 res.map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
-                let _ = t.refresh_snapshot(sem_opts).await;
+                t.refresh_snapshot(sem_opts).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
                 let diff = compute_diff_from_snapshot(t.snapshot(), &before, t.graph(), &prev_url);
                 Ok((diff, None))
             }
@@ -207,8 +215,8 @@ impl<'a> EngineTab<'a> {
                 t.type_focused(text)
                     .await
                     .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
-                let _ = t.settle(settle_timeout).await;
-                let _ = t.refresh_snapshot(sem_opts).await;
+                t.settle(settle_timeout).await?;
+                t.refresh_snapshot(sem_opts).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
                 Ok(IpcResponse::Json {
                     value: json!({ "typed": true }),
                 })
@@ -217,8 +225,8 @@ impl<'a> EngineTab<'a> {
                 t.type_focused(text)
                     .await
                     .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
-                let _ = t.settle(settle_timeout).await;
-                let _ = t.refresh_snapshot(sem_opts).await;
+                t.settle(settle_timeout).await?;
+                t.refresh_snapshot(sem_opts).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
                 Ok(IpcResponse::Json {
                     value: json!({ "typed": true }),
                 })
@@ -227,7 +235,8 @@ impl<'a> EngineTab<'a> {
                 t.type_focused(text)
                     .await
                     .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
-                let _ = t.refresh_snapshot(sem_opts).await;
+                t.settle(settle_timeout).await?;
+                t.refresh_snapshot(sem_opts).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
                 Ok(IpcResponse::Json {
                     value: json!({ "typed": true }),
                 })
@@ -295,6 +304,12 @@ impl<'a> EngineTab<'a> {
         &mut self,
         target: SnapshotRef,
     ) -> Result<Value, ActionDiagnostic> {
+        let snapshot = self.snapshot();
+        let (frame_id, _) = farsite_runtime::split_frame_node_id(target.node_id);
+        if !target.matches_snapshot(&snapshot)
+            || !snapshot.nodes.iter().any(|node| node.id == target.node_id && node.frame_id == frame_id) {
+            return Err(diag(DiagnosticCode::StaleRef, format!("ref {target} not found in current snapshot")));
+        }
         match self {
             Self::Chrome(t) => t
                 .scroll_into_view(target)
@@ -315,33 +330,17 @@ impl<'a> EngineTab<'a> {
     }
 
     pub async fn highlight(&mut self, target: SnapshotRef) -> Result<Value, ActionDiagnostic> {
-        let (_, local_id) = farsite_runtime::split_frame_node_id(target.node_id);
+        let snapshot = self.snapshot();
+        let (frame_id, local_id) = farsite_runtime::split_frame_node_id(target.node_id);
+        if !target.matches_snapshot(&snapshot)
+            || !snapshot.nodes.iter().any(|node| node.id == target.node_id && node.frame_id == frame_id) {
+            return Err(diag(DiagnosticCode::StaleRef, format!("ref {target} not found in current snapshot")));
+        }
         let js = format!(
             "globalThis.__farsiteHighlight ? globalThis.__farsiteHighlight({local_id}) : JSON.stringify({{highlighted:false}})"
         );
-        match self {
-            Self::Chrome(t) => {
-                let raw = t
-                    .eval(&js)
-                    .await
-                    .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
-                Ok(serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "highlighted": false })))
-            }
-            Self::Firefox(t) => {
-                let raw = t
-                    .eval(&js)
-                    .await
-                    .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
-                Ok(serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "highlighted": false })))
-            }
-            Self::WebKit(t) => {
-                let raw = t
-                    .eval(&js)
-                    .await
-                    .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
-                Ok(serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "highlighted": false })))
-            }
-        }
+        let raw = self.eval_js(&js, Some(frame_id), Duration::from_millis(500)).await?;
+        serde_json::from_str(&raw).map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))
     }
 
     pub async fn window_op(&mut self, op: &WindowOp) -> Result<Value, ActionDiagnostic> {
@@ -427,5 +426,53 @@ impl<'a> EngineTab<'a> {
             Self::Firefox(t) => t.inspect_node(target, styles, html, listeners).await,
             Self::WebKit(t) => t.inspect_node(target, styles, html, listeners).await,
         }
+    }
+}
+
+
+async fn configure_popup(
+    session: &Session, mut tab: EngineTab<'_>, source: Option<u64>, inherited_scripts: bool,
+) -> Result<(), ActionDiagnostic> {
+    let options = SemanticOptions {
+        mask_untrusted: source.is_some_and(|id| session.masked_tabs.contains(&id)),
+        ..Default::default()
+    };
+    let headers = crate::har::merged_tab_extra_headers(&session.net, &tab.url());
+    tab.set_extra_headers(headers).await?;
+    if !inherited_scripts {
+        for script in &session.init_scripts {
+            tab.add_init_script_checked(script).await?;
+            // The popup document may already exist by the time it is adopted.
+            tab.eval_js(script, None, Duration::from_secs(2)).await?;
+        }
+        if let Some(clock) = source.and_then(|id| session.tab_clock.get(&id)) {
+            let script = format!("globalThis.__farsiteInitialClock={{frozen:true,nowMs:{clock}}};globalThis.__farsiteClock?.freeze({clock});");
+            tab.add_init_script_checked(&script).await?;
+            tab.eval_js(&script, None, Duration::from_secs(2)).await?;
+        }
+    }
+    if let Some((action, prompt)) = source.and_then(|id| session.tab_dialog_policy.get(&id)) {
+        tab.set_dialog_policy(*action, prompt.clone()).await;
+    }
+    if let Some(cfg) = source.and_then(|id| session.tab_emulation.get(&id)) {
+        tab.emulate(cfg, options).await?;
+    }
+    tab.refresh_snapshot_checked(options).await?;
+    Ok(())
+}
+
+fn copy_popup_config(session: &mut Session, new_id: u64, source: Option<u64>) {
+    let Some(source) = source else { return };
+    if session.masked_tabs.contains(&source) {
+        session.masked_tabs.insert(new_id);
+    }
+    if let Some(cfg) = session.tab_emulation.get(&source).cloned() {
+        session.tab_emulation.insert(new_id, cfg);
+    }
+    if let Some(dialog) = session.tab_dialog_policy.get(&source).cloned() {
+        session.tab_dialog_policy.insert(new_id, dialog);
+    }
+    if let Some(clock) = session.tab_clock.get(&source).copied() {
+        session.tab_clock.insert(new_id, clock);
     }
 }

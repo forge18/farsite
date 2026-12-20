@@ -425,10 +425,10 @@ impl<'a> EngineTab<'a> {
                     .await
                     .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
             },
-            Self::WebKit(t) => t
-                .eval(expression)
-                .await
-                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::WebKit(t) => match frame {
+                Some(fid) if fid > 0 => t.eval_in_frame(fid, expression).await,
+                _ => t.eval(expression).await,
+            }.map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
         }
     }
 

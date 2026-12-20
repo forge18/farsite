@@ -1,7 +1,7 @@
 //! Unified cross-engine screenshots, filmstrips, PDF export, vitals, memory, coverage, and WebAuthn.
 
 use super::{EngineTab, ShotCapture, diag};
-use crate::capture::{FilmstripSchedule, VideoRecorder, sample_timed_filmstrip};
+use crate::capture::{FilmstripSchedule, VideoRecorder};
 use crate::js_shims::webauthn_js_expression;
 use crate::page_audit::{MemorySnapshot, grade_vitals};
 use farsite_paint::{
@@ -12,6 +12,7 @@ use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, PageSnapshot, PdfOptions, ProbeOp, Rect, ShotFormat,
     ShotOptions, SnapshotRef, WebAuthnOp,
 };
+use farsite_semantic::SemanticOptions;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -52,162 +53,141 @@ impl<'a> EngineTab<'a> {
         }
     }
 
-    pub async fn capture_shot(
-        &mut self,
-        opts: &ShotOptions,
-    ) -> Result<ShotCapture, ActionDiagnostic> {
-        let tab_id = self.tab_id();
-        let generation = self.generation();
-
-        let snap = self.snapshot();
-        let clip = opts.target_ref.and_then(|tref| {
-            snap.nodes
-                .iter()
-                .find(|n| n.id == tref.node_id)
-                .and_then(|n| n.rect)
-        });
-        let masks = resolve_mask_rects(&snap, &opts.mask)?;
-        let targets: Vec<AnnotationTarget> = if opts.annotate {
-            self.graph()
-                .regions()
-                .iter()
-                .flat_map(|r| {
-                    r.nodes.iter().map(|n| AnnotationTarget {
-                        r#ref: n.r#ref,
-                        rect: n.rect,
-                        occluded: n.occluded_by.is_some(),
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let webkit = matches!(self, Self::WebKit(_));
-        // DOM rects are viewport-relative. Chrome's clip is document-relative,
-        // as is a full-document Firefox clip. Raster size can differ from CSS size.
-        let metrics = self.eval_js("JSON.stringify([devicePixelRatio,scrollX,scrollY,innerWidth,Math.max(document.documentElement.scrollWidth,innerWidth),Math.max(document.documentElement.scrollHeight,innerHeight)])", None, Duration::from_millis(500)).await.ok().and_then(|v| serde_json::from_str::<[f32; 6]>(&v).ok());
-        let [
-            dpr,
-            scroll_x,
-            scroll_y,
-            viewport_width,
-            document_width,
-            document_height,
-        ] = metrics.unwrap_or([
-            1.0,
-            0.0,
-            0.0,
-            snap.viewport.0 as f32,
-            snap.viewport.0 as f32,
-            snap.viewport.1 as f32,
-        ]);
-        let native_clip = clip
-            .map(|mut rect| {
-                if matches!(self, Self::Chrome(_)) || opts.full_page {
-                    rect.x += scroll_x;
-                    rect.y += scroll_y;
-                }
-                rect
-            })
-            .or_else(|| {
-                (opts.full_page && matches!(self, Self::Chrome(_)) && metrics.is_some()).then_some(
-                    Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: document_width,
-                        height: document_height,
-                    },
-                )
-            });
-        let (clip_x, clip_y, css_width) = if let Some(r) = clip.filter(|_| !webkit) {
-            (r.x, r.y, r.width)
-        } else if opts.full_page {
-            (-scroll_x, -scroll_y, document_width)
-        } else {
-            (0.0, 0.0, viewport_width)
-        };
-        if opts.disable_animations {
-            self.eval_js(FREEZE_ANIMATIONS, None, Duration::from_millis(500))
-                .await?;
+    pub(crate) async fn capture_inline_annotated_frame(&mut self, annotate: bool) -> Result<RenderedFrame, String> {
+        if !annotate {
+            return self.capture_inline_frame().await;
         }
-        let capture_res = if opts.filmstrip {
-            let schedule =
-                FilmstripSchedule::from_params(opts.start, opts.duration_ms, opts.interval_ms);
-            match self {
-                Self::Chrome(t) => {
-                    sample_timed_filmstrip(None, schedule, |_| async {
-                        t.capture_frame(opts.full_page, native_clip)
-                            .await
-                            .map_err(|e| e.to_string())
-                    })
-                    .await
-                }
-                Self::Firefox(t) => {
-                    sample_timed_filmstrip(None, schedule, |_| async {
-                        t.capture_frame(opts.full_page, native_clip)
-                            .await
-                            .map_err(|e| e.to_string())
-                    })
-                    .await
-                }
-                Self::WebKit(t) => {
-                    sample_timed_filmstrip(None, schedule, |_| async {
-                        t.capture_frame_with_options(opts.full_page, None)
-                            .await
-                            .map_err(|e| e.to_string())
-                    })
-                    .await
-                }
+        let snap = self.snapshot();
+        let targets = self.annotation_targets();
+        let mut frame = self.capture_inline_frame().await?;
+        let transform = RasterTransform::for_capture(&frame, snap.viewport.0 as f32, 0.0, 0.0);
+        annotate_frame_scaled(&mut frame, &targets, transform);
+        Ok(frame)
+    }
+
+    fn annotation_targets(&self) -> Vec<AnnotationTarget> {
+        self.graph().regions().iter().flat_map(|r| r.nodes.iter().map(|n| AnnotationTarget {
+            r#ref: n.r#ref, rect: n.rect, occluded: n.occluded_by.is_some(),
+        })).collect()
+    }
+
+    pub async fn capture_shot(&mut self, opts: &ShotOptions) -> Result<ShotCapture, ActionDiagnostic> {
+        let tab_id = self.tab_id();
+        let initial = self.snapshot();
+        let mut options = opts.clone();
+        // Establish identity before any refresh (some adapters advance generation on refresh).
+        let qualify = |target: SnapshotRef| -> Result<SnapshotRef, ActionDiagnostic> {
+            if !target.matches_snapshot(&initial) {
+                return Err(diag(DiagnosticCode::StaleRef, format!("shot ref {target} is stale")));
             }
-            .map_err(|e| diag(DiagnosticCode::Detached, e))
-        } else {
-            self.capture_frame(opts.full_page, native_clip)
-                .await
-                .map(|frame| vec![(0, frame)])
+            Ok(initial.node_ref(target.node_id))
         };
+        options.target_ref = opts.target_ref.map(qualify).transpose()?;
+        options.mask = opts.mask.iter().copied().map(qualify).collect::<Result<_,_>>()?;
+        let opts = &options;
         if opts.disable_animations {
-            let restore = self
-                .eval_js(RESTORE_ANIMATIONS, None, Duration::from_millis(500))
-                .await;
+            self.eval_js(FREEZE_ANIMATIONS, None, Duration::from_millis(500)).await?;
+        }
+        let capture_res = async {
+            let mut frames = Vec::new();
+            let mut annotated_count = 0;
+            if opts.filmstrip {
+                let schedule = FilmstripSchedule::from_params(opts.start, opts.duration_ms, opts.interval_ms);
+                tokio::time::sleep(Duration::from_millis(schedule.delay_ms)).await;
+                let mut previous = 0;
+                for offset in schedule.sample_offsets_ms(false) {
+                    if offset > previous {
+                        tokio::time::sleep(Duration::from_millis(offset - previous)).await;
+                    }
+                    previous = offset;
+                    let (frame, count) = self.capture_shot_sample(opts).await?;
+                    annotated_count = count;
+                    frames.push((schedule.delay_ms.saturating_add(offset), frame));
+                }
+            } else {
+                let (frame, count) = self.capture_shot_sample(opts).await?;
+                annotated_count = count;
+                frames.push((0, frame));
+            }
+            Ok::<_, ActionDiagnostic>((frames, annotated_count))
+        }.await;
+        if opts.disable_animations {
+            let restore = self.eval_js(RESTORE_ANIMATIONS, None, Duration::from_millis(500)).await;
             if capture_res.is_ok() {
                 restore?;
             }
         }
-        let mut frames = capture_res?;
-        for (_, frame) in &mut frames {
-            let mut transform = RasterTransform::for_capture(frame, css_width, clip_x, clip_y);
-            // Preserve the precise browser DPR where raster rounding accounts for the difference.
-            if dpr > 0.0 && (css_width * dpr - frame.width as f32).abs() <= 1.0 {
-                transform.dpr = dpr;
-            }
-            annotate_frame_scaled(frame, &targets, transform);
-            mask_frame_rects_scaled(frame, &masks, transform);
-            if let Some(rect) = clip.filter(|_| webkit) {
-                let rect = transform.pixel_rect(rect, frame).ok_or_else(|| {
-                    diag(DiagnosticCode::Detached, "shot target is outside the image")
-                })?;
-                let crop = crop_frame(frame, rect)
-                    .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
-                *frame = crop;
-            }
-        }
+        let (mut frames, annotated_count) = capture_res?;
         let frame_count = frames.len();
         let frame = if opts.filmstrip {
-            compose_filmstrip(&frames, 320)
-                .map_err(|e| diag(DiagnosticCode::Detached, format!("filmstrip failed: {e}")))?
+            compose_filmstrip(&frames, 320).map_err(|e| diag(DiagnosticCode::Detached, format!("filmstrip failed: {e}")))?
         } else {
             frames.pop().expect("single frame captured").1
         };
-        let annotated_count = targets.len();
-        let crop_rect = None;
-        Ok(ShotCapture {
-            frame,
-            crop_rect,
-            annotated_count,
-            generation,
-            frame_count,
-            tab_id,
-        })
+        Ok(ShotCapture { frame, crop_rect: None, annotated_count, generation: self.generation(), frame_count, tab_id })
+    }
+
+    async fn capture_shot_sample(&mut self, opts: &ShotOptions) -> Result<(RenderedFrame, usize), ActionDiagnostic> {
+        if !opts.mask.is_empty() || opts.target_ref.is_some() {
+            self.refresh_snapshot_checked(SemanticOptions::default()).await?;
+        }
+        let snap = self.snapshot();
+        let rebase = |target: SnapshotRef| -> Result<SnapshotRef, ActionDiagnostic> {
+            if target.tab_id != Some(snap.tab_id) || target.doc_epoch != Some(snap.doc_epoch) {
+                return Err(diag(DiagnosticCode::StaleRef, format!("shot ref {target} changed documents")));
+            }
+            Ok(snap.node_ref(target.node_id))
+        };
+        let clip = opts.target_ref.map(|target| {
+            resolve_mask_rects(&snap, &[rebase(target)?]).map(|rects| rects[0])
+        }).transpose()?;
+        let live_masks = opts.mask.iter().copied().map(rebase).collect::<Result<Vec<_>,_>>()?;
+        let masks = resolve_mask_rects(&snap, &live_masks)?;
+        let targets = if opts.annotate { self.annotation_targets() } else { Vec::new() };
+        let webkit = matches!(self, Self::WebKit(_));
+        // DOM rectangles are viewport-relative. Resolve live scroll, DPR, and document dimensions for every raster.
+        let metrics = self.eval_js("JSON.stringify([devicePixelRatio,scrollX,scrollY,innerWidth,Math.max(document.documentElement.scrollWidth,innerWidth),Math.max(document.documentElement.scrollHeight,innerHeight)])", None, Duration::from_millis(500)).await.ok().and_then(|v| serde_json::from_str::<[f32; 6]>(&v).ok());
+        let valid_metrics = metrics.filter(|m| m.iter().all(|v| v.is_finite()) && m[0] > 0.0 && m[3..].iter().all(|v| *v > 0.0));
+        if (!masks.is_empty() || clip.is_some()) && valid_metrics.is_none() {
+            return Err(diag(DiagnosticCode::Detached, "cannot resolve screenshot coordinate transform"));
+        }
+        let [dpr, scroll_x, scroll_y, viewport_width, document_width, document_height] = valid_metrics.unwrap_or([
+            1.0, 0.0, 0.0, snap.viewport.0 as f32, snap.viewport.0 as f32, snap.viewport.1 as f32,
+        ]);
+        let native_clip = clip.map(|mut rect| {
+            if matches!(self, Self::Chrome(_)) || opts.full_page {
+                rect.x += scroll_x;
+                rect.y += scroll_y;
+            }
+            rect
+        }).or_else(|| (opts.full_page && matches!(self, Self::Chrome(_)) && valid_metrics.is_some()).then_some(
+            Rect { x:0.0, y:0.0, width:document_width, height:document_height }
+        ));
+        let (clip_x, clip_y, css_width) = if let Some(r) = clip.filter(|_| !webkit) {
+            (r.x,r.y,r.width)
+        } else if opts.full_page {
+            (-scroll_x,-scroll_y,document_width)
+        } else {
+            (0.0,0.0,viewport_width)
+        };
+        let mut frame = self.capture_frame(opts.full_page, native_clip).await?;
+        let mut transform = RasterTransform::for_capture(&frame, css_width, clip_x, clip_y);
+        if dpr > 0.0 && (css_width * dpr - frame.width as f32).abs() <= 1.0 {
+            transform.dpr = dpr;
+        }
+        if !masks.is_empty() && (!transform.dpr.is_finite() || transform.dpr <= 0.0
+            || !transform.clip_x.is_finite() || !transform.clip_y.is_finite()
+            || masks.iter().any(|rect| transform.pixel_rect(*rect, &frame).is_none())) {
+            return Err(diag(DiagnosticCode::Detached, "cannot transform screenshot mask"));
+        }
+        annotate_frame_scaled(&mut frame, &targets, transform);
+        mask_frame_rects_scaled(&mut frame, &masks, transform);
+        if let Some(rect) = clip.filter(|_| webkit) {
+            let rect = transform.pixel_rect(rect, &frame)
+                .ok_or_else(|| diag(DiagnosticCode::Detached, "shot target is outside the image"))?;
+            frame = crop_frame(&frame, rect).map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
+        }
+        Ok((frame, targets.len()))
     }
 
     /// Start a recording tied to this tab and resolve its initial CSS mask boxes.
@@ -337,38 +317,57 @@ impl<'a> EngineTab<'a> {
     }
 
     pub async fn coverage_start(&mut self, js: bool, css: bool) -> Result<(), ActionDiagnostic> {
-        match self {
-            Self::Chrome(t) => t
-                .coverage_start(js, css)
-                .await
-                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
-            Self::Firefox(_) | Self::WebKit(_) => Ok(()),
-        }
-    }
-
-    pub async fn coverage_stop(&mut self) -> Result<Value, ActionDiagnostic> {
         let Self::Chrome(tab) = self else {
-            return Ok(json!({ "engine": self.engine_name(), "supported": false,
-                "reason": "V8 precise coverage is Chromium-only" }));
+            return Err(diag(DiagnosticCode::Detached, "coverage is unsupported on this engine"));
         };
         let cdp = tab.cdp_connection();
         let session = Some(tab.session_id());
-        let js = cdp
-            .send(session, "Profiler.takePreciseCoverage", json!({}))
-            .await;
-        let _ = cdp
-            .send(session, "Profiler.stopPreciseCoverage", json!({}))
-            .await;
-        let css = cdp
-            .send(session, "CSS.stopRuleUsageTracking", json!({}))
-            .await;
-        let scripts = js.as_ref().ok().and_then(|v| v["result"].as_array());
+        let mut commands = Vec::new();
+        if js {
+            commands.extend([("Profiler.enable", json!({})), ("Profiler.startPreciseCoverage", json!({"callCount":false,"detailed":true}))]);
+        }
+        if css {
+            commands.extend([("DOM.enable", json!({})), ("CSS.enable", json!({})), ("CSS.startRuleUsageTracking", json!({}))]);
+        }
+        for (method, params) in commands {
+            cdp.send(session, method, params).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub async fn coverage_stop(&mut self) -> Result<Value, ActionDiagnostic> {
+        self.coverage_stop_modes(true, true).await
+    }
+
+    pub(crate) async fn coverage_stop_modes(&mut self, collect_js: bool, collect_css: bool) -> Result<Value, ActionDiagnostic> {
+        let Self::Chrome(tab) = self else {
+            return Err(diag(DiagnosticCode::Detached, "coverage is unsupported on this engine"));
+        };
+        let cdp = tab.cdp_connection();
+        let session = Some(tab.session_id());
+        let js = if collect_js {
+            let result = cdp.send(session, "Profiler.takePreciseCoverage", json!({})).await;
+            let stop = cdp.send(session, "Profiler.stopPreciseCoverage", json!({})).await;
+            let result = result.map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
+            stop.map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
+            Some(result)
+        } else { None };
+        let css = if collect_css {
+            Some(cdp.send(session, "CSS.stopRuleUsageTracking", json!({})).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?)
+        } else { None };
+        let scripts = js.as_ref().and_then(|v| v["result"].as_array());
+        if collect_js && scripts.is_none() {
+            return Err(diag(DiagnosticCode::Detached, "invalid profiler coverage response"));
+        }
         let (js_used, js_total) = scripts
             .into_iter()
             .flatten()
             .map(script_coverage)
             .fold((0, 0), |(used, total), (u, t)| (used + u, total + t));
-        let rules = css.as_ref().ok().and_then(|v| v["ruleUsage"].as_array());
+        let rules = css.as_ref().and_then(|v| v["ruleUsage"].as_array());
+        if collect_css && rules.is_none() {
+            return Err(diag(DiagnosticCode::Detached, "invalid CSS coverage response"));
+        }
         let css_used = rules
             .into_iter()
             .flatten()
@@ -466,6 +465,9 @@ impl<'a> EngineTab<'a> {
                     ));
                 }
                 let snap = self.snapshot();
+                if refs.iter().any(|r| !r.matches_snapshot(&snap)) {
+                    return Err(diag(DiagnosticCode::StaleRef, "probe ref is stale"));
+                }
                 let mut targets: Vec<(String, Rect)> = Vec::new();
                 let mut missing: Vec<String> = Vec::new();
                 for r in refs {
@@ -628,7 +630,8 @@ fn resolve_mask_rects(
         .map(|target| {
             snap.nodes
                 .iter()
-                .find(|node| target.matches_snapshot(snap) && node.id == target.node_id)
+                .find(|node| target.matches_snapshot(snap) && node.id == target.node_id
+                    && node.frame_id == farsite_runtime::split_frame_node_id(target.node_id).0)
                 .and_then(|node| node.rect)
                 .filter(|rect| {
                     [rect.x, rect.y, rect.width, rect.height]

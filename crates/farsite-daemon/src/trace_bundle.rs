@@ -115,13 +115,10 @@ pub fn save_trace_recording(
     };
     let write = (|| -> Result<(), Box<dyn std::error::Error>> {
         if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+            crate::crypto::create_owner_only_dir(parent)?;
         }
-        let file = std::fs::File::create(out)?;
-        let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer(&mut writer, &bundle)?;
-        use std::io::Write;
-        writer.flush()?;
+        let bytes = serde_json::to_vec(&bundle)?;
+        crate::crypto::write_owner_only_file(out, &bytes, false)?;
         Ok(())
     })();
     if let Err(e) = write {

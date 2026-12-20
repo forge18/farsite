@@ -2,11 +2,10 @@
 //! Keeps secrets encrypted at rest (SHA-256 CTR + HMAC-SHA256 MAC with mode-600 keyfile)
 //! and fills them directly into inputs so plaintext secrets never enter LLM output.
 
-use crate::crypto::{constant_time_eq, random_bytes, sha256_bytes};
+use crate::crypto::{constant_time_eq, random_bytes, sha256_bytes, write_owner_only_file, create_owner_only_dir};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -152,14 +151,14 @@ pub fn vault_resolve_secret_for_origin(
         .entries
         .get(name)
         .ok_or_else(|| VaultResolveError::Other(format!("vault entry '{name}' not found")))?;
-    // Verify integrity MAC first so tampering with `bound_origin` on disk always fails closed.
-    let plaintext = if store.version >= 2 {
-        let (enc_key, mac_key) = derive_subkeys(&master_key);
-        decrypt_entry(name, entry, &enc_key, &mac_key, store.version)
+    // Authenticate the binding before checking it, and decrypt only after origin verification.
+    let (enc_key, mac_key) = if store.version >= 2 {
+        derive_subkeys(&master_key)
     } else {
-        decrypt_entry(name, entry, &master_key, &master_key, store.version)
-    }
-    .map_err(VaultResolveError::Other)?;
+        (master_key, master_key)
+    };
+    let (nonce, cipher) = authenticated_ciphertext(name, entry, &mac_key, store.version)
+        .map_err(VaultResolveError::Other)?;
 
     if let Some(expected_origin) = &entry.bound_origin {
         let actual_origin = current_url
@@ -171,7 +170,8 @@ pub fn vault_resolve_secret_for_origin(
             )));
         }
     }
-    Ok(plaintext)
+    String::from_utf8(xor_stream(&enc_key, &nonce, &cipher))
+        .map_err(|e| VaultResolveError::Other(format!("invalid utf-8 in vault entry '{name}': {e}")))
 }
 
 fn derive_subkeys(master_key: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
@@ -232,6 +232,17 @@ fn decrypt_entry(
     mac_key: &[u8; 32],
     version: u32,
 ) -> Result<String, String> {
+    let (nonce, cipher) = authenticated_ciphertext(name, entry, mac_key, version)?;
+    String::from_utf8(xor_stream(enc_key, &nonce, &cipher))
+        .map_err(|e| format!("invalid utf-8 in vault entry '{name}': {e}"))
+}
+
+fn authenticated_ciphertext(
+    name: &str,
+    entry: &VaultEntry,
+    mac_key: &[u8; 32],
+    version: u32,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
     let b64 = base64::engine::general_purpose::STANDARD;
     let nonce = b64
         .decode(&entry.nonce_b64)
@@ -251,8 +262,7 @@ fn decrypt_entry(
     if !constant_time_eq(&mac, &expected) {
         return Err(format!("vault integrity check failed for '{name}'"));
     }
-    let plain = xor_stream(enc_key, &nonce, &cipher);
-    String::from_utf8(plain).map_err(|e| format!("invalid utf-8 in vault entry '{name}': {e}"))
+    Ok((nonce, cipher))
 }
 
 fn load_or_create_key(vault_path: &Path) -> Result<[u8; 32], String> {
@@ -265,7 +275,7 @@ fn load_or_create_key(vault_path: &Path) -> Result<[u8; 32], String> {
         return Ok(k);
     }
     if let Some(parent) = key_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create vault dir: {e}"))?;
+        create_owner_only_dir(parent).map_err(|e| format!("create vault dir: {e}"))?;
     }
     let key = random_bytes::<32>()?;
     write_owner_only_file(&key_path, &key, true).map_err(|e| format!("write vault key: {e}"))?;
@@ -285,7 +295,7 @@ fn load_store(vault_path: &Path) -> Result<VaultStore, String> {
 
 fn save_store(vault_path: &Path, store: &VaultStore) -> Result<(), String> {
     if let Some(parent) = vault_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create vault dir: {e}"))?;
+        create_owner_only_dir(parent).map_err(|e| format!("create vault dir: {e}"))?;
     }
     let body = serde_json::to_string_pretty(store).map_err(|e| format!("encode vault: {e}"))?;
     write_owner_only_file(vault_path, body.as_bytes(), false)
@@ -532,36 +542,6 @@ fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
     outer.extend_from_slice(&opad);
     outer.extend_from_slice(&inner_hash);
     sha1_bytes(&outer)
-}
-
-#[cfg(unix)]
-fn write_owner_only_file(path: &Path, bytes: &[u8], create_new: bool) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).mode(0o600);
-    if create_new {
-        opts.create_new(true);
-    } else {
-        opts.create(true).truncate(true);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_owner_only_file(path: &Path, bytes: &[u8], create_new: bool) -> std::io::Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true);
-    if create_new {
-        opts.create_new(true);
-    } else {
-        opts.create(true).truncate(true);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    Ok(())
 }
 
 #[cfg(test)]

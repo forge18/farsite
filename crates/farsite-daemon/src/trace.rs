@@ -7,9 +7,112 @@ use farsite_proto::{
     RecipeStep, RegionSummary, SemanticNode, SnapshotRef, TargetFingerprint,
 };
 use farsite_semantic::{SemanticGraph, SemanticOptions};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
+
+#[derive(Debug, Default)]
+pub(crate) struct TraceEvents {
+    tabs: HashMap<u64, TraceTabEvents>,
+    http_cursor: u64,
+    http_failures: HashSet<u64>,
+    pub(crate) failed_requests: Vec<String>,
+    pub(crate) js_errors: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct TraceTabEvents {
+    network_start: u64,
+    failed_ids: HashSet<u64>,
+    previous_console: Vec<serde_json::Value>,
+    previous_errors: Vec<serde_json::Value>,
+    console_errors: Vec<String>,
+}
+
+fn new_events<'a, T: PartialEq>(previous: &[T], current: &'a [T]) -> &'a [T] {
+    // Histories can truncate at the front. Retain the longest overlapping suffix.
+    let overlap = (0..=previous.len().min(current.len())).rev()
+        .find(|&count| previous[previous.len() - count..] == current[..count])
+        .unwrap_or(0);
+    &current[overlap..]
+}
+
+impl TraceEvents {
+    pub(crate) async fn start(session: &mut crate::session_state::Session) {
+        let mut events = Self::default();
+        events.collect(session, true).await;
+        session.trace_events = events;
+    }
+
+    pub(crate) async fn sample(session: &mut crate::session_state::Session) {
+        let mut events = std::mem::take(&mut session.trace_events);
+        events.collect(session, false).await;
+        session.trace_events = events;
+    }
+
+    async fn collect(&mut self, session: &mut crate::session_state::Session, baseline: bool) {
+        for mut tab in EngineTab::all_tabs(session) {
+            let history = tab.network_history_json(false).await;
+            let diagnostics = tab.diagnostics().await;
+            let console = diagnostics["console"].as_array().cloned().unwrap_or_default();
+            let errors = diagnostics["js_errors"].as_array().cloned().unwrap_or_default();
+            let cursor = self.tabs.entry(tab.tab_id()).or_default();
+            if baseline {
+                cursor.network_start = history.iter().filter_map(|e| e["id"].as_u64()).max().unwrap_or(0);
+            } else {
+                for entry in &history {
+                    if let Some(id) = entry["id"].as_u64()
+                        && id > cursor.network_start
+                        && (entry["failed"] == true || entry["status"].as_u64().is_some_and(|s| s >= 400))
+                        && cursor.failed_ids.insert(id)
+                    {
+                        self.failed_requests.push(format!("{} {} -> {}",
+                            entry["method"].as_str().unwrap_or("GET"),
+                            entry["url"].as_str().unwrap_or(""), entry["status"]));
+                    }
+                }
+                let fresh_errors = new_events(&cursor.previous_errors, &errors).iter()
+                    .filter_map(|entry| entry.as_str().map(ToOwned::to_owned));
+                let fresh_console = new_events(&cursor.previous_console, &console).iter()
+                    .filter(|entry| entry["level"] == "error")
+                    .map(|entry| entry.to_string());
+                for error in fresh_errors.chain(fresh_console) {
+                    cursor.console_errors.push(bounded_text(&error, 240));
+                    self.js_errors.push(error);
+                }
+            }
+            cursor.previous_console = console;
+            cursor.previous_errors = errors;
+        }
+        if baseline {
+            self.http_cursor = session.net.map_history(|entry| entry.id).into_iter().max().unwrap_or(0);
+        } else {
+            for (id, message) in session.net.filter_map_history(|entry| {
+                (entry.id > self.http_cursor && (entry.failed || entry.status >= 400)).then(|| (
+                    entry.id, format!("{} {} -> {}", entry.method, entry.final_url, entry.status)
+                ))
+            }) {
+                if self.http_failures.insert(id) {
+                    self.failed_requests.push(message);
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn capture(
+        session: &mut crate::session_state::Session,
+        engine: EngineKind,
+    ) -> Option<crate::trace_bundle::TracePageEvidence> {
+        let mut tab = EngineTab::from_session(session, engine).ok()?;
+        let id = tab.tab_id();
+        let mut evidence = capture_trace_page(&mut tab).await;
+        if let Some(cursor) = session.trace_events.tabs.get(&id) {
+            evidence.network.retain(|entry| entry["id"].as_u64().is_some_and(|id| id > cursor.network_start));
+            evidence.console_errors = cursor.console_errors.iter().rev().take(20).cloned().collect();
+        }
+        Some(evidence)
+    }
+}
 
 /// Collect bounded, viewport-sized forensic evidence around a daemon action.
 pub async fn capture_trace_page(tab: &mut EngineTab<'_>) -> crate::trace_bundle::TracePageEvidence {
@@ -61,13 +164,9 @@ pub async fn capture_trace_page(tab: &mut EngineTab<'_>) -> crate::trace_bundle:
             .map(|v| bounded_text(&v.to_string(), 240)),
     );
     let mut network = Vec::new();
-    for entry in tab
-        .network_history_json(false)
-        .await
-        .into_iter()
-        .rev()
-        .take(8)
-    {
+    let mut history = tab.network_history_json(false).await;
+    history.sort_by_key(|entry| entry["id"].as_u64());
+    for entry in history.into_iter().rev().take(8) {
         let body_summary = if let Some(body) = entry["body"].as_str() {
             Some(summarize_trace_body(body))
         } else if let Some(id) = entry["id"].as_u64() {
@@ -145,6 +244,13 @@ pub fn trace_parameters(command: &farsite_proto::IpcCommand) -> serde_json::Valu
                             | "html"
                             | "script"
                             | "content"
+                            | "body"
+                            | "request_body"
+                            | "rewrite_post_data"
+                            | "body_contains"
+                            | "message"
+                            | "transcript"
+                            | "params"
                     ) {
                         *value = json!("[redacted]");
                     } else {
@@ -205,7 +311,9 @@ pub fn record_step_from_graph(
     let target = found_fp?;
     let (action_str, param_slot) = match action {
         ActionOp::Click { trial: true, .. } | ActionOp::ClickAt { trial: true, .. } => return None,
-        ActionOp::Click { .. } | ActionOp::ClickAt { .. } => ("click".to_string(), None),
+        ActionOp::Click { .. } => ("click".to_string(), None),
+        ActionOp::ClickAt { .. } | ActionOp::Drag { .. } | ActionOp::Swipe { .. } | ActionOp::Scroll { .. } =>
+            (format!("gesture:{}", serde_json::to_string(action).ok()?), None),
         ActionOp::DoubleClick => ("dblclick".to_string(), None),
         ActionOp::RightClick => ("rightclick".to_string(), None),
         ActionOp::Hover => ("hover".to_string(), None),
@@ -213,19 +321,28 @@ pub fn record_step_from_graph(
         ActionOp::Blur => ("blur".to_string(), None),
         ActionOp::Check => ("check".to_string(), None),
         ActionOp::Uncheck => ("uncheck".to_string(), None),
-        ActionOp::Drag { .. } | ActionOp::DragTo { .. } => ("drag".to_string(), None),
+        ActionOp::DragTo { target } => {
+            let destination = graph.regions().iter().find_map(|region| {
+                let node = region.nodes.iter().find(|node| node.r#ref == *target)?;
+                Some(TargetFingerprint {
+                    region_kind: region.summary.kind, role: node.role.clone(), name: node.name.clone(),
+                })
+            })?;
+            if destination.name.as_deref().is_some_and(|name| name.contains('@') || name.contains("Bearer ") || name.contains("sk-")) {
+                return None;
+            }
+            (format!("drag-to:{}", serde_json::to_string(&destination).ok()?), None)
+        },
         ActionOp::Press { key } => (format!("press:{key}"), None),
         ActionOp::KeyDown { key } => (format!("keydown:{key}"), None),
         ActionOp::KeyUp { key } => (format!("keyup:{key}"), None),
         ActionOp::Tap => ("tap".to_string(), None),
-        ActionOp::Swipe { .. } => ("swipe".to_string(), None),
         ActionOp::Type { clear, .. } => (
             if *clear { "type-clear" } else { "type" }.to_string(),
             Some("input_value".to_string()),
         ),
         ActionOp::Select { .. } => ("select".to_string(), Some("option_value".to_string())),
         ActionOp::SelectMultiple { .. } => ("select-multiple".to_string(), Some("option_values".to_string())),
-        ActionOp::Scroll { .. } => ("scroll".to_string(), None),
         ActionOp::Upload { .. } => ("upload".to_string(), Some("file_path".to_string())),
         ActionOp::UploadFiles { .. } => ("upload-files".to_string(), Some("file_paths".to_string())),
     };
@@ -264,11 +381,28 @@ pub fn export_recipe_to_path(
             suggested_ref: None,
         });
     }
+    let mut slots = BTreeMap::<String, usize>::new();
     let recipe = Recipe {
         version: 1,
         origin: first.origin.clone(),
         route_template: first.route_template.clone(),
-        steps: steps.iter().map(|s| s.step.clone()).collect(),
+        steps: steps.iter().map(|recorded| {
+            let mut step = recorded.step.clone();
+            if let Some(slot) = step.param_slot.as_mut() {
+                let stem = match slot.as_str() {
+                    "input_value" => "input",
+                    "option_value" => "option",
+                    "option_values" => "options",
+                    "file_path" => "file",
+                    "file_paths" => "files",
+                    other => other,
+                };
+                let index = slots.entry(stem.to_owned()).or_default();
+                *index += 1;
+                *slot = format!("{stem}_{index}");
+            }
+            step
+        }).collect(),
     };
 
     // Validate through RouteCache PII check before saving.
@@ -413,6 +547,20 @@ fn parameterized_op(step: &RecipeStep, params: &BTreeMap<String, String>) -> Res
         "upload" => Ok(ActionOp::Upload {
             path: farsite_proto::format_display_path(&farsite_proto::normalize_os_path(&value()?)),
         }),
+        "select-multiple" => Ok(ActionOp::SelectMultiple {
+            values: serde_json::from_str(&value()?).map_err(|e| format!("invalid option array: {e}"))?,
+        }),
+        "upload-files" => {
+            let paths: Vec<String> = serde_json::from_str(&value()?).map_err(|e| format!("invalid path array: {e}"))?;
+            Ok(ActionOp::UploadFiles { paths: paths.iter().map(|p| farsite_proto::format_display_path(&farsite_proto::normalize_os_path(p))).collect() })
+        }
+        "gesture" => {
+            let op: ActionOp = serde_json::from_str(inline).map_err(|e| format!("invalid gesture: {e}"))?;
+            if !matches!(op, ActionOp::ClickAt { trial: false, .. } | ActionOp::Drag { .. } | ActionOp::Swipe { .. } | ActionOp::Scroll { .. }) {
+                return Err("invalid recipe gesture".into());
+            }
+            Ok(op)
+        },
         "press" | "keydown" | "keyup" if step.action.contains(':') => {
             step_action_to_op(&format!("{action}:{}", substitute(inline, params)?))
                 .ok_or_else(|| format!("unsupported replay action '{action}'"))
@@ -469,7 +617,7 @@ pub async fn replay_recipe_from_path(
             Err(reason) => return Ok(ReplayReport::failed(0, total_steps, reason)),
         }
     } else {
-        None
+        Some(recipe.route_template.clone())
     };
 
     // Session variables override optional recipe parameters. Resolve every step
@@ -477,12 +625,15 @@ pub async fn replay_recipe_from_path(
     let mut prepared = Vec::with_capacity(total_steps);
     for (idx, step) in recipe.steps.iter().enumerate() {
         let resolved = (|| {
-            let op = parameterized_op(step, &params)?;
+            let destination = step.action.strip_prefix("drag-to:").map(|raw| {
+                serde_json::from_str::<TargetFingerprint>(raw).map_err(|e| format!("invalid drag target: {e}"))
+            }).transpose()?;
+            let op = if destination.is_some() { None } else { Some(parameterized_op(step, &params)?) };
             let mut target = step.target.clone();
             target.name = target.name.as_deref().map(|name| substitute(name, &params)).transpose()?;
             let expected = step.expected_url_pattern.as_deref()
                 .map(|pattern| substitute(pattern, &params)).transpose()?;
-            Ok::<_, String>((op, target, expected))
+            Ok::<_, String>((op, destination, target, expected))
         })();
         match resolved {
             Ok(step) => prepared.push(step),
@@ -491,7 +642,7 @@ pub async fn replay_recipe_from_path(
     }
 
     let policy = session.net.policy();
-    for (idx, (op, target, expected)) in prepared.iter().enumerate() {
+    for (idx, (op, destination, target, expected)) in prepared.iter().enumerate() {
         let mut tab = match EngineTab::from_session(session, engine) {
             Ok(tab) => tab,
             Err(d) => return Ok(ReplayReport::failed(idx, total_steps, d.message)),
@@ -503,10 +654,19 @@ pub async fn replay_recipe_from_path(
         if replay_origin(&current_url).as_deref() != Some(&origin) {
             return Ok(ReplayReport::failed(idx, total_steps, format!("step {idx}: recipe origin mismatch")));
         }
-        if idx == 0 && let Some(route) = &initial_route
-            && !crate::wait::url_matches_glob(&current_url, route)
-        {
-            return Ok(ReplayReport::failed(0, total_steps, "parameterized route did not match"));
+        if idx == 0 && let Some(route) = &initial_route {
+            let route_matches = if recipe.route_template.contains("{{") {
+                current_url == *route
+                    || url::Url::parse(&current_url).is_ok_and(|url| url.path() == route)
+                    || route.contains('*') && crate::wait::url_matches_glob(&current_url, route)
+            } else {
+                normalize_route(&current_url).1 == *route
+                    || current_url == *route
+                    || route.contains('*') && crate::wait::url_matches_glob(&current_url, route)
+            };
+            if !route_matches {
+                return Ok(ReplayReport::failed(0, total_steps, "recipe route did not match"));
+            }
         }
         if let Err(reason) = policy.check("GET", &current_url) {
             return Ok(ReplayReport::failed(idx, total_steps, reason));
@@ -533,8 +693,22 @@ pub async fn replay_recipe_from_path(
             return Ok(ReplayReport::failed(idx, total_steps, reason));
         }
 
+        let op = if let Some(destination) = destination {
+            let target = match resolve_target_fingerprint(&region_pairs, destination) {
+                RecipeMatch::Matched(target) => target,
+                RecipeMatch::FallbackRequired { reason } => return Ok(ReplayReport::failed(idx, total_steps, reason)),
+            };
+            if crate::middleware::resolve_target_frame_url(&tab.snapshot(), target, req.options.frame)
+                .is_none_or(|url| replay_origin(&url).as_deref() != Some(&origin))
+            {
+                return Ok(ReplayReport::failed(idx, total_steps, "drag destination origin mismatch"));
+            }
+            ActionOp::DragTo { target }
+        } else {
+            op.clone().expect("prepared operation")
+        };
         let response = crate::dispatch::interact::dispatch_act(
-            session, engine, req, matched_ref, op, None, sem_opts, settle_timeout, max_tabs,
+            session, engine, req, matched_ref, &op, None, sem_opts, settle_timeout, max_tabs,
             default_viewport,
         )
         .await;
@@ -574,6 +748,13 @@ pub async fn replay_recipe_from_path(
 mod tests {
     //! Missing values and an origin mismatch must not cause unintended writes.
     use super::*;
+
+    #[test]
+    fn bounded_history_cursor_only_reports_new_events() {
+        assert_eq!(new_events(&["old", "retained"], &["retained", "new"]), &["new"]);
+        assert!(new_events(&["old", "retained"], &["old", "retained"]).is_empty());
+        assert_eq!(new_events(&["old"], &["new", "new"]), &["new", "new"]);
+    }
 
     #[test]
     fn missing_recipe_param_fails_before_typing_and_values_are_not_expanded_twice() {

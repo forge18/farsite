@@ -30,10 +30,10 @@ pub struct WaitEval {
 /// When `spec.any` is true, any single satisfied condition wins (race mode).
 /// When `spec.any` is false, all configured conditions must hold simultaneously.
 pub fn evaluate_wait(spec: &WaitSpec, probe: &WaitProbe<'_>) -> WaitEval {
-    evaluate_wait_with_idle(spec, probe, probe.in_flight_requests == 0)
+    evaluate_wait_with_idle(spec, probe, probe.in_flight_requests == 0, probe.network_events)
 }
 
-fn evaluate_wait_with_idle(spec: &WaitSpec, probe: &WaitProbe<'_>, idle: bool) -> WaitEval {
+fn evaluate_wait_with_idle(spec: &WaitSpec, probe: &WaitProbe<'_>, idle: bool, response_events: &[(String, u16)]) -> WaitEval {
     let mut matched = Vec::new();
     let mut pending = Vec::new();
     let mut total = 0usize;
@@ -105,7 +105,7 @@ fn evaluate_wait_with_idle(spec: &WaitSpec, probe: &WaitProbe<'_>, idle: bool) -
 
     if let Some(ref pat) = spec.response_url {
         total += 1;
-        let hit = probe.network_events.iter().any(|(u, st)| {
+        let hit = response_events.iter().any(|(u, st)| {
             *st > 0
                 && url_matches_glob(u, pat)
                 && spec.response_status.is_none_or(|want| *st == want)
@@ -139,6 +139,45 @@ pub async fn dispatch_wait(
     spec: &WaitSpec,
     sem_opts: SemanticOptions,
 ) -> IpcResponse {
+    dispatch_wait_in_frame(session, engine, spec, sem_opts, None).await
+}
+
+pub(crate) async fn dispatch_wait_in_frame(
+    session: &mut Session,
+    engine: EngineKind,
+    spec: &WaitSpec,
+    sem_opts: SemanticOptions,
+    frame: Option<u64>,
+) -> IpcResponse {
+    let invalid = spec.state.is_some() && spec.target.is_none()
+        || spec.response_status.is_some_and(|status| !(100..=599).contains(&status))
+        || spec.response_status.is_some() && spec.response_url.is_none()
+        || [&spec.url, &spec.text, &spec.fn_expr, &spec.request_url, &spec.response_url]
+            .into_iter().flatten().any(|value| value.trim().is_empty())
+        || spec.timeout_ms == 0;
+    if invalid {
+        return IpcResponse::Error {
+            diagnostic: crate::dispatch::diag(DiagnosticCode::InvalidQuery, "invalid wait conditions"),
+        };
+    }
+    let mut deadline_diagnostic = crate::dispatch::diag(
+        DiagnosticCode::SettleTimeout, format!("wait timed out after {}ms", spec.timeout_ms),
+    );
+    let result = tokio::time::timeout(
+        Duration::from_millis(spec.timeout_ms),
+        poll_wait(session, engine, spec, sem_opts, frame, &mut deadline_diagnostic),
+    ).await;
+    result.unwrap_or(IpcResponse::Error { diagnostic: deadline_diagnostic })
+}
+
+async fn poll_wait(
+    session: &mut Session,
+    engine: EngineKind,
+    spec: &WaitSpec,
+    sem_opts: SemanticOptions,
+    frame: Option<u64>,
+    deadline_diagnostic: &mut ActionDiagnostic,
+) -> IpcResponse {
     if spec.target.is_none()
         && spec.url.is_none()
         && spec.text.is_none()
@@ -149,7 +188,7 @@ pub async fn dispatch_wait(
     {
         return IpcResponse::Error {
             diagnostic: ActionDiagnostic {
-                code: DiagnosticCode::Detached,
+                code: DiagnosticCode::InvalidQuery,
                 message: "wait requires at least one condition".into(),
                 target: None,
                 blocking_ref: None,
@@ -162,25 +201,56 @@ pub async fn dispatch_wait(
         Err(diagnostic) => return IpcResponse::Error { diagnostic },
     };
     let start = Instant::now();
-    let deadline = start + Duration::from_millis(spec.timeout_ms.max(1));
+    let initial = tab.snapshot();
+    let target = spec.target;
+    if target.is_some_and(|target| !target.matches_snapshot(&initial)
+        || frame.is_some_and(|frame| farsite_runtime::split_frame_node_id(target.node_id).0 != frame))
+    {
+        return IpcResponse::Error {
+            diagnostic: crate::dispatch::diag(DiagnosticCode::StaleRef, "wait target identity mismatch"),
+        };
+    }
+    let frame = frame.or_else(|| target.map(|target| farsite_runtime::split_frame_node_id(target.node_id).0));
     // Use the highest existing request ID as the cursor because browser histories
     // are bounded and can drop their first entry as a new request is recorded.
-    let (net_cursor, _) = tab.network_events_after(0).await;
+    let initial_records = tab.network_event_records().await;
+    let net_cursor = initial_records.iter().map(|entry| entry.0).max().unwrap_or(0);
+    let pending_at_start: std::collections::HashSet<_> = initial_records.iter()
+        .filter(|(_, _, status, failed)| *status == 0 && !failed)
+        .map(|entry| entry.0).collect();
     let mut last_cursor = net_cursor;
-    let mut idle_since = (tab.in_flight_count() == 0).then_some(Instant::now());
+    let initially_idle = if engine == EngineKind::Webkit {
+        pending_at_start.is_empty()
+    } else {
+        tab.in_flight_count() == 0
+    };
+    let mut idle_since = initially_idle.then_some(Instant::now());
     loop {
-        tab.refresh_snapshot(sem_opts).await;
+        if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+            return IpcResponse::Error { diagnostic };
+        }
         let fn_truthy = match spec.fn_expr.as_deref() {
             Some(expr) => Some(
-                tab.eval_js(expr, None, Duration::from_millis(250))
+                tab.eval_js(expr, frame, Duration::from_millis(250))
                     .await
                     .map(|raw| js_eval_is_truthy(&raw))
                     .unwrap_or(false),
             ),
             None => None,
         };
-        let (cursor, network_events) = tab.network_events_after(net_cursor).await;
-        let in_flight_requests = tab.in_flight_count();
+        let records = tab.network_event_records().await;
+        let cursor = records.iter().map(|entry| entry.0).max().unwrap_or(last_cursor).max(last_cursor);
+        let network_events: Vec<_> = records.iter().filter(|entry| entry.0 > net_cursor)
+            .map(|(_, url, status, _)| (url.clone(), *status)).collect();
+        let response_events: Vec<_> = records.iter()
+            .filter(|(id, _, status, _)| *status > 0
+                && (*id > net_cursor || pending_at_start.contains(id)))
+            .map(|(_, url, status, _)| (url.clone(), *status)).collect();
+        let in_flight_requests = if engine == EngineKind::Webkit {
+            records.iter().filter(|(_, _, status, failed)| *status == 0 && !failed).count()
+        } else {
+            tab.in_flight_count()
+        };
         let now = Instant::now();
         if in_flight_requests != 0 {
             idle_since = None;
@@ -190,7 +260,32 @@ pub async fn dispatch_wait(
         last_cursor = cursor;
         let idle =
             idle_since.is_some_and(|since| now.duration_since(since) >= Duration::from_millis(500));
-        let snapshot = tab.snapshot();
+        let mut snapshot = tab.snapshot();
+        if target.is_some() && (snapshot.tab_id != initial.tab_id || snapshot.doc_epoch != initial.doc_epoch) {
+            return IpcResponse::Error {
+                diagnostic: crate::dispatch::diag(DiagnosticCode::StaleRef, "wait target document changed"),
+            };
+        }
+        if let Some(frame) = frame {
+            if frame != 0 {
+                let Some(info) = snapshot.frames.iter().find(|info| info.frame_id == frame) else {
+                    return IpcResponse::Error {
+                        diagnostic: crate::dispatch::diag(DiagnosticCode::Detached, "wait frame disappeared"),
+                    };
+                };
+                if target.is_some() && initial.frames.iter().find(|info| info.frame_id == frame)
+                    .is_none_or(|original| original.url != info.url)
+                {
+                    return IpcResponse::Error {
+                        diagnostic: crate::dispatch::diag(DiagnosticCode::StaleRef, "wait target frame navigated"),
+                    };
+                }
+                snapshot.url = info.url.clone();
+            }
+            snapshot.nodes.retain(|node| node.frame_id == frame);
+        }
+        let mut current_spec = spec.clone();
+        current_spec.target = target.map(|target| snapshot.node_ref(target.node_id));
         let probe = WaitProbe {
             snapshot: &snapshot,
             graph: tab.graph(),
@@ -198,37 +293,19 @@ pub async fn dispatch_wait(
             in_flight_requests,
             network_events: &network_events,
         };
-        let eval = evaluate_wait_with_idle(spec, &probe, idle);
+        let eval = evaluate_wait_with_idle(&current_spec, &probe, idle, &response_events);
         if eval.satisfied {
             return IpcResponse::Json {
                 value: json!({
                     "satisfied": true, "any": spec.any, "matched_by": eval.matched_by,
                     "elapsed_ms": now.duration_since(start).as_millis() as u64,
-                    "url": tab.url(), "generation": tab.generation(),
+                    "url": snapshot.url, "generation": tab.generation(),
                 }),
             };
         }
-        if now >= deadline {
-            let diag_json = tab.diagnostics().await;
-            let js_errors: Vec<String> = diag_json["js_errors"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(ToString::to_string))
-                .collect();
-            let last_failed = tab.last_failed_request().await;
-            let last_dialog = tab.last_dialog_message().await;
-            let diagnostic = build_wait_timeout_diagnostic(
-                spec,
-                &eval.pending,
-                &tab.url(),
-                tab.graph(),
-                &js_errors,
-                last_failed.as_deref(),
-                last_dialog.as_deref(),
-            );
-            return IpcResponse::Error { diagnostic };
-        }
+        *deadline_diagnostic = build_wait_timeout_diagnostic(
+            spec, &eval.pending, &snapshot.url, tab.graph(), &[], None, None,
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -239,7 +316,11 @@ fn check_ref_state(
     target: SnapshotRef,
     desired: WaitElementState,
 ) -> bool {
-    let raw = snapshot.nodes.iter().find(|n| n.id == target.node_id);
+    if !target.matches_snapshot(snapshot) {
+        return false;
+    }
+    let frame_id = farsite_runtime::split_frame_node_id(target.node_id).0;
+    let raw = snapshot.nodes.iter().find(|n| n.id == target.node_id && n.frame_id == frame_id);
     let _sem = graph
         .regions()
         .iter()
@@ -362,6 +443,29 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_wait_rejects_a_reference_from_another_document() {
+        let snapshot = PageSnapshot {
+            url: "https://example.test/".into(),
+            title: String::new(),
+            generation: 2,
+            tab_id: 5,
+            doc_epoch: 3,
+            engine: EngineKind::Chrome,
+            viewport: (1280, 720),
+            frames: vec![],
+            nodes: vec![],
+            dirty_ids: vec![],
+            removed_refs: vec![],
+            active_dialog: None,
+        };
+        let graph = SemanticGraph::from_snapshot(&snapshot, SemanticOptions::default());
+        let valid = snapshot.node_ref(1);
+        let other = SnapshotRef { tab_id: Some(6), ..valid };
+        assert!(check_ref_state(&snapshot, &graph, valid, WaitElementState::Detached));
+        assert!(!check_ref_state(&snapshot, &graph, other, WaitElementState::Detached));
+    }
 
     #[test]
     fn url_glob_matches_wildcards_and_substrings() {

@@ -59,7 +59,14 @@ pub fn merged_tab_extra_headers(
     net: &farsite_net::NetClient,
     target_url: &str,
 ) -> Vec<(String, String)> {
-    let mut hdrs = net.extra_headers();
+    tab_extra_headers(net, target_url, net.extra_headers())
+}
+
+pub(crate) fn tab_extra_headers(
+    net: &farsite_net::NetClient,
+    target_url: &str,
+    mut hdrs: Vec<(String, String)>,
+) -> Vec<(String, String)> {
     let config = net.transport_config();
     if canonical_http_origin(target_url)
         .is_some_and(|origin| config.http_auth_origin.as_deref() == Some(origin.as_str()))
@@ -152,11 +159,41 @@ fn scrub_har_text(content: &mut Value) {
         let Ok(decoded) = String::from_utf8(bytes) else {
             return;
         };
-        base64::engine::general_purpose::STANDARD.encode(scrub_pii_text(&decoded))
+        base64::engine::general_purpose::STANDARD.encode(scrub_body_text(&decoded))
     } else {
-        scrub_pii_text(text)
+        scrub_body_text(text)
     };
     content["text"] = Value::String(scrubbed);
+}
+
+fn scrub_body_text(text: &str) -> String {
+    fn scrub_json(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                for (name, field) in fields {
+                    if sensitive_query_name(name) {
+                        *field = Value::String("[REDACTED]".into());
+                    } else {
+                        scrub_json(field);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(scrub_json),
+            Value::String(text) => *text = scrub_pii_text(text),
+            _ => {}
+        }
+    }
+    if let Ok(mut value) = serde_json::from_str::<Value>(text) {
+        let original = value.clone();
+        scrub_json(&mut value);
+        if value == original {
+            text.to_owned()
+        } else {
+            value.to_string()
+        }
+    } else {
+        scrub_pii_text(text)
+    }
 }
 
 fn scrub_named_values(values: &mut [Value]) {
@@ -279,6 +316,9 @@ fn sensitive_query_name(name: &str) -> bool {
             | "phone"
             | "authorization"
             | "refresh_token"
+            | "ssn"
+            | "credit_card"
+            | "session_id"
     )
 }
 
@@ -331,7 +371,12 @@ pub fn parse_har_to_mocks(
         blocking_ref: None,
         suggested_ref: None,
     })?;
-    sanitize_har_json(&mut har, scrub_pii);
+    // Explicit replay of an imported HAR may require its original response
+    // cookies. Export still always redacts secrets, and scrub mode redacts
+    // imported archives as well.
+    if scrub_pii {
+        sanitize_har_json(&mut har, true);
+    }
 
     let entries = har["log"]["entries"]
         .as_array()
@@ -354,30 +399,90 @@ pub fn parse_har_to_mocks(
             skipped += 1;
             continue;
         };
-        let status = entry["response"]["status"].as_u64().unwrap_or(200) as u16;
-        if status == 0 {
+        let Some(status) = entry["response"]["status"].as_u64()
+            .and_then(|status| u16::try_from(status).ok())
+            .filter(|status| (100..=599).contains(status))
+        else {
             skipped += 1;
             continue;
-        }
+        };
         let mime = entry["response"]["content"]["mimeType"]
             .as_str()
             .filter(|s| !s.is_empty())
+            .or_else(|| entry["response"]["headers"].as_array()?.iter()
+                .find(|header| header["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case("content-type")))?
+                ["value"].as_str())
             .unwrap_or("application/octet-stream")
             .to_string();
-        let text = entry["response"]["content"]["text"].as_str().unwrap_or("");
+        let content = &entry["response"]["content"];
+        let text = match content["text"].as_str() {
+            Some(text) => text,
+            None if method == "HEAD"
+                || matches!(status, 100..=199 | 204 | 205 | 304)
+                || content["size"].as_u64().or_else(|| entry["response"]["bodySize"].as_u64()) == Some(0) => "",
+            None => {
+                skipped += 1;
+                continue;
+            }
+        };
         let encoding = entry["response"]["content"]["encoding"]
             .as_str()
             .unwrap_or("");
         let body = if encoding.eq_ignore_ascii_case("base64") {
-            base64::engine::general_purpose::STANDARD
-                .decode(text)
-                .unwrap_or_else(|_| text.as_bytes().to_vec())
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text) else {
+                skipped += 1;
+                continue;
+            };
+            bytes
         } else {
             text.as_bytes().to_vec()
         };
-        let rule = MockRule::new(url, status, mime, body)
+        let headers = entry["response"]["headers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|header| {
+                let name = header["name"].as_str()?;
+                let value = header["value"].as_str()?;
+                // The payload has been decoded (and possibly scrubbed). Let
+                // the transport generate its own framing and content type.
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "content-length" | "content-encoding" | "transfer-encoding" |
+                    "content-type" | "connection" | "keep-alive" | "upgrade" |
+                    "proxy-authenticate" | "proxy-authorization" | "te" | "trailer"
+                ) || value == "[REDACTED]" {
+                    return None;
+                }
+                Some((name.to_owned(), value.to_owned()))
+            })
+            .collect();
+        let request = &entry["request"];
+        let request_body = request["postData"]["text"].as_str();
+        let has_body_header = request["headers"].as_array().is_some_and(|headers| {
+            headers.iter().any(|header| {
+                header["name"].as_str().is_some_and(|name| {
+                    name.eq_ignore_ascii_case("content-length")
+                        && header["value"].as_str().and_then(|value| value.parse::<u64>().ok())
+                            .is_some_and(|size| size > 0)
+                    || name.eq_ignore_ascii_case("transfer-encoding")
+                })
+            })
+        });
+        if request_body.is_none()
+            && (request["bodySize"].as_u64().is_some_and(|size| size > 0)
+                || request["postData"]["params"].as_array().is_some_and(|params| !params.is_empty())
+                || request["_farsiteRequestBodyUnavailable"] == true
+                || has_body_header)
+        {
+            skipped += 1;
+            continue;
+        }
+        let mut rule = MockRule::new(redact_url_credentials(url), status, mime, body)
             .with_method(method)
+            .with_extra_headers(headers)
             .with_ignore_params(ignore_params.to_vec());
+        rule.body_contains = request_body.map(str::to_owned);
         rules.push(rule);
     }
     Ok((rules, skipped))
@@ -437,5 +542,35 @@ mod tests {
         for secret in ["alice@example.com", "555-0123", "abcDEF_123"] {
             assert!(!text.contains(secret));
         }
+    }
+
+    #[test]
+    fn json_body_scrubbing_redacts_nested_sensitive_fields() {
+        let input = r#"{"nested":[{"password":"my-pass","credit_card":42,"session_id":false}],"profile":{"access_token":"abc","display":"Alice"}}"#;
+        let result: Value = serde_json::from_str(&scrub_body_text(input)).unwrap();
+        for key in ["password", "credit_card", "session_id"] {
+            assert_eq!(result["nested"][0][key], "[REDACTED]");
+        }
+        assert_eq!(result["profile"]["access_token"], "[REDACTED]");
+        assert_eq!(result["profile"]["display"], "Alice");
+    }
+
+    #[test]
+    fn replay_preserves_headers_and_matches_body_but_skips_missing_payload() {
+        let sandbox = farsite_testkit::TestSandbox::new("har-replay-payload");
+        let path = sandbox.path().join("capture.har");
+        let archive = json!({"log":{"entries":[
+            {"request":{"method":"POST","url":"https://example.test/export","postData":{"text":"a=1"}},
+              "response":{"status":302,"headers":[{"name":"Location","value":"/next"},{"name":"Set-Cookie","value":"sid=abc"},{"name":"Content-Length","value":"3"}],
+              "content":{"text":"abc"}}},
+            {"request":{"method":"GET","url":"https://example.test/missing"},
+              "response":{"status":200,"content":{"size":42}}}
+        ]}});
+        std::fs::write(&path, archive.to_string()).unwrap();
+        let (rules, skipped) = parse_har_to_mocks(&path, &[], false).unwrap();
+        assert_eq!((rules.len(), skipped), (1, 1));
+        assert_eq!(rules[0].extra_headers, [("Location".into(), "/next".into()), ("Set-Cookie".into(), "sid=abc".into())]);
+        assert!(rules[0].matches_request_with_body("POST", "https://example.test/export", Some(b"a=1")));
+        assert!(!rules[0].matches_request_with_body("POST", "https://example.test/export", Some(b"a=2")));
     }
 }

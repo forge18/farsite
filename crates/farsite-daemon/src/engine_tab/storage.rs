@@ -1,6 +1,7 @@
 //! Unified cross-engine cookies, local/session storage, emulation, dialogs, and init scripts.
 
 use super::{EngineTab, diag};
+use base64::Engine as _;
 use farsite_proto::{
     ActionDiagnostic, CacheStorageOp, DiagnosticCode, DialogAction, EmulateConfig, IndexedDbOp,
     IpcResponse, StorageOp, StorageScope,
@@ -44,8 +45,7 @@ impl<'a> EngineTab<'a> {
                     let val = cookies
                         .iter()
                         .find(|c| c["name"].as_str() == Some(key.as_str()))
-                        .and_then(|c| c["value"].as_str())
-                        .map(ToString::to_string);
+                        .map(|cookie| decode_cookie_value(&cookie["value"])).transpose()?.flatten();
                     Ok(IpcResponse::Json {
                         value: json!({ "key": key, "value": val, "engine": eng }),
                     })
@@ -83,10 +83,8 @@ impl<'a> EngineTab<'a> {
                             .set_partitioned_cookie(key, value, partition_key)
                             .await
                             .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?,
-                        Self::WebKit(t) => t
-                            .set_cookie(key, value)
-                            .await
-                            .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?,
+                        Self::WebKit(_) => return Err(diag(DiagnosticCode::Detached,
+                            "partitioned cookies are unsupported on WebKit")),
                     }
                     Ok(IpcResponse::Json {
                         value: json!({
@@ -202,7 +200,7 @@ impl<'a> EngineTab<'a> {
                         } \
                         return JSON.stringify({ cleared }); \
                     })()".to_string(),
-                    _ => "JSON.stringify({ note: 'use list, delete <db>, or clear for indexeddb' })".to_string(),
+                    _ => return Err(diag(DiagnosticCode::Detached, "use the indexeddb record operations for get/set; generic operations are unsupported")),
                 };
                 let raw = this
                     .eval_js(&expr, None, Duration::from_millis(2000))
@@ -239,7 +237,7 @@ impl<'a> EngineTab<'a> {
                         for (const n of names) { if (await caches.delete(n)) cleared++; } \
                         return JSON.stringify({ cleared }); \
                     })()".to_string(),
-                    _ => "JSON.stringify({ note: 'use list, delete <cache>, or clear for cache storage' })".to_string(),
+                    _ => return Err(diag(DiagnosticCode::Detached, "generic cache storage get/set is unsupported; use cache inspection")),
                 };
                 let raw = this
                     .eval_js(&expr, None, Duration::from_millis(2000))
@@ -437,30 +435,68 @@ impl<'a> EngineTab<'a> {
     }
 
     pub async fn add_init_script(&mut self, script: &str) {
+        let _ = self.add_init_script_checked(script).await;
+    }
+
+    pub(crate) async fn add_init_script_checked(&mut self, script: &str) -> Result<(), ActionDiagnostic> {
         match self {
-            Self::Chrome(t) => {
-                let _ = t.add_init_script(script).await;
-            }
-            Self::Firefox(t) => {
-                let _ = t.add_init_script(script).await;
-            }
+            Self::Chrome(t) => t.add_init_script(script).await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::Firefox(t) => t.add_init_script(script).await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
             Self::WebKit(t) => {
                 t.add_init_script(script.to_string()).await;
+                Ok(())
             }
         }
     }
 
     pub async fn clear_init_scripts(&mut self) {
+        let _ = self.clear_init_scripts_checked().await;
+    }
+
+    pub(crate) async fn clear_init_scripts_checked(&mut self) -> Result<(), ActionDiagnostic> {
         match self {
-            Self::Chrome(t) => {
-                let _ = t.clear_init_scripts().await;
-            }
-            Self::Firefox(t) => {
-                let _ = t.clear_init_scripts().await;
-            }
+            Self::Chrome(t) => t.clear_init_scripts().await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::Firefox(t) => t.clear_init_scripts().await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
             Self::WebKit(t) => {
                 t.clear_init_scripts();
+                Ok(())
             }
         }
+    }
+}
+
+fn decode_cookie_value(value: &Value) -> Result<Option<String>, ActionDiagnostic> {
+    if let Some(value) = value.as_str() {
+        return Ok(Some(value.to_owned()));
+    }
+    if let Some(raw) = value["value"].as_str() {
+        if value["type"] == "base64" {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(raw)
+                .map_err(|e| diag(DiagnosticCode::Detached, format!("invalid base64 cookie: {e}")))?;
+            return String::from_utf8(bytes).map(Some)
+                .map_err(|e| diag(DiagnosticCode::Detached, format!("cookie is not UTF-8: {e}")));
+        }
+        if value["type"] == "string" {
+            return Ok(Some(raw.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Typed protocol cookie values must survive browser storage reads.
+
+    use super::*;
+
+    #[test]
+    fn cookie_value_decodes_bidi_bytes() {
+        assert_eq!(decode_cookie_value(&json!({"type":"base64","value":"aGk="})).unwrap(), Some("hi".into()));
+        assert_eq!(decode_cookie_value(&json!({"type":"string","value":""})).unwrap(), Some(String::new()));
+        assert!(decode_cookie_value(&json!({"type":"base64","value":"!"})).is_err());
     }
 }

@@ -1,7 +1,8 @@
 //! Polite multi-page crawler (`farsite crawl`), RFC 9309 `robots.txt` parser,
 //! and sitemap / broken-link inventory (`farsite links --check-broken --sitemap`).
 
-use farsite_net::NetClient;
+use farsite_net::{NetClient, NetError, NetResponse};
+use farsite_proto::HttpPolicy;
 use farsite_proto::ReadFormat;
 use farsite_semantic::{
     ExtractedLink, extract_html_readability_and_links, resolve_url, url_origin,
@@ -230,6 +231,95 @@ fn crawl_allowed(rules: &RobotsRules, url: &str) -> bool {
         && rules.is_allowed(&path_and_query(url))
 }
 
+// NetClient enforces origin policy before every transport redirect. Scope the
+// policy to this request and restore it even if the crawl future is cancelled.
+struct CrawlOriginGuard<'a> {
+    net: &'a NetClient,
+    previous: HttpPolicy,
+}
+
+impl Drop for CrawlOriginGuard<'_> {
+    fn drop(&mut self) {
+        self.net.set_policy(self.previous.clone());
+    }
+}
+
+async fn crawl_get(
+    net: &NetClient,
+    url: &str,
+    restrict_origin: bool,
+) -> Result<NetResponse, NetError> {
+    let previous = net.policy();
+    previous.check("GET", url).map_err(NetError::PolicyBlocked)?;
+    let _guard = if restrict_origin {
+        let origin = crawl_origin(url).ok_or_else(|| NetError::Redirect("invalid HTTP URL".into()))?;
+        let mut scoped = previous.clone();
+        scoped.allow_origins = vec![origin];
+        net.set_policy(scoped);
+        Some(CrawlOriginGuard { net, previous })
+    } else {
+        None
+    };
+    net.get(url).await
+}
+
+enum CrawlFetchError {
+    Robots(String),
+    Other(String, String),
+}
+
+async fn fetch_crawl_page(
+    net: &NetClient,
+    robots: &mut HashMap<String, OriginRobots>,
+    mut url: String,
+    allowed_origin: Option<&str>,
+    respect_robots: bool,
+) -> Result<NetResponse, CrawlFetchError> {
+    for hop in 0..=10 {
+        let Some(origin) = crawl_origin(&url) else {
+            return Err(CrawlFetchError::Other(url, "invalid HTTP URL".into()));
+        };
+        if allowed_origin.is_some_and(|allowed| allowed != origin) {
+            return Err(CrawlFetchError::Other(url, "cross-origin redirect".into()));
+        }
+        if respect_robots {
+            let entry = robots_for_origin(net, robots, &origin).await;
+            if !crawl_allowed(&entry.rules, &url) {
+                return Err(CrawlFetchError::Robots(url));
+            }
+            tokio::time::sleep_until(entry.next_fetch).await;
+        }
+        // Prevent the transport following a cross-origin redirect without
+        // either the caller's permitted origin or a fresh robots check.
+        let response = crawl_get(net, &url, allowed_origin.is_some() || respect_robots).await;
+        if let Some(entry) = robots.get_mut(&origin) {
+            entry.next_fetch = Instant::now()
+                + Duration::from_secs_f64(entry.rules.crawl_delay_secs.unwrap_or_default());
+        }
+        let response = response.map_err(|e| CrawlFetchError::Other(url.clone(), e.to_string()))?;
+        let final_url = strip_fragment(&response.final_url);
+        if respect_robots && final_url != url {
+            let entry = robots_for_origin(net, robots, &origin).await;
+            if !crawl_allowed(&entry.rules, &final_url) {
+                return Err(CrawlFetchError::Robots(final_url));
+            }
+        }
+        if matches!(response.status, 301 | 302 | 303 | 307 | 308)
+            && let Some((_, location)) = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("location"))
+        {
+            if hop == 10 {
+                return Err(CrawlFetchError::Other(url, "too many redirects".into()));
+            }
+            let next = Url::parse(&final_url).ok().and_then(|base| base.join(location).ok())
+                .ok_or_else(|| CrawlFetchError::Other(url.clone(), "invalid redirect URL".into()))?;
+            url = strip_fragment(next.as_str());
+            continue;
+        }
+        return Ok(response);
+    }
+    unreachable!("redirect loop is bounded")
+}
+
 pub async fn run_polite_crawl(
     net: &NetClient,
     start_url: &str,
@@ -259,23 +349,8 @@ pub async fn run_polite_crawl(
             break;
         }
         let Some((url, depth)) = queue.pop_front() else { break };
-        let Some(page_origin) = crawl_origin(&url) else {
-            errors.push(json!({ "url": url, "depth": depth, "error": "invalid HTTP URL" }));
-            continue;
-        };
-        if respect_robots {
-            let entry = robots_for_origin(net, &mut robots, &page_origin).await;
-            if !crawl_allowed(&entry.rules, &url) {
-                skipped_by_robots.push(url);
-                continue;
-            }
-            tokio::time::sleep_until(entry.next_fetch).await;
-        }
-        let response = net.get(&url).await;
-        if let Some(entry) = robots.get_mut(&page_origin) {
-            entry.next_fetch = Instant::now()
-                + Duration::from_secs_f64(entry.rules.crawl_delay_secs.unwrap_or_default());
-        }
+        let allowed_origin = origin.as_deref().filter(|_| same_origin);
+        let response = fetch_crawl_page(net, &mut robots, url.clone(), allowed_origin, respect_robots).await;
         match response {
             Ok(resp) => {
                 let final_url = strip_fragment(&resp.final_url);
@@ -286,18 +361,6 @@ pub async fn run_polite_crawl(
                 if same_origin && origin.as_deref() != Some(&final_origin) {
                     errors.push(json!({ "url": url, "depth": depth, "error": "cross-origin redirect" }));
                     continue;
-                }
-                if respect_robots && final_url != url {
-                    let entry = robots_for_origin(net, &mut robots, &final_origin).await;
-                    if let Some(delay) = entry.rules.crawl_delay_secs
-                        && delay <= MAX_CRAWL_DELAY_SECS
-                    {
-                        entry.next_fetch = Instant::now() + Duration::from_secs_f64(delay);
-                    }
-                    if !crawl_allowed(&entry.rules, &final_url) {
-                        skipped_by_robots.push(final_url);
-                        continue;
-                    }
                 }
                 if resp.status >= 400 {
                     errors.push(json!({ "url": final_url, "depth": depth, "status": resp.status, "error": "HTTP error" }));
@@ -329,8 +392,11 @@ pub async fn run_polite_crawl(
                     content: report.content,
                 });
             }
-            Err(e) => {
-                errors.push(json!({ "url": url, "depth": depth, "error": e.to_string() }));
+            Err(CrawlFetchError::Robots(url)) => {
+                skipped_by_robots.push(url);
+            }
+            Err(CrawlFetchError::Other(url, error)) => {
+                errors.push(json!({ "url": url, "depth": depth, "error": error }));
             }
         }
     }
@@ -355,12 +421,30 @@ pub async fn enrich_links_report(
     check_broken: bool,
     include_sitemap: bool,
 ) -> Value {
+    enrich_links_report_with_cookies(
+        net, page_url, links, check_broken, include_sitemap, &HashMap::new(),
+    ).await
+}
+
+pub(crate) async fn enrich_links_report_with_cookies(
+    net: &NetClient,
+    page_url: &str,
+    links: Vec<ExtractedLink>,
+    check_broken: bool,
+    include_sitemap: bool,
+    cookies: &HashMap<String, Vec<(String, String)>>,
+) -> Value {
     let mut link_rows: Vec<Value> = Vec::with_capacity(links.len());
     let mut broken_count = 0usize;
 
     for l in links {
         if check_broken {
-            let (status, broken, error) = check_single_link(net, &l.href).await;
+            let headers = cookies.get(&l.href).filter(|pairs| !pairs.is_empty())
+                .map(|pairs| vec![("Cookie".into(), pairs.iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect::<Vec<_>>().join("; "))])
+                .unwrap_or_default();
+            let (status, broken, error) = check_single_link(net, &l.href, &headers).await;
             if broken {
                 broken_count += 1;
             }
@@ -418,9 +502,11 @@ pub async fn enrich_links_report(
     })
 }
 
-async fn check_single_link(net: &NetClient, url: &str) -> (Option<u16>, bool, Option<String>) {
-    match net.fetch("HEAD", url, &[], None).await {
-        Ok(r) if r.status == 405 || r.status == 501 => match net.get(url).await {
+async fn check_single_link(
+    net: &NetClient, url: &str, headers: &[(String, String)],
+) -> (Option<u16>, bool, Option<String>) {
+    match net.fetch("HEAD", url, headers, None).await {
+        Ok(r) if r.status == 405 || r.status == 501 => match net.fetch("GET", url, headers, None).await {
             Ok(g) => (Some(g.status), g.status >= 400, None),
             Err(e) => (None, true, Some(e.to_string())),
         },
@@ -431,7 +517,7 @@ async fn check_single_link(net: &NetClient, url: &str) -> (Option<u16>, bool, Op
 
 async fn fetch_robots(net: &NetClient, origin: &str) -> RobotsRules {
     let url = format!("{origin}/robots.txt");
-    match net.get(&url).await {
+    match crawl_get(net, &url, true).await {
         Ok(resp) if (200..300).contains(&resp.status) => RobotsRules::parse(&resp.text(), "farsite"),
         // RFC 9309: 4xx is unavailable; server/network failures are unreachable.
         Ok(resp) if (400..500).contains(&resp.status) => RobotsRules::default(),
@@ -473,5 +559,22 @@ mod tests {
     fn robots_path_includes_query_even_without_explicit_slash() {
         assert_eq!(path_and_query("https://example.test?secret=1#fragment"), "/?secret=1");
         assert_eq!(crawl_origin("https://EXAMPLE.test:443/a"), Some("https://example.test".into()));
+    }
+
+    #[tokio::test]
+    async fn crawl_checks_robots_before_following_mock_redirect() {
+        let net = NetClient::new().unwrap();
+        net.set_offline(true);
+        net.add_mock(farsite_net::MockRule::new(
+            "https://example.test/robots.txt", 200, "text/plain",
+            b"User-agent: *\nDisallow: /private".to_vec(),
+        ));
+        net.add_mock(farsite_net::MockRule::new(
+            "https://example.test/start", 302, "text/html", Vec::new(),
+        ).with_extra_headers(vec![("Location".into(), "/private".into())]));
+        let report = run_polite_crawl(&net, "https://example.test/start", 3, 1, true, true, ReadFormat::Md).await;
+        assert_eq!(report["skipped_by_robots"], json!(["https://example.test/private"]));
+        assert!(!net.history().iter().any(|exchange| exchange.url.ends_with("/private")));
+        assert!(net.policy().is_empty());
     }
 }

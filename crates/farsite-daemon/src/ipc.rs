@@ -49,8 +49,21 @@ impl From<IpcRequest> for WireRequest {
 /// The startup lock serializes CLI auto-start attempts. The separate lifetime lock
 /// lets the spawned daemon claim ownership while its parent holds the startup lock.
 pub fn open_socket_lock(socket: &Path, suffix: &str) -> std::io::Result<File> {
-    if let Some(parent) = socket.parent() {
-        std::fs::create_dir_all(parent)?;
+    {
+        let parent = socket.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        crate::crypto::create_owner_only_dir(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata = std::fs::symlink_metadata(parent)?;
+            if !metadata.is_dir() || metadata.permissions().mode() & 0o022 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "socket parent must be a private directory",
+                ));
+            }
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
     let mut path = socket.as_os_str().to_os_string();
     path.push(suffix);
@@ -96,14 +109,6 @@ impl DaemonServer {
         if socket_path.exists() {
             std::fs::remove_file(&socket_path)?;
         }
-        #[cfg(unix)]
-        if let Some(parent) = socket_path.parent()
-            && socket_path == default_socket_path()
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-
         let (tx, mut rx) = mpsc::unbounded_channel::<EngineJob>();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let ipc_handle = spawn_ipc_listener(&socket_path, tx.clone()).await?;
@@ -299,10 +304,9 @@ async fn spawn_ipc_listener(
     let addr = listener.local_addr()?;
     let token_bytes = crate::crypto::random_bytes::<32>().map_err(std::io::Error::other)?;
     let auth_token = Arc::new(crate::crypto::hex_encode(&token_bytes));
-    let tmp_path = socket_path.with_extension("tmp");
-    std::fs::write(&tmp_path, format!("{addr} {auth_token}"))?;
-    let _ = std::fs::remove_file(socket_path);
-    std::fs::rename(&tmp_path, socket_path)?;
+    crate::crypto::write_owner_only_file(
+        socket_path, format!("{addr} {auth_token}").as_bytes(), false,
+    )?;
     Ok(tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {

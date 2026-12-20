@@ -25,6 +25,20 @@ pub async fn apply_session_policy_and_transport(
     req: &farsite_proto::IpcRequest,
 ) -> Result<(), ActionDiagnostic> {
     let opts = &req.options;
+    let has_existing_tabs = match opts.engine {
+        farsite_proto::EngineKind::Chrome => !session.chrome_tabs.is_empty(),
+        farsite_proto::EngineKind::Firefox => !session.firefox_tabs.is_empty(),
+        farsite_proto::EngineKind::Webkit => !session.webkit_tabs.is_empty(),
+    };
+    if has_existing_tabs
+        && (opts.proxy.is_some() || !opts.proxy_bypass.is_empty() || opts.ignore_https_errors)
+        && (!matches!(req.command, farsite_proto::IpcCommand::Open { .. }
+            | farsite_proto::IpcCommand::Tab { op: farsite_proto::TabOp::New { .. } })
+            || opts.engine == farsite_proto::EngineKind::Webkit)
+    {
+        return Err(bridge_diag(DiagnosticCode::BlockedByGuardrail,
+            "proxy and TLS settings require opening a tab on a new browser host"));
+    }
     let mut policy = session.net.policy();
     for origin in &opts.http_policy.allow_origins {
         if !policy.allow_origins.contains(origin) {
@@ -91,6 +105,10 @@ pub fn check_open_preconditions(
     if let Err(reason) = session.net.policy().check("GET", url) {
         return Err(bridge_diag(DiagnosticCode::BlockedByGuardrail, reason));
     }
+    check_tab_capacity(session, max_tabs)
+}
+
+pub(crate) fn check_tab_capacity(session: &Session, max_tabs: usize) -> Result<(), ActionDiagnostic> {
     if session.total_tab_count() >= max_tabs {
         return Err(bridge_diag(
             DiagnosticCode::BlockedByGuardrail,
@@ -126,6 +144,65 @@ pub fn load_optional_storage_state(state_path: Option<&str>) -> Option<BrowserSt
     state_path
         .and_then(|p| std::fs::read_to_string(farsite_proto::normalize_os_path(p)).ok())
         .and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+/// Construct a local, intercepted document on the destination origin. Only use
+/// it in a fresh browser context with native request interception.
+pub(crate) fn origin_bootstrap(
+    url: &str,
+) -> Result<(String, farsite_net::MockRule), ActionDiagnostic> {
+    let parsed = url::Url::parse(url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .ok_or_else(|| bridge_diag(DiagnosticCode::InvalidQuery,
+            "origin-bound emulation requires an HTTP(S) destination"))?;
+    let nonce = crate::crypto::random_bytes::<16>()
+        .map_err(|e| bridge_diag(DiagnosticCode::Detached, e))?;
+    let url = format!("{}/.farsite-bootstrap-{}", parsed.origin().ascii_serialization(),
+        crate::crypto::hex_encode(&nonce));
+    let mut rule = farsite_net::MockRule::new(
+        &url, 200, "text/html", br#"<!doctype html><title>Farsite bootstrap</title><link rel="icon" href="data:,">"#.to_vec(),
+    ).with_method("GET").with_extra_headers(vec![
+        ("Cache-Control".into(), "no-store".into()),
+        ("Content-Security-Policy".into(), "default-src 'none'; img-src data:".into()),
+        ("Referrer-Policy".into(), "no-referrer".into()),
+    ]);
+    // Abort incidental requests, including browser favicon retrieval. Session
+    // routes are installed only after this bootstrap has been removed.
+    rule.strict_unmatched_abort = true;
+    Ok((url, rule))
+}
+
+pub(crate) async fn finish_origin_bootstrap(
+    mut tab: crate::engine_tab::EngineTab<'_>,
+    bootstrap_url: &str,
+    net: &farsite_net::NetClient,
+) -> Result<(), ActionDiagnostic> {
+    let hits = tab.route_hits(Some(bootstrap_url)).await;
+    if hits.get(bootstrap_url).copied().unwrap_or(0) == 0
+        || tab.url() != bootstrap_url
+        || tab.unroute(Some(bootstrap_url)).await != 1
+    {
+        return Err(bridge_diag(DiagnosticCode::Detached,
+            "failed to verify and remove the intercepted bootstrap document"));
+    }
+    for rule in net.mocks() {
+        tab.add_mock(rule).await?;
+    }
+    Ok(())
+}
+
+/// An explicitly requested storage state must be readable and valid.
+pub(crate) fn load_optional_storage_state_checked(
+    state_path: Option<&str>,
+) -> Result<Option<BrowserStorageState>, ActionDiagnostic> {
+    state_path.map(|path| {
+        let norm = farsite_proto::normalize_os_path(path);
+        let raw = std::fs::read_to_string(&norm)
+            .map_err(|e| bridge_diag(DiagnosticCode::Detached, format!("read storage state '{path}': {e}")))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| bridge_diag(DiagnosticCode::Detached, format!("parse storage state '{path}': {e}")))
+    }).transpose()
 }
 
 /// Build the unified tab-summary array across external engines.
