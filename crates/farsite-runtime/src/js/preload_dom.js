@@ -331,6 +331,23 @@
           const listeners = types.get(key);
           if (!listeners.has(listener)) listeners.set(listener, new Set());
           listeners.get(listener).add(listenerCapture(options));
+          const captures = listenerCapture(options);
+          if (options && typeof options === "object" && options.once) {
+            const wrapped = function (...args) {
+              try { origRemove.call(this, type, listener, options); } catch (_) {}
+              const current = listenerMap.get(this)?.get(String(type))?.get(listener);
+              if (current) { current.delete(captures); if (!current.size) listenerMap.get(this).get(String(type)).delete(listener); }
+              return typeof listener === "function" ? listener.apply(this, args) : listener.handleEvent.apply(listener, args);
+            };
+            origRemove.call(this, type, listener, options);
+            origAdd.call(this, type, wrapped, options);
+            listeners.get(listener).delete(captures);
+            listeners.get(wrapped).add(captures);
+          }
+          if (options?.signal) options.signal.addEventListener("abort", () => {
+            const current = listenerMap.get(this)?.get(String(type))?.get(listener);
+            if (current) { current.delete(listenerCapture(options)); if (!current.size) listenerMap.get(this).get(String(type)).delete(listener); }
+          }, { once: true });
         }
       } catch (_) {}
       return result;
@@ -854,7 +871,9 @@
       }
 
       const isPasswordInput = tag === "input" && String(el.type || "").toLowerCase() === "password";
-      const attrs = [];
+      const attrs = [["base_uri", el.baseURI || document.baseURI || ""]];
+      const root = el.getRootNode && el.getRootNode();
+      if (root && root.host) attrs.push(["shadow_root_id", ensureId(root.host)]);
       for (const a of el.attributes || []) {
         const av = isPasswordInput && a.name.toLowerCase() === "value" && a.value ? "[REDACTED]" : a.value;
         attrs.push([a.name, av]);
@@ -1827,7 +1846,7 @@
     globalThis.clearTimeout = clearClockTimer;
     globalThis.setInterval = function (fn, delay, ...args) {
       const id = clkNextId++;
-      const ms = Math.max(10, Number(delay) || 10);
+      const ms = Math.max(1, Number(delay || 0));
       clkTimers.set(id, { fn, args, due: clkNow + ms, interval: ms });
       return id;
     };
@@ -1917,6 +1936,7 @@
           interval_ms: t.interval,
         }))
         .sort((a, b) => a.due_in_ms - b.due_in_ms);
+      for (const id of clkRafs.keys()) list.push({ id, kind: "raf", due_in_ms: 0, interval_ms: null });
       return JSON.stringify({ frozen: clkActive, now_ms: now, timers: list });
     },
     next() {
@@ -1925,6 +1945,7 @@
       for (const t of clkTimers.values()) {
         if (nextDue === null || t.due < nextDue) nextDue = t.due;
       }
+      if (clkRafs.size && nextDue === null) nextDue = clkNow;
       if (nextDue === null) {
         return JSON.stringify({ frozen: true, now_ms: clkNow, jumped_ms: 0, fired: 0, truncated: false, pending_timers: 0 });
       }
@@ -1992,8 +2013,10 @@
           }));
         }
         clkRafs.clear();
-        globalThis.Date = OrigDate;
-        if (globalThis.performance) globalThis.performance.now = origPerfNow;
+        const wallOffset = clkNow - OrigDate.now();
+        const perfOffset = clkPerfNow - origPerfNow();
+        globalThis.Date = class extends OrigDate { constructor(...args) { super(...(args.length ? args : [OrigDate.now() + wallOffset])); } static now() { return OrigDate.now() + wallOffset; } };
+        if (globalThis.performance) globalThis.performance.now = () => origPerfNow() + perfOffset;
         if (typeof origAbortTimeout === "function") globalThis.AbortSignal.timeout = origAbortTimeout;
         // Keep the cancellation wrappers for migrated and expired virtual handles.
         globalThis.setTimeout = origSetTimeout;
