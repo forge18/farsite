@@ -105,16 +105,5 @@ pub fn format_response_with_fields(
 
 /// Recognize command-result failures even when inline capture/listen wraps the result.
 pub(crate) fn response_value_failed(value: &serde_json::Value) -> bool {
-    value["status"] == "error"
-        || value["ok"] == false
-        || value["passed"] == false
-        || value["replayed"] == false
-        || value.get("error").is_some_and(|error| !error.is_null())
-        || value.get("diagnostic").is_some_and(|d| !d.is_null())
-        || value["expectations"].as_array().is_some_and(|items| {
-            items.iter().any(|item| item["passed"] == false)
-        })
-        || value.get("result").is_some_and(response_value_failed)
-        || value.get("value").is_some_and(response_value_failed)
-        || value.get("diff").is_some_and(response_value_failed)
+    IpcResponse::Json { value: value.clone() }.is_failure()
 }

@@ -178,14 +178,12 @@ pub fn record_trace_step(
     }
     let active_url =
         EngineTab::from_session(session, preferred_engine).ok().map(|t| t.url());
-    let (_, summary, error) = match resp {
+    let (summary, error) = match resp {
         IpcResponse::Error { diagnostic } => (
-            false,
             None,
             Some(format!("{:?}: {}", diagnostic.code, diagnostic.message)),
         ),
         IpcResponse::Diff { diff, diagnostic } => (
-            diagnostic.is_none(),
             Some(format!(
                 "+{} ~{} -{}",
                 diff.added.len(),
@@ -195,29 +193,17 @@ pub fn record_trace_step(
             diagnostic.as_ref().map(|d| d.message.clone()),
         ),
         IpcResponse::Map(map) => (
-            true,
             Some(format!("url={} regions={}", map.url, map.regions.len())),
             None,
         ),
-        IpcResponse::Json { value } => {
-            let passed = value.get("passed").and_then(|v| v.as_bool());
-            if passed == Some(false) {
-                (
-                    false,
-                    None,
-                    value
-                        .get("detail")
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string),
-                )
-            } else {
-                (true, None, None)
-            }
-        }
-        _ => (true, None, None),
+        IpcResponse::Json { value } => (
+            None,
+            value.get("detail").and_then(|v| v.as_str()).filter(|_| resp.is_failure()).map(ToString::to_string),
+        ),
+        _ => (None, None),
     };
     if let Some(rec) = session.trace_recording.as_mut() {
-        let ok = !crate::dispatch::batch_response_failed(resp);
+        let ok = !resp.is_failure();
         rec.push(command, duration_ms, ok, active_url, summary,
             error.or_else(|| (!ok).then(|| "command failed".into())));
     }
@@ -301,7 +287,11 @@ pub(crate) async fn verify_live_vault_target(
         IpcCommand::Vault { op: VaultOp::Fill { target, .. } | VaultOp::FillTotp { target, .. } } => target,
         _ => return Err(diag_err(DiagnosticCode::InvalidQuery, "invalid vault fill")),
     };
-    let frame_override = req.options.frame.or(session.active_frame);
+    let active = EngineTab::from_session(session, req.options.engine).ok()
+        .map(|tab| (tab.tab_id(), tab.snapshot().doc_epoch));
+    let frame_override = req.options.frame.or_else(|| {
+        active.and_then(|(id, epoch)| session.active_frame_for_tab(id, epoch))
+    });
     let mut tab = EngineTab::from_session(session, req.options.engine)?;
     let before = tab.snapshot();
     let blocked = || diag_err(DiagnosticCode::BlockedByGuardrail, "vault target frame cannot be verified");

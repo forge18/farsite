@@ -230,6 +230,8 @@ pub enum AssertSubcommand {
         url_pattern: String,
         expected: usize,
     },
+    #[command(external_subcommand)]
+    External(Vec<String>),
 }
 
 #[derive(Debug, Subcommand)]

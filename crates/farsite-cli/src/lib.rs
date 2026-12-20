@@ -80,32 +80,8 @@ pub fn run_with_transport_status<T: DaemonTransport>(
 #[cfg(test)]
 mod tests;
 
-fn response_failed(response: &IpcResponse, command: &Commands) -> bool {
-    match response {
-        IpcResponse::Diff { diff, diagnostic } => diagnostic.is_some() || diff.expectations.iter().any(|e| !e.passed),
-        IpcResponse::Json { value } => {
-            let mut result = value;
-            loop {
-                if result["expectations"].as_array().is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|item| item["passed"].as_bool() == Some(false))
-                }) || (matches!(command, Commands::Batch { .. }) && result["ok"] == false)
-                    || (matches!(command, Commands::Replay { .. }) && result["replayed"] == false)
-                    || (matches!(command, Commands::Assert(_)) && result["passed"] == false)
-                    || result.get("diagnostic").is_some_and(|d| !d.is_null())
-                {
-                    return true;
-                }
-                match result.get("result") {
-                    Some(inner) => result = inner,
-                    None => return false,
-                }
-            }
-        }
-        IpcResponse::Error { .. } => true,
-        _ => false,
-    }
+fn response_failed(response: &IpcResponse, _command: &Commands) -> bool {
+    response.is_failure()
 }
 
 
@@ -141,15 +117,19 @@ mod outcome_tests {
     }
 
     #[test]
-    fn batch_and_replay_failure_reports_exit_unsuccessfully() {
+    fn batch_failure_reports_exit_unsuccessfully() {
         let batch = Cli::parse_from(["farsite", "batch", "--file", "steps.json"]);
-        let replay = Cli::parse_from(["farsite", "replay", "recipe.json"]);
         assert!(response_failed(
             &IpcResponse::Json {
                 value: json!({"ok": false})
             },
             &batch.command
         ));
+    }
+
+    #[test]
+    fn replay_failure_reports_exit_unsuccessfully() {
+        let replay = Cli::parse_from(["farsite", "replay", "recipe.json"]);
         assert!(response_failed(
             &IpcResponse::Json {
                 value: json!({"replayed": false})

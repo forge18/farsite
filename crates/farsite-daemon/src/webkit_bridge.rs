@@ -2,7 +2,7 @@
 //! when `--engine webkit` is active, reusing the exact same semantic, paint, and guardrail crates.
 
 use crate::external_bridge::{
-    check_open_preconditions, check_tab_capacity, finish_origin_bootstrap, load_optional_storage_state_checked, origin_bootstrap, resolve_open_profile, tab_list_entries,
+    check_open_preconditions, check_tab_capacity, finish_origin_bootstrap, load_optional_storage_state_checked, origin_bootstrap, register_webkit_tab, resolve_open_profile, tab_list_entries,
 };
 use crate::session_state::Session;
 use farsite_proto::{
@@ -282,8 +282,7 @@ pub async fn handle_webkit_request(
                         session.masked_tabs.insert(tid);
                     }
                     session.webkit_external = Some((client.base_url().to_string(), client));
-                    session.webkit_tabs.insert(tid, tab);
-                    session.active_webkit_tab = Some(tid);
+                    register_webkit_tab(session, tid, tab);
                     IpcResponse::Map(map)
                 }
                 Err(e) => {
@@ -322,13 +321,8 @@ pub async fn handle_webkit_request(
                     diagnostic: diag_err(DiagnosticCode::BlockedByGuardrail, reason),
                 };
             }
-            if session.total_tab_count() >= max_tabs {
-                return IpcResponse::Error {
-                    diagnostic: diag_err(
-                        DiagnosticCode::BlockedByGuardrail,
-                        format!("session '{}' reached max_tabs_per_session ({max_tabs})", session.id),
-                    ),
-                };
+            if let Err(diagnostic) = check_tab_capacity(session, max_tabs) {
+                return IpcResponse::Error { diagnostic };
             }
             let target_url = if url.is_empty() { "about:blank".to_string() } else { url };
             let client = match host
@@ -365,8 +359,7 @@ pub async fn handle_webkit_request(
             {
                 Ok(tab) => {
                     let map = tab.graph().region_map();
-                    session.webkit_tabs.insert(tid, tab);
-                    session.active_webkit_tab = Some(tid);
+                    register_webkit_tab(session, tid, tab);
                     IpcResponse::Json {
                         value: json!({
                             "tab_id": tid,
@@ -391,7 +384,8 @@ pub async fn handle_webkit_request(
         }
         IpcCommand::Tab { op: TabOp::Switch { tab } } => {
             if session.webkit_tabs.contains_key(&tab) {
-                session.active_webkit_tab = Some(tab);
+                let activated = session.activate_tab(farsite_proto::EngineKind::Webkit, tab);
+                debug_assert!(activated);
                 let map = session.webkit_tabs[&tab].graph().region_map();
                 IpcResponse::Map(map)
             } else {
@@ -453,8 +447,7 @@ pub async fn handle_webkit_request(
                 session.net.mocks(), Some(&st), &session.init_scripts, &extra_headers,
             ).await {
                 Ok(tab) => {
-                    session.webkit_tabs.insert(tid, tab);
-                    session.active_webkit_tab = Some(tid);
+                    register_webkit_tab(session, tid, tab);
                     IpcResponse::Text { content: format!("loaded WebKit storage state from {path}") }
                 }
                 Err(e) => IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()) },
@@ -499,8 +492,7 @@ pub async fn handle_webkit_request(
             ).await {
                 Ok(tab) => {
                     let map = tab.graph().region_map();
-                    session.webkit_tabs.insert(tid, tab);
-                    session.active_webkit_tab = Some(tid);
+                    register_webkit_tab(session, tid, tab);
                     IpcResponse::Json { value: json!({ "forked_from": name, "tab_id": tid, "url": map.url, "engine": "webkit" }) }
                 }
                 Err(e) => IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()) },
@@ -544,8 +536,7 @@ pub async fn handle_webkit_request(
             ).await {
                 Ok(tab) => {
                     let map = tab.graph().region_map();
-                    session.webkit_tabs.insert(tid, tab);
-                    session.active_webkit_tab = Some(tid);
+                    register_webkit_tab(session, tid, tab);
                     IpcResponse::Map(map)
                 }
                 Err(e) => IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()) },

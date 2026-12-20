@@ -3,6 +3,18 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn response_failure_finds_wrapped_expectation_and_batch_failures() {
+    for value in [
+        json!({"expectations": [{"passed": false}]}),
+        json!({"result": {"failed": true}, "capture": {}}),
+        json!({"metadata": {"listen": {"wrapped": {"failed": true}}}}),
+        json!({"steps": [{"ok": false}], "all_ok": false}),
+    ] {
+        assert!(IpcResponse::Json { value }.is_failure());
+    }
+}
+
+#[test]
 fn snapshot_ref_roundtrip() {
     let r = SnapshotRef::new(4, 12);
     assert_eq!(r.to_string(), "@g4:e12");

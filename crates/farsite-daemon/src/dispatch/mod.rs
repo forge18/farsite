@@ -30,25 +30,9 @@ pub async fn try_dispatch_unified(
     max_tabs: usize,
     default_viewport: (u32, u32),
 ) -> Option<IpcResponse> {
-    let dispatch = dispatch_unified(
+    dispatch_unified(
         session, engine, req, sem_opts, settle_timeout, max_tabs, default_viewport,
-    );
-    // Assertions manage their own retry deadline so the final failed assertion survives.
-    if let Some(ms) = req.options.timeout_ms.filter(|ms| *ms > 0)
-        && !matches!(req.command,
-            IpcCommand::Assert { .. } | IpcCommand::Net { op: farsite_proto::NetOp::Mock { .. }
-                | farsite_proto::NetOp::Intercept { .. } | farsite_proto::NetOp::Unroute { .. }
-                | farsite_proto::NetOp::HeadersSet { .. } | farsite_proto::NetOp::HeadersClear
-                | farsite_proto::NetOp::ReplayHar { .. } })
-    {
-        tokio::time::timeout(Duration::from_millis(ms), dispatch).await.unwrap_or_else(|_| {
-            Some(IpcResponse::Error {
-                diagnostic: diag(DiagnosticCode::SettleTimeout, format!("request timed out after {ms}ms")),
-            })
-        })
-    } else {
-        dispatch.await
-    }
+    ).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -200,21 +184,32 @@ pub(super) fn diag(code: DiagnosticCode, message: impl Into<String>) -> ActionDi
     }
 }
 
-/// Resolve a declarative step against completed batch results and inherit omitted options.
-/// Legacy command-only steps continue to use the batch's request options.
-pub fn resolve_batch_step(
+/// Typed command and inherited options prepared before batch routing.
+#[derive(Debug, Clone)]
+pub struct PreparedBatchStep {
+    pub command: IpcCommand,
+    pub options: RequestOptions,
+    references: Vec<(String, String)>,
+}
+
+pub fn prepare_batch_step(
     command: IpcCommand,
     base: &RequestOptions,
-    results: &[serde_json::Value],
-) -> Result<IpcRequest, ActionDiagnostic> {
-    let mut options = base.clone();
-    let command = match command {
-        IpcCommand::BatchStep(mut step) => {
-            substitute_batch_refs(&mut step.command, results)?;
-            let command: IpcCommand = serde_json::from_value(step.command)
+) -> Result<PreparedBatchStep, ActionDiagnostic> {
+    let (command, options, references) = match command {
+        IpcCommand::BatchStep(step) => {
+            let mut raw = step.command;
+            let mut references = Vec::new();
+            encode_batch_refs(&mut raw, &mut references);
+            let command: IpcCommand = serde_json::from_value(raw)
                 .map_err(|error| diag(DiagnosticCode::InvalidQuery, format!("invalid batch step: {error}")))?;
-            if matches!(command, IpcCommand::BatchStep(_)) {
-                return Err(diag(DiagnosticCode::InvalidQuery, "nested batch step"));
+            let mut options = base.clone();
+            options.session = step.options.session.or(options.session);
+            options.state_path = step.options.state_path.or(options.state_path);
+            options.proxy = step.options.proxy.or(options.proxy);
+            options.mask_untrusted |= step.options.mask_untrusted;
+            if step.options.http_policy != farsite_proto::HttpPolicy::default() {
+                options.http_policy = step.options.http_policy;
             }
             options.engine = step.options.engine.unwrap_or(options.engine);
             options.dry_run |= step.options.dry_run;
@@ -222,11 +217,53 @@ pub fn resolve_batch_step(
             options.expect.extend(step.options.expect);
             options.frame = step.options.frame.or(options.frame);
             options.timeout_ms = step.options.timeout_ms.or(options.timeout_ms);
-            command
+            (command, options, references)
         }
-        command => command,
+        command => (command, base.clone(), Vec::new()),
     };
-    Ok(IpcRequest { command, options })
+    if matches!(command, IpcCommand::BatchStep(_)) {
+        return Err(diag(DiagnosticCode::InvalidQuery, "nested batch step"));
+    }
+    Ok(PreparedBatchStep { command, options, references })
+}
+
+pub fn resolve_batch_step(
+    prepared: PreparedBatchStep,
+    results: &[serde_json::Value],
+) -> Result<IpcRequest, ActionDiagnostic> {
+    let mut raw = serde_json::to_value(prepared.command)
+        .map_err(|error| diag(DiagnosticCode::InvalidQuery, format!("invalid batch step: {error}")))?;
+    for (sentinel, variable) in prepared.references {
+        replace_batch_ref(&mut raw, &sentinel, &variable);
+    }
+    substitute_batch_refs(&mut raw, results)?;
+    let command = serde_json::from_value(raw)
+        .map_err(|error| diag(DiagnosticCode::InvalidQuery, format!("invalid batch step: {error}")))?;
+    Ok(IpcRequest { command, options: prepared.options })
+}
+
+fn encode_batch_refs(value: &mut serde_json::Value, references: &mut Vec<(String, String)>) {
+    match value {
+        serde_json::Value::String(raw) if raw == "$last_ref" || raw.strip_prefix("$step")
+            .and_then(|value| value.strip_suffix(".ref"))
+            .is_some_and(|index| index.parse::<usize>().is_ok_and(|index| index > 0)) => {
+                let sentinel = format!("@g0:e{}", references.len());
+                references.push((sentinel.clone(), raw.clone()));
+                *raw = sentinel;
+            }
+        serde_json::Value::Array(values) => values.iter_mut().for_each(|item| encode_batch_refs(item, references)),
+        serde_json::Value::Object(values) => values.values_mut().for_each(|item| encode_batch_refs(item, references)),
+        _ => {}
+    }
+}
+
+fn replace_batch_ref(value: &mut serde_json::Value, sentinel: &str, variable: &str) {
+    match value {
+        serde_json::Value::String(raw) if raw == sentinel => *raw = variable.into(),
+        serde_json::Value::Array(values) => values.iter_mut().for_each(|item| replace_batch_ref(item, sentinel, variable)),
+        serde_json::Value::Object(values) => values.values_mut().for_each(|item| replace_batch_ref(item, sentinel, variable)),
+        _ => {}
+    }
 }
 
 fn substitute_batch_refs(
@@ -276,27 +313,6 @@ fn batch_result_ref(result: &serde_json::Value) -> Option<String> {
         }
     }
     find_ref(response).map(|reference| reference.to_string())
-}
-
-/// A semantic assertion or expectation can fail in a successful IPC response, including
-/// a response carrying inline capture or listen data.
-pub fn batch_response_failed(response: &IpcResponse) -> bool {
-    fn failed(value: &serde_json::Value) -> bool {
-        value["ok"] == false || value["passed"] == false || value["replayed"] == false
-            || value.get("diagnostic").is_some_and(|diagnostic| !diagnostic.is_null())
-            || value["expectations"].as_array().is_some_and(|items| {
-                items.iter().any(|item| item["passed"] == false)
-            })
-            || value.get("result").is_some_and(failed)
-    }
-    match response {
-        IpcResponse::Error { .. } => true,
-        IpcResponse::Diff { diff, diagnostic } => {
-            diagnostic.is_some() || diff.expectations.iter().any(|outcome| !outcome.passed)
-        }
-        IpcResponse::Json { value } => failed(value),
-        _ => false,
-    }
 }
 
 /// Network cursors are captured before dispatch, including inactive tabs that a command
@@ -428,7 +444,8 @@ mod tests {
                 command: json!({"type": "act", "target": variable, "action": {"op": "focus"}}),
                 options: BatchStepOptions { timeout_ms: Some(100), ..Default::default() },
             });
-            let request = resolve_batch_step(step, &base, &results).unwrap();
+            let prepared = prepare_batch_step(step, &base).unwrap();
+            let request = resolve_batch_step(prepared, &results).unwrap();
             assert!(request.options.dry_run);
             assert_eq!(request.options.session.as_deref(), Some("demo"));
             assert_eq!(request.options.timeout_ms, Some(100));
@@ -441,8 +458,38 @@ mod tests {
     #[test]
     fn failed_assertions_stop_batch_even_with_capture() {
         for value in [json!({"passed": false}), json!({"result": {"passed": false}, "capture": {}})] {
-            assert!(batch_response_failed(&IpcResponse::Json { value }));
+            assert!(IpcResponse::Json { value }.is_failure());
         }
-        assert!(!batch_response_failed(&IpcResponse::Json { value: json!({"passed": true}) }));
+        assert!(!IpcResponse::Json { value: json!({"passed": true}) }.is_failure());
+    }
+
+    #[test]
+    fn batch_preparation_preserves_engine_for_global_and_path_steps() {
+        let base = RequestOptions { engine: EngineKind::Firefox, ..Default::default() };
+        let global = IpcCommand::BatchStep(BatchStep {
+            command: json!({"type": "session_list"}),
+            options: BatchStepOptions { engine: Some(EngineKind::Chrome), ..Default::default() },
+        });
+        let prepared = prepare_batch_step(global, &base).unwrap();
+        assert!(matches!(prepared.command, IpcCommand::SessionList));
+        assert_eq!(prepared.options.engine, EngineKind::Chrome);
+        let mut shot_json = serde_json::to_value(IpcCommand::Shot(Default::default())).unwrap();
+        shot_json["out"] = json!("b.png");
+        let shot = IpcCommand::BatchStep(BatchStep {
+            command: shot_json,
+            options: BatchStepOptions { engine: Some(EngineKind::Chrome), ..Default::default() },
+        });
+        let prepared = prepare_batch_step(shot, &base).unwrap();
+        assert!(matches!(prepared.command, IpcCommand::Shot(ref opts) if opts.out.as_deref() == Some("b.png")));
+        assert_eq!(prepared.options.engine, EngineKind::Chrome);
+    }
+
+    #[test]
+    fn plain_batch_commands_use_the_same_typed_preparation() {
+        let base = RequestOptions { engine: EngineKind::Chrome, session: Some("demo".into()), ..Default::default() };
+        let prepared = prepare_batch_step(IpcCommand::SessionList, &base).unwrap();
+        assert!(matches!(prepared.command, IpcCommand::SessionList));
+        assert_eq!(prepared.options.engine, EngineKind::Chrome);
+        assert_eq!(prepared.options.session.as_deref(), Some("demo"));
     }
 }

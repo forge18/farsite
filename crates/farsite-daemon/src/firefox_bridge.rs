@@ -3,7 +3,7 @@
 
 use crate::daemon::LaunchConfig;
 use crate::external_bridge::{
-    check_open_preconditions, check_tab_capacity, finish_origin_bootstrap, load_optional_storage_state_checked, origin_bootstrap, resolve_open_profile, tab_list_entries,
+    check_open_preconditions, check_tab_capacity, finish_origin_bootstrap, load_optional_storage_state_checked, origin_bootstrap, register_firefox_tab, resolve_open_profile, tab_list_entries,
 };
 use crate::har::merged_tab_extra_headers;
 use crate::session_state::Session;
@@ -247,11 +247,10 @@ pub async fn handle_firefox_request(
                         .await;
                     }
                     let map = tab.graph().region_map();
+                    register_firefox_tab(session, tab_id, tab);
                     if sem_opts.mask_untrusted {
                         session.masked_tabs.insert(tab_id);
                     }
-                    session.firefox_tabs.insert(tab_id, tab);
-                    session.active_firefox_tab = Some(tab_id);
                     IpcResponse::Map(map)
                 }
                 Err(e) => IpcResponse::Error {
@@ -309,16 +308,8 @@ pub async fn handle_firefox_request(
                         diagnostic: diag_err(DiagnosticCode::BlockedByGuardrail, reason),
                     };
                 }
-                if session.total_tab_count() >= max_tabs {
-                    return IpcResponse::Error {
-                        diagnostic: diag_err(
-                            DiagnosticCode::BlockedByGuardrail,
-                            format!(
-                                "session '{}' reached max_tabs_per_session ({max_tabs})",
-                                session.id
-                            ),
-                        ),
-                    };
+                if let Err(diagnostic) = check_tab_capacity(session, max_tabs) {
+                    return IpcResponse::Error { diagnostic };
                 }
                 let target_url = if url.is_empty() {
                     "about:blank".to_string()
@@ -355,8 +346,7 @@ pub async fn handle_firefox_request(
                 {
                     Ok(tab) => {
                         let map = tab.graph().region_map();
-                        session.firefox_tabs.insert(tab_id, tab);
-                        session.active_firefox_tab = Some(tab_id);
+                        register_firefox_tab(session, tab_id, tab);
                         IpcResponse::Json {
                             value: json!({
                                 "tab_id": tab_id,
@@ -374,8 +364,10 @@ pub async fn handle_firefox_request(
                 }
             }
             TabOp::Switch { tab } => {
-                if let Some(t) = session.firefox_tabs.get(&tab) {
-                    session.active_firefox_tab = Some(tab);
+                if session.firefox_tabs.contains_key(&tab) {
+                    let activated = session.activate_tab(farsite_proto::EngineKind::Firefox, tab);
+                    debug_assert!(activated);
+                    let t = &session.firefox_tabs[&tab];
                     let map = t.graph().region_map();
                     IpcResponse::Json {
                         value: json!({
@@ -475,8 +467,7 @@ pub async fn handle_firefox_request(
             .await
             {
                 Ok(tab) => {
-                    session.firefox_tabs.insert(tid, tab);
-                    session.active_firefox_tab = Some(tid);
+                    register_firefox_tab(session, tid, tab);
                     IpcResponse::Text {
                         content: format!("loaded Firefox storage state from {path}"),
                     }
@@ -540,8 +531,7 @@ pub async fn handle_firefox_request(
             {
                 Ok(tab) => {
                     let map = tab.graph().region_map();
-                    session.firefox_tabs.insert(tid, tab);
-                    session.active_firefox_tab = Some(tid);
+                    register_firefox_tab(session, tid, tab);
                     IpcResponse::Json {
                         value: json!({
                             "forked_from": name,
@@ -596,8 +586,7 @@ pub async fn handle_firefox_request(
             {
                 Ok(tab) => {
                     let map = tab.graph().region_map();
-                    session.firefox_tabs.insert(tid, tab);
-                    session.active_firefox_tab = Some(tid);
+                    register_firefox_tab(session, tid, tab);
                     IpcResponse::Map(map)
                 }
                 Err(e) => IpcResponse::Error {

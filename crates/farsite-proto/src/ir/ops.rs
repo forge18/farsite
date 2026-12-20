@@ -209,8 +209,6 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AssertOp {
-    // TODO(wave-c): add AccessibleName and AccessibleDescription together with
-    // the daemon's exhaustive assertion evaluator.
     Text {
         needle: String,
     },
@@ -243,6 +241,8 @@ pub enum AssertOp {
         target: SnapshotRef,
         expected: String,
     },
+    AccessibleName { target: SnapshotRef, expected: String },
+    AccessibleDescription { target: SnapshotRef, expected: String },
     Attr {
         target: SnapshotRef,
         name: String,

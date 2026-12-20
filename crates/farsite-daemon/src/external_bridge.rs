@@ -5,8 +5,11 @@
 use crate::har::transport_config_from_options;
 use crate::profiles::ResolvedProfile;
 use crate::session_state::Session;
-use farsite_proto::{ActionDiagnostic, DiagnosticCode, RequestOptions};
+use farsite_bidi::FirefoxTab;
+use farsite_cdp::ChromeTab;
+use farsite_proto::{ActionDiagnostic, DiagnosticCode, EngineKind, RequestOptions};
 use farsite_runtime::BrowserStorageState;
+use farsite_webkit::WebKitTab;
 use serde_json::{Value, json};
 
 pub fn bridge_diag(code: DiagnosticCode, message: impl Into<String>) -> ActionDiagnostic {
@@ -121,6 +124,40 @@ pub(crate) fn check_tab_capacity(session: &Session, max_tabs: usize) -> Result<(
     Ok(())
 }
 
+pub(crate) fn register_chrome_tab(
+    session: &mut Session,
+    tab_id: u64,
+    tab: ChromeTab,
+    borrowed: bool,
+) {
+    session.chrome_tabs.insert(tab_id, tab);
+    if borrowed {
+        session.borrowed_chrome_tabs.insert(tab_id);
+    }
+    let activated = session.activate_tab(EngineKind::Chrome, tab_id);
+    debug_assert!(activated);
+}
+
+pub(crate) fn register_firefox_tab(
+    session: &mut Session,
+    tab_id: u64,
+    tab: FirefoxTab,
+) {
+    session.firefox_tabs.insert(tab_id, tab);
+    let activated = session.activate_tab(EngineKind::Firefox, tab_id);
+    debug_assert!(activated);
+}
+
+pub(crate) fn register_webkit_tab(
+    session: &mut Session,
+    tab_id: u64,
+    tab: WebKitTab,
+) {
+    session.webkit_tabs.insert(tab_id, tab);
+    let activated = session.activate_tab(EngineKind::Webkit, tab_id);
+    debug_assert!(activated);
+}
+
 /// Compute `(ResolvedProfile, viewport, has_device_override)` consistently for `Open`.
 pub fn resolve_open_profile(
     opts: &RequestOptions,
@@ -223,4 +260,15 @@ pub fn tab_list_entries(
         })
     })
     .collect()
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn capacity_gate_rejects_a_full_session_before_tab_allocation() {
+        let session = Session::new("capacity-test".into()).unwrap();
+        assert!(check_tab_capacity(&session, 0).is_err());
+    }
 }

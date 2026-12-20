@@ -3,7 +3,7 @@
 
 use crate::daemon::LaunchConfig;
 use crate::external_bridge::{
-    check_open_preconditions, check_tab_capacity, finish_origin_bootstrap, load_optional_storage_state_checked, origin_bootstrap, resolve_open_profile, tab_list_entries,
+    check_open_preconditions, check_tab_capacity, finish_origin_bootstrap, load_optional_storage_state_checked, origin_bootstrap, register_chrome_tab, resolve_open_profile, tab_list_entries,
 };
 use crate::har::merged_tab_extra_headers;
 use crate::session_state::Session;
@@ -293,11 +293,10 @@ pub async fn handle_chrome_request(
                         .await;
                     }
                     let map = tab.graph().region_map();
+                    register_chrome_tab(session, tab_id, tab, false);
                     if sem_opts.mask_untrusted {
                         session.masked_tabs.insert(tab_id);
                     }
-                    session.chrome_tabs.insert(tab_id, tab);
-                    session.active_chrome_tab = Some(tab_id);
                     IpcResponse::Map(map)
                 }
                 Err(e) => IpcResponse::Error {
@@ -360,16 +359,8 @@ pub async fn handle_chrome_request(
                         diagnostic: diag_err(DiagnosticCode::BlockedByGuardrail, reason),
                     };
                 }
-                if session.total_tab_count() >= max_tabs {
-                    return IpcResponse::Error {
-                        diagnostic: diag_err(
-                            DiagnosticCode::BlockedByGuardrail,
-                            format!(
-                                "session '{}' reached max_tabs_per_session ({max_tabs})",
-                                session.id
-                            ),
-                        ),
-                    };
+                if let Err(diagnostic) = check_tab_capacity(session, max_tabs) {
+                    return IpcResponse::Error { diagnostic };
                 }
                 let target_url = if url.is_empty() {
                     "about:blank".to_string()
@@ -406,8 +397,7 @@ pub async fn handle_chrome_request(
                 {
                     Ok(tab) => {
                         let map = tab.graph().region_map();
-                        session.chrome_tabs.insert(tab_id, tab);
-                        session.active_chrome_tab = Some(tab_id);
+                        register_chrome_tab(session, tab_id, tab, false);
                         IpcResponse::Json {
                             value: json!({
                                 "tab_id": tab_id,
@@ -425,8 +415,10 @@ pub async fn handle_chrome_request(
                 }
             }
             TabOp::Switch { tab } => {
-                if let Some(t) = session.chrome_tabs.get(&tab) {
-                    session.active_chrome_tab = Some(tab);
+                if session.chrome_tabs.contains_key(&tab) {
+                    let activated = session.activate_tab(farsite_proto::EngineKind::Chrome, tab);
+                    debug_assert!(activated);
+                    let t = &session.chrome_tabs[&tab];
                     let map = t.graph().region_map();
                     IpcResponse::Json {
                         value: json!({
@@ -527,8 +519,7 @@ pub async fn handle_chrome_request(
             .await
             {
                 Ok(tab) => {
-                    session.chrome_tabs.insert(tab_id, tab);
-                    session.active_chrome_tab = Some(tab_id);
+                    register_chrome_tab(session, tab_id, tab, false);
                     IpcResponse::Text {
                         content: format!("loaded Chrome storage state from {path}"),
                     }
@@ -592,8 +583,7 @@ pub async fn handle_chrome_request(
             {
                 Ok(tab) => {
                     let map = tab.graph().region_map();
-                    session.chrome_tabs.insert(new_id, tab);
-                    session.active_chrome_tab = Some(new_id);
+                    register_chrome_tab(session, new_id, tab, false);
                     IpcResponse::Json {
                         value: json!({
                             "forked_from": name,
@@ -648,8 +638,7 @@ pub async fn handle_chrome_request(
             {
                 Ok(tab) => {
                     let map = tab.graph().region_map();
-                    session.chrome_tabs.insert(new_id, tab);
-                    session.active_chrome_tab = Some(new_id);
+                    register_chrome_tab(session, new_id, tab, false);
                     IpcResponse::Map(map)
                 }
                 Err(e) => IpcResponse::Error {
@@ -757,9 +746,7 @@ pub async fn handle_chrome_request(
                     }
                     let _ = tab.refresh_snapshot(sem_opts).await;
                     let map = tab.graph().region_map();
-                    session.borrowed_chrome_tabs.insert(tab_id);
-                    session.chrome_tabs.insert(tab_id, tab);
-                    session.active_chrome_tab = Some(tab_id);
+                    register_chrome_tab(session, tab_id, tab, true);
                     IpcResponse::Map(map)
                 }
                 Err(e) => IpcResponse::Error {
@@ -798,5 +785,30 @@ fn diag_err(code: DiagnosticCode, message: impl Into<String>) -> ActionDiagnosti
         target: None,
         blocking_ref: None,
         suggested_ref: None,
+    }
+}
+
+#[cfg(test)]
+mod fork_capacity_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fork_rejects_at_capacity_before_checkpoint_lookup_for_each_engine() {
+        let mut session = Session::new("fork-capacity-test".into()).unwrap();
+        let request = || IpcRequest {
+            command: IpcCommand::Fork { name: "missing".into() },
+            options: Default::default(),
+        };
+        let chrome = handle_chrome_request(&Mutex::new(ChromeHost::default()), &mut session,
+            request(), (1280, 720), Duration::from_secs(1), 0).await;
+        assert!(matches!(chrome, IpcResponse::Error { diagnostic } if diagnostic.code == DiagnosticCode::BlockedByGuardrail));
+        let firefox = crate::firefox_bridge::handle_firefox_request(
+            &Mutex::new(crate::firefox_bridge::FirefoxHost::default()), &mut session,
+            request(), (1280, 720), Duration::from_secs(1), 0).await;
+        assert!(matches!(firefox, IpcResponse::Error { diagnostic } if diagnostic.code == DiagnosticCode::BlockedByGuardrail));
+        let webkit = crate::webkit_bridge::handle_webkit_request(
+            &mut crate::webkit_bridge::WebKitHost::default(), &mut session,
+            request(), (1280, 720), Duration::from_secs(1), 0).await;
+        assert!(matches!(webkit, IpcResponse::Error { diagnostic } if diagnostic.code == DiagnosticCode::BlockedByGuardrail));
     }
 }

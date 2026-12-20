@@ -172,32 +172,35 @@ pub(super) async fn dispatch_inspect_cmd(
         }
         IpcCommand::Frame { op } => Some(match op {
             FrameOp::Main => {
-                session.active_frame = None;
-                session.active_frame_tab = None;
+                if let Ok(tab) = EngineTab::from_session(session, engine) {
+                    let (id, epoch) = (tab.tab_id(), tab.snapshot().doc_epoch);
+                    session.set_active_frame_for_tab(id, epoch, 0);
+                }
                 IpcResponse::Json {
                     value: json!({ "frame_id": 0, "is_main": true }),
                 }
             }
-            FrameOp::Current => IpcResponse::Json {
-                value: json!({
-                    "frame_id": session.active_frame.unwrap_or(0),
-                    "is_main": session.active_frame.unwrap_or(0) == 0,
-                }),
-            },
+            FrameOp::Current => {
+                let active = EngineTab::from_session(session, engine).ok()
+                    .map(|tab| (tab.tab_id(), tab.snapshot().doc_epoch));
+                let frame_id = active.and_then(|(id, epoch)| session.active_frame_for_tab(id, epoch)).unwrap_or(0);
+                IpcResponse::Json { value: json!({"frame_id": frame_id, "is_main": frame_id == 0}) }
+            }
             FrameOp::Switch { frame_id } => {
                 if *frame_id == 0 {
-                    session.active_frame = None;
-                    session.active_frame_tab = None;
+                    if let Ok(tab) = EngineTab::from_session(session, engine) {
+                        let (id, epoch) = (tab.tab_id(), tab.snapshot().doc_epoch);
+                        session.set_active_frame_for_tab(id, epoch, 0);
+                    }
                     IpcResponse::Json {
                         value: json!({ "frame_id": 0, "is_main": true }),
                     }
                 } else {
                     let owner = EngineTab::from_session(session, engine).ok()
                         .filter(|tab| tab.snapshot().frames.iter().any(|f| f.frame_id == *frame_id))
-                        .map(|tab| tab.tab_id());
-                    if let Some(tab_id) = owner {
-                        session.active_frame = Some(*frame_id);
-                        session.active_frame_tab = Some(tab_id);
+                        .map(|tab| (tab.tab_id(), tab.snapshot().doc_epoch));
+                    if let Some((tab_id, epoch)) = owner {
+                        session.set_active_frame_for_tab(tab_id, epoch, *frame_id);
                         IpcResponse::Json {
                             value: json!({ "frame_id": frame_id, "is_main": false }),
                         }
@@ -788,6 +791,8 @@ fn assertion_ref(op: &mut AssertOp) -> Option<&mut SnapshotRef> {
     match op {
         AssertOp::Visible { target }
         | AssertOp::Value { target, .. }
+        | AssertOp::AccessibleName { target, .. }
+        | AssertOp::AccessibleDescription { target, .. }
         | AssertOp::Attr { target, .. }
         | AssertOp::Css { target, .. }
         | AssertOp::Class { target, .. }

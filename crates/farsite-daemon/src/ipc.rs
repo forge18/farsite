@@ -427,20 +427,8 @@ async fn run_job(state: &DaemonState, mut job: EngineJob) {
     if let Some(cwd) = caller_cwd {
         crate::daemon::resolve_request_paths(&mut request, &cwd);
     }
-    let operation = async {
-        if let Some(ms) = timeout_ms {
-            tokio::time::timeout(Duration::from_millis(ms), state.dispatch_request(request))
-                .await
-                .unwrap_or_else(|_| {
-                    error_response(
-                        DiagnosticCode::SettleTimeout,
-                        format!("IPC request timed out after {ms}ms"),
-                    )
-                })
-        } else {
-            state.dispatch_request(request).await
-        }
-    };
+    request.options.timeout_ms = request.options.timeout_ms.or(timeout_ms);
+    let operation = state.dispatch_request(request);
     tokio::select! {
         biased;
         _ = job.reply.closed() => {}

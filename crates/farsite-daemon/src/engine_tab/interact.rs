@@ -2,6 +2,7 @@
 
 use super::{ActOutcome, EngineTab, PopupTarget, diag};
 use crate::session_state::Session;
+use crate::external_bridge::{check_tab_capacity, register_chrome_tab, register_firefox_tab, register_webkit_tab};
 use farsite_bidi::FirefoxTab;
 use farsite_cdp::ChromeTab;
 use farsite_proto::{
@@ -81,7 +82,7 @@ impl<'a> EngineTab<'a> {
         let chrome_source = session.active_chrome_tab;
         let firefox_source = session.active_firefox_tab;
         for popup in popups {
-            if session.total_tab_count() >= max_tabs {
+            if check_tab_capacity(session, max_tabs).is_err() {
                 break;
             }
             match popup {
@@ -109,8 +110,7 @@ impl<'a> EngineTab<'a> {
                             continue;
                         }
                         copy_popup_config(session, new_id, chrome_source);
-                        session.chrome_tabs.insert(new_id, ptab);
-                        session.active_chrome_tab = Some(new_id);
+                        register_chrome_tab(session, new_id, ptab, false);
                         last_id = Some(new_id);
                     }
                 }
@@ -138,8 +138,7 @@ impl<'a> EngineTab<'a> {
                             continue;
                         }
                         copy_popup_config(session, new_id, firefox_source);
-                        session.firefox_tabs.insert(new_id, ptab);
-                        session.active_firefox_tab = Some(new_id);
+                        register_firefox_tab(session, new_id, ptab);
                         last_id = Some(new_id);
                     }
                 }
@@ -159,15 +158,11 @@ impl<'a> EngineTab<'a> {
                             continue;
                         }
                         copy_popup_config(session, new_id, Some(source_tab_id));
-                        session.webkit_tabs.insert(new_id, ptab);
-                        session.active_webkit_tab = Some(new_id);
+                        register_webkit_tab(session, new_id, ptab);
                         last_id = Some(new_id);
                     }
                 }
             }
-        }
-        if last_id.is_some() {
-            session.active_frame = None;
         }
         last_id
     }
