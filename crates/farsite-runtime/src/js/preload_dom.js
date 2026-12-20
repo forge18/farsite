@@ -1541,6 +1541,215 @@
     return f.contentWindow.eval(String(expression));
   };
 
+  // Canvas scene telemetry. Install before the virtual clock captures the native rAF
+  // so resuming the clock also restores this wrapper.
+  const sceneCanvasRecords = new WeakMap();
+  const sceneCanvasRefs = [];
+  const sceneInstanceRefs = [];
+  const sceneInstances = new WeakSet();
+  const threeRenderStates = new WeakMap();
+  let sceneFrame = null;
+
+  function rememberSceneRef(refs, value) {
+    if (refs.length >= 128) refs.shift();
+    refs.push(new WeakRef(value));
+  }
+
+  function canvasRecord(ctx, kind) {
+    const canvas = ctx.canvas;
+    if (!canvas || canvas.tagName !== "CANVAS") return null;
+    let record = sceneCanvasRecords.get(canvas);
+    if (!record) {
+      record = { kind, calls: 0, frame: null, frameCalls: 0, elements: 0, bounds: null, viewport: null };
+      sceneCanvasRecords.set(canvas, record);
+      rememberSceneRef(sceneCanvasRefs, canvas);
+    }
+    return record;
+  }
+
+  function sceneRect(points) {
+    const xs = points.map(p => p.x), ys = points.map(p => p.y);
+    const x = Math.min(...xs), y = Math.min(...ys);
+    return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y };
+  }
+
+  function sceneCorners(x, y, width, height) {
+    return [{ x, y }, { x: x + width, y }, { x, y: y + height }, { x: x + width, y: y + height }];
+  }
+
+  function mergeSceneRects(a, b) {
+    if (!a) return b;
+    const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+    return { x, y, width: Math.max(a.x + a.width, b.x + b.width) - x,
+      height: Math.max(a.y + a.height, b.y + b.height) - y };
+  }
+
+  function recordSceneDraw(record, bounds, elements = 0) {
+    if (!record) return;
+    if (record.frame !== sceneFrame) {
+      record.frame = sceneFrame;
+      record.frameCalls = 0;
+      record.bounds = null;
+    }
+    record.calls++;
+    record.frameCalls++;
+    record.elements += elements;
+    if (bounds && Object.values(bounds).every(Number.isFinite)) {
+      record.bounds = mergeSceneRects(record.bounds, bounds);
+    }
+  }
+
+  function wrapSceneMethod(proto, name, after) {
+    const descriptor = proto && Object.getOwnPropertyDescriptor(proto, name);
+    if (!descriptor || typeof descriptor.value !== "function" || !descriptor.writable) return;
+    const original = descriptor.value;
+    proto[name] = function (...args) {
+      const result = original.apply(this, args);
+      try { after(this, args, result); } catch (_) {}
+      return result;
+    };
+  }
+
+  // A viewport is a conservative draw bound; shader geometry is opaque at this layer.
+  for (const [type, kind] of [["WebGLRenderingContext", "webgl"], ["WebGL2RenderingContext", "webgl2"]]) {
+    const proto = globalThis[type]?.prototype;
+    wrapSceneMethod(proto, "viewport", (ctx, args) => {
+      const record = canvasRecord(ctx, kind);
+      if (record && args.every(Number.isFinite) && args[2] >= 0 && args[3] >= 0) {
+        record.viewport = args.slice(0, 4);
+      }
+    });
+    for (const [name, countIndex, instanceIndex] of [
+      ["drawArrays", 2, null], ["drawElements", 1, null],
+      ["drawArraysInstanced", 2, 3], ["drawElementsInstanced", 1, 4],
+      ["drawRangeElements", 3, null],
+    ]) {
+      wrapSceneMethod(proto, name, (ctx, args) => {
+        const record = canvasRecord(ctx, kind);
+        if (!record) return;
+        const viewport = record.viewport || Array.from(ctx.getParameter(ctx.VIEWPORT));
+        record.viewport = viewport;
+        const [x, y, width, height] = viewport;
+        const count = Math.max(0, Number(args[countIndex]) || 0);
+        const instances = instanceIndex === null ? 1 : Math.max(0, Number(args[instanceIndex]) || 0);
+        recordSceneDraw(record, { x, y: ctx.drawingBufferHeight - y - height, width, height }, count * instances);
+      });
+    }
+  }
+
+  const canvas2dProto = globalThis.CanvasRenderingContext2D?.prototype;
+  for (const name of ["fillRect", "strokeRect", "drawImage", "putImageData", "fill", "stroke", "fillText", "strokeText"]) {
+    wrapSceneMethod(canvas2dProto, name, (ctx, args) => {
+      const record = canvasRecord(ctx, "2d");
+      if (!record) return;
+      let rect = null;
+      if (name === "fillRect" || name === "strokeRect") rect = args.slice(0, 4);
+      if (name === "drawImage") {
+        const image = args[0];
+        rect = args.length >= 9 ? args.slice(5, 9) : args.length >= 5 ? args.slice(1, 5) :
+          [args[1], args[2], image.videoWidth || image.naturalWidth || image.width, image.videoHeight || image.naturalHeight || image.height];
+      }
+      if (name === "putImageData") rect = [args[1], args[2], args[0].width, args[0].height];
+      let bounds = { x: 0, y: 0, width: ctx.canvas.width, height: ctx.canvas.height };
+      if (rect && rect.every(Number.isFinite)) {
+        const corners = sceneCorners(...rect);
+        if (name !== "putImageData") {
+          const m = ctx.getTransform();
+          bounds = sceneRect(corners.map(p => ({ x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f })));
+        } else {
+          bounds = sceneRect(corners);
+        }
+      }
+      recordSceneDraw(record, bounds);
+    });
+  }
+
+  // Constructor hooks catch global builds, including async-initialized Pixi apps.
+  // Module builds are discovered from attached component state at inspection time.
+  function rememberSceneInstance(instance, kind) {
+    if (sceneInstances.has(instance)) return;
+    sceneInstances.add(instance);
+    rememberSceneRef(sceneInstanceRefs, instance);
+    if (kind === "threejs" && typeof instance.render === "function") {
+      const render = instance.render;
+      instance.render = function (scene, camera, ...args) {
+        const result = render.call(this, scene, camera, ...args);
+        if (scene?.isScene && camera?.isCamera) threeRenderStates.set(this, { scene, camera, renderer: this });
+        return result;
+      };
+    }
+  }
+
+  const sceneConstructorProxies = new WeakSet();
+  function watchSceneProperty(owner, name, transform) {
+    if (!owner) return;
+    try {
+      const descriptor = Object.getOwnPropertyDescriptor(owner, name);
+      if (descriptor) {
+        if (descriptor.writable) owner[name] = transform(descriptor.value);
+        return;
+      }
+      // Restore a normal property on assignment, including for UMD namespaces
+      // which are assigned an empty object before their exports are populated.
+      Object.defineProperty(owner, name, {
+        configurable: true,
+        get: () => undefined,
+        set(value) {
+          Object.defineProperty(owner, name, { configurable: true, enumerable: true, writable: true, value: transform(value) });
+        },
+      });
+    } catch (_) {}
+  }
+
+  function hookSceneNamespace(namespace, constructors) {
+    for (const [name, kind] of constructors) {
+      watchSceneProperty(namespace, name, (ctor) => {
+        if (typeof ctor !== "function" || sceneConstructorProxies.has(ctor)) return ctor;
+        const proxy = new Proxy(ctor, {
+          construct(target, args, newTarget) {
+            const instance = Reflect.construct(target, args, newTarget === proxy ? target : newTarget);
+            try { rememberSceneInstance(instance, kind); } catch (_) {}
+            return instance;
+          },
+        });
+        sceneConstructorProxies.add(proxy);
+        return proxy;
+      });
+    }
+  }
+
+  const sceneNamespaces = [
+    ["THREE", [["WebGLRenderer", "threejs"]]],
+    ["Phaser", [["Game", "phaser"]]],
+    ["PIXI", [["Application", "pixijs"]]],
+    ["BABYLON", [["Engine", "babylonjs"]]],
+    ["fabric", [["Canvas", "fabric"], ["StaticCanvas", "fabric"]]],
+  ];
+  for (const [name, constructors] of sceneNamespaces) {
+    watchSceneProperty(globalThis, name, namespace => {
+      hookSceneNamespace(namespace, constructors);
+      return namespace;
+    });
+  }
+  wrapSceneMethod(globalThis.HTMLCanvasElement?.prototype, "getContext", (canvas, args, ctx) => {
+    if (!ctx) return;
+    const kind = String(args[0]).toLowerCase();
+    if (["2d", "webgl", "webgl2", "experimental-webgl"].includes(kind)) {
+      canvasRecord(ctx, kind === "experimental-webgl" ? "webgl" : kind);
+      for (const [name, constructors] of sceneNamespaces) hookSceneNamespace(globalThis[name], constructors);
+    }
+  });
+  if (typeof globalThis.requestAnimationFrame === "function") {
+    const requestFrame = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = function (callback) {
+      if (typeof callback !== "function") return requestFrame.call(this, callback);
+      return requestFrame.call(this, function (timestamp) {
+        sceneFrame = timestamp;
+        return callback.call(this, timestamp);
+      });
+    };
+  }
+
   // Phase 10: Opt-in Virtual Clock (zero overhead until freeze/set/fastForward is called).
   const origPerfNow = globalThis.performance && globalThis.performance.now ? globalThis.performance.now.bind(globalThis.performance) : () => OrigDate.now();
   const origSetTimeout = globalThis.setTimeout.bind(globalThis);
@@ -2297,12 +2506,7 @@
     });
   };
 
-  // Unified web canvas/WebGL/SVG scene introspection (`farsite scene`):
-  // 1) Custom `window.__farsiteScene()` hook
-  // 2) Phaser 3 (`Phaser.GAMES`)
-  // 3) Three.js (`__THREE_SCENE__` / `scene` + `camera` with 3D->2D projection & raycast occlusion)
-  // 4) PixiJS (`__PIXI_APP__`) / Babylon.js (`__BABYLON_SCENE__` / `BABYLON.Engine.Instances`)
-  // 5) D3 / SVG chart primitives & bound `__data__`
+  // Unified web canvas/WebGL/SVG scene introspection (`farsite scene`).
   function safeSceneData(v) {
     if (v === undefined || v === null) return null;
     if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return v;
@@ -2314,189 +2518,543 @@
     }
   }
 
+  function sceneViewport(canvas) {
+    return canvas ? canvas.getBoundingClientRect() :
+      { left: 0, top: 0, width: globalThis.innerWidth, height: globalThis.innerHeight };
+  }
+
+  function sceneScreenRect(bounds, viewport, width, height) {
+    const sx = width > 0 ? viewport.width / width : 1;
+    const sy = height > 0 ? viewport.height / height : 1;
+    return { x: Math.round(viewport.left + bounds.x * sx), y: Math.round(viewport.top + bounds.y * sy),
+      width: Math.round(bounds.width * sx), height: Math.round(bounds.height * sy) };
+  }
+
+  function sceneCanvasList(target) {
+    if (target) return target.tagName === "CANVAS" ? [target] : [];
+    const canvases = new Set();
+    for (const ref of sceneCanvasRefs) {
+      const canvas = ref.deref();
+      if (canvas?.isConnected) canvases.add(canvas);
+    }
+    for (const canvas of document.querySelectorAll("canvas")) {
+      if (canvases.size >= 128) break;
+      canvases.add(canvas);
+    }
+    return Array.from(canvases);
+  }
+
+  function sceneTelemetry(canvases) {
+    const nodes = [];
+    for (const canvas of canvases) {
+      const record = sceneCanvasRecords.get(canvas);
+      if (!record) continue;
+      const viewport = sceneViewport(canvas);
+      const surface = { x: 0, y: 0, width: canvas.width, height: canvas.height };
+      const bounds = record.bounds || surface;
+      nodes.push({
+        id: ensureId(canvas),
+        name: canvas.getAttribute("aria-label") || canvas.id || record.kind + " canvas",
+        kind: record.kind,
+        rect: sceneScreenRect(bounds, viewport, surface.width, surface.height),
+        interactive: getListeners(canvas).length > 0,
+        data: { draw_calls: record.calls, frame_draw_calls: record.frameCalls,
+          submitted_elements: record.elements, frame_timestamp: record.frame,
+          bounds_source: record.kind === "2d" ? "draw_operations" : "viewport",
+          draw_bounds: bounds, canvas_width: surface.width, canvas_height: surface.height },
+      });
+    }
+    return nodes;
+  }
+
+  function rendererCanvas(renderer) {
+    return renderer?.domElement || renderer?.canvas || renderer?.view || null;
+  }
+
+  // Discover framework objects by capabilities, even when the module namespace is
+  // private. Only examine bounded component/expando graphs, never the whole window.
+  function discoverSceneSources(canvases, target) {
+    const sources = [];
+    const add = (adapter, value, canvas, extra = {}) => {
+      if (target && canvas !== target) return;
+      if (canvas && !canvas.isConnected) return;
+      const previous = sources.find(s => s.adapter === adapter && s.value === value && s.canvas === canvas);
+      if (!previous) sources.push({ adapter, value, canvas, ...extra });
+      else if (extra.raycaster && !previous.raycaster) previous.raycaster = extra.raycaster;
+    };
+    const registry = globalThis.__FARSITE_SCENE_ADAPTERS__;
+    const defaultCanvas = document.querySelector("canvas") || canvases[0] || null;
+    const registryRoots = (canvas) => {
+      if (!registry) return [];
+      let values;
+      try {
+        if (registry instanceof Map || registry instanceof WeakMap) {
+          values = [registry.get(canvas)];
+          if (!canvas) return [];
+        } else if (typeof registry === "function") values = [registry(canvas)];
+        else values = [registry, ...Object.values(registry).slice(0, 32)];
+        return values.map(value => {
+          try { return typeof value === "function" ? value(canvas) : value; }
+          catch (_) { return null; }
+        });
+      } catch (_) { return []; }
+    };
+
+    const priorityKeys = ["current", "return", "memoizedState", "memoizedProps", "stateNode",
+      "next", "ref", "store", "state", "setupState", "ctx", "component", "exposed", "proxy",
+      "value", "scene", "camera", "raycaster", "renderer", "gl", "game", "app", "props", "$$"];
+    const scan = (roots, hint) => {
+      const queue = [];
+      const seen = new WeakSet();
+      const enqueue = (value, depth) => {
+        if (!value || (typeof value !== "object" && typeof value !== "function") ||
+            value === globalThis || seen.has(value) || queue.length >= 512) return;
+        seen.add(value);
+        queue.push([value, depth]);
+      };
+      for (const root of roots) enqueue(root, 0);
+      const scenes = new Set(), cameras = new Set();
+      let raycaster = null;
+      for (let i = 0; i < queue.length; i++) {
+        const [value, depth] = queue[i];
+        try {
+          if (typeof value.nodeType === "number" || ArrayBuffer.isView(value)) continue;
+          if (Array.isArray(value.nodes) && (value.adapter || value.engine)) {
+            add("custom", value, value.canvas || hint);
+            continue;
+          }
+          const state = threeRenderStates.get(value) || value;
+          if (state.scene?.isScene && state.camera?.isCamera) {
+            add("threejs", state.scene, rendererCanvas(state.renderer || state.gl) || state.canvas || hint, {
+              camera: state.camera, namespace: state.THREE || state.three || globalThis.THREE, raycaster: state.raycaster,
+            });
+            continue;
+          }
+          if (value.isWebGLRenderer && value.domElement) {
+            // An attached module renderer may expose its scene only on a later render.
+            rememberSceneInstance(value, "threejs");
+            continue;
+          }
+          if (value.isScene) { scenes.add(value); continue; }
+          if (value.isCamera) { cameras.add(value); continue; }
+          if (typeof value.setFromCamera === "function" && typeof value.intersectObjects === "function") {
+            raycaster = value;
+            continue;
+          }
+          if (value.canvas && Array.isArray(value.scene?.scenes)) {
+            add("phaser", value, value.canvas);
+            continue;
+          }
+          if (value.stage && (value.renderer || value.canvas || value.view)) {
+            const canvas = rendererCanvas(value.renderer) || value.canvas || value.view;
+            if (canvas) add("pixijs", value, canvas);
+            continue;
+          }
+          if (Array.isArray(value.meshes) && typeof value.getEngine === "function") {
+            add("babylonjs", value, value.getEngine().getRenderingCanvas());
+            continue;
+          }
+          if (typeof value.getRenderingCanvas === "function" && Array.isArray(value.scenes)) {
+            for (const scene of value.scenes) add("babylonjs", scene, value.getRenderingCanvas());
+            continue;
+          }
+          if (typeof value.container === "function" && (value.nodeType === "Stage" || value.getClassName?.() === "Stage")) {
+            const container = value.container();
+            const canvas = target && container.contains(target) ? target : container.querySelector("canvas");
+            add("konva", value, canvas, { container });
+            continue;
+          }
+          if (typeof value.getObjects === "function") {
+            const lower = value.lowerCanvasEl || value.elements?.lower?.el || value.getElement?.();
+            const upper = value.upperCanvasEl || value.elements?.upper?.el;
+            if (lower) {
+              add("fabric", value, target === upper ? upper : lower);
+              continue;
+            }
+          }
+
+          if (depth >= 12 || queue.length >= 512) continue;
+          // React Three Fiber stores its scene/camera in Zustand state.
+          if (typeof value.getState === "function" && typeof value.subscribe === "function") {
+            enqueue(value.getState(), depth + 1);
+          }
+          const keys = new Set([...priorityKeys, ...Object.keys(value).slice(0, 48)]);
+          for (const key of keys) {
+            if (queue.length >= 512) break;
+            const descriptor = Object.getOwnPropertyDescriptor(value, key);
+            let child = descriptor?.value;
+            if (child === undefined && priorityKeys.includes(key)) child = value[key];
+            enqueue(child, depth + 1);
+          }
+        } catch (_) {}
+      }
+      if (scenes.size === 1 && cameras.size === 1) {
+        add("threejs", scenes.values().next().value, hint, {
+          camera: cameras.values().next().value, namespace: globalThis.THREE, raycaster,
+        });
+      }
+    };
+
+    const threeScene = globalThis.__THREE_SCENE__ || globalThis.scene;
+    const threeCamera = globalThis.__THREE_CAMERA__ || globalThis.camera;
+    const globals = [
+      globalThis.Phaser?.GAMES, globalThis.__PHASER_GAME__,
+      { scene: threeScene, camera: threeCamera, renderer: globalThis.__THREE_RENDERER__ || globalThis.renderer },
+      globalThis.__PIXI_APP__, globalThis.__BABYLON_SCENE__,
+      globalThis.BABYLON?.Engine?.Instances, globalThis.Konva?.stages,
+      ...sceneInstanceRefs.map(ref => ref.deref()),
+      ...(canvases.length ? [] : registryRoots(null)),
+    ];
+    scan(globals, defaultCanvas);
+    for (const canvas of canvases) {
+      const roots = [...registryRoots(canvas), canvas.__fabric, canvas.fabric];
+      let element = canvas;
+      for (let level = 0; element && level < 8; level++) {
+        for (const key of Object.getOwnPropertyNames(element).slice(0, 64)) {
+          const value = Object.getOwnPropertyDescriptor(element, key)?.value;
+          if (value && (typeof value === "object" || typeof value === "function")) roots.push(value);
+        }
+        element = element.parentElement || element.getRootNode?.().host;
+      }
+      scan(roots, canvas);
+    }
+    return sources;
+  }
+
+  function inspectPhaser(game, canvas, maxNodes) {
+    const nodes = [];
+    const cr = sceneViewport(canvas);
+    const width = game.scale?.width || canvas.width, height = game.scale?.height || canvas.height;
+    for (const sc of game.scene.scenes) {
+      if (!sc || (sc.sys?.isActive && !sc.sys.isActive())) continue;
+      const main = sc.cameras?.main;
+      const cam = main && main.visible !== false ? main : sc.cameras?.cameras?.find(c => c.visible !== false);
+      const cameraPoint = (p, obj) => {
+        if (!cam) return p;
+        const x = p.x - (cam.scrollX || 0) * (obj.scrollFactorX ?? 1);
+        const y = p.y - (cam.scrollY || 0) * (obj.scrollFactorY ?? 1);
+        if (cam.matrix?.transformPoint) return cam.matrix.transformPoint(x, y);
+        const ox = (cam.width ?? width) * (cam.originX ?? 0.5);
+        const oy = (cam.height ?? height) * (cam.originY ?? 0.5);
+        const dx = (x - ox) * (cam.zoomX ?? cam.zoom ?? 1);
+        const dy = (y - oy) * (cam.zoomY ?? cam.zoom ?? 1);
+        const cos = Math.cos(cam.rotation || 0), sin = Math.sin(cam.rotation || 0);
+        return { x: (cam.x || 0) + ox + cos * dx - sin * dy, y: (cam.y || 0) + oy + sin * dx + cos * dy };
+      };
+      const visit = (obj) => {
+        if (!obj || obj.visible === false || nodes.length >= maxNodes || (cam?.id && (obj.cameraFilter & cam.id))) return;
+        let corners;
+        const matrix = obj.getWorldTransformMatrix?.();
+        if (matrix?.transformPoint && obj.width > 0 && obj.height > 0 && obj.type !== "Container") {
+          const ox = obj.displayOriginX ?? obj.width * (obj.originX ?? 0);
+          const oy = obj.displayOriginY ?? obj.height * (obj.originY ?? 0);
+          corners = sceneCorners(-ox, -oy, obj.width, obj.height).map(p => matrix.transformPoint(p.x, p.y));
+        } else {
+          const b = obj.getBounds?.() || { x: obj.x || 0, y: obj.y || 0,
+            width: obj.displayWidth || obj.width || 0, height: obj.displayHeight || obj.height || 0 };
+          corners = sceneCorners(b.x, b.y, b.width, b.height);
+        }
+        const projected = sceneRect(corners.map(p => cameraPoint(p, obj)));
+        nodes.push({
+          id: obj.name || `phaser_${nodes.length}`,
+          name: obj.name || (typeof obj.text === "string" ? obj.text : null) || obj.type || "GameObject",
+          kind: String(obj.type || "sprite").toLowerCase(),
+          rect: sceneScreenRect(projected, cr, width, height),
+          interactive: Boolean(obj.input?.enabled),
+          data: safeSceneData(obj.data?.list),
+        });
+        if (Array.isArray(obj.list)) for (const child of obj.list) visit(child);
+      };
+      for (const obj of sc.children?.list || []) visit(obj);
+    }
+    return nodes;
+  }
+
+  function inspectThree(source, maxNodes) {
+    const { value: scene, camera, namespace, canvas } = source;
+    const cr = sceneViewport(canvas);
+    scene.updateMatrixWorld?.(true);
+    camera.updateWorldMatrix?.(true, false);
+    camera.updateMatrixWorld?.(true);
+    // The constructors of vectors and geometry bounds are available on module
+    // instances themselves, without importing another copy of Three.js.
+    let Box3 = namespace?.Box3;
+    scene.traverse?.(obj => {
+      if (obj.isInstancedMesh || obj.isSkinnedMesh) {
+        obj.computeBoundingBox?.();
+        obj.computeBoundingSphere?.();
+      }
+      if (!Box3 && obj.geometry) {
+        if (!obj.geometry.boundingBox) obj.geometry.computeBoundingBox?.();
+        Box3 = obj.geometry.boundingBox?.constructor;
+      }
+    });
+    const Raycaster = namespace?.Raycaster || source.raycaster?.constructor;
+    const raycaster = Raycaster ? new Raycaster() : null;
+    const vector = (x = 0, y = 0, z = 0) => namespace?.Vector3 ? new namespace.Vector3(x, y, z) : camera.position.clone().set(x, y, z);
+    const cameraPos = camera.getWorldPosition ? camera.getWorldPosition(vector()) : camera.position;
+    const nodes = [];
+    const isDescendant = (hit, obj) => {
+      for (let ancestor = hit; ancestor; ancestor = ancestor.parent) if (ancestor === obj) return true;
+      return false;
+    };
+    const visible = (obj) => {
+      for (let ancestor = obj; ancestor; ancestor = ancestor.parent) if (ancestor.visible === false) return false;
+      return true;
+    };
+    const cast = ndc => {
+      if (raycaster) {
+        raycaster.layers.mask = camera.layers.mask;
+        raycaster.setFromCamera(ndc, camera);
+        return raycaster.intersectObjects(scene.children, true);
+      }
+      // The module namespace may be unavailable even with a live scene. Meshes
+      // can still perform their own intersection tests with world-space rays.
+      if (!camera.isPerspectiveCamera && !camera.isOrthographicCamera) return [];
+      const ortho = camera.isOrthographicCamera;
+      const origin = ortho ? vector(ndc.x, ndc.y, camera.projectionMatrix.elements[14]).unproject(camera) : cameraPos.clone();
+      const direction = ortho ? vector(0, 0, -1).transformDirection(camera.matrixWorld) :
+        vector(ndc.x, ndc.y, 0.5).unproject(camera).sub(origin).normalize();
+      const ray = {
+        origin, direction,
+        intersectsSphere(sphere) {
+          const delta = sphere.center.clone().sub(origin);
+          const along = Math.max(0, delta.dot(direction));
+          return delta.lengthSq() - along * along <= sphere.radius * sphere.radius;
+        },
+      };
+      const hits = [];
+      const meshRaycaster = { ray, camera, near: 0, far: Infinity, params: { Mesh: {} } };
+      scene.traverseVisible?.(mesh => {
+        if (mesh.isMesh && (!mesh.layers || mesh.layers.test(camera.layers))) {
+          try { mesh.raycast(meshRaycaster, hits); } catch (_) {}
+        }
+      });
+      return hits.sort((a, b) => a.distance - b.distance);
+    };
+    const visit = (obj) => {
+      if (!obj || obj.visible === false || nodes.length >= maxNodes) return;
+      if (obj !== scene && (obj.isMesh || obj.isSprite || obj.isGroup || obj.name) && obj.matrixWorld) {
+        obj.updateWorldMatrix?.(true, false);
+        const wp = obj.getWorldPosition ? obj.getWorldPosition(vector()) : vector().setFromMatrixPosition(obj.matrixWorld);
+        const box = Box3 ? new Box3().setFromObject(obj, true) : null;
+        let worldBounds = null;
+        const points = [];
+        if (box && !box.isEmpty()) {
+          worldBounds = { min: box.min.toArray(), max: box.max.toArray() };
+          for (const x of [box.min.x, box.max.x])
+            for (const y of [box.min.y, box.max.y])
+              for (const z of [box.min.z, box.max.z]) points.push(vector(x, y, z));
+        } else {
+          points.push(wp.clone());
+        }
+        // Clip the AABB edges to the camera depth range before projecting to
+        // avoid mirroring corners behind the eye across the screen.
+        const viewPoints = points.map(p => p.clone().applyMatrix4(camera.matrixWorldInverse));
+        const near = -camera.near, far = -camera.far;
+        const inDepth = p => p.z <= near && p.z >= far;
+        const clipped = viewPoints.filter(inDepth);
+        if (viewPoints.length === 8) {
+          for (let a = 0; a < 8; a++) {
+            for (const bit of [1, 2, 4]) {
+              const b = a ^ bit;
+              if (b <= a) continue;
+              const p = viewPoints[a], q = viewPoints[b];
+              for (const plane of [near, far]) {
+                if ((p.z < plane && q.z > plane) || (q.z < plane && p.z > plane)) {
+                  clipped.push(p.clone().lerp(q, (plane - p.z) / (q.z - p.z)));
+                }
+              }
+            }
+          }
+        }
+        const projected = clipped.map(p => p.applyMatrix4(camera.projectionMatrix));
+        if (projected.length && projected.every(p => Number.isFinite(p.x) && Number.isFinite(p.y))) {
+          const bounds = sceneRect(projected.map(p => ({ x: (p.x + 1) * 0.5, y: (1 - p.y) * 0.5 })));
+          if (bounds.x + bounds.width >= 0 && bounds.x <= 1 && bounds.y + bounds.height >= 0 && bounds.y <= 1) {
+            const rect = sceneScreenRect(bounds, cr, 1, 1);
+            rect.width = Math.max(1, rect.width);
+            rect.height = Math.max(1, rect.height);
+            let occludedBy = null;
+            try {
+              const ndc = { x: (bounds.x + bounds.width / 2) * 2 - 1, y: 1 - (bounds.y + bounds.height / 2) * 2 };
+              const hits = cast(ndc).filter(hit => visible(hit.object) &&
+                (!hit.point || inDepth(hit.point.clone().applyMatrix4(camera.matrixWorldInverse))));
+              const own = hits.find(hit => isDescendant(hit.object, obj));
+              if (own && !isDescendant(hits[0].object, obj)) {
+                occludedBy = hits[0].object.name || hits[0].object.uuid || "mesh";
+              }
+            } catch (_) {}
+            nodes.push({
+              id: obj.name || obj.uuid || `three_${nodes.length}`,
+              name: obj.name || obj.type || "Object3D",
+              kind: String(obj.type || "object3d").toLowerCase(),
+              pos3d: wp.toArray().map(n => Number(n.toFixed(2))),
+              dist: Number(cameraPos.distanceTo(wp).toFixed(2)),
+              world_bounds: worldBounds,
+              ...(obj.isInstancedMesh ? { instance_count: obj.count } : {}),
+              rect, occluded_by: occludedBy, interactive: true,
+              data: safeSceneData(obj.userData && Object.keys(obj.userData).length ? obj.userData : null),
+            });
+          }
+        }
+      }
+      for (const child of obj.children || []) visit(child);
+    };
+    visit(scene);
+    return nodes;
+  }
+
+  function inspectPixi(app, canvas, maxNodes) {
+    const cr = sceneViewport(canvas);
+    const width = app.renderer?.screen?.width || app.renderer?.width || canvas?.width || cr.width;
+    const height = app.renderer?.screen?.height || app.renderer?.height || canvas?.height || cr.height;
+    const nodes = [];
+    const visit = node => {
+      if (!node || node.visible === false || node.renderable === false || nodes.length >= maxNodes) return;
+      if (node !== app.stage && typeof node.getBounds === "function") {
+        const b = node.getBounds();
+        nodes.push({
+          id: node.label || node.name || `pixi_${nodes.length}`,
+          name: node.label || node.name || (typeof node.text === "string" ? node.text : "DisplayObject"),
+          kind: "pixi",
+          rect: sceneScreenRect(b, cr, width, height),
+          interactive: ["static", "dynamic"].includes(node.eventMode) || Boolean(node.interactive),
+          data: null,
+        });
+      }
+      for (const child of node.children || []) visit(child);
+    };
+    visit(app.stage);
+    return nodes;
+  }
+
+  function inspectBabylon(scene, canvas, maxNodes) {
+    const camera = scene.activeCamera;
+    if (!camera) return [];
+    const engine = scene.getEngine();
+    const width = engine.getRenderWidth(), height = engine.getRenderHeight();
+    const viewport = camera.viewport.toGlobal(width, height);
+    const cr = sceneViewport(canvas);
+    const transform = scene.getTransformMatrix();
+    const nodes = [];
+    for (const mesh of scene.meshes) {
+      if (nodes.length >= maxNodes) break;
+      if (!mesh || mesh.isVisible === false || mesh.visibility === 0 || mesh.isEnabled?.() === false) continue;
+      mesh.computeWorldMatrix?.(true);
+      const box = mesh.getBoundingInfo?.().boundingBox;
+      if (!box) continue;
+      const wp = mesh.getAbsolutePosition();
+      const Vector3 = globalThis.BABYLON?.Vector3 || wp.constructor;
+      const Matrix = globalThis.BABYLON?.Matrix || mesh.getWorldMatrix().constructor;
+      const points = box.vectorsWorld.map(p => Vector3.Project(p, Matrix.Identity(), transform, viewport));
+      if (!points.some(p => p.z >= 0 && p.z <= 1)) continue;
+      const bounds = sceneRect(points);
+      nodes.push({
+        id: mesh.id || mesh.name || String(mesh.uniqueId), name: mesh.name || mesh.id || "Mesh",
+        kind: "mesh", pos3d: [wp.x, wp.y, wp.z],
+        world_bounds: { min: [box.minimumWorld.x, box.minimumWorld.y, box.minimumWorld.z],
+          max: [box.maximumWorld.x, box.maximumWorld.y, box.maximumWorld.z] },
+        rect: sceneScreenRect(bounds, cr, width, height),
+        interactive: Boolean(mesh.isPickable), data: safeSceneData(mesh.metadata),
+      });
+    }
+    return nodes;
+  }
+
+  function inspectKonva(stage, container, maxNodes) {
+    const cr = sceneViewport(stage.getContent?.() || container);
+    const nodes = [];
+    const visit = node => {
+      if (!node || node.isVisible?.() === false || nodes.length >= maxNodes) return;
+      const kind = node.getClassName?.() || node.nodeType;
+      if (node !== stage && node.nodeType !== "Layer" && node.nodeType !== "FastLayer") {
+        nodes.push({
+          id: node.id?.() || String(node._id), name: node.name?.() || kind, kind: String(kind).toLowerCase(),
+          rect: sceneScreenRect(node.getClientRect(), cr, stage.width(), stage.height()),
+          interactive: Boolean(node.isListening?.()), data: null,
+        });
+      }
+      for (const child of node.getChildren?.() || []) visit(child);
+    };
+    visit(stage);
+    return nodes;
+  }
+
+  function inspectFabric(instance, canvas, maxNodes) {
+    const cr = sceneViewport(canvas);
+    const width = instance.getWidth?.() || canvas.width, height = instance.getHeight?.() || canvas.height;
+    const m = instance.viewportTransform || [1, 0, 0, 1, 0, 0];
+    const nodes = [];
+    const visit = obj => {
+      if (!obj || obj.visible === false || nodes.length >= maxNodes) return;
+      const b = obj.getBoundingRect(true, true);
+      const points = obj.getCoords?.(true, true) || sceneCorners(b.left, b.top, b.width, b.height);
+      const bounds = sceneRect(points.map(p => ({ x: m[0] * p.x + m[2] * p.y + m[4], y: m[1] * p.x + m[3] * p.y + m[5] })));
+      nodes.push({
+        id: obj.id || obj.name || `fabric_${nodes.length}`, name: obj.name || obj.text || obj.type || "Object",
+        kind: String(obj.type || "object").toLowerCase(), rect: sceneScreenRect(bounds, cr, width, height),
+        interactive: obj.evented !== false, data: null,
+      });
+      for (const child of obj.getObjects?.() || []) visit(child);
+    };
+    for (const obj of instance.getObjects()) visit(obj);
+    return nodes;
+  }
+
   globalThis.__farsiteInspectScene = function (targetLocalId, limit) {
     const maxNodes = Math.max(1, Math.min(200, Number(limit) || 64));
-    const targetEl = targetLocalId ? (byId.get(Number(targetLocalId)) || { deref: () => null }).deref() : null;
-
-    // 1. Explicit custom hook
+    const targetEl = targetLocalId ? byId.get(Number(targetLocalId))?.deref() : null;
+    if (targetLocalId && (!targetEl || !targetEl.isConnected)) {
+      return JSON.stringify({ adapter: "none", count: 0, nodes: [] });
+    }
     if (typeof globalThis.__farsiteScene === "function") {
       try {
         const res = globalThis.__farsiteScene(targetEl || null);
         if (res && Array.isArray(res.nodes)) {
-          return JSON.stringify({
-            adapter: res.engine || res.adapter || "custom",
-            count: res.nodes.length,
-            nodes: res.nodes.slice(0, maxNodes),
-          });
+          return JSON.stringify({ adapter: res.engine || res.adapter || "custom", count: res.nodes.length, nodes: res.nodes.slice(0, maxNodes) });
         }
       } catch (e) {
         return JSON.stringify({ adapter: "custom", error: String(e), count: 0, nodes: [] });
       }
     }
-
-    // 2. Phaser 3 auto-adapter
-    const phaserGames =
-      (globalThis.Phaser && Array.isArray(globalThis.Phaser.GAMES) && globalThis.Phaser.GAMES) ||
-      (globalThis.__PHASER_GAME__ ? [globalThis.__PHASER_GAME__] : null);
-    if (phaserGames && phaserGames.length > 0) {
+    const canvases = sceneCanvasList(targetEl);
+    const telemetry = sceneTelemetry(canvases);
+    const sources = discoverSceneSources(canvases, targetEl);
+    for (const adapter of ["custom", "phaser", "threejs", "pixijs", "babylonjs", "konva", "fabric"]) {
       const nodes = [];
-      for (const game of phaserGames) {
-        if (!game || !game.canvas) continue;
-        if (targetEl && game.canvas !== targetEl) continue;
-        const cr = game.canvas.getBoundingClientRect();
-        const scaleX = game.scale && game.scale.width ? cr.width / game.scale.width : 1;
-        const scaleY = game.scale && game.scale.height ? cr.height / game.scale.height : 1;
-        const scenes = (game.scene && game.scene.scenes) || [];
-        for (const sc of scenes) {
-          if (!sc || (sc.sys && sc.sys.isActive && !sc.sys.isActive())) continue;
-          const list = (sc.children && sc.children.list) || [];
-          for (let i = 0; i < list.length && nodes.length < maxNodes; i++) {
-            const obj = list[i];
-            if (!obj || obj.visible === false) continue;
-            const b = typeof obj.getBounds === "function" ? obj.getBounds() : null;
-            const rect = b
-              ? {
-                  x: Math.round(cr.left + b.x * scaleX),
-                  y: Math.round(cr.top + b.y * scaleY),
-                  width: Math.round(b.width * scaleX),
-                  height: Math.round(b.height * scaleY),
-                }
-              : {
-                  x: Math.round(cr.left + (obj.x || 0) * scaleX),
-                  y: Math.round(cr.top + (obj.y || 0) * scaleY),
-                  width: Math.round((obj.displayWidth || obj.width || 0) * scaleX),
-                  height: Math.round((obj.displayHeight || obj.height || 0) * scaleY),
-                };
-            nodes.push({
-              id: obj.name || `phaser_${i}`,
-              name: obj.name || (typeof obj.text === "string" ? obj.text : null) || obj.type || "GameObject",
-              kind: String(obj.type || "sprite").toLowerCase(),
-              rect,
-              interactive: Boolean(obj.input && obj.input.enabled),
-              data: safeSceneData(obj.data && obj.data.list ? obj.data.list : null),
-            });
+      for (const source of sources.filter(s => s.adapter === adapter)) {
+        if (nodes.length >= maxNodes) break;
+        const remaining = maxNodes - nodes.length;
+        try {
+          let found;
+          switch (adapter) {
+            case "custom":
+              return JSON.stringify({ adapter: source.value.adapter || source.value.engine, count: source.value.nodes.length,
+                nodes: source.value.nodes.slice(0, maxNodes), telemetry: telemetry.slice(0, maxNodes) });
+            case "phaser": found = inspectPhaser(source.value, source.canvas, remaining); break;
+            case "threejs": found = inspectThree(source, remaining); break;
+            case "pixijs": found = inspectPixi(source.value, source.canvas, remaining); break;
+            case "babylonjs": found = inspectBabylon(source.value, source.canvas, remaining); break;
+            case "konva": found = inspectKonva(source.value, source.container, remaining); break;
+            case "fabric": found = inspectFabric(source.value, source.canvas, remaining); break;
           }
-        }
+          nodes.push(...found);
+        } catch (_) {}
       }
-      if (nodes.length > 0) {
-        return JSON.stringify({ adapter: "phaser", count: nodes.length, nodes });
-      }
+      if (nodes.length > 0) return JSON.stringify({ adapter, count: nodes.length, nodes, telemetry: telemetry.slice(0, maxNodes) });
     }
 
-    // 3. Three.js auto-adapter (3D world AABB -> camera View-Projection -> viewport 2D rect + raycast occlusion)
-    const threeScene = globalThis.__THREE_SCENE__ || (globalThis.scene && globalThis.scene.isScene ? globalThis.scene : null);
-    const threeCam = globalThis.__THREE_CAMERA__ || (globalThis.camera && globalThis.camera.isCamera ? globalThis.camera : null);
-    if (threeScene && threeCam) {
-      const canvas = targetEl || document.querySelector("canvas");
-      const cr = canvas ? canvas.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
-      const THREE = globalThis.THREE;
-      if (threeScene.updateMatrixWorld) threeScene.updateMatrixWorld(true);
-      if (threeCam.updateMatrixWorld) threeCam.updateMatrixWorld(true);
-      const raycaster = THREE && THREE.Raycaster ? new THREE.Raycaster() : null;
-      const nodes = [];
-      const visit = (obj) => {
-        if (!obj || obj.visible === false || nodes.length >= maxNodes) return;
-        const isRenderable = obj.isMesh || obj.isSprite || (obj.name && obj !== threeScene);
-        if (isRenderable && obj.matrixWorld) {
-          let pts = [];
-          if (THREE && THREE.Box3 && THREE.Vector3) {
-            const box = new THREE.Box3().setFromObject(obj);
-            if (!box.isEmpty()) {
-              const mn = box.min, mx = box.max;
-              for (const x of [mn.x, mx.x])
-                for (const y of [mn.y, mx.y])
-                  for (const z of [mn.z, mx.z])
-                    pts.push(new THREE.Vector3(x, y, z).project(threeCam));
-            }
-          }
-          if (pts.length === 0 && obj.getWorldPosition && THREE && THREE.Vector3) {
-            const wp = obj.getWorldPosition(new THREE.Vector3());
-            pts.push(wp.clone().project(threeCam));
-          }
-          if (pts.length > 0) {
-            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity;
-            for (const p of pts) {
-              if (p.z < minZ) minZ = p.z;
-              const sx = cr.left + (p.x * 0.5 + 0.5) * cr.width;
-              const sy = cr.top + (-p.y * 0.5 + 0.5) * cr.height;
-              if (sx < minX) minX = sx;
-              if (sx > maxX) maxX = sx;
-              if (sy < minY) minY = sy;
-              if (sy > maxY) maxY = sy;
-            }
-            const inFrustum = minZ >= -1 && minZ <= 1 && maxX >= cr.left && minX <= cr.left + cr.width && maxY >= cr.top && minY <= cr.top + cr.height;
-            if (inFrustum) {
-              const wpos = obj.position ? [Number(obj.position.x.toFixed(2)), Number(obj.position.y.toFixed(2)), Number(obj.position.z.toFixed(2))] : null;
-              const dist = threeCam.position && obj.position && threeCam.position.distanceTo ? Number(threeCam.position.distanceTo(obj.position).toFixed(2)) : null;
-              let occludedBy = null;
-              if (raycaster && THREE && THREE.Vector2 && cr.width > 0 && cr.height > 0) {
-                try {
-                  const cx = (minX + maxX) * 0.5;
-                  const cy = (minY + maxY) * 0.5;
-                  const ndc = new THREE.Vector2(((cx - cr.left) / cr.width) * 2 - 1, -((cy - cr.top) / cr.height) * 2 + 1);
-                  raycaster.setFromCamera(ndc, threeCam);
-                  const hits = raycaster.intersectObjects(threeScene.children, true);
-                  if (hits.length > 0 && hits[0].object !== obj) {
-                    occludedBy = hits[0].object.name || hits[0].object.uuid || "mesh";
-                  }
-                } catch (_) {}
-              }
-              nodes.push({
-                id: obj.name || obj.uuid || `three_${nodes.length}`,
-                name: obj.name || obj.type || "Object3D",
-                kind: String(obj.type || "object3d").toLowerCase(),
-                pos3d: wpos,
-                dist,
-                rect: {
-                  x: Math.round(minX),
-                  y: Math.round(minY),
-                  width: Math.max(1, Math.round(maxX - minX)),
-                  height: Math.max(1, Math.round(maxY - minY)),
-                },
-                occluded_by: occludedBy,
-                interactive: true,
-                data: safeSceneData(obj.userData && Object.keys(obj.userData).length ? obj.userData : null),
-              });
-            }
-          }
-        }
-        if (Array.isArray(obj.children)) {
-          for (const c of obj.children) visit(c);
-        }
-      };
-      visit(threeScene);
-      return JSON.stringify({ adapter: "threejs", count: nodes.length, nodes });
+    if (telemetry.length) {
+      const kind = telemetry[0].kind;
+      const adapter = telemetry.every(node => node.kind === kind) ? (kind === "2d" ? "canvas2d" : kind) : "canvas";
+      return JSON.stringify({ adapter, count: telemetry.length, nodes: telemetry.slice(0, maxNodes) });
     }
 
-    // 4. PixiJS auto-adapter
-    const pixiApp = globalThis.__PIXI_APP__ || null;
-    if (pixiApp && pixiApp.stage) {
-      const cv = pixiApp.canvas || pixiApp.view || targetEl;
-      const cr = cv ? cv.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
-      const nodes = [];
-      const walkPixi = (node) => {
-        if (!node || node.visible === false || nodes.length >= maxNodes) return;
-        if (node !== pixiApp.stage && typeof node.getBounds === "function") {
-          const b = node.getBounds();
-          nodes.push({
-            id: node.label || node.name || `pixi_${nodes.length}`,
-            name: node.label || node.name || (typeof node.text === "string" ? node.text : "DisplayObject"),
-            kind: "pixi",
-            rect: { x: Math.round(cr.left + b.x), y: Math.round(cr.top + b.y), width: Math.round(b.width), height: Math.round(b.height) },
-            interactive: Boolean(node.eventMode && node.eventMode !== "none") || Boolean(node.interactive),
-            data: null,
-          });
-        }
-        if (Array.isArray(node.children)) for (const c of node.children) walkPixi(c);
-      };
-      walkPixi(pixiApp.stage);
-      return JSON.stringify({ adapter: "pixijs", count: nodes.length, nodes });
-    }
-
-    // 5. D3 / SVG chart primitive + `__data__` auto-adapter
+    // D3 / SVG chart primitive + `__data__` auto-adapter
     const svgs = targetEl && targetEl.tagName && targetEl.tagName.toLowerCase() === "svg"
       ? [targetEl]
-      : Array.from(document.querySelectorAll("svg"));
+      : targetEl ? [] : Array.from(document.querySelectorAll("svg"));
     if (svgs.length > 0) {
       const nodes = [];
       let hasD3 = Boolean(globalThis.d3);
@@ -2532,5 +3090,77 @@
     }
 
     return JSON.stringify({ adapter: "none", count: 0, nodes: [] });
+  };
+
+  // HTML media uses the same weak local element IDs as DOM snapshots.
+  globalThis.__farsiteMediaInspect = function () {
+    const media = [];
+    const inspect = root => {
+      for (const el of root.querySelectorAll("video, audio")) {
+        const bufferedRanges = [];
+        const buffered = el.buffered;
+        for (let i = 0; i < buffered.length; i++) {
+          bufferedRanges.push({ start: buffered.start(i), end: buffered.end(i) });
+        }
+        media.push({
+          ref_id: ensureId(el), tag: el.tagName.toLowerCase(),
+          src: el.src, currentSrc: el.currentSrc, paused: el.paused, ended: el.ended,
+          muted: el.muted, volume: el.volume, currentTime: el.currentTime, duration: el.duration,
+          playbackRate: el.playbackRate, readyState: el.readyState,
+          videoWidth: el.videoWidth ?? null, videoHeight: el.videoHeight ?? null, bufferedRanges,
+        });
+      }
+      for (const el of root.querySelectorAll("*")) {
+        const shadow = el.shadowRoot || shadowRoots.get(el);
+        if (shadow) inspect(shadow);
+      }
+    };
+    inspect(document);
+    return JSON.stringify(media);
+  };
+
+  globalThis.__farsiteMediaControl = async function (localId, op) {
+    const el = byId.get(Number(localId))?.deref();
+    if (!el?.isConnected || !["VIDEO", "AUDIO"].includes(el.tagName)) {
+      return JSON.stringify({ ok: false, error: "media element not found" });
+    }
+    const action = typeof op === "string" ? op : op?.op || op?.type || op?.kind ||
+      ["play", "pause", "seek", "mute", "volume", "rate"].find(key => op && Object.prototype.hasOwnProperty.call(op, key));
+    const value = op?.value ?? op?.[action];
+    try {
+      switch (action) {
+        case "play": await el.play(); break;
+        case "pause": el.pause(); break;
+        case "seek": {
+          const seconds = op.seconds ?? value;
+          if (!Number.isFinite(seconds) || seconds < 0) throw new Error("seek requires non-negative finite seconds");
+          el.currentTime = seconds;
+          break;
+        }
+        case "mute": {
+          const muted = op.muted ?? value;
+          if (typeof muted !== "boolean") throw new Error("mute requires a boolean");
+          el.muted = muted;
+          break;
+        }
+        case "volume": {
+          const volume = op.volume ?? value;
+          if (!Number.isFinite(volume) || volume < 0 || volume > 1) throw new Error("volume must be between 0 and 1");
+          el.volume = volume;
+          break;
+        }
+        case "rate": {
+          const rate = op.playbackRate ?? op.rate ?? value;
+          if (!Number.isFinite(rate)) throw new Error("rate requires a finite playback rate");
+          el.playbackRate = rate;
+          break;
+        }
+        default: throw new Error("unknown media operation");
+      }
+      return JSON.stringify({ ok: true, ref_id: Number(localId), paused: el.paused,
+        currentTime: el.currentTime, muted: el.muted, volume: el.volume, playbackRate: el.playbackRate });
+    } catch (error) {
+      return JSON.stringify({ ok: false, error: String(error) });
+    }
   };
 })();
