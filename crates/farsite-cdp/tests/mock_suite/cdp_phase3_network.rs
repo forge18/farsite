@@ -1,11 +1,9 @@
 //! Protect download ownership, binary response fidelity, and intercepted-request outcomes.
 
-mod session_mock;
-
 use farsite_net::MockRule;
 use farsite_proto::{HttpPolicy, InterceptAction, InterceptStage};
 use serde_json::{Value, json};
-use session_mock::{MockCdp, event, request};
+use super::session_mock::{MockCdp, event, request};
 
 fn paused(id: &str, response: bool) -> Value {
     let mut params = json!({"requestId": id, "request": {"method": "POST", "url": "https://example.test/", "postData": "GetUser"}});

@@ -1,11 +1,10 @@
 //! Protect tab isolation, request policy enforcement, and persisted browser state at the BiDi boundary.
 
-mod support;
 use farsite_bidi::{FirefoxStorageState, FirefoxTab};
 use farsite_net::MockRule;
 use farsite_proto::{EmulateConfig, HttpPolicy};
 use serde_json::json;
-use support::{MockBrowser, URL, VIEWPORT, cookie, frame_created, read_only, request};
+use super::support::{MockBrowser, URL, VIEWPORT, cookie, frame_created, read_only, request};
 
 #[tokio::test]
 async fn popup_close_preserves_opener_user_context() {

@@ -1,33 +1,23 @@
 //! Browser-owned downloads must complete with the real response bytes and a filename.
 
+use super::inspector_pool::isolated_client;
 use farsite_proto::{ActionOp, HttpPolicy};
 use farsite_semantic::SemanticOptions;
-use farsite_testkit::{RouteResponse, TestSandbox, start_route_server};
-use farsite_webkit::{
-    WebDriverClient, WebKitLaunchOptions, WebKitProcess, WebKitTab, find_webkit_binary,
-};
+use farsite_testkit::{RouteResponse, start_route_server};
+use farsite_webkit::WebKitTab;
 use std::time::Duration;
 
 #[tokio::test]
 async fn inspector_download_records_finished_file() {
-    if find_webkit_binary(false).is_none() {
-        eprintln!("No Playwright WebKit installed; download test requires farsite install webkit");
+    let Some(client) = isolated_client().await else {
         return;
-    }
-    let sandbox = TestSandbox::new("webkit-download");
+    };
     let origin = start_route_server(|path, _| match path {
         "/download" => RouteResponse::text("200 OK", "download payload")
             .with_header("Content-Disposition", "attachment; filename=report.txt"),
         _ => RouteResponse::html("200 OK", r#"<a href="/download">Download report</a>"#),
     })
     .await;
-    let browser = WebKitProcess::launch_with_download_dir(
-        WebKitLaunchOptions::default(),
-        sandbox.dir("downloads"),
-    )
-    .await
-    .unwrap();
-    let client = WebDriverClient::new(browser.base_url()).unwrap();
     let mut tab = WebKitTab::open_with_options(
         client.clone(),
         1,

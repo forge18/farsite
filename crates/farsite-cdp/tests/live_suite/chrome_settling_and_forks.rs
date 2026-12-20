@@ -1,9 +1,7 @@
-#![cfg(feature = "live-chrome")]
-
-use farsite_cdp::{ChromeLaunchOptions, ChromeProcess, ChromeTab, find_chrome_binary};
+use crate::chrome_pool::pooled_chrome;
+use farsite_cdp::ChromeTab;
 use farsite_proto::{ActionOp, FindQuery, HttpPolicy};
 use farsite_semantic::{SemanticOptions, find_targets};
-use farsite_testkit::TestSandbox;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -80,22 +78,11 @@ async fn spawn_async_and_auth_server() -> String {
 
 #[tokio::test]
 async fn chrome_event_driven_settling_and_isolated_browser_context_forks() {
-    assert!(
-        find_chrome_binary().is_some(),
-        "live-chrome feature enabled but no Chrome binary found"
-    );
-
-    let sandbox = TestSandbox::new("cdp-settle");
     let base = spawn_async_and_auth_server().await;
-    let chrome = ChromeProcess::launch(ChromeLaunchOptions {
-        disk_cache_dir: Some(sandbox.chrome_cache_dir()),
-        ..ChromeLaunchOptions::default()
-    })
-    .await
-    .expect("launch Chrome");
+    let cdp = pooled_chrome().await;
 
     let mut tab = ChromeTab::open(
-        chrome.cdp().clone(),
+        cdp.clone(),
         1,
         &format!("{base}/"),
         (1280, 720),
@@ -144,7 +131,7 @@ async fn chrome_event_driven_settling_and_isolated_browser_context_forks() {
     let cp = tab.capture_checkpoint("auth-root".into()).await.unwrap();
 
     let mut fork_a = ChromeTab::fork_from_checkpoint(
-        chrome.cdp().clone(),
+        cdp.clone(),
         2,
         &cp,
         HttpPolicy::default(),
@@ -153,7 +140,7 @@ async fn chrome_event_driven_settling_and_isolated_browser_context_forks() {
     .await
     .expect("fork A");
     let mut fork_b = ChromeTab::fork_from_checkpoint(
-        chrome.cdp().clone(),
+        cdp,
         3,
         &cp,
         HttpPolicy::default(),
@@ -185,5 +172,4 @@ async fn chrome_event_driven_settling_and_isolated_browser_context_forks() {
     fork_a.close().await;
     fork_b.close().await;
     tab.close().await;
-    chrome.close().await;
 }

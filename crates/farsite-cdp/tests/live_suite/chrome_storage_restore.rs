@@ -1,30 +1,17 @@
 //! Protect against credential resurrection and cross-origin storage restoration.
-#![cfg(feature = "live-chrome")]
 
-use farsite_cdp::{
-    ChromeLaunchOptions, ChromeProcess, ChromeStorageState, ChromeTab, find_chrome_binary,
-};
+use crate::chrome_pool::pooled_chrome;
+use farsite_cdp::{ChromeStorageState, ChromeTab};
 use farsite_proto::HttpPolicy;
 use farsite_semantic::SemanticOptions;
-use farsite_testkit::{TestSandbox, start_html_server};
+use farsite_testkit::start_html_server;
 use std::time::Duration;
 
 #[tokio::test]
 async fn storage_restore_runs_once_on_its_own_origin() {
-    assert!(
-        find_chrome_binary().is_some(),
-        "live-chrome requires Chrome"
-    );
-    let sandbox = TestSandbox::new("chrome-storage-restore");
     let origin = start_html_server("<html><body>Original</body></html>").await;
     let other_origin = start_html_server("<html><body>Other</body></html>").await;
-    let chrome = ChromeProcess::launch(ChromeLaunchOptions {
-        disk_cache_dir: Some(sandbox.chrome_cache_dir()),
-        profile_dir: Some(sandbox.dir("profile")),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
+    let cdp = pooled_chrome().await;
     let state = ChromeStorageState {
         origin: origin.clone(),
         local_storage: [("key".into(), "saved".into())].into(),
@@ -32,7 +19,7 @@ async fn storage_restore_runs_once_on_its_own_origin() {
         ..Default::default()
     };
     let mut tab = ChromeTab::open(
-        chrome.cdp().clone(),
+        cdp,
         1,
         &origin,
         (800, 600),
@@ -61,27 +48,15 @@ async fn storage_restore_runs_once_on_its_own_origin() {
         .unwrap();
     assert_eq!(tab.eval(read).await.unwrap(), "[null,null]");
     tab.close().await;
-    chrome.close().await;
 }
 
 #[tokio::test]
 async fn indexed_db_and_two_visited_origins_roundtrip() {
-    assert!(
-        find_chrome_binary().is_some(),
-        "live-chrome requires Chrome"
-    );
-    let sandbox = TestSandbox::new("chrome-idb-restore");
     let first = start_html_server("<html><body>First</body></html>").await;
     let second = start_html_server("<html><body>Second</body></html>").await;
-    let chrome = ChromeProcess::launch(ChromeLaunchOptions {
-        profile_dir: Some(sandbox.dir("profile")),
-        disk_cache_dir: Some(sandbox.chrome_cache_dir()),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
+    let cdp = pooled_chrome().await;
     let mut tab = ChromeTab::open(
-        chrome.cdp().clone(),
+        cdp.clone(),
         1,
         &first,
         (800, 600),
@@ -105,7 +80,7 @@ async fn indexed_db_and_two_visited_origins_roundtrip() {
     let state = tab.save_storage_state().await.unwrap();
     assert_eq!(state.origins.len(), 2);
     let mut restored = ChromeTab::open(
-        chrome.cdp().clone(),
+        cdp,
         2,
         &first,
         (800, 600),
@@ -150,5 +125,4 @@ async fn indexed_db_and_two_visited_origins_roundtrip() {
     );
     restored.close().await;
     tab.close().await;
-    chrome.close().await;
 }

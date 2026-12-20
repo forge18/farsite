@@ -1,10 +1,9 @@
 //! Protect binary response bytes, routing and browser events from loss at the BiDi boundary.
 
-mod support;
 use farsite_net::MockRule;
 use farsite_proto::{HttpPolicy, InterceptAction, InterceptStage};
 use serde_json::{Value, json};
-use support::{MockBrowser, URL, request};
+use super::support::{self, MockBrowser, URL, request};
 
 #[tokio::test]
 async fn binary_fulfillment_uses_base64_bytes_and_har() {

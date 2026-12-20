@@ -1,13 +1,11 @@
 //! Regression tests for target ownership, request policy, storage, and session configuration.
 //! A mock CDP transport proves the effects without touching a real browser or credentials.
 
-mod session_mock;
-
 use farsite_cdp::{ChromeStorageState, redact_headers};
 use farsite_net::MockRule;
 use farsite_proto::{EmulateConfig, HttpPolicy, InterceptStage};
 use serde_json::json;
-use session_mock::{MockCdp, event, request};
+use super::session_mock::{MockCdp, event, request};
 
 #[tokio::test]
 async fn borrowed_target_is_only_detached() {

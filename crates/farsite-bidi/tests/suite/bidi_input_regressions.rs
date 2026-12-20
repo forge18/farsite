@@ -1,9 +1,8 @@
 //! Regression tests for BiDi multi-touch pinch, stateful mouse, detached frames, and file chooser.
 
-mod support;
 use farsite_proto::HttpPolicy;
 use serde_json::json;
-use support::MockBrowser;
+use super::support::MockBrowser;
 
 #[tokio::test]
 async fn pinch_uses_two_synchronized_touch_sources_and_releases() {

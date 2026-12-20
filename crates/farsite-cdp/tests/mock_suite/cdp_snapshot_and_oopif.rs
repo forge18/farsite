@@ -1,9 +1,9 @@
 #![cfg(feature = "live-chrome")]
 
-use farsite_cdp::{ChromeLaunchOptions, ChromeProcess, ChromeTab, find_chrome_binary};
+use crate::chrome_pool::pooled_chrome;
+use farsite_cdp::ChromeTab;
 use farsite_proto::{FindQuery, HttpPolicy};
 use farsite_semantic::{MASKED_PLACEHOLDER, SemanticGraph, SemanticOptions, find_targets};
-use farsite_testkit::TestSandbox;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -33,12 +33,6 @@ async fn spawn_static_html(html: String) -> (String, u16) {
 
 #[tokio::test]
 async fn cdp_captures_closed_shadow_dom_and_cross_origin_oopif_into_unified_snapshot() {
-    assert!(
-        find_chrome_binary().is_some(),
-        "live-chrome feature enabled but no Chrome binary found"
-    );
-    let sandbox = TestSandbox::new("cdp-oopif");
-
     // Child server served on `localhost` (different origin from `127.0.0.1` -> real Chrome OOPIF!).
     let child_html = r#"<!doctype html><html><body>
         <main>
@@ -64,14 +58,9 @@ async fn cdp_captures_closed_shadow_dom_and_cross_origin_oopif_into_unified_snap
     );
     let (parent_base, _) = spawn_static_html(parent_html).await;
 
-    let chrome = ChromeProcess::launch(ChromeLaunchOptions {
-        disk_cache_dir: Some(sandbox.chrome_cache_dir()),
-        ..ChromeLaunchOptions::default()
-    })
-    .await
-    .expect("launch Chrome");
+    let cdp = pooled_chrome().await;
     let mut tab = ChromeTab::open(
-        chrome.cdp().clone(),
+        cdp,
         1,
         &format!("{parent_base}/"),
         (1280, 720),
@@ -141,5 +130,4 @@ async fn cdp_captures_closed_shadow_dom_and_cross_origin_oopif_into_unified_snap
     }
 
     tab.close().await;
-    chrome.close().await;
 }

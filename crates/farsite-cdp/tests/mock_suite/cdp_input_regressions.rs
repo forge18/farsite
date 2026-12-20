@@ -1,9 +1,7 @@
 //! Regression tests for CDP multi-touch pinch, stateful mouse, detached frames, and file chooser.
 
-mod session_mock;
-
 use serde_json::json;
-use session_mock::{MockCdp, event};
+use super::session_mock::{MockCdp, event};
 
 #[tokio::test]
 async fn pinch_dispatches_two_continuous_contacts() {

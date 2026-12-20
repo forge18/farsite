@@ -1,18 +1,16 @@
 //! Live pipe regression coverage: a lost target, missing bootstrap, or a bypassed
 //! browser interception can silently break automation or violate the HTTP policy.
 
+use super::inspector_pool::isolated_client;
 use farsite_net::MockRule;
-use farsite_proto::{
-    ActionOp, DialogAction, EmulateConfig, FileChooserOp, HttpPolicy, InterceptStage, TouchOp,
-};
+use farsite_proto::{DialogAction, HttpPolicy, InterceptStage};
 use farsite_semantic::SemanticOptions;
-use farsite_testkit::{RouteResponse, TestSandbox, start_route_server};
-use farsite_webkit::{
-    WebDriverClient, WebKitLaunchOptions, WebKitProcess, WebKitStorageState, WebKitTab,
-    find_webkit_binary,
-};
+use farsite_testkit::{RouteResponse, start_route_server};
+use farsite_webkit::{WebDriverClient, WebKitStorageState, WebKitTab};
 use serde_json::json;
 use std::time::Duration;
+
+mod input;
 
 async fn open(
     client: WebDriverClient,
@@ -44,16 +42,8 @@ async fn open(
     .expect("open inspector page")
 }
 
-#[tokio::test]
-async fn inspector_pipe_browser_parity() {
-    if find_webkit_binary(false).is_none() {
-        eprintln!(
-            "No Playwright WebKit installed; live inspector test requires farsite install webkit"
-        );
-        return;
-    }
-    let sandbox = TestSandbox::new("webkit-inspector");
-    let server = start_route_server(|path,request| match path {
+async fn inspector_server() -> String {
+    start_route_server(|path,request| match path {
         "/frame"=>RouteResponse::html("200 OK","<title>Child frame</title><p>Frame text</p>"),
         "/mock"=>RouteResponse::text("200 OK","original"),
         "/response"=>RouteResponse::text("200 OK","before"),
@@ -64,27 +54,21 @@ async fn inspector_pipe_browser_parity() {
         <button id="button" onclick="window.clicked=true">Click</button>
         <input id="input"><input id="upload" type="file"><div id="edit" contenteditable>old</div><div style="height:1400px"></div>
         <iframe src="/frame"></iframe>"#),
-    }).await;
-    let process = WebKitProcess::launch_with_download_dir(
-        WebKitLaunchOptions::default(),
-        sandbox.dir("downloads"),
-    )
-    .await
-    .expect("launch");
-    let client = WebDriverClient::new(process.base_url()).expect("pipe client");
+    }).await
+}
+
+#[tokio::test]
+async fn inspector_bootstrap_navigation_and_frames() {
+    let Some(client) = isolated_client().await else {
+        return;
+    };
+    let server = inspector_server().await;
     let scripts = vec!["window.initMarker = 'before-document'".to_string()];
     let mut tab = open(client.clone(), 1, &server, &scripts, None).await;
     assert_eq!(tab.snapshot().title, "Inspector");
     assert_eq!(tab.eval("window.early").await.unwrap(), "before-document");
     assert_eq!(tab.eval("1 + 2").await.unwrap(), "3");
     assert_eq!(tab.eval("Promise.resolve(42)").await.unwrap(), "42");
-    let frame = tab.capture_frame().await.expect("viewport screenshot");
-    let full = tab
-        .capture_frame_with_options(true, None)
-        .await
-        .expect("full page screenshot");
-    assert!(full.height > frame.height);
-    assert_eq!((frame.width, frame.height), (640, 480));
     let child = tab
         .snapshot()
         .frames
@@ -96,6 +80,41 @@ async fn inspector_pipe_browser_parity() {
         tab.eval_in_frame(child, "document.title").await.unwrap(),
         "Child frame"
     );
+    tab.clear_init_scripts();
+    tab.reload(SemanticOptions::default()).await.unwrap();
+    assert_eq!(
+        tab.eval("typeof window.initMarker").await.unwrap(),
+        "undefined"
+    );
+    tab.close().await;
+    client.close_context().await.unwrap();
+}
+
+#[tokio::test]
+async fn inspector_screenshot_viewport_and_full_page() {
+    let Some(client) = isolated_client().await else {
+        return;
+    };
+    let server = inspector_server().await;
+    let tab = open(client.clone(), 1, &server, &[], None).await;
+    let frame = tab.capture_frame().await.expect("viewport screenshot");
+    let full = tab
+        .capture_frame_with_options(true, None)
+        .await
+        .expect("full page screenshot");
+    assert!(full.height > frame.height);
+    assert_eq!((frame.width, frame.height), (640, 480));
+    tab.close().await;
+    client.close_context().await.unwrap();
+}
+
+#[tokio::test]
+async fn inspector_shares_cookies_but_not_window_state_between_pages() {
+    let Some(client) = isolated_client().await else {
+        return;
+    };
+    let server = inspector_server().await;
+    let mut tab = open(client.clone(), 1, &server, &[], None).await;
     tab.set_cookie("sid", "one").await.unwrap();
     assert!(
         tab.get_cookies()
@@ -118,17 +137,35 @@ async fn inspector_pipe_browser_parity() {
         second.eval("typeof window.marker").await.unwrap(),
         "undefined"
     );
+    tab.close().await;
+    second.close().await;
+    client.close_context().await.unwrap();
+}
+
+#[tokio::test]
+async fn inspector_request_and_response_interception() {
+    let Some(client) = isolated_client().await else {
+        return;
+    };
+    let server = inspector_server().await;
+    let mut tab = open(client.clone(), 1, &server, &[], None).await;
     assert_eq!(
         tab.eval("fetch('/mock').then(r=>r.text())").await.unwrap(),
         "intercepted"
     );
     assert_eq!(tab.route_hits(Some("*/mock")).await["*/mock"], 1);
-    assert!(
-        tab.network_history()
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !tab
+            .network_history()
             .await
             .iter()
             .any(|r| r.url.ends_with("/mock") && r.status == 201)
-    );
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("mocked response in network history");
     tab.add_mock(
         MockRule::new("*/response", 202, "text/plain", b"changed".to_vec())
             .with_stage(InterceptStage::Response),
@@ -148,6 +185,18 @@ async fn inspector_pipe_browser_parity() {
             .unwrap(),
         "before"
     );
+    tab.close().await;
+    client.close_context().await.unwrap();
+}
+
+#[tokio::test]
+async fn inspector_json_response_patch_preserves_cookie_and_http_policy() {
+    let Some(client) = isolated_client().await else {
+        return;
+    };
+    let server = inspector_server().await;
+    let mut tab = open(client.clone(), 1, &server, &[], None).await;
+    tab.set_cookie("sid", "one").await.unwrap();
     tab.add_mock(
         MockRule::new("*/json", 200, "application/json", vec![])
             .with_stage(InterceptStage::Response)
@@ -176,163 +225,46 @@ async fn inspector_pipe_browser_parity() {
         "blocked"
     );
     tab.set_http_policy(HttpPolicy::default()).await;
+    tab.close().await;
+    client.close_context().await.unwrap();
+}
+
+#[tokio::test]
+async fn inspector_dialogs_and_popup_adoption() {
+    let Some(client) = isolated_client().await else {
+        return;
+    };
+    let server = inspector_server().await;
+    let mut tab = open(client.clone(), 1, &server, &[], None).await;
     tab.set_dialog_policy(DialogAction::Accept, Some("answer".into()));
     assert_eq!(tab.eval("prompt('question')").await.unwrap(), "answer");
     assert_eq!(tab.last_dialog_message().await.as_deref(), Some("question"));
     assert_eq!(tab.last_dialog_message().await, None);
-    let button = tab
-        .snapshot()
-        .nodes
-        .iter()
-        .find(|n| n.attr("id") == Some("button"))
-        .expect("button")
-        .id;
-    tab.act(
-        tab.snapshot().node_ref(button),
-        &ActionOp::Click {
-            modifiers: vec![],
-            force: false,
-            trial: false,
-            button: None,
-            click_count: None,
-        },
-        Duration::from_secs(2),
-        SemanticOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(tab.eval("window.clicked").await.unwrap(), "true");
-    let input = tab
-        .snapshot()
-        .nodes
-        .iter()
-        .find(|n| n.attr("id") == Some("input"))
-        .unwrap()
-        .id;
-    tab.act(
-        tab.snapshot().node_ref(input),
-        &ActionOp::Type {
-            text: "hello".into(),
-            clear: true,
-        },
-        Duration::from_secs(2),
-        SemanticOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        tab.eval("document.getElementById('input').value")
-            .await
-            .unwrap(),
-        "hello"
-    );
-    let editable = tab
-        .snapshot()
-        .nodes
-        .iter()
-        .find(|n| n.attr("id") == Some("edit"))
-        .unwrap()
-        .id;
-    tab.act(
-        tab.snapshot().node_ref(editable),
-        &ActionOp::Type {
-            text: "new".into(),
-            clear: true,
-        },
-        Duration::from_secs(2),
-        SemanticOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        tab.eval("document.getElementById('edit').textContent")
-            .await
-            .unwrap(),
-        "new"
-    );
-    let file = sandbox.file("upload.txt");
-    std::fs::write(&file, b"upload content").unwrap();
-    let upload = tab
-        .snapshot()
-        .nodes
-        .iter()
-        .find(|n| n.attr("id") == Some("upload"))
-        .unwrap()
-        .id;
-    let path = farsite_proto::format_display_path(&file);
-    tab.act(
-        tab.snapshot().node_ref(upload),
-        &ActionOp::Upload { path: path.clone() },
-        Duration::from_secs(2),
-        SemanticOptions::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        tab.eval("document.getElementById('upload').files[0].text()")
-            .await
-            .unwrap(),
-        "upload content"
-    );
-    assert!(
-        tab.act(
-            tab.snapshot().node_ref(upload),
-            &ActionOp::Upload {
-                path: farsite_proto::format_display_path(&sandbox.file("missing.txt"))
-            },
-            Duration::from_secs(2),
-            SemanticOptions::default()
-        )
-        .await
-        .is_err()
-    );
-    tab.eval("document.getElementById('upload').click();true")
-        .await
-        .unwrap();
-    assert_eq!(
-        tab.file_chooser(&FileChooserOp::Status).await.unwrap()["pending"],
-        true
-    );
-    tab.file_chooser(&FileChooserOp::Set { paths: vec![path] })
-        .await
-        .unwrap();
-    assert_eq!(
-        tab.file_chooser(&FileChooserOp::Status).await.unwrap()["pending"],
-        false
-    );
-    tab.emulate(&EmulateConfig {
-        viewport: Some((700, 500)),
-        dpr: Some(1.5),
-        color_scheme: Some("dark".into()),
-        reduced_motion: Some(true),
-        media: Some("print".into()),
-        user_agent: Some("Farsite WebKit Test".into()),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
-    assert_eq!(tab.eval("JSON.stringify([innerWidth,innerHeight,devicePixelRatio,matchMedia('(prefers-color-scheme:dark)').matches,matchMedia('(prefers-reduced-motion:reduce)').matches, matchMedia('print').matches,navigator.userAgent])").await.unwrap(),r#"[700,500,1.5,true,true,true,"Farsite WebKit Test"]"#);
-    tab.touch(&TouchOp::Pinch {
-        x: 300.0,
-        y: 200.0,
-        start_distance: 40.0,
-        end_distance: 100.0,
-        steps: 3,
-        angle_deg: 0.0,
-    })
-    .await
-    .expect("pinch");
     tab.eval("window.open('about:blank'); true").await.unwrap();
-    let popups = tab.drain_popups().await;
+    let popups = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let popups = tab.drain_popups().await;
+            if !popups.is_empty() {
+                break popups;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("popup event");
     assert_eq!(popups.len(), 1);
     let popup = tab.adopt_popup(3, &popups[0]).await.unwrap();
     popup.close().await;
-    tab.clear_init_scripts();
-    tab.reload(SemanticOptions::default()).await.unwrap();
-    assert_eq!(
-        tab.eval("typeof window.initMarker").await.unwrap(),
-        "undefined"
-    );
+    tab.close().await;
+    client.close_context().await.unwrap();
+}
+
+#[tokio::test]
+async fn inspector_restores_storage_before_document_and_deletes_cookie() {
+    let Some(client) = isolated_client().await else {
+        return;
+    };
+    let server = inspector_server().await;
     let storage = WebKitStorageState {
         origin: server.clone(),
         cookies: vec![
@@ -341,7 +273,7 @@ async fn inspector_pipe_browser_parity() {
         local_storage: std::collections::BTreeMap::from([("startup".into(), "restored".into())]),
         ..Default::default()
     };
-    let mut restored = open(client.isolated(), 4, &server, &[], Some(&storage)).await;
+    let mut restored = open(client.clone(), 4, &server, &[], Some(&storage)).await;
     assert!(
         restored
             .get_cookies()
@@ -363,13 +295,6 @@ async fn inspector_pipe_browser_parity() {
             .iter()
             .any(|c| c["name"] == "private")
     );
-    tab.close().await;
-    second.close().await;
     restored.close().await;
     client.close_context().await.unwrap();
-    drop(process);
-    assert!(
-        client.status().await.is_err(),
-        "pipe must close with process"
-    );
 }

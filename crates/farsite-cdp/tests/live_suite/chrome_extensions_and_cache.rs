@@ -1,5 +1,3 @@
-#![cfg(feature = "live-chrome")]
-
 use farsite_cdp::{ChromeLaunchOptions, ChromeProcess, ChromeTab, find_chrome_binary};
 use farsite_proto::HttpPolicy;
 use farsite_testkit::TestSandbox;
