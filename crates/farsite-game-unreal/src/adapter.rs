@@ -11,13 +11,14 @@ use crate::dialect::{
 };
 use farsite_core::image_ops::decode_image_to_frame;
 use farsite_game_adapter::{
-    AdapterDispatch, AdapterFuture, AdapterResult, BufferCapture, EngineAdapter, EntityIdTable,
-    FrameCapture, LogRingBuffer, RaycastHit,
+    AdapterDispatch, AdapterFuture, AdapterResult, AudioCapture, BufferCapture, EngineAdapter,
+    EntityIdTable, FrameCapture, LogRingBuffer, RaycastHit,
 };
 use farsite_game_proto::{
-    BufferKind, CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState, DebugDrawMode,
-    DiagnosticCode, EntityRef, GameDiagnostic, GameEngineKind, InputEvent, LaunchConfig, LogEntry,
-    PerfMetrics, TargetInfo, Transform3D, UiActionOp, UiNode, UiState, Vec3, WorldEntity,
+    AudioSnapshot, AudioSourceState, BufferKind, CameraState, CapabilitySet, CapabilitySource,
+    ClockOp, ClockState, DebugDrawMode, DiagnosticCode, EntityRef, GameDiagnostic, GameEngineKind,
+    InputEvent, LaunchConfig, LogEntry, PerfMetrics, TargetInfo, Transform3D, UiActionOp, UiNode,
+    UiState, Vec3, WorldEntity, decode_wav_to_f32,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -34,6 +35,10 @@ pub struct UnrealAdapter {
     ids: EntityIdTable,
     logs: LogRingBuffer,
     screenshot_dir: Option<PathBuf>,
+    saved_dir: Option<PathBuf>,
+    audio_analyzing: bool,
+    audio_muted: bool,
+    audio_seq: u64,
     world_context: Option<String>,
     target: Option<TargetInfo>,
     scene_name: String,
@@ -62,6 +67,10 @@ impl UnrealAdapter {
             ids: EntityIdTable::new(),
             logs: LogRingBuffer::default(),
             screenshot_dir: None,
+            saved_dir: None,
+            audio_analyzing: false,
+            audio_muted: false,
+            audio_seq: 0,
             world_context: None,
             target: None,
             scene_name: "PersistentLevel".into(),
@@ -527,7 +536,9 @@ impl EngineAdapter for UnrealAdapter {
                 && let Some(saved_dir) = saved_resp.get("ReturnValue").and_then(Value::as_str)
                 && !saved_dir.is_empty()
             {
-                self.screenshot_dir = Some(PathBuf::from(saved_dir).join("Screenshots"));
+                let pb = PathBuf::from(saved_dir);
+                self.saved_dir = Some(pb.clone());
+                self.screenshot_dir = Some(pb.join("Screenshots"));
             }
             if let Some(wc) = info_json
                 .get("WorldContextObject")
@@ -1390,6 +1401,186 @@ impl EngineAdapter for UnrealAdapter {
     fn perf_metrics(&mut self) -> AdapterFuture<'_, AdapterResult<PerfMetrics>> {
         let p = self.perf.clone();
         Box::pin(async move { Ok(AdapterDispatch::Handled(p)) })
+    }
+
+    fn audio_snapshot(&mut self) -> AdapterFuture<'_, AdapterResult<AudioSnapshot>> {
+        Box::pin(async move {
+            let rc = self.require_rc()?;
+            let wc = self.world_context_or_default().to_string();
+
+            // Enable master-submix FFT analysis once per session (zero OS permissions).
+            if !self.audio_analyzing {
+                let _ = rc
+                    .call_function(
+                        self.dialect.call_path,
+                        "/Script/AudioMixer.Default__AudioMixerBlueprintLibrary",
+                        "StartAnalyzingOutput",
+                        json!({ "WorldContextObject": wc }),
+                    )
+                    .await;
+                self.audio_analyzing = true;
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+
+            let mut rms_db = None;
+            let mut peak_db = None;
+            let mut silent = true;
+            let mut clipping = false;
+            if let Ok(resp) = rc
+                .call_function(
+                    self.dialect.call_path,
+                    "/Script/AudioMixer.Default__AudioMixerBlueprintLibrary",
+                    "GetMagnitudeForFrequencies",
+                    json!({
+                        "WorldContextObject": wc,
+                        "Frequencies": [60.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0]
+                    }),
+                )
+                .await
+                && let Some(mags) = resp.get("Magnitudes").and_then(Value::as_array)
+            {
+                let vals: Vec<f32> = mags
+                    .iter()
+                    .filter_map(|v| v.as_f64().map(|f| f as f32))
+                    .collect();
+                if !vals.is_empty() {
+                    let s = AudioSnapshot::from_pcm_f32(&vals, "unreal_audio_mixer");
+                    rms_db = s.rms_db;
+                    peak_db = s.peak_db;
+                    silent = s.silent;
+                    clipping = s.clipping;
+                }
+            }
+
+            // Collect any audio/sound actors visible in the active world.
+            let mut active_sources = Vec::new();
+            for ent in self.entities.iter().filter(|e| {
+                let n = e.name.to_ascii_lowercase();
+                let k = e.kind.to_ascii_lowercase();
+                n.contains("sound") || n.contains("audio") || k.contains("sound") || k.contains("audio")
+            }) {
+                let mut playing = false;
+                let mut volume = None;
+                let mut clip = None;
+                if let Ok(props) = rc
+                    .get_property(self.dialect.property_path, &ent.path, None)
+                    .await
+                {
+                    if let Some(a) = props.get("bIsActive").and_then(Value::as_bool) {
+                        playing = a;
+                    }
+                    if let Some(v) = props.get("VolumeMultiplier").and_then(Value::as_f64) {
+                        volume = Some(v as f32);
+                    }
+                    if let Some(c) = props.get("Sound").and_then(Value::as_str)
+                        && !c.is_empty()
+                    {
+                        clip = Some(c.to_string());
+                    }
+                }
+                if playing {
+                    silent = false;
+                }
+                active_sources.push(AudioSourceState {
+                    name: ent.name.clone(),
+                    entity_id: Some(ent.id),
+                    clip,
+                    playing,
+                    volume,
+                    bus: None,
+                });
+            }
+
+            Ok(AdapterDispatch::Handled(AudioSnapshot {
+                active_sources,
+                rms_db,
+                peak_db,
+                silent: silent || self.audio_muted,
+                clipping,
+                muted: self.audio_muted,
+                latency_ms: None,
+                source: Some("unreal_audio_mixer".into()),
+            }))
+        })
+    }
+
+    fn audio_capture(
+        &mut self,
+        duration_ms: u64,
+    ) -> AdapterFuture<'_, AdapterResult<AudioCapture>> {
+        Box::pin(async move {
+            let rc = self.require_rc()?;
+            let Some(saved) = self.saved_dir.clone() else {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            };
+            let wc = self.world_context_or_default().to_string();
+            let clamped = duration_ms.clamp(100, 10_000);
+            self.audio_seq = self.audio_seq.wrapping_add(1);
+            let wav_name = format!("farsite_audio_{}_{}", std::process::id(), self.audio_seq);
+
+            if rc
+                .call_function(
+                    self.dialect.call_path,
+                    "/Script/AudioMixer.Default__AudioMixerBlueprintLibrary",
+                    "StartRecordingOutput",
+                    json!({
+                        "WorldContextObject": wc,
+                        "ExpectedDuration": (clamped as f32 / 1000.0).max(0.2),
+                    }),
+                )
+                .await
+                .is_err()
+            {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(clamped)).await;
+            let _ = rc
+                .call_function(
+                    self.dialect.call_path,
+                    "/Script/AudioMixer.Default__AudioMixerBlueprintLibrary",
+                    "StopRecordingOutput",
+                    json!({
+                        "WorldContextObject": wc,
+                        "ExportType": "WavFile",
+                        "Name": wav_name,
+                        "Path": "",
+                    }),
+                )
+                .await;
+
+            let bounced = saved.join("BouncedWavFiles").join(format!("{wav_name}.wav"));
+            for _ in 0..40 {
+                if let Ok(raw) = std::fs::read(&bounced)
+                    && let Some((sr, ch, samples)) = decode_wav_to_f32(&raw)
+                {
+                    let _ = std::fs::remove_file(&bounced);
+                    let snapshot = AudioSnapshot::from_pcm_f32(&samples, "unreal_audio_mixer");
+                    return Ok(AdapterDispatch::Handled(AudioCapture {
+                        sample_rate: sr,
+                        channels: ch,
+                        samples,
+                        wav_bytes: Some(raw),
+                        snapshot,
+                    }));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+            }
+            Ok(AdapterDispatch::UseCoreDefault)
+        })
+    }
+
+    fn audio_set_muted(&mut self, muted: bool) -> AdapterFuture<'_, AdapterResult<()>> {
+        Box::pin(async move {
+            let rc = self.require_rc()?;
+            let wc = self.world_context.clone();
+            let cmd = if muted { "au.Mute 1" } else { "au.Mute 0" };
+            let _ = rc
+                .exec_console_with_world(self.dialect.call_path, wc.as_deref(), cmd)
+                .await
+                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            self.audio_muted = muted;
+            Ok(AdapterDispatch::Handled(()))
+        })
     }
 }
 

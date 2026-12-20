@@ -4,6 +4,7 @@
 //! - Compositor Window Capture (`CGWindowList` on macOS, `PrintWindow` on Windows, PipeWire/X11 on Linux)
 
 pub mod accessibility;
+pub mod audio;
 pub mod capture;
 pub mod input;
 pub mod keymap;
@@ -14,6 +15,7 @@ pub mod telemetry;
 mod win_hwnd;
 
 pub use accessibility::{AccessibilityProvider, NativeAccessibilityProvider};
+pub use audio::{AudioCaptureProvider, NativeAudioCaptureProvider};
 pub use capture::{CompositorCaptureProvider, GpuFrameHandle, NativeCompositorCaptureProvider};
 pub use input::{NativeOsInputProvider, OsInputProvider};
 pub use permissions::{
@@ -27,6 +29,11 @@ use std::sync::Arc;
 /// Instantiate the default native OS Accessibility UI provider.
 pub fn native_accessibility_provider() -> Arc<dyn AccessibilityProvider> {
     Arc::new(NativeAccessibilityProvider)
+}
+
+/// Instantiate the default native OS per-process audio loopback provider.
+pub fn native_audio_provider() -> Arc<dyn AudioCaptureProvider> {
+    Arc::new(NativeAudioCaptureProvider)
 }
 
 /// Instantiate the default native OS synthetic input provider.

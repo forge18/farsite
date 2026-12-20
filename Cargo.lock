@@ -886,8 +886,10 @@ dependencies = [
  "farsite-core",
  "farsite-game-adapter",
  "farsite-game-proto",
+ "serde",
  "thiserror",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

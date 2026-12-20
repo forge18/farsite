@@ -13,19 +13,20 @@ pub use diff::{
 };
 pub use farsite_core::{Rect, ShotFormat};
 pub use ops::{
-    BufferKind, CapabilitySet, CapabilitySource, ClockOp, DebugDrawMode, FilmstripOptions,
+    AudioOp, BufferKind, CapabilitySet, CapabilitySource, ClockOp, DebugDrawMode, FilmstripOptions,
     FindGameQuery, GameEngineKind, GameIpcCommand, GameIpcRequest, GameIpcResponse,
     GameRequestOptions, InputEvent, LaunchConfig, PluginFramePayload, PluginRpcError,
     PluginRpcRequest, PluginRpcResponse, TargetInfo, UiActionOp, ZoomScope,
 };
 pub use query::{
-    CompareOp, EntityCluster, FindGameHit, GameAssertOp, GameAssertReport, GameProbeOp,
-    UiAuditIssue, UiAuditReport, UiSummaryItem, WaitCondition, WaitGameSpec, WorldMap,
-    WorldZoomView,
+    AudioAssertKind, CompareOp, EntityCluster, FindGameHit, GameAssertOp, GameAssertReport,
+    GameProbeOp, UiAuditIssue, UiAuditReport, UiSummaryItem, WaitCondition, WaitGameSpec,
+    WorldMap, WorldZoomView,
 };
 pub use snapshot::{
-    CameraState, ClockState, LogEntry, LogLevel, PerfMetrics, Quat, TelemetrySlice, Transform3D,
-    UiNode, UiState, Vec3, WorldEntity, WorldHealthIssue, WorldHealthReport, WorldSnapshot,
+    AudioSnapshot, AudioSourceState, CameraState, ClockState, LogEntry, LogLevel, PerfMetrics,
+    Quat, TelemetrySlice, Transform3D, UiNode, UiState, Vec3, WorldEntity, WorldHealthIssue,
+    WorldHealthReport, WorldSnapshot, decode_wav_to_f32, encode_wav_pcm16,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

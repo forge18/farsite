@@ -2,14 +2,14 @@
 
 use crate::CliError;
 use crate::commands::{
-    AssertSubcommand, AuditSubcommand, CliDiffMode, ClockSubcommand, DaemonSubcommand, GameCli,
-    GameCommand, InputRecordSubcommand, InputSubcommand, SessionSubcommand, TraceSubcommand,
-    UiSubcommand,
+    AssertAudioSubcommand, AssertSubcommand, AudioSubcommand, AuditSubcommand, CliDiffMode,
+    ClockSubcommand, DaemonSubcommand, GameCli, GameCommand, InputRecordSubcommand,
+    InputSubcommand, SessionSubcommand, TraceSubcommand, UiSubcommand,
 };
 use farsite_game_proto::{
-    BufferKind, ClockOp, CompareOp, EntityRef, FindGameQuery, GameAssertOp, GameIpcCommand,
-    GameIpcRequest, GameProbeOp, GameRequestOptions, InputEvent, LaunchConfig, Rect, UiActionOp,
-    WaitCondition, WaitGameSpec, ZoomScope,
+    AudioAssertKind, AudioOp, BufferKind, ClockOp, CompareOp, EntityRef, FindGameQuery,
+    GameAssertOp, GameIpcCommand, GameIpcRequest, GameProbeOp, GameRequestOptions, InputEvent,
+    LaunchConfig, Rect, UiActionOp, WaitCondition, WaitGameSpec, ZoomScope,
 };
 use serde_json::Value;
 
@@ -168,6 +168,20 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                 watch: watch.clone(),
             },
         },
+        GameCommand::Audio { op } => GameIpcCommand::Audio(match op {
+            None | Some(AudioSubcommand::Status) => AudioOp::Status,
+            Some(AudioSubcommand::Mute) => AudioOp::Mute,
+            Some(AudioSubcommand::Unmute) => AudioOp::Unmute,
+            Some(AudioSubcommand::Capture {
+                duration_ms,
+                out,
+                base64,
+            }) => AudioOp::Capture {
+                duration_ms: *duration_ms,
+                out: out.clone(),
+                base64: *base64,
+            },
+        }),
         GameCommand::Clock { op } => GameIpcCommand::Clock(match op {
             ClockSubcommand::Pause => ClockOp::Pause,
             ClockSubcommand::Resume => ClockOp::Resume,
@@ -182,6 +196,7 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
             props,
             error,
             ticks,
+            audio,
             any,
             timeout,
         } => {
@@ -203,6 +218,9 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
             }
             if let Some(count) = ticks {
                 conditions.push(WaitCondition::Ticks { count: *count });
+            }
+            if *audio {
+                conditions.push(WaitCondition::AudioPlaying);
             }
             if conditions.is_empty() {
                 return Err(CliError::Usage("wait requires at least one condition".into()));
@@ -250,6 +268,16 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                     baseline: baseline.clone(),
                     crisp_ui: *crisp_ui || matches!(mode, Some(CliDiffMode::CrispUi)),
                     threshold: *threshold,
+                },
+                AssertSubcommand::Audio { check } => GameAssertOp::Audio {
+                    check: match check {
+                        AssertAudioSubcommand::Playing => AudioAssertKind::Playing,
+                        AssertAudioSubcommand::Silent => AudioAssertKind::Silent,
+                        AssertAudioSubcommand::NoClipping => AudioAssertKind::NoClipping,
+                        AssertAudioSubcommand::Source { name } => {
+                            AudioAssertKind::Source { name: name.clone() }
+                        }
+                    },
                 },
             },
         },

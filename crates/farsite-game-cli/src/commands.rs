@@ -210,6 +210,10 @@ pub enum GameCommand {
         #[command(subcommand)]
         op: InputSubcommand,
     },
+    Audio {
+        #[command(subcommand)]
+        op: Option<AudioSubcommand>,
+    },
     Clock {
         #[command(subcommand)]
         op: ClockSubcommand,
@@ -227,6 +231,8 @@ pub enum GameCommand {
         error: bool,
         #[arg(long)]
         ticks: Option<u64>,
+        #[arg(long)]
+        audio: bool,
         #[arg(long)]
         any: bool,
         #[arg(long, default_value_t = 5000)]
@@ -402,6 +408,25 @@ pub enum InputRecordSubcommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum AudioSubcommand {
+    /// Inspect active audio sources, mute state, RMS/peak levels, and clipping.
+    Status,
+    /// Mute game audio output (when supported natively by the engine).
+    Mute,
+    /// Unmute game audio output (when supported natively by the engine).
+    Unmute,
+    /// Capture a short audio clip (WAV + signal metering) from the engine or OS per-process loopback.
+    Capture {
+        #[arg(long, default_value_t = 500)]
+        duration_ms: u64,
+        #[arg(long)]
+        out: Option<String>,
+        #[arg(long)]
+        base64: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ClockSubcommand {
     Pause,
     Resume,
@@ -445,6 +470,18 @@ pub enum AssertSubcommand {
         #[arg(long, default_value_t = 0.02)]
         threshold: f64,
     },
+    Audio {
+        #[command(subcommand)]
+        check: AssertAudioSubcommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AssertAudioSubcommand {
+    Playing,
+    Silent,
+    NoClipping,
+    Source { name: String },
 }
 
 #[derive(Debug, Subcommand)]

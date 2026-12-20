@@ -7,9 +7,10 @@
 //! OS Input, `wgpu` Filmstrip, or Process Telemetry providers) or [`AdapterDispatch::Unsupported`].
 
 use farsite_game_proto::{
-    BufferKind, CameraState, CapabilitySet, ClockOp, ClockState, DebugDrawMode, DiagnosticCode,
-    FindGameQuery, GameDiagnostic, GameEngineKind, InputEvent, LaunchConfig, LogEntry, LogLevel,
-    PerfMetrics, PluginFramePayload, TargetInfo, UiActionOp, UiNode, WorldEntity,
+    AudioSnapshot, BufferKind, CameraState, CapabilitySet, ClockOp, ClockState, DebugDrawMode,
+    DiagnosticCode, FindGameQuery, GameDiagnostic, GameEngineKind, InputEvent, LaunchConfig,
+    LogEntry, LogLevel, PerfMetrics, PluginFramePayload, TargetInfo, UiActionOp, UiNode,
+    WorldEntity,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -56,6 +57,17 @@ pub enum FrameCapture {
         bytes: Vec<u8>,
     },
     External(PluginFramePayload),
+}
+
+/// Captured audio snippet (PCM samples + optional pre-encoded WAV bytes + signal metering).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioCapture {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wav_bytes: Option<Vec<u8>>,
+    pub snapshot: AudioSnapshot,
 }
 
 /// Captured named render buffer (e.g. `SceneDepth`, `BaseColor`, `GBuffer`).
@@ -360,6 +372,24 @@ pub trait EngineAdapter: Send {
 
     fn perf_metrics(&mut self) -> AdapterFuture<'_, AdapterResult<PerfMetrics>> {
         ready_default()
+    }
+
+    /// Engine-native audio sources and/or signal metering (falls back to OS per-process loopback).
+    fn audio_snapshot(&mut self) -> AdapterFuture<'_, AdapterResult<AudioSnapshot>> {
+        ready_default()
+    }
+
+    /// Engine-native short audio clip capture (falls back to OS per-process loopback).
+    fn audio_capture(
+        &mut self,
+        _duration_ms: u64,
+    ) -> AdapterFuture<'_, AdapterResult<AudioCapture>> {
+        ready_default()
+    }
+
+    /// Mute/unmute engine audio output if supported natively.
+    fn audio_set_muted(&mut self, _muted: bool) -> AdapterFuture<'_, AdapterResult<()>> {
+        ready_unsupported("audio_set_muted")
     }
 }
 

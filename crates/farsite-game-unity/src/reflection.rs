@@ -8,10 +8,10 @@
 //! inside a single managed safepoint window with zero helper scripts or injection.
 
 use crate::client::{SdbClient, SdbSession, SdbWireValue};
-use farsite_game_adapter::EntityIdTable;
+use farsite_game_adapter::{AudioCapture, EntityIdTable};
 use farsite_game_proto::{
-    CameraState, ClockOp, DebugDrawMode, InputEvent, Quat, Transform3D, UiActionOp, UiNode,
-    UiState, Vec3, WorldEntity,
+    AudioSnapshot, AudioSourceState, CameraState, ClockOp, DebugDrawMode, InputEvent, Quat,
+    Transform3D, UiActionOp, UiNode, UiState, Vec3, WorldEntity, encode_wav_pcm16,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -67,6 +67,19 @@ struct ResolvedUnityApi {
     editor_step: Option<u32>,
     screen_capture_shot: Option<u32>,
     shot_seq: u64,
+    // UnityEngine.AudioListener / AudioSource / AudioSettings / System.Array
+    audio_listener_get_pause: Option<u32>,
+    audio_listener_set_pause: Option<u32>,
+    audio_listener_get_output_array: Option<u32>,
+    audio_listener_get_output_legacy: Option<u32>,
+    audio_settings_get_sample_rate: Option<u32>,
+    audio_source_is_playing: Option<u32>,
+    audio_source_get_volume: Option<u32>,
+    audio_source_get_mute: Option<u32>,
+    audio_source_get_clip: Option<u32>,
+    obj_get_name: Option<u32>,
+    array_create_instance: Option<u32>,
+    single_system_type_obj: Option<u32>,
     // UnityEngine.InputSystem (optional package, Unity 2022.3 LTS / Unity 6)
     input_add_device: Option<u32>,
     input_queue_gamepad_state: Option<u32>,
@@ -125,6 +138,7 @@ impl UnityNativeReflection {
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.Object").await {
             self.api.obj_get_instance_id = sess.find_method(t, "GetInstanceID", 0).await.ok().flatten();
+            self.api.obj_get_name = sess.find_method(t, "get_name", 0).await.ok().flatten();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.Component").await {
             self.api.component_system_type_obj = sess.type_get_object(t).await.ok();
@@ -164,6 +178,56 @@ impl UnityNativeReflection {
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.ScreenCapture").await {
             self.api.screen_capture_shot = sess.find_method(t, "CaptureScreenshot", 1).await.ok().flatten();
+        }
+        if let Ok(Some(t)) = sess.find_type("System.Single").await {
+            self.api.single_system_type_obj = sess.type_get_object(t).await.ok();
+        }
+        if let Ok(Some(t)) = sess.find_type("System.Array").await
+            && let Ok(methods) = sess.type_get_methods(t).await
+        {
+            for mid in methods {
+                if sess.method_get_name(mid).await.ok().as_deref() == Some("CreateInstance")
+                    && let Ok((pt, 0)) = sess.method_get_param_types(mid).await
+                    && pt.len() == 2
+                    && sess
+                        .type_get_info(pt[1])
+                        .await
+                        .ok()
+                        .is_some_and(|i| i.full_name == "System.Int32")
+                {
+                    self.api.array_create_instance = Some(mid);
+                    break;
+                }
+            }
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.AudioSettings").await {
+            self.api.audio_settings_get_sample_rate =
+                sess.find_method(t, "get_outputSampleRate", 0).await.ok().flatten();
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.AudioListener").await {
+            self.api.audio_listener_get_pause = sess.find_method(t, "get_pause", 0).await.ok().flatten();
+            self.api.audio_listener_set_pause = sess.find_method(t, "set_pause", 1).await.ok().flatten();
+            if let Ok(methods) = sess.type_get_methods(t).await {
+                for mid in methods {
+                    if sess.method_get_name(mid).await.ok().as_deref() == Some("GetOutputData")
+                        && let Ok((pt, 0)) = sess.method_get_param_types(mid).await
+                        && pt.len() == 2
+                        && let Ok(p0) = sess.type_get_info(pt[0]).await
+                    {
+                        if p0.full_name == "System.Int32" {
+                            self.api.audio_listener_get_output_legacy = Some(mid);
+                        } else if p0.full_name.contains("Single") {
+                            self.api.audio_listener_get_output_array = Some(mid);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.AudioSource").await {
+            self.api.audio_source_is_playing = sess.find_method(t, "get_isPlaying", 0).await.ok().flatten();
+            self.api.audio_source_get_volume = sess.find_method(t, "get_volume", 0).await.ok().flatten();
+            self.api.audio_source_get_mute = sess.find_method(t, "get_mute", 0).await.ok().flatten();
+            self.api.audio_source_get_clip = sess.find_method(t, "get_clip", 0).await.ok().flatten();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.InputSystem.InputSystem").await {
             // `InputSystem.AddDevice(string layout, string name = null, string variants = null)` has 3 IL params.
@@ -931,6 +995,253 @@ impl UnityNativeReflection {
         }
         let _ = std::fs::remove_file(&out_path);
         Ok(None)
+    }
+
+    /// Read active `AudioSource` components, `AudioListener.pause`, and master-mix output samples
+    /// (`AudioListener.GetOutputData`) over stock Mono SDB.
+    pub async fn read_audio_snapshot(
+        &mut self,
+        sdb: &SdbClient,
+        audio_targets: &[(u64, String, String)],
+    ) -> Result<AudioSnapshot, String> {
+        let mut sess = sdb.lock_session().await;
+        let res = async {
+            self.ensure_api(&mut sess).await?;
+            let muted = if let Some(m) = self.api.audio_listener_get_pause {
+                sess.invoke_method(m, &SdbWireValue::Null, &[])
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+            let mut active_sources = Vec::new();
+            for (entity_id, name, key) in audio_targets {
+                let Some(comps) = self.component_ids.get(key) else {
+                    continue;
+                };
+                for &comp_id in comps {
+                    let is_audio_src = if let Ok(tid) = sess.object_get_type(comp_id).await {
+                        if let Some(cached) = self.type_names.get(&tid) {
+                            cached == "AudioSource"
+                        } else if let Ok(info) = sess.type_get_info(tid).await {
+                            let matched = info.name == "AudioSource";
+                            self.type_names.insert(tid, info.name);
+                            matched
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !is_audio_src {
+                        continue;
+                    }
+                    let obj = SdbWireValue::ObjectId(comp_id);
+                    let is_playing = match self.api.audio_source_is_playing {
+                        Some(m) => sess
+                            .invoke_method(m, &obj, &[])
+                            .await
+                            .ok()
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        None => false,
+                    };
+                    let src_muted = match self.api.audio_source_get_mute {
+                        Some(m) => sess
+                            .invoke_method(m, &obj, &[])
+                            .await
+                            .ok()
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        None => false,
+                    };
+                    let volume = match self.api.audio_source_get_volume {
+                        Some(m) => sess
+                            .invoke_method(m, &obj, &[])
+                            .await
+                            .ok()
+                            .and_then(|v| v.as_f32()),
+                        None => None,
+                    };
+                    let clip = if let Some(m_clip) = self.api.audio_source_get_clip
+                        && let Ok(clip_val) = sess.invoke_method(m_clip, &obj, &[]).await
+                        && clip_val.as_object_id().is_some()
+                        && let Some(m_name) = self.api.obj_get_name
+                        && let Ok(SdbWireValue::StringId(sid)) =
+                            sess.invoke_method(m_name, &clip_val, &[]).await
+                    {
+                        sess.string_get_value(sid).await.ok()
+                    } else {
+                        None
+                    };
+                    active_sources.push(AudioSourceState {
+                        name: name.clone(),
+                        entity_id: Some(*entity_id),
+                        clip,
+                        playing: is_playing && !src_muted && !muted,
+                        volume,
+                        bus: None,
+                    });
+                }
+            }
+
+            let samples = self.sample_output_data_locked(&mut sess, 512).await.ok();
+            let mut snap = if let Some(ref pcm) = samples {
+                AudioSnapshot::from_pcm_f32(pcm, "unity_audio_listener")
+            } else {
+                let any_playing = active_sources.iter().any(|s| s.playing);
+                AudioSnapshot {
+                    silent: muted || !any_playing,
+                    source: Some("unity_audio_source".into()),
+                    ..AudioSnapshot::default()
+                }
+            };
+            snap.active_sources = active_sources;
+            snap.muted = muted;
+            if muted {
+                snap.silent = true;
+            }
+            Ok(snap)
+        }
+        .await;
+        sess.resume().await;
+        res
+    }
+
+    /// Sample `UnityEngine.AudioListener.GetOutputData` over `duration_ms` into a mono WAV clip.
+    pub async fn capture_audio_clip(
+        &mut self,
+        sdb: &SdbClient,
+        duration_ms: u64,
+    ) -> Result<Option<AudioCapture>, String> {
+        let clamped_ms = duration_ms.clamp(50, 5_000);
+        let (sample_rate, first_chunk) = {
+            let mut sess = sdb.lock_session().await;
+            let res: Result<(u32, Option<Vec<f32>>), String> = async {
+                self.ensure_api(&mut sess).await?;
+                let sr = if let Some(m) = self.api.audio_settings_get_sample_rate {
+                    sess.invoke_method(m, &SdbWireValue::Null, &[])
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_i32())
+                        .filter(|&v| v >= 8_000)
+                        .map(|v| v as u32)
+                        .unwrap_or(48_000)
+                } else {
+                    48_000
+                };
+                let chunk = self.sample_output_data_locked(&mut sess, 1024).await.ok();
+                Ok((sr, chunk))
+            }
+            .await;
+            sess.resume().await;
+            res?
+        };
+        let Some(mut samples) = first_chunk else {
+            return Ok(None);
+        };
+
+        let hop_ms = ((1024u64 * 1000) / u64::from(sample_rate).max(8_000)).max(15);
+        let target_samples = ((u64::from(sample_rate) * clamped_ms) / 1000).max(1024) as usize;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(clamped_ms);
+        while samples.len() < target_samples && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(hop_ms)).await;
+            let mut sess = sdb.lock_session().await;
+            let chunk = self.sample_output_data_locked(&mut sess, 1024).await.ok();
+            sess.resume().await;
+            if let Some(c) = chunk {
+                samples.extend(c);
+            } else {
+                break;
+            }
+        }
+        samples.truncate(target_samples);
+        let wav = encode_wav_pcm16(&samples, sample_rate, 1);
+        let snapshot = AudioSnapshot::from_pcm_f32(&samples, "unity_audio_listener");
+        Ok(Some(AudioCapture {
+            sample_rate,
+            channels: 1,
+            samples,
+            wav_bytes: Some(wav),
+            snapshot,
+        }))
+    }
+
+    /// Pause/unpause Unity's global audio mix via `UnityEngine.AudioListener.set_pause(muted)`.
+    pub async fn set_audio_muted(&mut self, sdb: &SdbClient, muted: bool) -> Result<(), String> {
+        let mut sess = sdb.lock_session().await;
+        let res = async {
+            self.ensure_api(&mut sess).await?;
+            let mid = self
+                .api
+                .audio_listener_set_pause
+                .ok_or_else(|| "UnityEngine.AudioListener.set_pause not found in VM".to_string())?;
+            let _ = sess
+                .invoke_method(mid, &SdbWireValue::Null, &[SdbWireValue::Bool(muted)])
+                .await?;
+            Ok(())
+        }
+        .await;
+        sess.resume().await;
+        res
+    }
+
+    async fn sample_output_data_locked(
+        &mut self,
+        sess: &mut SdbSession<'_>,
+        num_samples: i32,
+    ) -> Result<Vec<f32>, String> {
+        let arr_id = if let (Some(m_get), Some(m_create), Some(single_ty)) = (
+            self.api.audio_listener_get_output_array,
+            self.api.array_create_instance,
+            self.api.single_system_type_obj,
+        ) {
+            let arr_val = sess
+                .invoke_method(
+                    m_create,
+                    &SdbWireValue::Null,
+                    &[
+                        SdbWireValue::ObjectId(single_ty),
+                        SdbWireValue::I32(num_samples),
+                    ],
+                )
+                .await?;
+            let id = arr_val
+                .as_object_id()
+                .ok_or_else(|| "System.Array.CreateInstance returned null".to_string())?;
+            let _ = sess
+                .invoke_method(
+                    m_get,
+                    &SdbWireValue::Null,
+                    &[SdbWireValue::ObjectId(id), SdbWireValue::I32(0)],
+                )
+                .await?;
+            id
+        } else if let Some(m_legacy) = self.api.audio_listener_get_output_legacy {
+            let arr_val = sess
+                .invoke_method(
+                    m_legacy,
+                    &SdbWireValue::Null,
+                    &[SdbWireValue::I32(num_samples), SdbWireValue::I32(0)],
+                )
+                .await?;
+            arr_val
+                .as_object_id()
+                .ok_or_else(|| "AudioListener.GetOutputData returned null".to_string())?
+        } else {
+            return Err("UnityEngine.AudioListener.GetOutputData not found in VM".into());
+        };
+
+        let len = sess
+            .array_get_length(arr_id)
+            .await
+            .unwrap_or(0)
+            .min(num_samples.max(0) as usize);
+        let vals = sess.array_get_values(arr_id, 0, len).await?;
+        Ok(vals.into_iter().filter_map(|v| v.as_f32()).collect())
     }
 
     /// Inject keyboard, mouse, or gamepad input via `UnityEngine.InputSystem` over stock Mono SDB.

@@ -206,6 +206,7 @@ async fn godot_4_5_threaded_protocol_supports_six_field_tree_raycast_and_core_fa
     let (peer, _) = start_mock_godot_peer(EnvelopeFormat::V42Threaded, true).await;
     let providers = CoreProviders {
         accessibility: Some(Arc::new(FakeAccessKit)),
+        audio: None,
         os_input: None,
         compositor: Some(Arc::new(FakeComp)),
         telemetry: None,

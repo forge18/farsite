@@ -9,9 +9,10 @@ use crate::{
 };
 use farsite_core::image_ops::decode_image_to_frame;
 use farsite_game_proto::{
-    BufferKind, CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState, DebugDrawMode,
-    DiagnosticCode, EntityRef, GameDiagnostic, GameEngineKind, InputEvent, LaunchConfig, LogEntry,
-    LogLevel, PerfMetrics, PluginFramePayload, TargetInfo, UiActionOp, UiNode, WorldEntity,
+    AudioSnapshot, BufferKind, CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState,
+    DebugDrawMode, DiagnosticCode, EntityRef, GameDiagnostic, GameEngineKind, InputEvent,
+    LaunchConfig, LogEntry, LogLevel, PerfMetrics, PluginFramePayload, TargetInfo, UiActionOp,
+    UiNode, WorldEntity,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -33,6 +34,7 @@ pub struct JsonRpcEngineAdapter {
     ui_nodes: Vec<UiNode>,
     camera: Option<CameraState>,
     perf: PerfMetrics,
+    audio: Option<AudioSnapshot>,
 }
 
 /// Built-in adapter for custom-engine dev SDKs (`sdk://127.0.0.1:<port>`).
@@ -84,6 +86,7 @@ impl JsonRpcEngineAdapter {
             ui_nodes: Vec::new(),
             camera: None,
             perf: PerfMetrics::default(),
+            audio: None,
         }
     }
 
@@ -156,6 +159,11 @@ impl JsonRpcEngineAdapter {
             && let Ok(parsed) = serde_json::from_value::<PerfMetrics>(perf.clone())
         {
             self.perf = parsed;
+        }
+        if let Some(audio) = val.get("audio")
+            && let Ok(parsed) = serde_json::from_value::<AudioSnapshot>(audio.clone())
+        {
+            self.audio = Some(parsed);
         }
         if let Some(logs) = val.get("logs").and_then(Value::as_array) {
             for item in logs {
@@ -633,6 +641,17 @@ impl EngineAdapter for JsonRpcEngineAdapter {
     fn perf_metrics(&mut self) -> AdapterFuture<'_, AdapterResult<PerfMetrics>> {
         let p = self.perf.clone();
         Box::pin(async move { Ok(AdapterDispatch::Handled(p)) })
+    }
+
+    fn audio_snapshot(&mut self) -> AdapterFuture<'_, AdapterResult<AudioSnapshot>> {
+        let audio = self.audio.clone();
+        Box::pin(async move {
+            if let Some(snap) = audio {
+                Ok(AdapterDispatch::Handled(snap))
+            } else {
+                Ok(AdapterDispatch::UseCoreDefault)
+            }
+        })
     }
 }
 

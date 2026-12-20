@@ -144,6 +144,7 @@ async fn external_plugin_and_degraded_non_a11y_mode_preserve_cli_parity() {
         .register(GameEngineKind::Godot, move || Box::new(degraded.clone()));
     let providers = CoreProviders {
         accessibility: None,
+        audio: None,
         os_input: None,
         compositor: Some(Arc::new(StubComp)),
         telemetry: None,

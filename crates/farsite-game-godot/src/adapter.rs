@@ -18,9 +18,9 @@ use farsite_game_adapter::{
     RaycastHit,
 };
 use farsite_game_proto::{
-    CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState, DebugDrawMode,
-    DiagnosticCode, GameDiagnostic, GameEngineKind, InputEvent, LaunchConfig, LogEntry, LogLevel,
-    PerfMetrics, TargetInfo, UiActionOp, UiNode, WorldEntity,
+    AudioSnapshot, AudioSourceState, CameraState, CapabilitySet, CapabilitySource, ClockOp,
+    ClockState, DebugDrawMode, DiagnosticCode, GameDiagnostic, GameEngineKind, InputEvent,
+    LaunchConfig, LogEntry, LogLevel, PerfMetrics, TargetInfo, UiActionOp, UiNode, WorldEntity,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -50,6 +50,8 @@ pub struct GodotAdapter {
     camera: Option<CameraState>,
     logs: LogRingBuffer,
     perf: PerfMetrics,
+    audio_latency_ms: Option<f32>,
+    audio_muted: bool,
 }
 
 impl Default for GodotAdapter {
@@ -80,6 +82,8 @@ impl GodotAdapter {
             camera: None,
             logs: LogRingBuffer::default(),
             perf: PerfMetrics::default(),
+            audio_latency_ms: None,
+            audio_muted: false,
         }
     }
 
@@ -158,6 +162,11 @@ impl GodotAdapter {
                 }
             }
             "performance:profile_frame" | "servers:memory_usage" => {
+                if msg.name == "performance:profile_frame"
+                    && let Some(lat_s) = msg.data.get(23).and_then(GodotVariant::as_f64)
+                {
+                    self.audio_latency_ms = Some((lat_s * 1000.0) as f32);
+                }
                 apply_perf_message(&msg.name, &msg.data, &mut self.perf);
             }
             "set_pid" => {
@@ -980,6 +989,93 @@ impl EngineAdapter for GodotAdapter {
     fn perf_metrics(&mut self) -> AdapterFuture<'_, AdapterResult<PerfMetrics>> {
         let perf = self.perf.clone();
         Box::pin(async move { Ok(AdapterDispatch::Handled(perf)) })
+    }
+
+    fn audio_snapshot(&mut self) -> AdapterFuture<'_, AdapterResult<AudioSnapshot>> {
+        let cmd = self.dialect.inspect_object_cmd;
+        Box::pin(async move {
+            let audio_ids: Vec<(u64, String)> = self
+                .entities
+                .iter()
+                .filter(|e| {
+                    e.kind.starts_with("AudioStreamPlayer")
+                        || e.components
+                            .iter()
+                            .any(|c| c.starts_with("AudioStreamPlayer"))
+                })
+                .map(|e| (e.id, e.name.clone()))
+                .collect();
+
+            let mut active_sources = Vec::new();
+            for (id, name) in audio_ids {
+                let mut props = self
+                    .entities
+                    .iter()
+                    .find(|e| e.id == id)
+                    .map(|e| e.properties.clone())
+                    .unwrap_or_default();
+                if self.stream.is_some() {
+                    let args = self.inspect_args_for_dialect(id);
+                    if let Ok(reply) = self
+                        .request_reply_timeout(
+                            cmd,
+                            args,
+                            &["scene:inspect_object", "scene:inspect_objects"],
+                            Duration::from_millis(300),
+                        )
+                        .await
+                        && let Some((_, _, fresh)) = parse_inspect_object(&reply.data)
+                    {
+                        props.extend(fresh);
+                    }
+                }
+                let playing = props
+                    .get("playing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let volume = props
+                    .get("volume_db")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32);
+                let bus = props
+                    .get("bus")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let clip = props.get("stream").and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| Some(v.to_string()).filter(|s| s != "null"))
+                });
+                active_sources.push(AudioSourceState {
+                    name,
+                    entity_id: Some(id),
+                    clip,
+                    playing,
+                    volume,
+                    bus,
+                });
+            }
+            let any_playing = active_sources.iter().any(|s| s.playing);
+            Ok(AdapterDispatch::Handled(AudioSnapshot {
+                active_sources,
+                rms_db: None,
+                peak_db: None,
+                silent: !any_playing || self.audio_muted,
+                clipping: false,
+                muted: self.audio_muted,
+                latency_ms: self.audio_latency_ms,
+                source: Some("godot_scene".into()),
+            }))
+        })
+    }
+
+    fn audio_set_muted(&mut self, muted: bool) -> AdapterFuture<'_, AdapterResult<()>> {
+        Box::pin(async move {
+            self.send_cmd("scene:debug_mute_audio", vec![GodotVariant::Bool(muted)])
+                .await?;
+            self.audio_muted = muted;
+            Ok(AdapterDispatch::Handled(()))
+        })
     }
 }
 
