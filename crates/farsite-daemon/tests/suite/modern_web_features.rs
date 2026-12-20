@@ -76,8 +76,7 @@ async fn find_ref(
         .unwrap()
 }
 
-#[tokio::test]
-async fn chrome_link_navigation_respects_prevent_default_and_history() {
+async fn open_link_page() -> (crate::common::SessionGuard, RequestOptions) {
     let mut daemon = shared_daemon("web-gaps-links").await;
     let opts = RequestOptions::default();
     let base = spawn_web_gap_server().await;
@@ -96,6 +95,12 @@ async fn chrome_link_navigation_respects_prevent_default_and_history() {
     };
     assert_eq!(home_map.title, "Web Gaps Home");
 
+    (daemon, opts)
+}
+
+#[tokio::test]
+async fn chrome_link_navigation_respects_prevent_default() {
+    let (mut daemon, opts) = open_link_page().await;
     // Clicking a preventDefault() link stays on the current page.
     let blocked_ref = find_ref(&mut daemon, &opts, "Blocked Link").await;
     let _ = daemon
@@ -109,7 +114,11 @@ async fn chrome_link_navigation_respects_prevent_default_and_history() {
         ))
         .await;
     assert_eq!(eval_text(&mut daemon, &opts, "globalThis.__blocked").await, "1");
+}
 
+#[tokio::test]
+async fn chrome_link_navigation_updates_history() {
+    let (mut daemon, opts) = open_link_page().await;
     // Clicking a regular <a href="/details"> navigates and updates history.
     let details_ref = find_ref(&mut daemon, &opts, "Open Details").await;
     let IpcResponse::Diff { .. } = daemon

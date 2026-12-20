@@ -225,14 +225,15 @@ async fn open_parity_page() -> (SessionGuard, RequestOptions, farsite_proto::Reg
     (daemon, opts, map)
 }
 
+fn parity_ref(val: &serde_json::Value) -> SnapshotRef {
+    val["hits"][0]["ref"].as_str().unwrap().parse().unwrap()
+}
+
 #[tokio::test]
-async fn chrome_parity_overlays_widgets_and_shadow_api() {
-    let (mut daemon, opts, map) = open_parity_page().await;
+async fn chrome_parity_pick_combobox() {
+    let (mut daemon, opts, _) = open_parity_page().await;
 
     // Pick combobox option on Chrome.
-    let find_ref = |val: &serde_json::Value| -> SnapshotRef {
-        val["hits"][0]["ref"].as_str().unwrap().parse().unwrap()
-    };
     let IpcResponse::Json { value } = daemon
         .handle_request(IpcRequest {
             command: IpcCommand::Find(FindQuery { query: "City".into(), role: None, region: None, limit: 1, ..FindQuery::default() }),
@@ -240,7 +241,7 @@ async fn chrome_parity_overlays_widgets_and_shadow_api() {
         })
         .await
     else { panic!("find city"); };
-    let city_ref = find_ref(&value);
+    let city_ref = parity_ref(&value);
     let IpcResponse::Diff { .. } = daemon
         .handle_request(IpcRequest {
             command: IpcCommand::Pick { target: city_ref, value: "Austin".into() },
@@ -248,6 +249,11 @@ async fn chrome_parity_overlays_widgets_and_shadow_api() {
         })
         .await
     else { panic!("expected Diff from Chrome pick"); };
+}
+
+#[tokio::test]
+async fn chrome_parity_set_date() {
+    let (mut daemon, opts, _) = open_parity_page().await;
 
     // SetDate on native <input type="date"> on Chrome.
     let IpcResponse::Json { value } = daemon
@@ -257,7 +263,7 @@ async fn chrome_parity_overlays_widgets_and_shadow_api() {
         })
         .await
     else { panic!("find date"); };
-    let date_ref = find_ref(&value);
+    let date_ref = parity_ref(&value);
     let IpcResponse::Diff { .. } = daemon
         .handle_request(IpcRequest {
             command: IpcCommand::SetDate { target: date_ref, iso_date: "2026-12-25".into() },
@@ -265,6 +271,11 @@ async fn chrome_parity_overlays_widgets_and_shadow_api() {
         })
         .await
     else { panic!("expected Diff from Chrome set-date"); };
+}
+
+#[tokio::test]
+async fn chrome_parity_collect_list() {
+    let (mut daemon, opts, map) = open_parity_page().await;
 
     // Collect paginated list on Chrome.
     let main_region = map
@@ -281,7 +292,11 @@ async fn chrome_parity_overlays_widgets_and_shadow_api() {
         .await
     else { panic!("expected Json from Chrome collect"); };
     assert_eq!(value["count"], 3);
+}
 
+#[tokio::test]
+async fn chrome_parity_shadow_api() {
+    let (mut daemon, opts, _) = open_parity_page().await;
 
     // Shadow API list + call on Chrome.
     let IpcResponse::Json { value } = daemon

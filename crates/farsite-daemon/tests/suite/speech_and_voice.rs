@@ -1,4 +1,4 @@
-use crate::common::shared_daemon;
+use crate::common::{SessionGuard, shared_daemon};
 use farsite_proto::EngineKind;
 use farsite_proto::{
     ActionOp, FindQuery, IpcCommand, IpcRequest, IpcResponse, RequestOptions,
@@ -61,19 +61,13 @@ fn req(session: &str, opts: RequestOptions, command: IpcCommand) -> IpcRequest {
     }
 }
 
-#[tokio::test]
-async fn speech_mimic_works_on_chrome_with_wav_synthesis() {
-    let sandbox = TestSandbox::new("speech-chrome");
+async fn open_voice_recognition(opts: &RequestOptions) -> SessionGuard {
     let base = spawn_voice_page().await;
     let mut state = shared_daemon("speech-chrome").await;
-    let wav_path = sandbox.file("speech.wav");
-    let wav_str = wav_path.display().to_string();
-
-    // 1. Chrome: click mic button -> `speech` delivers transcript + generates PCM WAV!
     let open = state
         .handle_request(req(
             "voice-chrome",
-            RequestOptions::default(),
+            opts.clone(),
             IpcCommand::Open {
                 url: format!("{base}/"),
                 headed: false,
@@ -85,7 +79,7 @@ async fn speech_mimic_works_on_chrome_with_wav_synthesis() {
     let IpcResponse::Json { value: found } = state
         .handle_request(req(
             "voice-chrome",
-            RequestOptions::default(),
+            opts.clone(),
             IpcCommand::Find(FindQuery {
                 query: "start voice".into(),
                 role: Some("button".into()),
@@ -105,7 +99,7 @@ async fn speech_mimic_works_on_chrome_with_wav_synthesis() {
     let _ = state
         .handle_request(req(
             "voice-chrome",
-            RequestOptions::default(),
+            opts.clone(),
             IpcCommand::Act {
                 target: mic_ref,
                 action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None },
@@ -114,6 +108,10 @@ async fn speech_mimic_works_on_chrome_with_wav_synthesis() {
         ))
         .await;
 
+    state
+}
+
+async fn deliver_synthesized_speech(state: &mut SessionGuard, wav_str: String) -> farsite_proto::SemanticDiff {
     let IpcResponse::Diff { diff, .. } = state
         .handle_request(req(
             "voice-chrome",
@@ -123,13 +121,24 @@ async fn speech_mimic_works_on_chrome_with_wav_synthesis() {
                 interim: false,
                 confidence: 0.96,
                 lang: Some("en-US".into()),
-                wav_out: Some(wav_str.clone()),
+                wav_out: Some(wav_str),
             },
         ))
         .await
     else {
         panic!("expected Diff from speech");
     };
+    assert!(!diff.no_effect);
+
+    diff
+}
+
+#[tokio::test]
+async fn speech_mimic_delivers_transcript_on_chrome() {
+    let sandbox = TestSandbox::new("speech-chrome");
+    let wav_path = sandbox.file("speech.wav");
+    let mut state = open_voice_recognition(&RequestOptions::default()).await;
+    let diff = deliver_synthesized_speech(&mut state, wav_path.display().to_string()).await;
     assert!(!diff.no_effect);
 
     let IpcResponse::Text { content: heard } = state
@@ -145,6 +154,15 @@ async fn speech_mimic_works_on_chrome_with_wav_synthesis() {
         panic!("expected Text");
     };
     assert_eq!(heard, "flights to tokyo|heard:flights to tokyo");
+}
+
+#[tokio::test]
+async fn speech_mimic_synthesizes_valid_wav_on_chrome() {
+    let sandbox = TestSandbox::new("speech-chrome");
+    let wav_path = sandbox.file("speech.wav");
+    let mut state = open_voice_recognition(&RequestOptions::default()).await;
+    let diff = deliver_synthesized_speech(&mut state, wav_path.display().to_string()).await;
+    assert!(!diff.no_effect);
 
     // Verify synthesized WAV header is genuine RIFF WAVE
     let wav_bytes = std::fs::read(&wav_path).unwrap();
@@ -153,11 +171,7 @@ async fn speech_mimic_works_on_chrome_with_wav_synthesis() {
     assert_eq!(&wav_bytes[8..12], b"WAVE");
 }
 
-#[tokio::test]
-async fn speech_mimic_works_on_chrome_with_fake_audio_wav() {
-    let sandbox = TestSandbox::new("speech-chrome");
-    let base = spawn_voice_page().await;
-    let mut state = shared_daemon("speech-chrome").await;
+async fn open_fake_audio_recognition(sandbox: &TestSandbox) -> (SessionGuard, RequestOptions) {
     let wav_path = sandbox.file("fake-mic.wav");
     farsite_daemon::speech::synthesize_speech_wav("book hotel", &wav_path).unwrap();
     let wav_str = wav_path.display().to_string();
@@ -167,44 +181,7 @@ async fn speech_mimic_works_on_chrome_with_fake_audio_wav() {
         fake_audio: Some(wav_str),
         ..Default::default()
     };
-    let open_c = state
-        .handle_request(req(
-            "voice-chrome",
-            chrome_opts.clone(),
-            IpcCommand::Open {
-                url: format!("{base}/"),
-                headed: false,
-            },
-        ))
-        .await;
-    assert!(matches!(open_c, IpcResponse::Map(_)));
-
-    let IpcResponse::Json { value: fc } = state
-        .handle_request(req(
-            "voice-chrome",
-            chrome_opts.clone(),
-            IpcCommand::Find(FindQuery {
-                query: "start voice".into(),
-                role: Some("button".into()),
-                region: None,
-                limit: 2, ..FindQuery::default() }),
-        ))
-        .await
-    else {
-        panic!("expected Find");
-    };
-    let mic_c = fc["hits"][0]["ref"].as_str().unwrap().parse().unwrap();
-    let _ = state
-        .handle_request(req(
-            "voice-chrome",
-            chrome_opts.clone(),
-            IpcCommand::Act {
-                target: mic_c,
-                action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None },
-                adaptive_key: None,
-            },
-        ))
-        .await;
+    let mut state = open_voice_recognition(&chrome_opts).await;
     let _ = state
         .handle_request(req(
             "voice-chrome",
@@ -219,6 +196,13 @@ async fn speech_mimic_works_on_chrome_with_fake_audio_wav() {
         ))
         .await;
 
+    (state, chrome_opts)
+}
+
+#[tokio::test]
+async fn speech_mimic_with_fake_audio_delivers_transcript() {
+    let sandbox = TestSandbox::new("speech-chrome");
+    let (mut state, chrome_opts) = open_fake_audio_recognition(&sandbox).await;
     let IpcResponse::Text { content: c_heard } = state
         .handle_request(req(
             "voice-chrome",
@@ -232,7 +216,12 @@ async fn speech_mimic_works_on_chrome_with_fake_audio_wav() {
         panic!("expected Text");
     };
     assert_eq!(c_heard, "book hotel");
+}
 
+#[tokio::test]
+async fn speech_fake_audio_exposes_microphone_track() {
+    let sandbox = TestSandbox::new("speech-chrome");
+    let (mut state, chrome_opts) = open_fake_audio_recognition(&sandbox).await;
     let IpcResponse::Text { content: tracks } = state
         .handle_request(req(
             "voice-chrome",

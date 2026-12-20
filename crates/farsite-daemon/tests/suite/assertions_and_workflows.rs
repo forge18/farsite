@@ -36,10 +36,9 @@ async fn spawn_checkout_server() -> String {
 }
 
 #[tokio::test]
-async fn network_route_wait_and_inspect_parity() {
+async fn network_route_list_and_unroute() {
     let mut daemon = shared_daemon("parity-net").await;
     let opts = RequestOptions::default();
-    let base = spawn_checkout_server().await;
 
     let _ = daemon
         .handle_request(req(
@@ -70,6 +69,13 @@ async fn network_route_wait_and_inspect_parity() {
         panic!("expected Unroute Json");
     };
     assert_eq!((&un["removed"], &un["remaining"]), (&serde_json::json!(1), &serde_json::json!(0)));
+}
+
+#[tokio::test]
+async fn network_wait_and_inspect_parity() {
+    let mut daemon = shared_daemon("parity-net").await;
+    let opts = RequestOptions::default();
+    let base = spawn_checkout_server().await;
 
     assert!(matches!(
         daemon.handle_request(req(IpcCommand::Open { url: format!("{base}/"), headed: false }, opts.clone())).await,
