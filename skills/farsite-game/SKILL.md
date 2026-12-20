@@ -79,4 +79,5 @@ Run with `farsite-game batch --file steps.txt`. Steps fail closed on the first e
 - **Use `--json --fields ...`** to trim response payloads.
 - **Never ignore `StaleRef`:** after any tick step, scene load, or input action, refresh refs from the causal diff or `map`/`find`.
 - **Gamepad input:** works natively on Linux (`/dev/uinput`), Windows (built-in WinRT `InputInjector` when elevated, or `ViGEmClient.dll` fallback), Unreal (`Input.+key`), Unity (`InputSystem` over stock Mono SDB), SDKs, and macOS (`IOHIDUserDevice` when entitled, or `FARSITE_MACOS_GAMEPAD_SOCKET` broker).
+- **Unreal Engine 5.6+ Remote Control:** enable `RemoteControl` in `.uproject` and set `bAllowAnyRemoteFunctionCall=True`, `bRestrictServerAccess=True`, `bAllowConsoleCommandRemoteExecution=True` (localhost `AllowlistedClients`) in `Config/DefaultRemoteControl.ini` (`[/Script/RemoteControlCommon.RemoteControlSettings]`).
 - **Clean up sessions** with `farsite-game session close <name>` or `farsite-game daemon stop`.

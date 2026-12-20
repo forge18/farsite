@@ -183,9 +183,20 @@ impl UnrealAdapter {
             .or_else(|| payload.get("ReturnValue"))
             .and_then(Value::as_array)
         {
+            let prev_props: std::collections::HashMap<u64, BTreeMap<String, Value>> = self
+                .entities
+                .iter()
+                .filter(|e| e.properties.len() > 1)
+                .map(|e| (e.id, e.properties.clone()))
+                .collect();
             let mut parsed = Vec::with_capacity(actors.len());
             for actor in actors {
-                if let Some(entity) = self.parse_actor(actor) {
+                if let Some(mut entity) = self.parse_actor(actor) {
+                    if let Some(old) = prev_props.get(&entity.id) {
+                        for (k, v) in old {
+                            entity.properties.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
                     if self.world_context.is_none()
                         && let Some((world_prefix, _)) = entity.path.split_once(':')
                     {
@@ -291,23 +302,55 @@ impl UnrealAdapter {
         })
     }
 
+    fn collect_pngs(&self, prefix: Option<&str>) -> Vec<(std::time::SystemTime, PathBuf)> {
+        let Some(dir) = self.screenshot_dir.as_ref() else {
+            return Vec::new();
+        };
+        let mut dirs = vec![dir.clone()];
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                }
+            }
+        }
+        let mut pngs = Vec::new();
+        for d in dirs {
+            let Ok(entries) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                let is_png = p
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+                if !is_png {
+                    continue;
+                }
+                if let Some(pre) = prefix {
+                    let matched = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&pre.to_ascii_lowercase()));
+                    if !matched {
+                        continue;
+                    }
+                }
+                let mtime = std::fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                pngs.push((mtime, p));
+            }
+        }
+        pngs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        pngs
+    }
+
     fn read_latest_png(&self, prefix: Option<&str>) -> Option<Result<FrameCapture, GameDiagnostic>> {
-        let dir = self.screenshot_dir.as_ref()?;
-        let mut pngs: Vec<PathBuf> = std::fs::read_dir(dir)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension().and_then(|e| e.to_str()) == Some("png")
-                    && prefix.is_none_or(|pre| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.to_ascii_lowercase().contains(&pre.to_ascii_lowercase()))
-                    })
-            })
-            .collect();
-        pngs.sort();
-        let latest = pngs.pop()?;
+        let mut pngs = self.collect_pngs(prefix);
+        let (_, latest) = pngs.pop()?;
         let bytes = match std::fs::read(&latest) {
             Ok(b) => b,
             Err(e) => {
@@ -460,6 +503,18 @@ impl EngineAdapter for UnrealAdapter {
             }
             if let Some(dir) = info_json.get("ScreenshotDir").and_then(Value::as_str) {
                 self.screenshot_dir = Some(PathBuf::from(dir));
+            } else if let Ok(saved_resp) = rc
+                .call_function(
+                    self.dialect.call_path,
+                    "/Script/Engine.Default__KismetSystemLibrary",
+                    "GetProjectSavedDirectory",
+                    json!({}),
+                )
+                .await
+                && let Some(saved_dir) = saved_resp.get("ReturnValue").and_then(Value::as_str)
+                && !saved_dir.is_empty()
+            {
+                self.screenshot_dir = Some(PathBuf::from(saved_dir).join("Screenshots"));
             }
             if let Some(wc) = info_json
                 .get("WorldContextObject")
@@ -467,6 +522,23 @@ impl EngineAdapter for UnrealAdapter {
                 .and_then(Value::as_str)
             {
                 self.world_context = Some(wc.to_string());
+            } else {
+                // `UGameViewportClient` exposes `GetWorld()` directly, making it a universal
+                // non-protected `WorldContextObject` across `-game`, packaged dev, and PIE.
+                for engine_obj in [
+                    "/Engine/Transient.GameEngine_0",
+                    "/Engine/Transient.UnrealEdEngine_0",
+                ] {
+                    if let Ok(gv_resp) = rc
+                        .get_property(self.dialect.property_path, engine_obj, Some("GameViewport"))
+                        .await
+                        && let Some(gv_path) = gv_resp.get("GameViewport").and_then(Value::as_str)
+                        && !gv_path.is_empty()
+                    {
+                        self.world_context = Some(gv_path.to_string());
+                        break;
+                    }
+                }
             }
             let ws_url = explicit_ws.map(str::to_string).or_else(|| {
                 info_json
@@ -538,38 +610,70 @@ impl EngineAdapter for UnrealAdapter {
                 let batch = rc
                     .batch(
                         batch_path,
-                        vec![json!({
-                            "RequestId": 1,
-                            "URL": self.dialect.call_path,
-                            "Verb": "PUT",
-                            "Body": {
-                                "objectPath": "/Script/Engine.Default__GameplayStatics",
-                                "functionName": "GetAllActorsOfClass",
-                                "parameters": get_actors_params
-                            }
-                        })],
+                        vec![
+                            json!({
+                                "RequestId": 1,
+                                "URL": self.dialect.call_path,
+                                "Verb": "PUT",
+                                "Body": {
+                                    "objectPath": "/Script/Engine.Default__GameplayStatics",
+                                    "functionName": "GetAllActorsOfClass",
+                                    "parameters": get_actors_params
+                                }
+                            }),
+                            json!({
+                                "RequestId": 2,
+                                "URL": self.dialect.call_path,
+                                "Verb": "PUT",
+                                "Body": {
+                                    "objectPath": "/Script/Engine.Default__GameplayStatics",
+                                    "functionName": "GetCurrentLevelName",
+                                    "parameters": {
+                                        "WorldContextObject": world_ctx,
+                                        "bRemovePrefixString": true
+                                    }
+                                }
+                            }),
+                        ],
                     )
                     .await
                     .map_err(|e| diag(DiagnosticCode::TransportError, e))?;
-                if let Some(first) = batch
-                    .get("Responses")
-                    .and_then(Value::as_array)
-                    .and_then(|r| r.first())
-                {
-                    let code = first
-                        .get("ResponseCode")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(200);
-                    if !(200..300).contains(&code) {
-                        return Err(diag(
-                            DiagnosticCode::EngineError,
-                            format!(
-                                "UE RemoteControl batch sub-request failed with HTTP {code}: {}",
-                                first.get("ResponseBody").unwrap_or(first)
-                            ),
-                        ));
+                if let Some(responses) = batch.get("Responses").and_then(Value::as_array) {
+                    if let Some(lvl_resp) = responses
+                        .iter()
+                        .find(|r| r.get("RequestId").and_then(Value::as_i64) == Some(2))
+                        && lvl_resp
+                            .get("ResponseCode")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|c| (200..300).contains(&c))
+                        && let Some(lvl) = lvl_resp
+                            .pointer("/ResponseBody/ReturnValue")
+                            .and_then(Value::as_str)
+                        && !lvl.is_empty()
+                    {
+                        if lvl != self.scene_name && !self.entities.is_empty() {
+                            self.scene_epoch += 1;
+                        }
+                        self.scene_name = lvl.to_string();
                     }
-                    first.get("ResponseBody").cloned().unwrap_or(batch)
+                    if let Some(first) = responses.first() {
+                        let code = first
+                            .get("ResponseCode")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(200);
+                        if !(200..300).contains(&code) {
+                            return Err(diag(
+                                DiagnosticCode::EngineError,
+                                format!(
+                                    "UE RemoteControl batch sub-request failed with HTTP {code}: {}",
+                                    first.get("ResponseBody").unwrap_or(first)
+                                ),
+                            ));
+                        }
+                        first.get("ResponseBody").cloned().unwrap_or(batch)
+                    } else {
+                        batch
+                    }
                 } else {
                     batch
                 }
@@ -870,6 +974,41 @@ impl EngineAdapter for UnrealAdapter {
                     }));
                 }
             }
+            if let (Some(rc), Some(_)) = (self.rc.clone(), self.screenshot_dir.as_ref()) {
+                let before_max = self
+                    .collect_pngs(Some("farsite_shot"))
+                    .into_iter()
+                    .map(|(t, _)| t)
+                    .max();
+                let wc = self.world_context.clone();
+                if rc
+                    .exec_console_with_world(
+                        self.dialect.call_path,
+                        wc.as_deref(),
+                        "HighResShot 1 filename=farsite_shot.png",
+                    )
+                    .await
+                    .is_ok()
+                {
+                    for _ in 0..80 {
+                        let pngs = self.collect_pngs(Some("farsite_shot"));
+                        if let Some((mtime, path)) = pngs.last() {
+                            let is_fresh = before_max.is_none_or(|old| *mtime > old);
+                            if is_fresh
+                                && let Ok(bytes) = std::fs::read(path)
+                                && let Ok(frame) = decode_image_to_frame(&bytes)
+                            {
+                                return Ok(AdapterDispatch::Handled(FrameCapture::Rgba {
+                                    width: frame.width,
+                                    height: frame.height,
+                                    bytes: frame.rgba,
+                                }));
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                    }
+                }
+            }
             match self.read_latest_png(None) {
                 Some(Ok(frame)) => Ok(AdapterDispatch::Handled(frame)),
                 Some(Err(e)) => Err(e),
@@ -893,20 +1032,11 @@ impl EngineAdapter for UnrealAdapter {
             let mut captures = Vec::new();
             for kind in kinds {
                 let target_name = buffer_kind_to_ue_target(kind);
-                let prev_mtime = self
-                    .screenshot_dir
-                    .as_ref()
-                    .and_then(|d| std::fs::metadata(d.join(format!("{target_name}.png"))).ok())
-                    .and_then(|m| m.modified().ok());
-                let prev_marker = self
-                    .screenshot_dir
-                    .as_ref()
-                    .map(|d| d.join(format!("{target_name}.png")));
-                if let Some(ref existing) = prev_marker
-                    && existing.is_file()
-                {
-                    let _ = std::fs::remove_file(existing);
-                }
+                let before_max = self
+                    .collect_pngs(Some(target_name))
+                    .into_iter()
+                    .map(|(t, _)| t)
+                    .max();
                 let _ = rc
                     .exec_console_with_world(
                         self.dialect.call_path,
@@ -933,22 +1063,23 @@ impl EngineAdapter for UnrealAdapter {
                     .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
                 // HighResShot writes asynchronously at end-of-frame; wait for a newly written PNG.
                 let mut found = None;
-                for _ in 0..60 {
-                    let is_fresh = match (&prev_marker, prev_mtime) {
-                        (Some(p), Some(old_t)) => std::fs::metadata(p)
-                            .ok()
-                            .and_then(|m| m.modified().ok())
-                            .is_some_and(|new_t| new_t >= old_t),
-                        (Some(p), None) => p.is_file(),
-                        _ => true,
-                    };
-                    if is_fresh
-                        && let Some(Ok(frame)) = self.read_latest_png(Some(target_name))
-                    {
-                        found = Some(frame);
-                        break;
+                for _ in 0..80 {
+                    let pngs = self.collect_pngs(Some(target_name));
+                    if let Some((mtime, path)) = pngs.last() {
+                        let is_fresh = before_max.is_none_or(|old| *mtime > old);
+                        if is_fresh
+                            && let Ok(bytes) = std::fs::read(path)
+                            && let Ok(frame) = decode_image_to_frame(&bytes)
+                        {
+                            found = Some(FrameCapture::Rgba {
+                                width: frame.width,
+                                height: frame.height,
+                                bytes: frame.rgba,
+                            });
+                            break;
+                        }
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
                 }
                 if let Some(frame) = found {
                     captures.push(BufferCapture { kind, frame });
@@ -967,9 +1098,14 @@ impl EngineAdapter for UnrealAdapter {
     ) -> AdapterFuture<'_, AdapterResult<()>> {
         Box::pin(async move {
             let rc = self.require_rc()?;
+            let wc = self.world_context.clone();
             let vm = debug_draw_to_ue_viewmode(mode);
             let _ = rc
-                .exec_console(self.dialect.call_path, &format!("viewmode {vm}"))
+                .exec_console_with_world(
+                    self.dialect.call_path,
+                    wc.as_deref(),
+                    &format!("viewmode {vm}"),
+                )
                 .await
                 .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
             Ok(AdapterDispatch::Handled(()))

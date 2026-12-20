@@ -848,6 +848,20 @@ async fn execute_session_cmd(
                     if let GameAssertOp::Prop { target: ref mut t, .. } = op {
                         *t = session.snapshot.entity_ref(target.entity_id);
                     }
+                    // Hydrate live properties for the target entity so lazy-property adapters
+                    // (Godot, Unity SDB, Unreal Remote Control) reflect engine-side mutations.
+                    if let Ok(AdapterDispatch::Handled(props)) =
+                        session.adapter.get_props(target.entity_id).await
+                        && let Some(ent) = session
+                            .snapshot
+                            .entities
+                            .iter_mut()
+                            .find(|e| e.id == target.entity_id)
+                    {
+                        for (k, v) in props {
+                            ent.properties.insert(k, v);
+                        }
+                    }
                 } else if let Err(diagnostic) = session.refresh_snapshot(providers).await {
                     return GameIpcResponse::Error { diagnostic };
                 }
@@ -1255,6 +1269,22 @@ async fn evaluate_wait(
     loop {
         if let Err(diagnostic) = session.refresh_snapshot(providers).await {
             return GameIpcResponse::Error { diagnostic };
+        }
+        // Hydrate live properties for any `WaitCondition::Prop` targets on lazy adapters.
+        for cond in &spec.conditions {
+            if let WaitCondition::Prop { target, .. } = cond
+                && let Ok(AdapterDispatch::Handled(props)) =
+                    session.adapter.get_props(target.entity_id).await
+                && let Some(ent) = session
+                    .snapshot
+                    .entities
+                    .iter_mut()
+                    .find(|e| e.id == target.entity_id)
+            {
+                for (k, v) in props {
+                    ent.properties.insert(k, v);
+                }
+            }
         }
         let matched: Vec<usize> = spec
             .conditions

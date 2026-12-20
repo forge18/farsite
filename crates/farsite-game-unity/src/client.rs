@@ -660,6 +660,8 @@ struct SdbInner {
     stream: TcpStream,
     rx_buf: Vec<u8>,
     next_id: u32,
+    /// Main thread ID reported by Mono's initial `EVENT_KIND_VM_START` composite event.
+    vm_start_thread_id: Option<u32>,
     /// Queued `(suspend_policy, event_kind, req_id, thread_id)` from `CMD_EVENT_COMPOSITE`
     /// frames received while waiting for a command reply.
     pending_events: Vec<(u8, u8, u32, u32)>,
@@ -699,6 +701,7 @@ impl SdbClient {
                 stream,
                 rx_buf: Vec::new(),
                 next_id: 1,
+                vm_start_thread_id: None,
                 pending_events: Vec::new(),
             }),
             endpoint: format!("sdb://{host_port}"),
@@ -899,7 +902,11 @@ impl SdbClient {
             // Queue asynchronous VM composite events (never drop SUSPEND_POLICY_ALL events).
             if (frame.flags & SDB_FLAG_REPLY) == 0 {
                 if frame.b9 == CMD_SET_EVENT && frame.b10 == CMD_EVENT_COMPOSITE {
-                    record_composite_events(&frame.payload, &mut inner.pending_events);
+                    record_composite_events(
+                        &frame.payload,
+                        &mut inner.pending_events,
+                        &mut inner.vm_start_thread_id,
+                    );
                 }
                 continue;
             }
@@ -1132,7 +1139,12 @@ impl SdbSession<'_> {
                 && frame.b9 == CMD_SET_EVENT
                 && frame.b10 == CMD_EVENT_COMPOSITE
             {
-                record_composite_events(&frame.payload, &mut self.inner.pending_events);
+                let inner = &mut *self.inner;
+                record_composite_events(
+                    &frame.payload,
+                    &mut inner.pending_events,
+                    &mut inner.vm_start_thread_id,
+                );
             }
         };
 
@@ -1153,9 +1165,16 @@ impl SdbSession<'_> {
         Ok(tid)
     }
 
-    /// Resolve Unity's main managed thread ID (non-thread-pool thread, preferring `"Main Thread"` / unnamed thread 0).
+    /// Resolve Unity's main managed thread ID.
+    ///
+    /// Prefers the `EVENT_KIND_VM_START` thread ID reported by Mono on connect (`mono_thread_get_main`),
+    /// then any non-thread-pool thread named `"main"`, then the lowest-ID non-thread-pool thread.
     pub async fn resolve_main_thread(&mut self) -> Result<u32, String> {
         if let Some(tid) = self.safepoint_thread_id {
+            return Ok(tid);
+        }
+        if let Some(tid) = self.inner.vm_start_thread_id {
+            self.safepoint_thread_id = Some(tid);
             return Ok(tid);
         }
         let reply = self.send_raw(CMD_SET_VM, CMD_VM_ALL_THREADS, &[]).await?;
@@ -1170,8 +1189,11 @@ impl SdbSession<'_> {
         if threads.is_empty() {
             return Err("Unity VM reported zero managed threads".into());
         }
-        let mut fallback = threads[0];
-        for tid in threads {
+        // `CMD_VM_ALL_THREADS` returns threads in hash-table order; sort ascending so the
+        // main thread (lowest sequential Mono object ID, typically 1) is inspected first.
+        threads.sort_unstable();
+        let mut fallback: Option<u32> = None;
+        for &tid in &threads {
             let is_pool = self
                 .send_raw(CMD_SET_THREAD, CMD_THREAD_GET_INFO, &tid.to_be_bytes())
                 .await
@@ -1179,22 +1201,25 @@ impl SdbSession<'_> {
                 .and_then(|r| r.payload.first().copied())
                 .is_some_and(|b| b != 0);
             if !is_pool {
-                fallback = tid;
+                if fallback.is_none() {
+                    fallback = Some(tid);
+                }
                 if let Ok(nr) = self
                     .send_raw(CMD_SET_THREAD, CMD_THREAD_GET_NAME, &tid.to_be_bytes())
                     .await
                 {
                     let mut np = 0;
                     let name = decode_sdb_string(&nr.payload, &mut np).unwrap_or_default();
-                    if name.is_empty() || name.to_ascii_lowercase().contains("main") {
+                    if name.to_ascii_lowercase().contains("main") {
                         self.safepoint_thread_id = Some(tid);
                         return Ok(tid);
                     }
                 }
             }
         }
-        self.safepoint_thread_id = Some(fallback);
-        Ok(fallback)
+        let chosen = fallback.unwrap_or(threads[0]);
+        self.safepoint_thread_id = Some(chosen);
+        Ok(chosen)
     }
 
     pub async fn domain_get_root(&mut self) -> Result<u32, String> {
@@ -1648,7 +1673,11 @@ fn read_be_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
 }
 
 /// Extract `(suspend_policy, event_kind, req_id, thread_id)` entries from a `CMD_EVENT_COMPOSITE` payload.
-fn record_composite_events(payload: &[u8], out: &mut Vec<(u8, u8, u32, u32)>) {
+fn record_composite_events(
+    payload: &[u8],
+    out: &mut Vec<(u8, u8, u32, u32)>,
+    vm_start_thread_id: &mut Option<u32>,
+) {
     if payload.len() < 5 {
         return;
     }
@@ -1666,17 +1695,23 @@ fn record_composite_events(payload: &[u8], out: &mut Vec<(u8, u8, u32, u32)>) {
         let Some(thread_id) = read_be_u32(payload, &mut pos) else {
             break;
         };
+        if kind == 0 && thread_id != 0 {
+            *vm_start_thread_id = Some(thread_id);
+        }
         out.push((suspend_policy, kind, req_id, thread_id));
-        // Advance past per-event trailing fields (`Connection.cs:1549-1620`) so subsequent events parse.
+        // Advance past per-event trailing fields (`debugger-agent.c:3927-4010`) so subsequent events parse.
         match kind {
-            0 => {} // VM_START
-            1 => {
-                // VM_DEATH (optional exit_code)
+            0 => {
+                // VM_START: [u32 root_domain_id]
                 pos = pos.saturating_add(4);
             }
-            2 | 3 => {} // THREAD_START / THREAD_DEATH
-            4 | 5 | 8 | 9 | 12 => {
-                // APPDOMAIN / ASSEMBLY / TYPE_LOAD: [u32 id]
+            1 => {
+                // VM_DEATH (proto >= 2.27): [u32 exit_code]
+                pos = pos.saturating_add(4);
+            }
+            2 | 3 | 14 | 15 => {} // THREAD_START / THREAD_DEATH / KEEPALIVE / USER_BREAK
+            4 | 5 | 8 | 9 | 12 | 13 => {
+                // APPDOMAIN / ASSEMBLY / TYPE_LOAD / EXCEPTION: [u32 id]
                 pos = pos.saturating_add(4);
             }
             6 | 7 => {
@@ -1686,6 +1721,17 @@ fn record_composite_events(payload: &[u8], out: &mut Vec<(u8, u8, u32, u32)>) {
             10 | 11 => {
                 // BREAKPOINT / STEP: [u32 method_id][u64 il_offset]
                 pos = pos.saturating_add(12);
+            }
+            16 => {
+                // USER_LOG: [u32 level][sdb_string category][sdb_string message]
+                pos = pos.saturating_add(4);
+                let _ = decode_sdb_string(payload, &mut pos);
+                let _ = decode_sdb_string(payload, &mut pos);
+            }
+            17 => {
+                // CRASH: [u64 hash][sdb_string dump]
+                pos = pos.saturating_add(8);
+                let _ = decode_sdb_string(payload, &mut pos);
             }
             _ => break,
         }

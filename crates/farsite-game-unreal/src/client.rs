@@ -51,7 +51,15 @@ impl RemoteControlClient {
             .map(|v| serde_json::to_vec(v).map_err(|e| format!("serialize UE JSON: {e}")))
             .transpose()?
             .unwrap_or_default();
+        self.request_raw_json(method, path, &payload).await
+    }
 
+    pub async fn request_raw_json(
+        &self,
+        method: &str,
+        path: &str,
+        payload: &[u8],
+    ) -> Result<(u16, Value), String> {
         let mut req = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
             self.host_port
@@ -68,7 +76,7 @@ impl RemoteControlClient {
             .map_err(|e| format!("connect UE RemoteControl {}: {e}", self.host_port))?;
 
         let mut req_bytes = req.into_bytes();
-        req_bytes.extend_from_slice(&payload);
+        req_bytes.extend_from_slice(payload);
         stream
             .write_all(&req_bytes)
             .await
@@ -142,8 +150,49 @@ impl RemoteControlClient {
     }
 
     pub async fn batch(&self, path: &str, requests: Vec<Value>) -> Result<Value, String> {
-        let body = json!({ "Requests": requests });
-        let (status, val) = self.request_json("PUT", path, Some(&body)).await?;
+        // UE's `GetBatchRequestStructDelimiters` streams JSON sequentially and maps each
+        // `"Body"` to the most recently parsed `"RequestId"`, so `"RequestId"` MUST appear
+        // before `"Body"` on the wire (`serde_json::Value` sorts keys alphabetically!).
+        let mut buf = String::from(r#"{"Requests":["#);
+        for (idx, req) in requests.iter().enumerate() {
+            if idx > 0 {
+                buf.push(',');
+            }
+            if let Some(obj) = req.as_object()
+                && obj.contains_key("RequestId")
+            {
+                buf.push('{');
+                let mut first = true;
+                let mut push_field = |k: &str, v: &Value| -> Result<(), String> {
+                    if !first {
+                        buf.push(',');
+                    }
+                    first = false;
+                    buf.push_str(&serde_json::to_string(k).map_err(|e| e.to_string())?);
+                    buf.push(':');
+                    buf.push_str(&serde_json::to_string(v).map_err(|e| e.to_string())?);
+                    Ok(())
+                };
+                for priority_key in ["RequestId", "URL", "Verb"] {
+                    if let Some(v) = obj.get(priority_key) {
+                        push_field(priority_key, v)?;
+                    }
+                }
+                for (k, v) in obj {
+                    if !matches!(k.as_str(), "RequestId" | "URL" | "Verb" | "Body") {
+                        push_field(k, v)?;
+                    }
+                }
+                if let Some(v) = obj.get("Body") {
+                    push_field("Body", v)?;
+                }
+                buf.push('}');
+            } else {
+                buf.push_str(&serde_json::to_string(req).map_err(|e| format!("serialize UE batch item: {e}"))?);
+            }
+        }
+        buf.push_str("]}");
+        let (status, val) = self.request_raw_json("PUT", path, buf.as_bytes()).await?;
         check_status(status, path, val)
     }
 
