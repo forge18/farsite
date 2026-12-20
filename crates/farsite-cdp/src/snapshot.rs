@@ -280,7 +280,7 @@ pub async fn collect_page_snapshot(
     generation: u64,
     active_dialog: Option<String>,
 ) -> Result<PageSnapshot, CdpError> {
-    let (snapshot, _) = collect_page_snapshot_with_routes(
+    let (snapshot, _, _) = collect_page_snapshot_with_routes(
         cdp,
         main_session_id,
         child_frames,
@@ -301,7 +301,7 @@ pub(crate) async fn collect_page_snapshot_with_routes(
     active_dialog: Option<String>,
     previous: &[FrameRoute],
     next_idx: &mut u64,
-) -> Result<(PageSnapshot, Vec<FrameRoute>), CdpError> {
+) -> Result<(PageSnapshot, Vec<FrameRoute>, Option<String>), CdpError> {
     let main = FrameRoute::main(main_session_id);
     let mut main_payload = match eval_frame_snapshot(cdp, &main, 0.0, 0.0, generation).await {
         Ok(payload) => payload,
@@ -427,6 +427,7 @@ pub(crate) async fn collect_page_snapshot_with_routes(
         routes.push(route);
     }
     // Only real, routable frames may produce snapshot IDs.
+    let snapshot_key = main_payload.snapshot_key.take();
     main_payload.iframe_rects.clear();
     let mut snapshot = stitch_page_snapshot(
         EngineKind::Chrome,
@@ -441,7 +442,7 @@ pub(crate) async fn collect_page_snapshot_with_routes(
             .find(|r| r.frame_idx == frame.frame_id)
             .and_then(|r| r.parent_idx);
     }
-    Ok((snapshot, routes))
+    Ok((snapshot, routes, snapshot_key))
 }
 
 async fn eval_frame_snapshot(

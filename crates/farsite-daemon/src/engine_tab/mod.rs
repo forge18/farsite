@@ -358,6 +358,20 @@ impl<'a> EngineTab<'a> {
         let _ = self.refresh_snapshot_checked(sem_opts).await;
     }
 
+    pub async fn refresh_snapshot_if_changed(
+        &mut self,
+        sem_opts: SemanticOptions,
+    ) -> Result<(), ActionDiagnostic> {
+        match self {
+            Self::Chrome(t) => t
+                .refresh_snapshot_if_changed(sem_opts)
+                .await
+                .map(|_| ())
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            _ => self.refresh_snapshot_checked(sem_opts).await,
+        }
+    }
+
     pub async fn refresh_snapshot_checked(
         &mut self,
         sem_opts: SemanticOptions,

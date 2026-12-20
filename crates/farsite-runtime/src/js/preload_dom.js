@@ -245,10 +245,17 @@
   let lastMutationTs = OrigDate.now();
   let loadCompleteTs = document.readyState === "complete" ? OrigDate.now() : 0;
   let mutatedAfterLoad = false;
+  const docToken = `${OrigDate.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  let domVersion = 1;
+  const bumpDomVersion = () => { domVersion += 1; };
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("load", () => {
       loadCompleteTs = OrigDate.now();
+      domVersion += 1;
     }, { once: true, capture: true });
+    for (const ev of ["input", "change", "focus", "blur", "scroll", "resize", "popstate", "hashchange", "toggle", "DOMContentLoaded"]) {
+      window.addEventListener(ev, bumpDomVersion, { capture: true, passive: true });
+    }
   }
   const consoleLogs = [];
   const jsErrors = [];
@@ -442,6 +449,7 @@
     try {
       const mo = new MutationObserver((records) => {
         lastMutationTs = OrigDate.now();
+        domVersion += 1;
         if (loadCompleteTs > 0 || document.readyState === "complete") {
           mutatedAfterLoad = true;
         }
@@ -825,7 +833,7 @@
     }
     pruneIds();
 
-    function walk(el, parentOutId, inheritedUntrusted) {
+    function walk(el, parentOutId, inheritedUntrusted, inheritedInert, inheritedAriaDisabled, inheritedFieldsetDisabled, inheritedCvAuto) {
       if (!el || el.nodeType !== 1) return;
       const tag = el.tagName.toLowerCase();
       if (
@@ -854,8 +862,9 @@
         el.getAttribute("aria-hidden") === "true" ||
         (cs && (cs.display === "none" || cs.visibility === "hidden" ||
           cs.visibility === "collapse" || cs.contentVisibility === "hidden"));
+      const inCvAuto = inheritedCvAuto || Boolean(cs && cs.contentVisibility === "auto");
       // An auto-skipped subtree is still in the DOM and can be scrolled into view.
-      const autoSkipped = typeof el.checkVisibility === "function" &&
+      const autoSkipped = inCvAuto && typeof el.checkVisibility === "function" &&
         el.checkVisibility() && !el.checkVisibility({ contentVisibilityAuto: true });
 
       const r = el.getBoundingClientRect();
@@ -878,9 +887,16 @@
         r.right < -500 ||
         r.bottom < -500;
 
+      const inert = inheritedInert || el.hasAttribute("inert");
+      const ariaDisabled = inheritedAriaDisabled || el.getAttribute("aria-disabled") === "true";
+      const nativeDisabled = Boolean(el.disabled) ||
+        ((tag === "button" || tag === "input" || tag === "select" || tag === "textarea" || tag === "option" || tag === "optgroup" || tag === "fieldset") &&
+          matchesSupported(el, ":disabled"));
+      const disabled = nativeDisabled || ariaDisabled || inheritedFieldsetDisabled;
+
       const states = [];
-      if (isDisabled(el)) states.push("disabled");
-      if (isInert(el)) states.push("inert");
+      if (disabled) states.push("disabled");
+      if (inert) states.push("inert");
       if (el.checked || el.getAttribute("aria-checked") === "true") states.push("checked");
       if (el.indeterminate || el.getAttribute("aria-checked") === "mixed" || el.getAttribute("aria-pressed") === "mixed") states.push("mixed");
       const pressed = el.getAttribute("aria-pressed");
@@ -905,7 +921,17 @@
       const isInteractive = INTERACTIVE.has(role) || hasPointerListener || Boolean(el.isContentEditable);
 
       let occludedBy = null;
-      if (!hidden && isInteractive && rect && rect.width > 0 && rect.height > 0) {
+      if (
+        !hidden &&
+        isInteractive &&
+        rect &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        r.bottom > 0 &&
+        r.top < window.innerHeight &&
+        r.right > 0 &&
+        r.left < window.innerWidth
+      ) {
         const occ = hitTestOcclusion(el, generation);
         if (occ) {
           if (base === 0) {
@@ -936,6 +962,14 @@
       }
 
       function cleanText(root, maxLen) {
+        if (
+          !root.firstElementChild &&
+          !root.shadowRoot &&
+          !shadowRoots.has(root) &&
+          typeof root.assignedNodes !== "function"
+        ) {
+          return collapseWs(root.textContent).slice(0, maxLen);
+        }
         let out = "";
         const stack = [root];
         while (stack.length > 0 && out.length < maxLen) {
@@ -981,7 +1015,7 @@
         aria_describedby: el.getAttribute("aria-describedby"),
         aria_errormessage: el.getAttribute("aria-errormessage"),
         is_modal_top_layer: tag === "dialog" && el.open && matchesSupported(el, "dialog:modal"),
-        is_popover_open: matchesSupported(el, ":popover-open"),
+        is_popover_open: el.hasAttribute("popover") && matchesSupported(el, ":popover-open"),
         is_content_editable: Boolean(el.isContentEditable),
       });
 
@@ -1020,13 +1054,19 @@
       }
 
       // The flattened slot assignments replace fallback and unslotted light DOM.
+      const fieldsetDisablesChildren = tag === "fieldset" && el.hasAttribute("disabled");
+      const firstLegend = fieldsetDisablesChildren
+        ? Array.from(el.children).find((node) => node.tagName === "LEGEND") || null
+        : null;
       for (const child of composedChildren(el)) {
-        walk(child, outId, untrusted);
+        const childFieldsetDisabled =
+          inheritedFieldsetDisabled || (fieldsetDisablesChildren && child !== firstLegend);
+        walk(child, outId, untrusted, inert, ariaDisabled, childFieldsetDisabled, inCvAuto);
       }
     }
 
     if (document.documentElement) {
-      walk(document.documentElement, null, false);
+      walk(document.documentElement, null, false, false, false, false, false);
     }
 
     const dirtyOut = Array.from(dirtyIds).map((id) => base + id);
@@ -1041,12 +1081,18 @@
       removed_refs: removedOut,
       iframe_rects: iframeRects,
       frame_path,
+      snapshot_key: globalThis.__farsiteSnapshotState(),
     };
+  };
+
+  globalThis.__farsiteSnapshotState = function () {
+    return `${docToken}:${domVersion}:${document.readyState}:${location.href}:${window.innerWidth}x${window.innerHeight}:${Math.round(window.scrollX)},${Math.round(window.scrollY)}:${dirtyIds.size}:${removedIds.size}`;
   };
 
   globalThis.__farsiteClearDirty = function () {
     dirtyIds.clear();
     removedIds.clear();
+    domVersion += 1;
   };
 
   globalThis.__farsiteLastMutationAgeMs = function () {

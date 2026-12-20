@@ -34,7 +34,7 @@ pub(super) async fn dispatch_inspect_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+            if let Err(diagnostic) = tab.refresh_snapshot_if_changed(sem_opts).await {
                 return Some(IpcResponse::Error { diagnostic });
             }
             let scoped = match frame_scoped_graph(tab.snapshot(), sem_opts, req.options.frame) {
@@ -56,7 +56,7 @@ pub(super) async fn dispatch_inspect_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+            if let Err(diagnostic) = tab.refresh_snapshot_if_changed(sem_opts).await {
                 return Some(IpcResponse::Error { diagnostic });
             }
             let scoped = match frame_scoped_graph(tab.snapshot(), sem_opts, req.options.frame) {
@@ -79,7 +79,7 @@ pub(super) async fn dispatch_inspect_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+            if let Err(diagnostic) = tab.refresh_snapshot_if_changed(sem_opts).await {
                 return Some(IpcResponse::Error { diagnostic });
             }
             let snap = tab.snapshot();
