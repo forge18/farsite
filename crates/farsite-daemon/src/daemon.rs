@@ -497,10 +497,21 @@ impl DaemonState {
 
         // A batch containing registry-wide commands cannot hold a session lock while
         // closing that very session. Ordinary session-local batches keep one lock.
-        if let IpcCommand::Batch { commands, .. } = &req.command
-            && commands.iter().any(|command| batch_has_global_command(command, &req.options))
+        if let IpcCommand::Batch {
+            commands,
+            continue_on_error,
+        } = &req.command
+            && commands
+                .iter()
+                .any(|command| batch_has_global_command(command, &req.options))
         {
-            return Box::pin(self.run_batch(None, req.options, commands.clone())).await;
+            return Box::pin(self.run_batch(
+                None,
+                req.options,
+                commands.clone(),
+                *continue_on_error,
+            ))
+            .await;
         }
         let create = !matches!(
             req.command,
@@ -776,13 +787,49 @@ impl DaemonState {
         mut session: Option<&mut Session>,
         base_opts: farsite_proto::RequestOptions,
         commands: Vec<IpcCommand>,
+        continue_on_error: bool,
     ) -> IpcResponse {
         let mut results = Vec::with_capacity(commands.len());
         let mut failed_at_step: Option<usize> = None;
         let mut error_detail: Option<serde_json::Value> = None;
+        let mut last_ref = None;
+        let mut last_url = None;
+        let mut last_text = None;
+        let mut step_values: Vec<Option<String>> = Vec::with_capacity(commands.len());
+        let mut named_vars = HashMap::new();
         for (idx, cmd) in commands.into_iter().enumerate() {
+            let cmd = match substitute_batch_variables(
+                cmd,
+                &last_ref,
+                &last_url,
+                &last_text,
+                &step_values,
+                &named_vars,
+                &results,
+            ) {
+                Ok(command) => command,
+                Err(diagnostic) => {
+                    let val =
+                        serde_json::to_value(IpcResponse::Error { diagnostic }).unwrap_or_default();
+                    results.push(serde_json::json!({"step": idx, "ok": false, "failed": true, "response": val}));
+                    step_values.push(None);
+                    if failed_at_step.is_none() {
+                        failed_at_step = Some(idx);
+                        error_detail = Some(val);
+                    }
+                    if !continue_on_error {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let save_as = match &cmd {
+                IpcCommand::BatchStep(step) => step.options.save_as.clone(),
+                _ => None,
+            };
             let sub_req = match crate::dispatch::prepare_batch_step(cmd, &base_opts)
-                .and_then(|prepared| crate::dispatch::resolve_batch_step(prepared, &results)) {
+                .and_then(|prepared| crate::dispatch::resolve_batch_step(prepared, &results))
+            {
                 Ok(req) => req,
                 Err(diagnostic) => {
                     let resp = IpcResponse::Error { diagnostic };
@@ -790,20 +837,34 @@ impl DaemonState {
                     results.push(serde_json::json!({
                         "step": idx,
                         "ok": false,
+                        "failed": true,
                         "response": val,
                     }));
-                    failed_at_step = Some(idx);
-                    error_detail = Some(val);
-                    break;
+                    step_values.push(None);
+                    if failed_at_step.is_none() {
+                        failed_at_step = Some(idx);
+                        error_detail = Some(val);
+                    }
+                    if !continue_on_error {
+                        break;
+                    }
+                    continue;
                 }
             };
-            let step_timeout = sub_req.options.timeout_ms.filter(|ms| *ms > 0)
+            let step_timeout = sub_req
+                .options
+                .timeout_ms
+                .filter(|ms| *ms > 0)
                 .filter(|_| !matches!(&sub_req.command, IpcCommand::Assert { .. }));
             let resp = if let Some(session) = session.as_deref_mut() {
                 if let Some(ms) = step_timeout {
-                    run_with_request_deadline(ms, self.handle_session_request(session, sub_req)).await
+                    run_with_request_deadline(ms, self.handle_session_request(session, sub_req))
+                        .await
                         .unwrap_or_else(|_| IpcResponse::Error {
-                            diagnostic: diag_err(DiagnosticCode::SettleTimeout, format!("request timed out after {ms}ms")),
+                            diagnostic: diag_err(
+                                DiagnosticCode::SettleTimeout,
+                                format!("request timed out after {ms}ms"),
+                            ),
                         })
                 } else {
                     Box::pin(self.handle_session_request(session, sub_req)).await
@@ -816,18 +877,52 @@ impl DaemonState {
             results.push(serde_json::json!({
                 "step": idx,
                 "ok": !is_err,
+                "failed": is_err,
                 "response": val,
             }));
+            let extracted_ref = extract_batch_ref(&val);
+            let extracted_url = find_batch_string(&val, &["url"]);
+            let extracted_text = if let IpcResponse::Text { content } = &resp {
+                Some(content.clone())
+            } else {
+                find_batch_string(&val, &["value", "text", "content"])
+            };
+            let primary = extracted_ref
+                .clone()
+                .or_else(|| extracted_text.clone())
+                .or_else(|| extracted_url.clone());
+            step_values.push(primary.clone());
+            if extracted_ref.is_some() {
+                last_ref = extracted_ref;
+            }
+            if extracted_url.is_some() {
+                last_url = extracted_url;
+            }
+            if extracted_text.is_some() {
+                last_text = extracted_text;
+            }
+            if let (Some(name), Some(value)) = (save_as, primary) {
+                named_vars.insert(name, value);
+            }
             if is_err {
-                failed_at_step = Some(idx);
-                error_detail = Some(val);
-                break;
+                if failed_at_step.is_none() {
+                    failed_at_step = Some(idx);
+                    error_detail = Some(val);
+                }
+                if !continue_on_error {
+                    break;
+                }
             }
         }
+        let failed_count = results
+            .iter()
+            .filter(|result| result["failed"] == true)
+            .count();
         IpcResponse::Json {
             value: serde_json::json!({
-                "ok": failed_at_step.is_none(),
+                "ok": failed_count == 0,
                 "completed_steps": results.len(),
+                "failed_count": failed_count,
                 "failed_at_step": failed_at_step,
                 "error": error_detail,
                 "results": results,
@@ -854,8 +949,18 @@ impl DaemonState {
                 TraceOp::Inspect { .. } => inspect_trace_op(op).expect("trace inspection response"),
             };
         }
-        if let IpcCommand::Batch { commands, .. } = req.command {
-            return Box::pin(self.run_batch(Some(session), req.options, commands)).await;
+        if let IpcCommand::Batch {
+            commands,
+            continue_on_error,
+        } = req.command
+        {
+            return Box::pin(self.run_batch(
+                Some(session),
+                req.options,
+                commands,
+                continue_on_error,
+            ))
+            .await;
         }
 
         let clock_command = matches!(req.command, IpcCommand::Clock { .. });
@@ -1729,6 +1834,170 @@ impl Drop for ActiveSession<'_> {
         self.session.last_active = Instant::now();
         self.session.release_unused_hosts();
         self.registry.write().unwrap().update_summary(&self.session);
+    }
+}
+
+fn substitute_batch_variables(
+    command: IpcCommand,
+    last_ref: &Option<String>,
+    last_url: &Option<String>,
+    last_text: &Option<String>,
+    step_values: &[Option<String>],
+    named_vars: &HashMap<String, String>,
+    results: &[serde_json::Value],
+) -> Result<IpcCommand, ActionDiagnostic> {
+    let IpcCommand::BatchStep(mut step) = command else {
+        return Ok(command);
+    };
+    fn replace(
+        value: &mut serde_json::Value,
+        last_ref: &Option<String>,
+        last_url: &Option<String>,
+        last_text: &Option<String>,
+        step_values: &[Option<String>],
+        named_vars: &HashMap<String, String>,
+        results: &[serde_json::Value],
+    ) -> Result<(), ActionDiagnostic> {
+        match value {
+            serde_json::Value::String(raw) => {
+                let bytes = raw.as_bytes();
+                let mut output = String::new();
+                let mut cursor = 0;
+                let mut index = 0;
+                while index < bytes.len() {
+                    if bytes[index] != b'$' {
+                        index += 1;
+                        continue;
+                    }
+                    let start = index;
+                    index += 1;
+                    while index < bytes.len()
+                        && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                    {
+                        index += 1;
+                    }
+                    if index == start + 1 {
+                        continue;
+                    }
+                    let name = &raw[start + 1..index];
+                    if name.strip_prefix("step").is_some_and(|tail| {
+                        !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())
+                    }) && raw[index..].starts_with(".ref")
+                    {
+                        index += 4;
+                    }
+                    output.push_str(&raw[cursor..start]);
+                    let variable = &raw[start..index];
+                    let value = match name {
+                        "last_ref" => last_ref.clone(),
+                        "last_url" => last_url.clone(),
+                        "last_text" => last_text.clone(),
+                        _ if variable.ends_with(".ref") && name.strip_prefix("step").is_some_and(|tail| {
+                            !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())
+                        }) => name.strip_prefix("step")
+                            .and_then(|number| number.parse::<usize>().ok())
+                            .and_then(|number| number.checked_sub(1))
+                            .and_then(|number| results.get(number))
+                                .and_then(extract_batch_ref),
+                        _ if name.strip_prefix("step").is_some_and(|tail| {
+                            !tail.is_empty() && tail.bytes().all(|byte| byte.is_ascii_digit())
+                        }) =>
+                        {
+                            name.strip_prefix("step")
+                                .and_then(|number| number.parse::<usize>().ok())
+                                .and_then(|number| number.checked_sub(1))
+                                .and_then(|number| step_values.get(number))
+                                .and_then(Clone::clone)
+                        }
+                        _ => named_vars.get(name).cloned(),
+                    }
+                    .ok_or_else(|| {
+                        diag_err(
+                            DiagnosticCode::InvalidQuery,
+                            format!("unresolved batch variable {variable}"),
+                        )
+                    })?;
+                    output.push_str(&value);
+                    cursor = index;
+                }
+                output.push_str(&raw[cursor..]);
+                *raw = output;
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    replace(
+                        value,
+                        last_ref,
+                        last_url,
+                        last_text,
+                        step_values,
+                        named_vars,
+                        results,
+                    )?;
+                }
+            }
+            serde_json::Value::Object(values) => {
+                for value in values.values_mut() {
+                    replace(
+                        value,
+                        last_ref,
+                        last_url,
+                        last_text,
+                        step_values,
+                        named_vars,
+                        results,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    replace(
+        &mut step.command,
+        last_ref,
+        last_url,
+        last_text,
+        step_values,
+        named_vars,
+        results,
+    )?;
+    Ok(IpcCommand::BatchStep(step))
+}
+
+fn extract_batch_ref(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Object(fields) => fields
+            .get("ref")
+            .or_else(|| fields.get("target"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|raw| raw.parse::<farsite_proto::SnapshotRef>().ok())
+            .map(|reference| reference.to_string())
+            .or_else(|| fields.values().find_map(extract_batch_ref)),
+        serde_json::Value::Array(values) => values.iter().find_map(extract_batch_ref),
+        _ => None,
+    }
+}
+
+fn find_batch_string(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    match value {
+        serde_json::Value::Object(fields) => keys
+            .iter()
+            .find_map(|key| {
+                fields
+                    .get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string)
+            })
+            .or_else(|| {
+                fields
+                    .values()
+                    .find_map(|value| find_batch_string(value, keys))
+            }),
+        serde_json::Value::Array(values) => values
+            .iter()
+            .find_map(|value| find_batch_string(value, keys)),
+        _ => None,
     }
 }
 
