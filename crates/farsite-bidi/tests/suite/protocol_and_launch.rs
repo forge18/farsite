@@ -115,8 +115,7 @@ async fn bidi_context_retry_recovers_from_discarded_browsing_context() {
     assert_eq!(res["value"], "recovered");
 }
 
-#[tokio::test]
-async fn firefox_tab_open_recreates_context_when_initial_context_is_discarded() {
+async fn spawn_discarded_context_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -170,9 +169,13 @@ async fn firefox_tab_open_recreates_context_when_initial_context_is_discarded() 
             let _ = ws.send(Message::Text(resp.to_string().into())).await;
         }
     });
-    let bidi = BidiConnection::connect(&format!("ws://{addr}/session"))
-        .await
-        .unwrap();
+    format!("ws://{addr}/session")
+}
+
+#[tokio::test]
+async fn firefox_tab_open_recreates_context_when_initial_context_is_discarded() {
+    let ws_url = spawn_discarded_context_server().await;
+    let bidi = BidiConnection::connect(&ws_url).await.unwrap();
     let tab = FirefoxTab::open(
         bidi,
         1,

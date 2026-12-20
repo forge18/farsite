@@ -1,30 +1,16 @@
 #![cfg(feature = "live-chrome")]
 
 use crate::chrome_pool::pooled_chrome;
+use farsite_cdp::CdpConnection;
 use serde_json::json;
 
-#[tokio::test]
-async fn cdp_launches_stealth_chrome_without_runtime_enable_leak() {
+async fn isolated_execution_context() -> (CdpConnection, String, String, i64) {
     let cdp = pooled_chrome().await;
-
-    // 1. Browser version over multiplexed CDP WebSocket
-    let ver = cdp
-        .send(None, "Browser.getVersion", json!({}))
-        .await
-        .expect("Browser.getVersion");
-    let product = ver["product"].as_str().unwrap_or("");
-    assert!(
-        product.contains("Chrome") || product.contains("Headless"),
-        "unexpected product: {product}"
-    );
-
-    // 2. Isolated BrowserContext + target attach
     let ctx = cdp
         .send(None, "Target.createBrowserContext", json!({}))
         .await
         .expect("createBrowserContext");
-    let ctx_id = ctx["browserContextId"].as_str().expect("browserContextId");
-
+    let ctx_id = ctx["browserContextId"].as_str().expect("browserContextId").to_owned();
     let target = cdp
         .send(
             None,
@@ -34,7 +20,6 @@ async fn cdp_launches_stealth_chrome_without_runtime_enable_leak() {
         .await
         .expect("createTarget");
     let target_id = target["targetId"].as_str().expect("targetId");
-
     let attached = cdp
         .send(
             None,
@@ -43,21 +28,18 @@ async fn cdp_launches_stealth_chrome_without_runtime_enable_leak() {
         )
         .await
         .expect("attachToTarget");
-    let sid = attached["sessionId"].as_str().expect("sessionId");
-
-    // 3. Evaluate in an isolated world WITHOUT calling Runtime.enable; verify navigator.webdriver === false!
-    cdp.send(Some(sid), "Page.enable", json!({}))
+    let sid = attached["sessionId"].as_str().expect("sessionId").to_owned();
+    cdp.send(Some(&sid), "Page.enable", json!({}))
         .await
         .expect("Page.enable");
     let tree = cdp
-        .send(Some(sid), "Page.getFrameTree", json!({}))
+        .send(Some(&sid), "Page.getFrameTree", json!({}))
         .await
         .expect("Page.getFrameTree");
     let frame_id = tree["frameTree"]["frame"]["id"].as_str().expect("frameId");
-
     let world = cdp
         .send(
-            Some(sid),
+            Some(&sid),
             "Page.createIsolatedWorld",
             json!({ "frameId": frame_id, "worldName": "farsite_isolated" }),
         )
@@ -66,10 +48,29 @@ async fn cdp_launches_stealth_chrome_without_runtime_enable_leak() {
     let exec_ctx = world["executionContextId"]
         .as_i64()
         .expect("executionContextId");
+    (cdp, ctx_id, sid, exec_ctx)
+}
 
+#[tokio::test]
+async fn cdp_reports_browser_version() {
+    let cdp = pooled_chrome().await;
+    let ver = cdp
+        .send(None, "Browser.getVersion", json!({}))
+        .await
+        .expect("Browser.getVersion");
+    let product = ver["product"].as_str().unwrap_or("");
+    assert!(
+        product.contains("Chrome") || product.contains("Headless"),
+        "unexpected product: {product}"
+    );
+}
+
+#[tokio::test]
+async fn cdp_launches_stealth_chrome_without_runtime_enable_leak() {
+    let (cdp, ctx_id, sid, exec_ctx) = isolated_execution_context().await;
     let eval = cdp
         .send(
-            Some(sid),
+            Some(&sid),
             "Runtime.evaluate",
             json!({
                 "expression": "JSON.stringify({ webdriver: navigator.webdriver, ua: navigator.userAgent })",

@@ -77,7 +77,7 @@ async fn spawn_async_and_auth_server() -> String {
 }
 
 #[tokio::test]
-async fn chrome_event_driven_settling_and_isolated_browser_context_forks() {
+async fn chrome_event_driven_settling_waits_for_dom_update() {
     let base = spawn_async_and_auth_server().await;
     let cdp = pooled_chrome().await;
 
@@ -125,12 +125,29 @@ async fn chrome_event_driven_settling_and_isolated_browser_context_forks() {
         .await
         .unwrap();
     assert_eq!(status, "ready");
+    tab.close().await;
+}
 
-    // 2. Save checkpoint with live cookie + localStorage, then fork into an isolated BrowserContext
+async fn checkpoint_forks() -> (ChromeTab, ChromeTab, ChromeTab) {
+    let base = spawn_async_and_auth_server().await;
+    let cdp = pooled_chrome().await;
+    let mut tab = ChromeTab::open(
+        cdp.clone(),
+        1,
+        &format!("{base}/"),
+        (1280, 720),
+        false,
+        HttpPolicy::default(),
+        Vec::new(),
+        None,
+    )
+    .await
+    .expect("open tab");
+
     tab.eval("localStorage.setItem('branch', 'root')").await.unwrap();
     let cp = tab.capture_checkpoint("auth-root".into()).await.unwrap();
 
-    let mut fork_a = ChromeTab::fork_from_checkpoint(
+    let fork_a = ChromeTab::fork_from_checkpoint(
         cdp.clone(),
         2,
         &cp,
@@ -139,7 +156,7 @@ async fn chrome_event_driven_settling_and_isolated_browser_context_forks() {
     )
     .await
     .expect("fork A");
-    let mut fork_b = ChromeTab::fork_from_checkpoint(
+    let fork_b = ChromeTab::fork_from_checkpoint(
         cdp,
         3,
         &cp,
@@ -148,7 +165,12 @@ async fn chrome_event_driven_settling_and_isolated_browser_context_forks() {
     )
     .await
     .expect("fork B");
+    (tab, fork_a, fork_b)
+}
 
+#[tokio::test]
+async fn chrome_checkpoint_forks_inherit_local_storage_and_cookie() {
+    let (tab, mut fork_a, fork_b) = checkpoint_forks().await;
     // Both forks inherit cookie + localStorage without re-authenticating!
     assert_eq!(
         fork_a.eval("localStorage.getItem('branch')").await.unwrap(),
@@ -161,7 +183,14 @@ async fn chrome_event_driven_settling_and_isolated_browser_context_forks() {
             .unwrap()
             .contains("sid=chrome-auth-77")
     );
+    fork_a.close().await;
+    fork_b.close().await;
+    tab.close().await;
+}
 
+#[tokio::test]
+async fn chrome_checkpoint_fork_storage_is_isolated() {
+    let (tab, mut fork_a, mut fork_b) = checkpoint_forks().await;
     // Mutating fork_a does NOT leak into fork_b (separate BrowserContexts)!
     fork_a.eval("localStorage.setItem('branch', 'A')").await.unwrap();
     assert_eq!(
