@@ -30,13 +30,20 @@ pub trait DaemonTransport {
     fn send(&self, request: &IpcRequest) -> Result<IpcResponse, CliError>;
 }
 
+impl Cli {
+    /// Use the JSON envelope whenever an inline capture is requested, even if it fails.
+    pub fn format_response(&self, response: &IpcResponse) -> String {
+        format_response_with_fields(response, self.json || self.shot || self.filmstrip, &self.fields)
+    }
+}
+
 pub fn run_with_transport<T: DaemonTransport>(
     cli: &Cli,
     transport: &T,
 ) -> Result<String, CliError> {
     let req = cli.to_ipc_request()?;
     let resp = transport.send(&req)?;
-    Ok(format_response_with_fields(&resp, cli.json, &cli.fields))
+    Ok(cli.format_response(&resp))
 }
 
 #[cfg(test)]

@@ -75,3 +75,59 @@ fn aria_snapshot_preserves_hierarchy_and_matches_dynamic_names() {
     assert!(diff_aria_snapshots(&baseline, &current).matched);
     assert!(!diff_aria_snapshots(&baseline.replace("level=2", "level=3"), &current).matched);
 }
+
+#[test]
+fn legacy_contenteditable_attributes_have_textbox_role() {
+    let nodes = ["", "plaintext-only", "false"].into_iter().enumerate().map(|(i, value)| {
+        let mut raw = node(i as u64 + 1, None, "div", "generic", "Editor");
+        raw.attrs.push(("contenteditable".into(), value.into()));
+        raw
+    }).collect();
+    let snapshot = snapshot(nodes);
+    let graph = SemanticGraph::from_snapshot(&snapshot, SemanticOptions::default());
+    let query = FindQuery { role: Some("textbox".into()), ..FindQuery::default() };
+    let hits = find_targets(&snapshot, &graph, &query);
+    assert_eq!(hits.iter().map(|hit| hit.r#ref.node_id).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(graph.regions()[0].summary.interactive_count, 2);
+}
+
+#[test]
+fn plain_queries_find_named_and_non_interactive_content() {
+    let mut heading = node(1, Some(4), "h2", "heading", "Ready");
+    heading.attrs.push(("data-testid".into(), "status-heading".into()));
+    let mut paragraph = node(2, Some(4), "p", "generic", "Order shipped");
+    paragraph.name = None;
+    let snapshot = snapshot(vec![heading, paragraph, node(3, None, "nav", "navigation", "Primary"),
+        node(4, None, "main", "main", ""), node(5, Some(4), "button", "button", "Dismiss")]);
+    let graph = SemanticGraph::from_snapshot(&snapshot, SemanticOptions::default());
+    for (query, expected) in [("status-heading", 1), ("Ready", 1), ("Order shipped", 2), ("navigation", 3)] {
+        let query = FindQuery { query: query.into(), limit: usize::MAX, ..FindQuery::default() };
+        let hits = find_targets(&snapshot, &graph, &query);
+        assert_eq!(hits.iter().map(|hit| hit.r#ref.node_id).collect::<Vec<_>>(), [expected]);
+    }
+}
+
+#[test]
+fn counting_repeated_controls_uses_uncollapsed_matches() {
+    let snapshot = snapshot((1..=601).map(|id| node(id, None, "button", "button", "Save")).collect());
+    let graph = SemanticGraph::from_snapshot(&snapshot, SemanticOptions {
+        collapse_repeating: true, ..SemanticOptions::default()
+    });
+    assert!(graph.regions()[0].nodes.len() < snapshot.nodes.len());
+    let mut query = FindQuery { query: "Save".into(), limit: usize::MAX, ..FindQuery::default() };
+    assert_eq!(find_targets(&snapshot, &graph, &query).len(), 601);
+    query.limit = 5;
+    assert_eq!(find_targets(&snapshot, &graph, &query).len(), 5);
+}
+
+#[test]
+fn accessible_widget_roles_are_interactive_without_listeners() {
+    let roles = ["switch", "slider", "spinbutton", "treeitem", "gridcell", "listbox"];
+    let snapshot = snapshot(roles.into_iter().enumerate().map(|(i, role)|
+        node(i as u64 + 1, None, "div", role, "Widget")
+    ).collect());
+    let graph = SemanticGraph::from_snapshot(&snapshot, SemanticOptions::default());
+    let hits = find_targets(&snapshot, &graph, &FindQuery::default());
+    assert_eq!(hits.len(), roles.len());
+    assert_eq!(graph.regions()[0].summary.interactive_count, roles.len());
+}

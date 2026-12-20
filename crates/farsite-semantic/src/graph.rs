@@ -19,6 +19,7 @@ const INTERACTIVE_ROLES: &[&str] = &[
     "checkbox",
     "radio",
     "combobox",
+    "listbox",
     "tab",
     "option",
     "menuitem",
@@ -154,34 +155,8 @@ impl SemanticGraph {
             if is_hidden_in_snapshot(node.id, &node_by_id, options.mask_untrusted) {
                 continue;
             }
-            let is_editable = node.is_content_editable
-                || node.attr("contenteditable").is_some_and(|value| {
-                    value.is_empty()
-                        || value.eq_ignore_ascii_case("true")
-                        || value.eq_ignore_ascii_case("plaintext-only")
-                });
-            let is_summary = node.tag.eq_ignore_ascii_case("summary");
-            let has_clickable_listener = node
-                .listeners
-                .iter()
-                .any(|l| matches!(l.as_str(), "click" | "mousedown" | "pointerdown"));
-            let is_container_role = matches!(
-                node.role.as_str(),
-                "form"
-                    | "navigation"
-                    | "main"
-                    | "complementary"
-                    | "banner"
-                    | "contentinfo"
-                    | "table"
-                    | "dialog"
-            );
-            if !is_editable
-                && !is_summary
-                && (is_container_role
-                    || (!INTERACTIVE_ROLES.contains(&node.role.as_str())
-                        && !has_clickable_listener))
-            {
+            let role = effective_role(node);
+            if !is_interactive(node, role) {
                 continue;
             }
             let Some(rect) = node.rect else {
@@ -198,11 +173,7 @@ impl SemanticGraph {
             };
             let region_id = regions[region_idx].summary.id;
 
-            let role_out = if is_editable && node.role == "generic" {
-                "textbox".to_string()
-            } else {
-                node.role.clone()
-            };
+            let role_out = role.to_string();
 
             let is_password = node.tag.eq_ignore_ascii_case("input")
                 && node
@@ -366,6 +337,7 @@ impl SemanticGraph {
         &self,
         snapshot: &PageSnapshot,
         include_non_interactive: bool,
+        search_named: bool,
         visibility: Option<bool>,
     ) -> Vec<SemanticNode> {
         if (self.generation, self.tab_id, self.doc_epoch)
@@ -389,7 +361,9 @@ impl SemanticGraph {
                 continue;
             }
             let role = effective_role(raw);
-            if !include_non_interactive && !is_interactive(raw, role) {
+            if !include_non_interactive && !is_interactive(raw, role)
+                && !(search_named && is_searchable_content(raw, role))
+            {
                 continue;
             }
             let region_idx = match find_enclosing_region_raw(raw.id, &by_id, &region_indices) {
@@ -421,10 +395,22 @@ pub(crate) fn effective_role(node: &RawNode) -> &str {
     if node.role != "generic" && !node.role.is_empty() {
         return &node.role;
     }
-    if node.is_content_editable {
+    if is_editable(node) {
         return "textbox";
     }
     match node.tag.as_str() {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "heading",
+        "p" => "paragraph",
+        "nav" => "navigation",
+        "main" => "main",
+        "aside" => "complementary",
+        "header" => "banner",
+        "footer" => "contentinfo",
+        "form" => "form",
+        "article" => "article",
+        "dialog" => "dialog",
+        "table" => "table",
+        "math" => "math",
         "ul" | "ol" => "list",
         "li" => "listitem",
         "img" => "img",
@@ -437,17 +423,31 @@ pub(crate) fn effective_role(node: &RawNode) -> &str {
     }
 }
 
-fn is_interactive(node: &RawNode, role: &str) -> bool {
+fn is_editable(node: &RawNode) -> bool {
     node.is_content_editable
         || node.attr("contenteditable").is_some_and(|value| {
             value.is_empty() || value.eq_ignore_ascii_case("true")
                 || value.eq_ignore_ascii_case("plaintext-only")
         })
+}
+
+pub(crate) fn is_interactive(node: &RawNode, role: &str) -> bool {
+    is_editable(node)
         || node.tag.eq_ignore_ascii_case("summary")
         || INTERACTIVE_ROLES.contains(&role)
-        || node.listeners.iter().any(|listener| {
-            matches!(listener.as_str(), "click" | "mousedown" | "pointerdown")
-        })
+        || (!matches!(role, "form" | "navigation" | "main" | "complementary" |
+            "banner" | "contentinfo" | "table" | "dialog") &&
+            node.listeners.iter().any(|listener| {
+                matches!(listener.as_str(), "click" | "mousedown" | "pointerdown")
+            }))
+}
+
+fn is_searchable_content(node: &RawNode, role: &str) -> bool {
+    matches!(role, "heading" | "paragraph" | "navigation" | "main" |
+        "complementary" | "banner" | "contentinfo" | "region" | "form" |
+        "article" | "dialog" | "table" | "search" | "img" | "math" | "status" | "alert")
+        || node.attr("data-testid").is_some()
+        || node.attr("data-test-id").is_some()
 }
 
 pub(crate) fn safe_name_value(node: &RawNode, mask_untrusted: bool) -> (Option<String>, Option<String>) {
