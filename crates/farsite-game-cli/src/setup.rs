@@ -555,9 +555,8 @@ mod tests {
 
     #[test]
     fn doctor_report_runs_and_inspects_unreal_project_config() {
-        let tmp = std::env::temp_dir().join(format!("fg_doc_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&tmp);
-        let uproj = tmp.join("Demo.uproject");
+        let sandbox = farsite_game_testkit::GameSandbox::new("doctor");
+        let uproj = sandbox.file("Demo.uproject");
         std::fs::write(&uproj, r#"{"FileVersion":3,"Plugins":[]}"#).unwrap();
 
         let check = inspect_project_config(&uproj);
@@ -572,7 +571,5 @@ mod tests {
         assert!(v.get("os").is_some());
         assert!(v.get("permissions").and_then(|p| p.as_array()).is_some());
         assert!(v.get("engines").and_then(|e| e.as_array()).is_some());
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
