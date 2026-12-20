@@ -29,6 +29,6 @@ See [the farsite skill](skills/farsite/SKILL.md) for the command reference and a
 
 ## Build and release safeguards
 
-`deny.toml` configures `cargo deny check advisories licenses bans sources`. The CI and release workflows are in `.github/workflows/ci.yml` and `.github/workflows/release.yml`. Sensitive files are staged and atomically published with owner-only permissions (`0o600` on Unix).
+`deny.toml` configures `cargo deny check advisories licenses bans sources`. The CI and release workflows are in `.github/workflows/ci.yml` and `.github/workflows/release.yml`. Sensitive files are staged and atomically published with owner-only permissions (`0o600` on Unix) and symlink path checks.
 
-The protocol crate defines `IPC_PROTOCOL_VERSION = 2`; CLI and daemon version negotiation is still pending. WebKit archive member paths are not yet validated before extraction; Zip-Slip validation remains planned. See [PLAN.md](PLAN.md) for current gaps.
+The CLI and daemon negotiate `IPC_PROTOCOL_VERSION = 2` (restarting idle mismatched daemons automatically), enforce a 16 MiB IPC frame limit, validate WebKit archive ZIP member paths and download hosts before extraction, and reap crashed browser processes before relaunch. See [PLAN.md](PLAN.md) for architecture and remaining engine-specific caveats.

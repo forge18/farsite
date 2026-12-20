@@ -53,10 +53,13 @@ impl FirefoxHost {
             return Ok(connection);
         }
         session.firefox_external = None;
-        if let Some(proc) = &self.process
-            && proc.bidi()
+        if let Some(proc) = &mut self.process
+            && (proc.has_exited()
+                || proc
+                    .bidi()
                     .send_with_timeout("session.status", json!({}), Duration::from_secs(1))
-                    .await.is_err()
+                    .await
+                    .is_err())
         {
             self.shutdown().await;
         }

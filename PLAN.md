@@ -13,24 +13,20 @@
 
 The CLI sends typed `IpcRequest` messages to the local daemon. The daemon owns sessions and routes engine operations through shared dispatch and session-state layers. Chrome, Firefox, and WebKit adapters produce the common semantic snapshot and ref model. Semantic, policy, export, and workflow behavior stays above the browser-specific protocol adapters.
 
-Managed browser hosts are pooled by launch configuration. Chrome and Firefox check their protocol connection before reusing a host; WebKit checks driver status. A failed health probe drops the host, and a subsequent `open` launches a replacement. Chrome snapshot refresh keeps the last complete graph until a new snapshot succeeds and retries transient evaluation failures a bounded number of times.
+Managed browser hosts are pooled by launch configuration. Chrome, Firefox, and WebKit check `child.try_wait()` and probe their protocol/driver before reuse. An exited or unhealthy host is reaped and dropped so the next `open` launches a replacement. Chrome snapshot refresh keeps the last complete graph until a new snapshot succeeds and retries transient evaluation failures a bounded number of times.
 
 ## Production hardening
 
 - `deny.toml` is checked with `cargo deny check advisories licenses bans sources`.
 - `.github/workflows/ci.yml` runs hygiene, security, clippy, test, and platform-matrix checks. `.github/workflows/release.yml` builds and publishes tagged platform artifacts.
-- Private exports and sensitive state use staged, atomic owner-only writes; Unix files are created with mode `0o600`. IPC socket directories and endpoints also enforce private permissions.
-- `farsite-proto` defines `IPC_PROTOCOL_VERSION = 2`. A CLI-to-daemon version handshake is not wired yet.
-- WebKit archive extraction does not yet validate ZIP member paths before invoking the platform extractor. Add Zip-Slip validation before relying on the installer for untrusted archives.
+- Private exports, profile locks, and sensitive state reject symlinked paths and use staged, atomic owner-only writes (`0o600` on Unix). IPC socket directories and endpoints also enforce private permissions.
+- The CLI and daemon negotiate `IPC_PROTOCOL_VERSION = 2` (auto-restarting idle mismatched daemons) and enforce a 16 MiB IPC wire frame cap with malformed-input resilience.
+- The WebKit installer enforces a `cdn.playwright.dev` host allowlist and validates every ZIP member path against traversal and symlinks before invoking extraction.
 - WebKit inspector network events can omit request bodies, so cassette replay may match by HTTP method and URL rather than GraphQL operation and variables.
-- Browser wrapper crates keep their child handles private. Chrome and Firefox currently detect a crashed host through protocol health probes, then reap it in `close`; they do not directly call `child.try_wait()` from the daemon bridge.
 
-## Remaining work
+## Known engine caveat
 
-1. Add an IPC startup handshake that compares the CLI and daemon protocol versions and returns a clear mismatch error.
-2. Validate every WebKit archive member path before extraction on macOS, Linux, and Windows.
-3. Expose child-process liveness checks in the browser process APIs so daemon bridges can use `try_wait()` to reap an already-exited child before reuse.
-4. Preserve WebKit request bodies in network history so its cassette recorder can use GraphQL operation and variable matching.
+- Preserve WebKit request bodies in network history (via `Network.getRequestPostData`) when WebKit inspector omits `postData`, so cassette replay can always match by GraphQL operation and variables on WebKit as well as Chrome and Firefox.
 
 ## Verification
 

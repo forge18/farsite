@@ -516,6 +516,17 @@ async fn endpoint_is_live(socket: &Path) -> bool {
     tokio::net::UnixStream::connect(socket).await.is_ok()
 }
 
+#[cfg(not(unix))]
+async fn endpoint_is_live(socket: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(socket) else {
+        return false;
+    };
+    let Some(addr) = raw.split_whitespace().next() else {
+        return false;
+    };
+    tokio::net::TcpStream::connect(addr).await.is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,15 +583,4 @@ mod tests {
         server.await.unwrap();
         actor.await.unwrap();
     }
-}
-
-#[cfg(not(unix))]
-async fn endpoint_is_live(socket: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(socket) else {
-        return false;
-    };
-    let Some(addr) = raw.split_whitespace().next() else {
-        return false;
-    };
-    tokio::net::TcpStream::connect(addr).await.is_ok()
 }

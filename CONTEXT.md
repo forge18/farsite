@@ -11,9 +11,9 @@ Shared vocabulary and load-bearing seams for the `farsite` workspace.
 - Emulation reports applied native fields, JavaScript-shimmed fields and unsupported fields. V8 precise coverage and actual CPU throttling are Chromium-only.
 - Recipe replay resolves session parameters, validates the live page and target frame origin before dispatch and stops on failed actions. Crawl caches robots rules per origin, checks final redirect URLs before extraction and bounds waits and candidate attempts.
 - The workflow surface includes `handoff`, `wait --region <r> --changed --settle <ms>`, `collect`/`extract --out`, `act --wait-popup`, `audit-ui`, `diff-shot --mask`, GraphQL cassette record/replay, `download wait`, and `export --recipe <path> --format json|shell|playwright`.
-- Managed Chrome and Firefox hosts probe the protocol before reuse; WebKit probes driver status. Failed probes discard the host for the next `open`. Chrome snapshot refresh publishes only completed snapshots and retries transient evaluation errors with a bounded delay.
+- Managed Chrome, Firefox, and WebKit hosts check `try_wait()` and probe protocol/driver health before reuse. Exited or unhealthy hosts are reaped and discarded for the next `open`. Chrome snapshot refresh publishes only completed snapshots and retries transient evaluation errors with a bounded delay.
 - WebKit inspector network events may omit request bodies; its cassette entries can consequently match by HTTP method and URL rather than GraphQL operation and variables.
-- Owner-only outputs use staged atomic writes; Unix files are `0o600`. `deny.toml` and the CI/release workflows provide dependency and build checks. `IPC_PROTOCOL_VERSION` is defined, but CLI/daemon negotiation is not implemented; WebKit ZIP member validation is also pending.
+- Owner-only outputs and profile locks reject symlinked paths and use staged atomic writes (`0o600` on Unix). `deny.toml` and CI/release workflows enforce dependency and build checks. The CLI and daemon negotiate `IPC_PROTOCOL_VERSION = 2` (with 16 MiB frame caps and idle mismatch restart), and the WebKit installer validates download hosts and ZIP entries before extraction.
 - Batch accepts concrete snapshot refs. `$last_ref` resolves a ref from the latest prior response containing one.
 
 ## Core Modules & Seams

@@ -50,8 +50,14 @@ impl WebKitHost {
             }
             session.webkit_external = None;
         }
-        if self.client.as_ref().is_some_and(|_| self.process.is_some())
-            && !webkit_client_healthy(self.client.as_ref().expect("client present")).await {
+        let exited = self
+            .process
+            .as_mut()
+            .is_some_and(WebKitProcess::has_exited);
+        if exited
+            || (self.client.as_ref().is_some_and(|_| self.process.is_some())
+                && !webkit_client_healthy(self.client.as_ref().expect("client present")).await)
+        {
             self.shutdown();
         }
         if let Some(ref c) = self.client {

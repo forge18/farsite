@@ -61,15 +61,18 @@ impl ChromeHost {
             return Ok(connection);
         }
         session.chrome_external = None;
-        if let Some(proc) = &self.process
-            && proc.cdp()
+        if let Some(proc) = &mut self.process
+            && (proc.has_exited()
+                || proc
+                    .cdp()
                     .send_with_timeout(
                         None,
                         "Browser.getVersion",
                         json!({}),
-                        Duration::from_secs(1)
+                        Duration::from_secs(1),
                     )
-                    .await.is_err()
+                    .await
+                    .is_err())
         {
             self.shutdown().await;
         }
