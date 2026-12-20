@@ -183,6 +183,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub timeout: Option<u64>,
 
+    /// Optional owner tag for multi-agent session attribution
+    #[arg(long, global = true)]
+    pub owner: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -369,20 +373,7 @@ pub enum Commands {
         include: Vec<String>,
     },
     /// Perform a trusted native action on a snapshot-qualified ref (e.g. @g4:e12)
-    Act {
-        target: SnapshotRef,
-        /// Auto-save / self-heal target ref using an adaptive fingerprint key
-        #[arg(long)]
-        adaptive: Option<String>,
-        /// Wait for and adopt a popup opened by this action (OAuth/SSO flow)
-        #[arg(long = "wait-popup")]
-        wait_popup: bool,
-        /// Timeout in ms to wait for a popup when `--wait-popup` is set (default 5000)
-        #[arg(long = "popup-timeout")]
-        popup_timeout: Option<u64>,
-        #[command(subcommand)]
-        op: ActSubcommand,
-    },
+    Act(Box<ActArgs>),
     /// Send a key or chord to the active focus (e.g. `Enter`, `Tab`, `Control+a`)
     Press { key: String },
     /// Hold a key down on the active focus
@@ -434,16 +425,7 @@ pub enum Commands {
         op: ApiSubcommand,
     },
     /// Send an authenticated ad-hoc HTTP request reusing live session cookies, env vars, and HttpPolicy
-    Req {
-        method: String,
-        url: String,
-        #[arg(short = 'H', long = "header")]
-        headers: Vec<String>,
-        #[arg(short = 'd', long = "data")]
-        data: Option<String>,
-        #[arg(long = "assert")]
-        assertions: Vec<String>,
-    },
+    Req(Box<ReqArgs>),
     /// Manage session-scoped {{var}} environment variables (never saved into recipes)
     Env {
         #[command(subcommand)]
@@ -497,17 +479,7 @@ pub enum Commands {
         prompt: Option<String>,
     },
     /// Emit a synthetic Web Speech API (`SpeechRecognition`) transcript (and optional PCM WAV)
-    Speech {
-        transcript: String,
-        #[arg(long)]
-        interim: bool,
-        #[arg(long, default_value_t = 0.95)]
-        confidence: f32,
-        #[arg(long)]
-        lang: Option<String>,
-        #[arg(long = "wav-out")]
-        wav_out: Option<String>,
-    },
+    Speech(Box<SpeechArgs>),
     /// Listen to browser audio (Web Audio, <audio>/<video>, WebRTC, speechSynthesis, captions)
     Listen {
         /// Capture duration in ms (default `2000`, hard cap `30000`)
@@ -563,19 +535,7 @@ pub enum Commands {
         diff_baseline: bool,
     },
     /// Politely crawl multiple pages (respecting `robots.txt` and `HttpPolicy`) into clean Readability content
-    Crawl {
-        url: String,
-        #[arg(long = "max-pages", default_value_t = 20)]
-        max_pages: usize,
-        #[arg(long = "max-depth", default_value_t = 2)]
-        max_depth: usize,
-        #[arg(long = "allow-external")]
-        allow_external: bool,
-        #[arg(long = "ignore-robots")]
-        ignore_robots: bool,
-        #[arg(long, value_enum, default_value_t = CliReadFormat::Md)]
-        format: CliReadFormat,
-    },
+    Crawl(Box<CrawlArgs>),
     /// Manage OS browser window state (`window get|maximize|minimize|fullscreen|restore|rect`)
     Window {
         #[command(subcommand)]
@@ -662,13 +622,19 @@ pub enum Commands {
         #[command(subcommand)]
         op: TraceSubcommand,
     },
-    /// Install or list managed Chrome/Firefox binaries (`install chrome|firefox` or `install --list`)
+    /// Install, update, clean, or list managed browser binaries
     Install {
         #[arg(value_enum)]
         browser: Option<CliEngineKind>,
         #[arg(long)]
         list: bool,
+        #[arg(long)]
+        update: bool,
+        #[arg(long)]
+        clean: bool,
     },
+    /// Inspect browsers, daemon health, permissions, and runtime libraries
+    Doctor,
     /// Print or inspect the built-in CLI agent skill (`skill print`)
     Skill {
         #[command(subcommand)]
@@ -681,7 +647,7 @@ pub enum Commands {
     /// Rewind the current tab to a saved checkpoint
     Rewind { name: String },
     /// Export a verified session trace as a deterministic replay recipe
-    Export(ExportArgs),
+    Export(Box<ExportArgs>),
     /// Replay a verified recipe at native speed with live fallback
     Replay { path: String },
     /// Manage session lifecycle (e.g. `farsite session close [name]`)
@@ -694,6 +660,62 @@ pub enum Commands {
         #[command(subcommand)]
         op: Option<DaemonSubcommand>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct ActArgs {
+    pub target: SnapshotRef,
+    /// Auto-save / self-heal target ref using an adaptive fingerprint key
+    #[arg(long)]
+    pub adaptive: Option<String>,
+    /// Wait for and adopt a popup opened by this action (OAuth/SSO flow)
+    #[arg(long = "wait-popup")]
+    pub wait_popup: bool,
+    /// Timeout in ms to wait for a popup when `--wait-popup` is set (default 5000)
+    #[arg(long = "popup-timeout")]
+    pub popup_timeout: Option<u64>,
+    #[command(subcommand)]
+    pub op: ActSubcommand,
+}
+
+#[derive(Debug, Args)]
+pub struct ReqArgs {
+    pub method: String,
+    pub url: String,
+    #[arg(short = 'H', long = "header")]
+    pub headers: Vec<String>,
+    #[arg(short = 'd', long = "data")]
+    pub data: Option<String>,
+    #[arg(long = "assert")]
+    pub assertions: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SpeechArgs {
+    pub transcript: String,
+    #[arg(long)]
+    pub interim: bool,
+    #[arg(long, default_value_t = 0.95)]
+    pub confidence: f32,
+    #[arg(long)]
+    pub lang: Option<String>,
+    #[arg(long = "wav-out")]
+    pub wav_out: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct CrawlArgs {
+    pub url: String,
+    #[arg(long = "max-pages", default_value_t = 20)]
+    pub max_pages: usize,
+    #[arg(long = "max-depth", default_value_t = 2)]
+    pub max_depth: usize,
+    #[arg(long = "allow-external")]
+    pub allow_external: bool,
+    #[arg(long = "ignore-robots")]
+    pub ignore_robots: bool,
+    #[arg(long, value_enum, default_value_t = CliReadFormat::Md)]
+    pub format: CliReadFormat,
 }
 
 #[derive(Debug, Args)]

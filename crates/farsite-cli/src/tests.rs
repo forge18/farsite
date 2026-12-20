@@ -263,7 +263,7 @@ fn parse_assertions_and_webkit_commands() {
     assert!(matches!(parse_req(&["frame", "switch", "1"]).command, IpcCommand::Frame { op: FrameOp::Switch { frame_id: 1 } }));
     assert!(matches!(parse_req(&["vault", "list"]).command, IpcCommand::Vault { op: VaultOp::List }));
     assert!(matches!(parse_req(&["coverage", "stop"]).command, IpcCommand::Coverage { op: CoverageOp::Stop }));
-    assert_eq!(parse_req(&["session", "list"]).command, IpcCommand::SessionList);
+    assert_eq!(parse_req(&["session", "list"]).command, IpcCommand::SessionList { owner: None });
     assert_eq!(parse_req(&["session", "close-all"]).command, IpcCommand::SessionCloseAll);
     assert!(matches!(parse_req(&["pdf", "out.pdf", "--format", "A4", "--landscape", "--margin", "12mm"]).command, IpcCommand::Pdf(p) if p.landscape && p.format.as_deref() == Some("A4")));
     assert!(matches!(parse_req(&["emulate", "--media", "print", "--cpu-throttle", "4", "--clear-permissions"]).command, IpcCommand::Emulate(e) if e.clear_permissions && e.media.as_deref() == Some("print") && e.cpu_throttle == Some(4.0)));

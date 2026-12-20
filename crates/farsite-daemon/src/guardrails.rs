@@ -62,8 +62,8 @@ pub(crate) fn check_request_guardrail(req: &farsite_proto::IpcRequest) -> Option
         | IpcCommand::Vitals | IpcCommand::Read { .. } | IpcCommand::Links { .. }
         | IpcCommand::AuditSecurity | IpcCommand::AuditUi { .. } | IpcCommand::Crawl { .. } | IpcCommand::Diag
         | IpcCommand::Targets | IpcCommand::Scene { .. } | IpcCommand::A11y(_)
-        | IpcCommand::SessionList | IpcCommand::DaemonStatus
-        | IpcCommand::InstallList => true,
+        | IpcCommand::SessionList { .. } | IpcCommand::DaemonStatus | IpcCommand::DaemonLogs { .. }
+        | IpcCommand::InstallList | IpcCommand::Doctor => true,
         IpcCommand::Extract { out, .. } => out.is_none(),
         IpcCommand::Collect { out, .. } => out.is_none(),
         IpcCommand::Cassette { op } => matches!(op, CassetteOp::Status),
