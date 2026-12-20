@@ -1,0 +1,72 @@
+---
+name: farsite-game
+description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot 4.0+, Unreal Engine 5, Unity 6, and custom SDL3/ImGui/RmlUi engines) purely through the `farsite-game` CLI with zero injection and zero MCP overhead.
+---
+
+# `farsite-game` — Agent-First Game Runtime CLI Skill
+
+`farsite-game` is a standalone Rust CLI + local daemon for coding agents building games. It connects to **dev / debug / PIE builds** with **strictly zero injection** using each engine's built-in dev protocols, native accessibility trees, OS input, and `wgpu` compute filmstrip diffing.
+
+## Core Agent Loop (Minimal Tokens)
+
+1. **Attach or launch a dev target** -> receives a compact dual-tree `WorldMap` (UI summary + spatial entity clusters + wiring health):
+   ```bash
+   farsite-game targets
+   farsite-game launch ./my-game --engine godot
+   farsite-game attach mock-1 --session playtest
+   ```
+2. **Drill & locate fail-closed refs** (`@s<scene>:t<tick>:e<id>`):
+   ```bash
+   farsite-game zoom ui
+   farsite-game zoom frustum
+   farsite-game zoom radius:10m
+   farsite-game find "Play" --ui --strict
+   farsite-game find "Goblin" --world --near @s1:t10:e10 --within 15
+   ```
+3. **Inspect, mutate state, or drive input & read causal diff**:
+   ```bash
+   farsite-game inspect @s1:t10:e10
+   farsite-game set @s1:t10:e10 hp=1
+   farsite-game ui click @s1:t10:e1
+   farsite-game input key W --for-ms 300
+   farsite-game clock pause
+   farsite-game clock step 5
+   ```
+4. **Verify deterministically (zero-VLM audits + racing waits + assertions)**:
+   ```bash
+   farsite-game audit ui
+   farsite-game audit wiring
+   farsite-game wait --scene GameOver --ui-text "Retry" --error --any --timeout 5000
+   farsite-game assert prop @s1:t15:e10 hp lt 100
+   farsite-game assert ui
+   farsite-game assert wiring
+   farsite-game assert fps 30
+   ```
+5. **Visual verification (engine buffers + `wgpu` filmstrip diffs + annotated shots + probes)**:
+   ```bash
+   farsite-game filmstrip --duration-ms 500 --frames 8 --strip-out strip.png
+   farsite-game diff-shot baseline.png --out diff.png
+   farsite-game diff-shot ui-baseline.png --crisp-ui --out ui-diff.png
+   farsite-game shot --annotate --out frame.png
+   farsite-game probe --at 320,180
+   farsite-game probe @s1:t15:e1 @s1:t15:e2 --out strip.png
+   farsite-game buffers depth normals
+   farsite-game debug-draw wireframe
+   ```
+
+## Batch Pipelines (`$last_ref`)
+
+```text
+find "Play" --ui --strict
+ui click $last_ref
+audit wiring
+```
+
+Run with `farsite-game batch --file steps.txt`. Steps fail closed on the first error.
+
+## Agent Best Practices
+
+- **Pass `--session <name>`** for parallel agent tasks.
+- **Use `--json --fields ...`** to trim response payloads.
+- **Never ignore `StaleRef`:** after any tick step, scene load, or input action, refresh refs from the causal diff or `map`/`find`.
+- **Clean up sessions** with `farsite-game session close <name>` or `farsite-game daemon stop`.

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/farsite-core",
     "crates/farsite-proto",
     "crates/farsite-runtime",
     "crates/farsite-net",
@@ -14,6 +15,16 @@ members = [
     "crates/farsite-daemon",
     "crates/farsite-cli",
     "crates/farsite-testkit",
+    "crates/farsite-game-proto",
+    "crates/farsite-game-adapter",
+    "crates/farsite-game-semantic",
+    "crates/farsite-game-visual",
+    "crates/farsite-game-platform",
+    "crates/farsite-game-godot",
+    "crates/farsite-game-unreal",
+    "crates/farsite-game-daemon",
+    "crates/farsite-game-cli",
+    "crates/farsite-game-testkit",
     "tools/bench-runner",
 ]
 
@@ -32,6 +43,7 @@ result_large_err = "allow"
 
 [workspace.dependencies]
 # Internal workspace crates
+farsite-core = { version = "0.1.0", path = "crates/farsite-core" }
 farsite-proto = { version = "0.1.0", path = "crates/farsite-proto" }
 farsite-runtime = { version = "0.1.0", path = "crates/farsite-runtime" }
 farsite-net = { version = "0.1.0", path = "crates/farsite-net" }
@@ -44,6 +56,15 @@ farsite-bidi = { version = "0.1.0", path = "crates/farsite-bidi" }
 farsite-webkit = { version = "0.1.0", path = "crates/farsite-webkit" }
 farsite-daemon = { version = "0.1.0", path = "crates/farsite-daemon" }
 farsite-testkit = { version = "0.1.0", path = "crates/farsite-testkit" }
+farsite-game-proto = { version = "0.1.0", path = "crates/farsite-game-proto" }
+farsite-game-adapter = { version = "0.1.0", path = "crates/farsite-game-adapter" }
+farsite-game-semantic = { version = "0.1.0", path = "crates/farsite-game-semantic" }
+farsite-game-visual = { version = "0.1.0", path = "crates/farsite-game-visual" }
+farsite-game-platform = { version = "0.1.0", path = "crates/farsite-game-platform" }
+farsite-game-godot = { version = "0.1.0", path = "crates/farsite-game-godot" }
+farsite-game-unreal = { version = "0.1.0", path = "crates/farsite-game-unreal" }
+farsite-game-daemon = { version = "0.1.0", path = "crates/farsite-game-daemon" }
+farsite-game-testkit = { version = "0.1.0", path = "crates/farsite-game-testkit" }
 
 # Core utilities
 base64 = "0.22"

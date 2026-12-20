@@ -1,0 +1,33 @@
+//! Cross-OS Core Providers for `farsite-game` (Phase 3):
+//! - Accessibility UI (`AXUIElement` on macOS, `UIA` on Windows, `AT-SPI2` on Linux)
+//! - OS Input (`CGEvent` on macOS, `SendInput` on Windows, `uinput` on Linux)
+//! - Compositor Window Capture (`CGWindowList` on macOS, `PrintWindow` on Windows, PipeWire/X11 on Linux)
+
+pub mod accessibility;
+pub mod capture;
+pub mod input;
+pub mod keymap;
+
+#[cfg(target_os = "windows")]
+mod win_hwnd;
+
+pub use accessibility::{AccessibilityProvider, NativeAccessibilityProvider};
+pub use capture::{CompositorCaptureProvider, NativeCompositorCaptureProvider};
+pub use input::{NativeOsInputProvider, OsInputProvider};
+
+use std::sync::Arc;
+
+/// Instantiate the default native OS Accessibility UI provider.
+pub fn native_accessibility_provider() -> Arc<dyn AccessibilityProvider> {
+    Arc::new(NativeAccessibilityProvider)
+}
+
+/// Instantiate the default native OS synthetic input provider.
+pub fn native_os_input_provider() -> Arc<dyn OsInputProvider> {
+    Arc::new(NativeOsInputProvider)
+}
+
+/// Instantiate the default native OS compositor window capture provider.
+pub fn native_compositor_provider() -> Arc<dyn CompositorCaptureProvider> {
+    Arc::new(NativeCompositorCaptureProvider)
+}

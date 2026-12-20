@@ -1,0 +1,21 @@
+[package]
+name = "farsite-game-godot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+live-godot = []
+
+[dependencies]
+farsite-core = { workspace = true, features = ["image-ops"] }
+farsite-game-adapter.workspace = true
+farsite-game-proto.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

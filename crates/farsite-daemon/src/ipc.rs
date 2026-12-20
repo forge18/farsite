@@ -3,14 +3,16 @@
 
 use crate::daemon::{DaemonConfig, DaemonState};
 use crate::resources::{remove_pid_record_in, sweep_orphans_for_socket_in, write_pid_record_in};
+pub use farsite_core::open_socket_lock;
+use farsite_core::ipc_async::{WireLine, endpoint_is_live, read_wire_line};
+use farsite_core::{MAX_IPC_LINE_BYTES, WireEnvelope};
 use farsite_proto::{ActionDiagnostic, DiagnosticCode, IpcCommand, IpcRequest, IpcResponse};
-use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet, LocalSet};
 
@@ -25,61 +27,7 @@ pub fn default_socket_path() -> PathBuf {
 
 /// Wire metadata is optional so requests constructed by existing Rust callers and older
 /// CLI clients remain valid. Flattening preserves the original IPC request shape.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WireRequest {
-    #[serde(flatten)]
-    pub request: IpcRequest,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caller_cwd: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protocol_version: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_version: Option<String>,
-}
-
-impl From<IpcRequest> for WireRequest {
-    fn from(request: IpcRequest) -> Self {
-        let timeout_ms = request.options.timeout_ms;
-        Self {
-            request,
-            caller_cwd: None,
-            timeout_ms,
-            protocol_version: Some(farsite_proto::IPC_PROTOCOL_VERSION),
-            client_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-        }
-    }
-}
-
-/// The startup lock serializes CLI auto-start attempts. The separate lifetime lock
-/// lets the spawned daemon claim ownership while its parent holds the startup lock.
-pub fn open_socket_lock(socket: &Path, suffix: &str) -> std::io::Result<File> {
-    {
-        let parent = socket.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        crate::crypto::create_owner_only_dir(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let metadata = std::fs::symlink_metadata(parent)?;
-            if !metadata.is_dir() || metadata.permissions().mode() & 0o022 != 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "socket parent must be a private directory",
-                ));
-            }
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    let mut path = socket.as_os_str().to_os_string();
-    path.push(suffix);
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-}
+pub type WireRequest = WireEnvelope<IpcRequest>;
 
 struct EngineJob {
     request: WireRequest,
@@ -417,50 +365,6 @@ async fn serve_connection<R, W>(
     }
 }
 
-const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
-
-enum WireLine {
-    Eof,
-    Line(Vec<u8>),
-    TooLarge,
-}
-
-async fn read_wire_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<WireLine> {
-    let mut line = Vec::new();
-    let mut too_large = false;
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(if too_large {
-                WireLine::TooLarge
-            } else if line.is_empty() {
-                WireLine::Eof
-            } else {
-                WireLine::Line(line)
-            });
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let consumed = newline.map_or(available.len(), |index| index + 1);
-        let payload_len = consumed - usize::from(newline.is_some());
-        if !too_large {
-            if line.len().saturating_add(payload_len) > MAX_IPC_LINE_BYTES {
-                too_large = true;
-                line.clear();
-            } else {
-                line.extend_from_slice(&available[..consumed]);
-            }
-        }
-        reader.consume(consumed);
-        if newline.is_some() {
-            return Ok(if too_large {
-                WireLine::TooLarge
-            } else {
-                WireLine::Line(line)
-            });
-        }
-    }
-}
-
 fn protocol_version_error(request: &WireRequest) -> Option<IpcResponse> {
     let version = request.protocol_version?;
     if version == farsite_proto::IPC_PROTOCOL_VERSION
@@ -511,25 +415,10 @@ async fn run_job(state: &DaemonState, mut job: EngineJob) {
     }
 }
 
-#[cfg(unix)]
-async fn endpoint_is_live(socket: &Path) -> bool {
-    tokio::net::UnixStream::connect(socket).await.is_ok()
-}
-
-#[cfg(not(unix))]
-async fn endpoint_is_live(socket: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(socket) else {
-        return false;
-    };
-    let Some(addr) = raw.split_whitespace().next() else {
-        return false;
-    };
-    tokio::net::TcpStream::connect(addr).await.is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncBufReadExt;
 
     fn wire(command: IpcCommand, version: u32) -> WireRequest {
         WireRequest {

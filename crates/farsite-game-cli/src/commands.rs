@@ -1,0 +1,395 @@
+//! Clap CLI grammar for `farsite-game`.
+
+use clap::{Parser, Subcommand, ValueEnum};
+use farsite_game_proto::{BufferKind, CompareOp, DebugDrawMode, GameEngineKind, ShotFormat};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliEngine {
+    Auto,
+    Godot,
+    Unreal,
+    Unity,
+    Sdk,
+    External,
+}
+
+impl From<CliEngine> for GameEngineKind {
+    fn from(value: CliEngine) -> Self {
+        match value {
+            CliEngine::Auto => Self::Auto,
+            CliEngine::Godot => Self::Godot,
+            CliEngine::Unreal => Self::Unreal,
+            CliEngine::Unity => Self::Unity,
+            CliEngine::Sdk => Self::Sdk,
+            CliEngine::External => Self::External,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliShotFormat {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl From<CliShotFormat> for ShotFormat {
+    fn from(value: CliShotFormat) -> Self {
+        match value {
+            CliShotFormat::Png => Self::Png,
+            CliShotFormat::Jpeg => Self::Jpeg,
+            CliShotFormat::Webp => Self::Webp,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliDebugDraw {
+    Normal,
+    Wireframe,
+    Overdraw,
+    Lighting,
+    Unshaded,
+}
+
+impl From<CliDebugDraw> for DebugDrawMode {
+    fn from(value: CliDebugDraw) -> Self {
+        match value {
+            CliDebugDraw::Normal => Self::Normal,
+            CliDebugDraw::Wireframe => Self::Wireframe,
+            CliDebugDraw::Overdraw => Self::Overdraw,
+            CliDebugDraw::Lighting => Self::Lighting,
+            CliDebugDraw::Unshaded => Self::Unshaded,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliBufferKind {
+    Color,
+    Depth,
+    Normals,
+    Basecolor,
+    Roughness,
+    CustomDepth,
+    Gbuffer,
+}
+
+impl From<CliBufferKind> for BufferKind {
+    fn from(value: CliBufferKind) -> Self {
+        match value {
+            CliBufferKind::Color => Self::Color,
+            CliBufferKind::Depth => Self::Depth,
+            CliBufferKind::Normals => Self::Normals,
+            CliBufferKind::Basecolor => Self::BaseColor,
+            CliBufferKind::Roughness => Self::Roughness,
+            CliBufferKind::CustomDepth => Self::CustomDepth,
+            CliBufferKind::Gbuffer => Self::GBuffer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliCmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Contains,
+}
+
+impl From<CliCmp> for CompareOp {
+    fn from(value: CliCmp) -> Self {
+        match value {
+            CliCmp::Eq => Self::Eq,
+            CliCmp::Ne => Self::Ne,
+            CliCmp::Lt => Self::Lt,
+            CliCmp::Le => Self::Le,
+            CliCmp::Gt => Self::Gt,
+            CliCmp::Ge => Self::Ge,
+            CliCmp::Contains => Self::Contains,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "farsite-game",
+    about = "Agent-first zero-injection runtime CLI for game engines"
+)]
+pub struct GameCli {
+    #[arg(long, global = true)]
+    pub session: Option<String>,
+    #[arg(long, global = true)]
+    pub engine: Option<CliEngine>,
+    #[arg(long, global = true)]
+    pub socket: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub timeout_ms: Option<u64>,
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[arg(long, global = true, value_delimiter = ',')]
+    pub fields: Vec<String>,
+    #[command(subcommand)]
+    pub command: GameCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GameCommand {
+    Targets,
+    Launch {
+        target: String,
+        #[arg(long, default_value_t = true)]
+        accessibility: bool,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    Attach {
+        target: String,
+    },
+    Detach,
+    Map,
+    Zoom {
+        scope: String,
+    },
+    Find {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        ui: bool,
+        #[arg(long)]
+        world: bool,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        near: Option<String>,
+        #[arg(long)]
+        within: Option<f32>,
+        #[arg(long)]
+        in_frustum: bool,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
+    Inspect {
+        target: String,
+    },
+    Set {
+        target: String,
+        assignment: String,
+    },
+    Call {
+        target: String,
+        method: String,
+        args: Vec<String>,
+    },
+    Ui {
+        #[command(subcommand)]
+        op: UiSubcommand,
+    },
+    Input {
+        #[command(subcommand)]
+        op: InputSubcommand,
+    },
+    Clock {
+        #[command(subcommand)]
+        op: ClockSubcommand,
+    },
+    Wait {
+        #[arg(long)]
+        scene: Option<String>,
+        #[arg(long)]
+        ui_text: Option<String>,
+        #[arg(long)]
+        entity: Option<String>,
+        #[arg(long)]
+        error: bool,
+        #[arg(long)]
+        ticks: Option<u64>,
+        #[arg(long)]
+        any: bool,
+        #[arg(long, default_value_t = 5000)]
+        timeout: u64,
+    },
+    Assert {
+        #[arg(long)]
+        not: bool,
+        #[command(subcommand)]
+        op: AssertSubcommand,
+    },
+    Probe {
+        refs: Vec<String>,
+        #[arg(long)]
+        at: Option<String>,
+        #[arg(long, default_value_t = 8)]
+        padding: u32,
+        #[arg(long)]
+        out: Option<String>,
+        #[arg(long)]
+        base64: bool,
+    },
+    Shot {
+        #[arg(long)]
+        annotate: bool,
+        #[arg(long, default_value = "png")]
+        format: CliShotFormat,
+        #[arg(long)]
+        out: Option<String>,
+        #[arg(long)]
+        base64: bool,
+    },
+    Buffers {
+        kinds: Vec<CliBufferKind>,
+    },
+    DebugDraw {
+        mode: CliDebugDraw,
+    },
+    Filmstrip {
+        #[arg(long, default_value_t = 500)]
+        duration_ms: u64,
+        #[arg(long)]
+        frames: Option<u32>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        strip_out: Option<String>,
+    },
+    DiffShot {
+        baseline: String,
+        #[arg(long)]
+        crisp_ui: bool,
+        #[arg(long, default_value_t = 0.02)]
+        threshold: f64,
+        #[arg(long)]
+        out: Option<String>,
+        #[arg(long)]
+        base64: bool,
+    },
+    Audit {
+        #[command(subcommand)]
+        op: AuditSubcommand,
+    },
+    Diag,
+    Batch {
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    Session {
+        #[command(subcommand)]
+        op: SessionSubcommand,
+    },
+    Daemon {
+        #[command(subcommand)]
+        op: Option<DaemonSubcommand>,
+    },
+    Skill {
+        #[command(subcommand)]
+        op: SkillSubcommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UiSubcommand {
+    Click { target: String },
+    Focus { target: String },
+    Set { target: String, value: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InputSubcommand {
+    Key {
+        key: String,
+        #[arg(long)]
+        for_ms: Option<u64>,
+    },
+    Chord {
+        keys: Vec<String>,
+        #[arg(long)]
+        for_ms: Option<u64>,
+    },
+    Click {
+        x: f32,
+        y: f32,
+        #[arg(long, default_value = "left")]
+        button: String,
+    },
+    Delta {
+        dx: f32,
+        dy: f32,
+    },
+    GamepadAxis {
+        axis: String,
+        value: f32,
+        #[arg(long)]
+        for_ms: Option<u64>,
+    },
+    GamepadButton {
+        button: String,
+        #[arg(long)]
+        for_ms: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClockSubcommand {
+    Pause,
+    Resume,
+    Step {
+        #[arg(default_value_t = 1)]
+        frames: u32,
+    },
+    Timescale {
+        scale: f32,
+    },
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AssertSubcommand {
+    Prop {
+        target: String,
+        key: String,
+        cmp: CliCmp,
+        value: String,
+    },
+    Exists {
+        query: String,
+        #[arg(long)]
+        ui: bool,
+    },
+    Ui,
+    Wiring,
+    Fps {
+        min: f32,
+    },
+    Vram {
+        max_mb: f32,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuditSubcommand {
+    Ui,
+    Wiring,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionSubcommand {
+    List,
+    Close { name: Option<String> },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonSubcommand {
+    Status,
+    Stop,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillSubcommand {
+    Print,
+}

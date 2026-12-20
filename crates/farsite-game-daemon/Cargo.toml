@@ -1,0 +1,23 @@
+[package]
+name = "farsite-game-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+farsite-core = { workspace = true, features = ["ipc-async"] }
+farsite-game-adapter.workspace = true
+farsite-game-platform.workspace = true
+farsite-game-proto.workspace = true
+farsite-game-semantic.workspace = true
+farsite-game-visual.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+farsite-game-testkit.workspace = true

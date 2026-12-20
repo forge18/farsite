@@ -131,7 +131,7 @@ fn verify_engine_parity(
 #[tokio::test]
 async fn chrome_engine_parity_closes_browser() {
     assert!(find_chrome_binary().is_some(), "no Chrome binary found");
-    let sandbox = TestSandbox::new("parity-default-chrome");
+    let sandbox = TestSandbox::new("par-chr");
     let corpus = CorpusServer::start(&corpus_root()).await.unwrap();
     let gl_base = start_canvas_and_webgl_server().await;
     let sock_path = sandbox.socket("parity.sock");
