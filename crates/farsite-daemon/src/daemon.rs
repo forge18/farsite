@@ -3,7 +3,7 @@
 
 use crate::capture::attach_capture_to_response;
 use crate::chrome_bridge::{ChromeHost, handle_chrome_request};
-use crate::crawl::run_polite_crawl;
+use crate::crawl::run_polite_crawl_with_rps;
 use crate::external_bridge::apply_session_policy_and_transport;
 use crate::firefox_bridge::{FirefoxHost, handle_firefox_request};
 use crate::listen::attach_listen_to_response;
@@ -1315,12 +1315,12 @@ impl DaemonState {
                 same_origin,
                 respect_robots,
                 format,
-                ..
+                rps,
             } => {
                 if let Err(d) = apply_session_policy_and_transport(session, &req).await {
                     return IpcResponse::Error { diagnostic: d };
                 }
-                let value = run_polite_crawl(
+                let value = run_polite_crawl_with_rps(
                     &session.net.clone(),
                     url,
                     *max_pages,
@@ -1328,6 +1328,7 @@ impl DaemonState {
                     *same_origin,
                     *respect_robots,
                     *format,
+                    *rps,
                 )
                 .await;
                 return IpcResponse::Json { value };
