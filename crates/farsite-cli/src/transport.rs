@@ -2,12 +2,13 @@
 
 use crate::{CliError, DaemonTransport};
 use farsite_core::{
-    LocalSocketStream, can_connect_endpoint, connect_endpoint_stream, open_socket_lock,
-    spawn_detached_daemon,
+    LocalSocketStream, MAX_IPC_LINE_BYTES, can_connect_endpoint, connect_endpoint_stream,
+    open_socket_lock, spawn_detached_daemon,
 };
 use farsite_daemon::ipc::WireRequest;
 use farsite_proto::{IpcCommand, IpcRequest, IpcResponse, RequestOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::cell::RefCell;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,13 @@ impl SocketTransport {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    pub fn persistent(self) -> PersistentSocketTransport {
+        PersistentSocketTransport {
+            inner: self,
+            stream: RefCell::new(None),
+        }
     }
 
     fn ensure_daemon_running(&self) -> Result<(), CliError> {
@@ -56,7 +64,7 @@ impl SocketTransport {
             if can_connect_endpoint(&self.socket_path) {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(3));
         }
 
         Err(CliError::Transport(format!(
@@ -100,7 +108,7 @@ impl SocketTransport {
                     "timed out stopping incompatible daemon".into(),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(5));
         }
         self.ensure_daemon_running()?;
         let mut stream = self.connect_stream(request)?;
@@ -114,6 +122,65 @@ impl DaemonTransport for SocketTransport {
     }
 }
 
+/// Persistent single-connection daemon transport for `farsite stdio` (zero reconnect or spawn per call).
+pub struct PersistentSocketTransport {
+    inner: SocketTransport,
+    stream: RefCell<Option<LocalSocketStream>>,
+}
+
+impl PersistentSocketTransport {
+    fn send_on_cached(&self, request: &IpcRequest) -> Result<IpcResponse, CliError> {
+        let mut slot = self.stream.borrow_mut();
+        if slot.is_none() {
+            self.inner.ensure_daemon_running()?;
+            *slot = Some(self.inner.connect_stream(request)?);
+        }
+        let stream = slot.as_mut().expect("stream connected");
+        let line = encode_request(request)?;
+        // Only retry automatically if the write itself failed on a stale socket;
+        // never re-send a request after bytes were delivered to the daemon.
+        if stream
+            .write_all(format!("{line}\n").as_bytes())
+            .and_then(|()| stream.flush())
+            .is_err()
+        {
+            *slot = None;
+            drop(slot);
+            let resp = self.inner.send_with_recovery(request)?;
+            if !is_protocol_mismatch(&resp)
+                && let Ok(fresh) = self.inner.connect_stream(request)
+            {
+                *self.stream.borrow_mut() = Some(fresh);
+            }
+            return Ok(resp);
+        }
+        match read_response(stream) {
+            Ok(resp) if !is_protocol_mismatch(&resp) => Ok(resp),
+            Ok(_) => {
+                *slot = None;
+                drop(slot);
+                let resp = self.inner.send_with_recovery(request)?;
+                if !is_protocol_mismatch(&resp)
+                    && let Ok(fresh) = self.inner.connect_stream(request)
+                {
+                    *self.stream.borrow_mut() = Some(fresh);
+                }
+                Ok(resp)
+            }
+            Err(err) => {
+                *slot = None;
+                Err(err)
+            }
+        }
+    }
+}
+
+impl DaemonTransport for PersistentSocketTransport {
+    fn send(&self, request: &IpcRequest) -> Result<IpcResponse, CliError> {
+        self.send_on_cached(request)
+    }
+}
+
 fn exchange(stream: &mut LocalSocketStream, request: &IpcRequest) -> Result<IpcResponse, CliError> {
     let line = encode_request(request)?;
     stream
@@ -122,11 +189,24 @@ fn exchange(stream: &mut LocalSocketStream, request: &IpcRequest) -> Result<IpcR
     stream
         .flush()
         .map_err(|e| CliError::Transport(format!("flush request: {e}")))?;
-    let mut reader = BufReader::new(stream);
+    read_response(stream)
+}
+
+fn read_response(stream: &mut LocalSocketStream) -> Result<IpcResponse, CliError> {
+    let limit = MAX_IPC_LINE_BYTES as u64 + 1;
+    let mut reader = BufReader::new(stream.take(limit));
     let mut response = String::new();
-    reader
+    let n = reader
         .read_line(&mut response)
         .map_err(|e| CliError::Transport(format!("read response: {e}")))?;
+    if n == 0 {
+        return Err(CliError::Transport("daemon closed IPC stream before responding".into()));
+    }
+    if response.len() > MAX_IPC_LINE_BYTES {
+        return Err(CliError::Transport(format!(
+            "daemon response exceeded {MAX_IPC_LINE_BYTES} byte IPC limit"
+        )));
+    }
     serde_json::from_str(&response).map_err(|e| CliError::Transport(format!("parse response: {e}")))
 }
 

@@ -4,6 +4,7 @@
 use crate::external_bridge::{
     check_open_preconditions, check_tab_capacity, finish_origin_bootstrap, load_optional_storage_state_checked, origin_bootstrap, register_webkit_tab, resolve_open_profile, tab_list_entries,
 };
+use crate::mtls_proxy::{MtlsProxyGuard, start_browser_mtls_proxy};
 use crate::session_state::Session;
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, EmulateConfig, IpcCommand, IpcRequest, IpcResponse, TabOp,
@@ -19,11 +20,13 @@ use std::time::Duration;
 pub struct WebKitHost {
     process: Option<WebKitProcess>,
     client: Option<WebDriverClient>,
+    mtls_proxy: Option<MtlsProxyGuard>,
+    mtls_ignore_https_errors: Option<bool>,
 }
 
 impl WebKitHost {
     pub fn is_running(&self) -> bool {
-        self.process.is_some()
+        self.process.is_some() || self.mtls_proxy.is_some()
     }
 
     pub async fn connect_or_launch(
@@ -36,6 +39,12 @@ impl WebKitHost {
         ignore_https_errors: bool,
     ) -> Result<WebDriverClient, ActionDiagnostic> {
         if let Some(url) = connect_url {
+            if !session.net.transport_config().client_certificates.is_empty() {
+                return Err(diag_err(
+                    DiagnosticCode::InvalidQuery,
+                    "--connect cannot be combined with --client-cert",
+                ));
+            }
             let client = WebDriverClient::new(url)
                 .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
             if !webkit_client_healthy(&client).await {
@@ -49,6 +58,28 @@ impl WebKitHost {
                 return Ok(client.clone());
             }
             session.webkit_external = None;
+        }
+        let client_certificates = session.net.transport_config().client_certificates;
+        let policy = session.net.policy();
+        if proxy.is_some() && !client_certificates.is_empty() {
+            start_browser_mtls_proxy(
+                proxy,
+                &client_certificates,
+                ignore_https_errors,
+                &policy,
+            )
+            .await
+            .map(|_| ())?;
+        }
+        let needs_mtls_proxy = proxy.is_none() && !client_certificates.is_empty();
+        let proxy_matches = needs_mtls_proxy
+            && self.mtls_proxy.as_ref().is_some_and(|guard| guard.certs() == client_certificates)
+            && self.mtls_ignore_https_errors == Some(ignore_https_errors);
+        if (needs_mtls_proxy && !proxy_matches) || (!needs_mtls_proxy && self.mtls_proxy.is_some()) {
+            self.shutdown();
+        }
+        if let Some(guard) = &self.mtls_proxy {
+            guard.set_policy(policy.clone());
         }
         let exited = self
             .process
@@ -65,10 +96,23 @@ impl WebKitHost {
             session.webkit_external = Some((isolated.base_url().to_string(), isolated.clone()));
             return Ok(isolated);
         }
+        if needs_mtls_proxy && self.mtls_proxy.is_none() {
+            self.mtls_proxy = start_browser_mtls_proxy(
+                proxy,
+                &client_certificates,
+                ignore_https_errors,
+                &policy,
+            )
+            .await?;
+            self.mtls_ignore_https_errors = Some(ignore_https_errors);
+        }
+        let proxy = proxy.map(ToString::to_string).or_else(|| {
+            self.mtls_proxy.as_ref().map(|guard| guard.proxy_url().to_string())
+        });
         let proc = WebKitProcess::launch(WebKitLaunchOptions {
             viewport,
             headed,
-            proxy: proxy.map(ToString::to_string),
+            proxy,
             ignore_https_errors,
         })
         .await
@@ -85,6 +129,8 @@ impl WebKitHost {
     pub fn shutdown(&mut self) {
         self.client = None;
         self.process = None;
+        self.mtls_proxy = None;
+        self.mtls_ignore_https_errors = None;
     }
 }
 
@@ -238,6 +284,11 @@ pub async fn handle_webkit_request(
                 .unwrap_or_else(|| session.net.mocks());
             let scripts = if needs_emulation { &[][..] } else { &session.init_scripts };
             let headers = if needs_emulation { &[][..] } else { &extra_headers };
+            let effective_proxy = req
+                .options
+                .proxy
+                .as_deref()
+                .or_else(|| host.mtls_proxy.as_ref().map(MtlsProxyGuard::proxy_url));
             match WebKitTab::open_with_options(
                 client.clone(),
                 tid,
@@ -245,7 +296,7 @@ pub async fn handle_webkit_request(
                 open_vp,
                 headed,
                 req.options.ignore_https_errors,
-                req.options.proxy.as_deref(),
+                effective_proxy,
                 initial_policy,
                 initial_mocks,
                 initial_storage.as_ref(),
@@ -347,6 +398,11 @@ pub async fn handle_webkit_request(
             };
             let tid = session.alloc_tab_id();
             let extra_headers = session.net.extra_headers();
+            let effective_proxy = req
+                .options
+                .proxy
+                .as_deref()
+                .or_else(|| host.mtls_proxy.as_ref().map(MtlsProxyGuard::proxy_url));
             match WebKitTab::open_with_options(
                 client,
                 tid,
@@ -354,7 +410,7 @@ pub async fn handle_webkit_request(
                 default_viewport,
                 false,
                 req.options.ignore_https_errors,
-                req.options.proxy.as_deref(),
+                effective_proxy,
                 session.net.policy(),
                 session.net.mocks(),
                 None,
@@ -422,14 +478,10 @@ pub async fn handle_webkit_request(
             if let Err(diagnostic) = check_tab_capacity(session, max_tabs) {
                 return IpcResponse::Error { diagnostic };
             }
-            let norm = farsite_proto::normalize_os_path(&path);
-            let raw = match std::fs::read_to_string(&norm) {
-                Ok(r) => r,
-                Err(e) => return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()) },
-            };
-            let st: WebKitStorageState = match serde_json::from_str(&raw) {
-                Ok(v) => v,
-                Err(e) => return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()) },
+            let st: WebKitStorageState = match load_optional_storage_state_checked(Some(&path)) {
+                Ok(Some(v)) => v,
+                Ok(None) => return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, "missing storage state") },
+                Err(diagnostic) => return IpcResponse::Error { diagnostic },
             };
             let url = active_wk_ref(session).map(|t| t.url().to_string()).unwrap_or_else(|_| "about:blank".into());
             let client = match host

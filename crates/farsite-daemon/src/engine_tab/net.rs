@@ -529,10 +529,7 @@ impl<'a> EngineTab<'a> {
         match self {
             Self::Chrome(t) => Ok(json!(t.list_workers().await)),
             Self::Firefox(t) => Ok(json!(t.list_workers().await)),
-            Self::WebKit(_) => Err(diag(
-                DiagnosticCode::Detached,
-                "worker inspection is unsupported on WebKit",
-            )),
+            Self::WebKit(t) => Ok(json!(t.list_workers().await)),
         }
     }
 
@@ -546,10 +543,10 @@ impl<'a> EngineTab<'a> {
                 .eval_in_worker(id, expr)
                 .await
                 .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
-            Self::WebKit(_) => Err(diag(
-                DiagnosticCode::Detached,
-                "worker evaluation is unsupported on WebKit",
-            )),
+            Self::WebKit(t) => t
+                .eval_in_worker(id, expr)
+                .await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
         }
     }
 

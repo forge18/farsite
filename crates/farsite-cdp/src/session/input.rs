@@ -130,17 +130,19 @@ impl ChromeTab {
         let before_graph = self.graph.clone();
         let prev_url = self.last_snapshot.url.clone();
 
-        let _ = target_route
-            .evaluate(
-                &self.cdp,
-                "globalThis.__farsiteClearDirty && globalThis.__farsiteClearDirty()",
-                true,
-            )
-            .await;
         let upload = matches!(
             action,
             ActionOp::Upload { .. } | ActionOp::UploadFiles { .. }
         );
+        if upload {
+            let _ = target_route
+                .evaluate(
+                    &self.cdp,
+                    "globalThis.__farsiteClearDirty && globalThis.__farsiteClearDirty()",
+                    true,
+                )
+                .await;
+        }
         if let ActionOp::DragTo {
             target: destination,
         } = action
@@ -158,7 +160,10 @@ impl ChromeTab {
                         _ => None,
                     },
                 ));
-            let mut expr = farsite_runtime::prepare_action_js(local_id, force, offset);
+            let mut expr = format!(
+                "(globalThis.__farsiteClearDirty&&globalThis.__farsiteClearDirty(),{})",
+                farsite_runtime::prepare_action_js(local_id, force, offset)
+            );
             if matches!(action, ActionOp::Hover) {
                 expr = format!(
                     r#"({expr}).then(raw => {{
@@ -242,7 +247,14 @@ impl ChromeTab {
             Value::Null
         } else {
             let res = target_route
-                .evaluate(&self.cdp, &farsite_runtime::locate_node_js(local_id), true)
+                .evaluate(
+                    &self.cdp,
+                    &format!(
+                        "(globalThis.__farsiteClearDirty&&globalThis.__farsiteClearDirty(),{})",
+                        farsite_runtime::locate_node_js(local_id)
+                    ),
+                    true,
+                )
                 .await
                 .map_err(detached)?;
             let loc: Value =
@@ -543,9 +555,7 @@ impl ChromeTab {
                 | ActionOp::Tap
                 | ActionOp::Press { .. }
         ) {
-            // Brief yield so Chrome registers any triggered form POST or link navigation
-            // in `in_flight` / `document.readyState` before the settle check runs.
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            self.yield_after_interactive_input().await;
         }
         let settle_result = self.settle(settle_timeout).await;
         self.generation += 1;
@@ -561,6 +571,24 @@ impl ChromeTab {
             &prev_url,
         );
         Ok(diff)
+    }
+
+    async fn yield_after_interactive_input(&self) {
+        // Yield one macrotask turn so Chrome registers any triggered form POST or link
+        // navigation in `in_flight` / `document.readyState` before `settle()` runs.
+        let _ = self
+            .cdp
+            .send_with_timeout(
+                Some(&self.session_id),
+                "Runtime.evaluate",
+                json!({
+                    "expression": "new Promise(r => setTimeout(r, 0))",
+                    "awaitPromise": true,
+                    "returnByValue": true
+                }),
+                Duration::from_millis(120),
+            )
+            .await;
     }
 
     async fn dispatch_mouse_click(&mut self, x: f64, y: f64) -> Result<(), ActionDiagnostic> {
@@ -744,7 +772,7 @@ impl ChromeTab {
             .await;
         self.dispatch_key_chord(key, mode).await?;
         if key.eq_ignore_ascii_case("enter") {
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            self.yield_after_interactive_input().await;
         }
         let _ = self.settle(settle_timeout).await;
         self.generation += 1;

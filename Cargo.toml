@@ -31,7 +31,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
@@ -45,30 +45,30 @@ result_large_err = "allow"
 
 [workspace.dependencies]
 # Internal workspace crates
-farsite-core = { version = "0.1.0", path = "crates/farsite-core" }
-farsite-proto = { version = "0.1.0", path = "crates/farsite-proto" }
-farsite-runtime = { version = "0.1.0", path = "crates/farsite-runtime" }
-farsite-net = { version = "0.1.0", path = "crates/farsite-net" }
-farsite-paint = { version = "0.1.0", path = "crates/farsite-paint" }
-farsite-semantic = { version = "0.1.0", path = "crates/farsite-semantic" }
-farsite-cache = { version = "0.1.0", path = "crates/farsite-cache" }
-farsite-scan = { version = "0.1.0", path = "crates/farsite-scan" }
-farsite-cdp = { version = "0.1.0", path = "crates/farsite-cdp" }
-farsite-bidi = { version = "0.1.0", path = "crates/farsite-bidi" }
-farsite-webkit = { version = "0.1.0", path = "crates/farsite-webkit" }
-farsite-daemon = { version = "0.1.0", path = "crates/farsite-daemon" }
-farsite-testkit = { version = "0.1.0", path = "crates/farsite-testkit" }
-farsite-game-proto = { version = "0.1.0", path = "crates/farsite-game-proto" }
-farsite-game-adapter = { version = "0.1.0", path = "crates/farsite-game-adapter" }
-farsite-game-semantic = { version = "0.1.0", path = "crates/farsite-game-semantic" }
-farsite-game-visual = { version = "0.1.0", path = "crates/farsite-game-visual" }
-farsite-game-platform = { version = "0.1.0", path = "crates/farsite-game-platform" }
-farsite-game-godot = { version = "0.1.0", path = "crates/farsite-game-godot" }
-farsite-game-unreal = { version = "0.1.0", path = "crates/farsite-game-unreal" }
-farsite-game-unity = { version = "0.1.0", path = "crates/farsite-game-unity" }
-farsite-game-daemon = { version = "0.1.0", path = "crates/farsite-game-daemon" }
-farsite-game-testkit = { version = "0.1.0", path = "crates/farsite-game-testkit" }
-farsite-game-sdk = { version = "0.1.0", path = "sdks/rust/farsite-game-sdk" }
+farsite-core = { version = "1.0.0", path = "crates/farsite-core" }
+farsite-proto = { version = "1.0.0", path = "crates/farsite-proto" }
+farsite-runtime = { version = "1.0.0", path = "crates/farsite-runtime" }
+farsite-net = { version = "1.0.0", path = "crates/farsite-net" }
+farsite-paint = { version = "1.0.0", path = "crates/farsite-paint" }
+farsite-semantic = { version = "1.0.0", path = "crates/farsite-semantic" }
+farsite-cache = { version = "1.0.0", path = "crates/farsite-cache" }
+farsite-scan = { version = "1.0.0", path = "crates/farsite-scan" }
+farsite-cdp = { version = "1.0.0", path = "crates/farsite-cdp" }
+farsite-bidi = { version = "1.0.0", path = "crates/farsite-bidi" }
+farsite-webkit = { version = "1.0.0", path = "crates/farsite-webkit" }
+farsite-daemon = { version = "1.0.0", path = "crates/farsite-daemon" }
+farsite-testkit = { version = "1.0.0", path = "crates/farsite-testkit" }
+farsite-game-proto = { version = "1.0.0", path = "crates/farsite-game-proto" }
+farsite-game-adapter = { version = "1.0.0", path = "crates/farsite-game-adapter" }
+farsite-game-semantic = { version = "1.0.0", path = "crates/farsite-game-semantic" }
+farsite-game-visual = { version = "1.0.0", path = "crates/farsite-game-visual" }
+farsite-game-platform = { version = "1.0.0", path = "crates/farsite-game-platform" }
+farsite-game-godot = { version = "1.0.0", path = "crates/farsite-game-godot" }
+farsite-game-unreal = { version = "1.0.0", path = "crates/farsite-game-unreal" }
+farsite-game-unity = { version = "1.0.0", path = "crates/farsite-game-unity" }
+farsite-game-daemon = { version = "1.0.0", path = "crates/farsite-game-daemon" }
+farsite-game-testkit = { version = "1.0.0", path = "crates/farsite-game-testkit" }
+farsite-game-sdk = { version = "1.0.0", path = "sdks/rust/farsite-game-sdk" }
 
 # Core utilities
 base64 = "0.22"

@@ -461,7 +461,7 @@ pub async fn execute_collect(
     settle_timeout: Duration,
     sem_opts: SemanticOptions,
 ) -> Result<(Vec<String>, usize), ActionDiagnostic> {
-    let report = execute_collect_detailed(tab, list_region, limit, settle_timeout, sem_opts, &mut Vec::new()).await?;
+    let report = execute_collect_detailed(tab, list_region, limit, settle_timeout, sem_opts, true, &mut Vec::new()).await?;
     Ok((report.items, report.pages_traversed))
 }
 
@@ -479,6 +479,7 @@ pub(crate) async fn execute_collect_detailed(
     limit: Option<usize>,
     settle_timeout: Duration,
     sem_opts: SemanticOptions,
+    allow_mutate: bool,
     popups: &mut Vec<PopupTarget>,
 ) -> Result<CollectReport, ActionDiagnostic> {
     let report = |items, pages_traversed, complete, stop_reason| CollectReport { items, pages_traversed, complete, stop_reason };
@@ -499,6 +500,21 @@ pub(crate) async fn execute_collect_detailed(
         || !initial.nodes.iter().any(|node| node.id == root)
     {
         return Err(widget_error(DiagnosticCode::StaleRef, before.node_ref(root), "list container document changed"));
+    }
+    if !allow_mutate {
+        let mut seen = HashSet::new();
+        let mut collected = Vec::new();
+        for (identity, item) in collect_rows(&initial, root) {
+            if seen.insert(identity) {
+                collected.push(item);
+                if collected.len() >= max_items {
+                    return Ok(report(collected, 1, false, "item_limit"));
+                }
+            }
+        }
+        let complete = find_pagination_trigger_ref(&initial, root).is_none();
+        let reason = if complete { "end_of_list" } else { "guardrail_read_only" };
+        return Ok(report(collected, 1, complete, reason));
     }
     let (frame, local_id) = farsite_runtime::split_frame_node_id(root);
     let mut seen = HashSet::new();

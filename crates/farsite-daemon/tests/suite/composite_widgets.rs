@@ -128,7 +128,7 @@ async fn collect_traverses_all_pages_of_paginated_list() {
     };
     let list_r = lmap.regions.iter().find(|r| r.kind == RegionKind::List).unwrap().id;
     let IpcResponse::Json { value } = state
-        .handle_request(session_req("list", Default::default(), IpcCommand::Collect { list: list_r, limit: Some(15), out: None, format: None, schema: None }))
+        .handle_request(session_req("list", Default::default(), IpcCommand::Collect { list: list_r, limit: Some(15), out: None, format: None, schema: None, scroll_all: false, next_ref: None, max_pages: None }))
         .await
     else {
         panic!("expected JSON from collect");
@@ -153,7 +153,7 @@ async fn collect_and_extract_write_compact_private_exports() {
     let table = map.regions.iter().find(|entry| entry.kind == RegionKind::Table).unwrap().id;
     let csv = sandbox.path().join("rows.csv");
     let jsonl = sandbox.path().join("table.jsonl");
-    let response = daemon.handle_request(crate::common::req(IpcCommand::Collect { list, limit: Some(10), out: Some(csv.to_string_lossy().into_owned()), format: None, schema: None }, opts.clone())).await;
+    let response = daemon.handle_request(crate::common::req(IpcCommand::Collect { list, limit: Some(10), out: Some(csv.to_string_lossy().into_owned()), format: None, schema: None, scroll_all: false, next_ref: None, max_pages: None }, opts.clone())).await;
     let IpcResponse::Json { value } = response else { panic!("expected collect summary: {response:?}"); };
     assert!(value.get("items").is_none());
     assert!(value["sample"].as_array().unwrap().len() <= 3);

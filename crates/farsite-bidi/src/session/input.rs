@@ -252,10 +252,17 @@ impl FirefoxTab {
             value
         };
         let [ox, oy, sx, sy] = self.frame_transform(frame_id).await.map_err(detached)?;
+        let lx = loc["x"].as_f64().unwrap_or(0.0).round() as i64;
+        let ly = loc["y"].as_f64().unwrap_or(0.0).round() as i64;
         let cx = (loc["x"].as_f64().unwrap_or(0.0) * sx + ox).round() as i64;
         let cy = (loc["y"].as_f64().unwrap_or(0.0) * sy + oy).round() as i64;
         let left = loc["left"].as_f64().unwrap_or(0.0) * sx + ox;
         let top = loc["top"].as_f64().unwrap_or(0.0) * sy + oy;
+        let (click_ctx, click_x, click_y) = if frame_id != 0 {
+            (target_ctx.clone(), lx, ly)
+        } else {
+            (self.context_id.clone(), cx, cy)
+        };
 
         if matches!(
             action,
@@ -270,16 +277,16 @@ impl FirefoxTab {
         match action {
             ActionOp::Click { .. } | ActionOp::ClickAt { .. } => {
                 let (modifiers, _, _, button, count, _) = click_options.expect("click options");
-                self.click_at(cx, cy, button, count, modifiers)
+                self.click_at_in_context(&click_ctx, click_x, click_y, button, count, modifiers)
                     .await
                     .map_err(detached)?;
             }
             ActionOp::DoubleClick => self
-                .click_at(cx, cy, "left", 2, &[])
+                .click_at_in_context(&click_ctx, click_x, click_y, "left", 2, &[])
                 .await
                 .map_err(detached)?,
             ActionOp::RightClick => self
-                .click_at(cx, cy, "right", 1, &[])
+                .click_at_in_context(&click_ctx, click_x, click_y, "right", 1, &[])
                 .await
                 .map_err(detached)?,
             ActionOp::Hover => {
@@ -480,7 +487,13 @@ impl FirefoxTab {
                     let value: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
                     check_prepared(&value)?;
                 } else {
-                    self.perform_pointer_click("mouse", cx, cy).await?;
+                    if frame_id != 0 {
+                        self.click_at_in_context(&click_ctx, click_x, click_y, "left", 1, &[])
+                            .await
+                            .map_err(detached)?;
+                    } else {
+                        self.perform_pointer_click("mouse", cx, cy).await?;
+                    }
                     if *clear
                         && self
                             .eval_in_context(
@@ -629,6 +642,20 @@ impl FirefoxTab {
         count: u8,
         modifiers: &[String],
     ) -> Result<(), BidiError> {
+        let ctx = self.context_id.clone();
+        self.click_at_in_context(&ctx, x, y, button, count, modifiers)
+            .await
+    }
+
+    async fn click_at_in_context(
+        &mut self,
+        context: &str,
+        x: i64,
+        y: i64,
+        button: &str,
+        count: u8,
+        modifiers: &[String],
+    ) -> Result<(), BidiError> {
         let button = button_code(button)?;
         let keys: Vec<_> = modifiers
             .iter()
@@ -660,10 +687,17 @@ impl FirefoxTab {
         if !keys.is_empty() {
             actions.push(json!({"type":"key", "id":"keyboard", "actions":keyboard}));
         }
-        if let Err(err) = self.perform_actions(json!(actions)).await {
+        if let Err(err) = self
+            .bidi
+            .send(
+                "input.performActions",
+                json!({"context": context, "actions": json!(actions)}),
+            )
+            .await
+        {
             let _ = self
                 .bidi
-                .send("input.releaseActions", json!({"context":self.context_id}))
+                .send("input.releaseActions", json!({"context": context}))
                 .await;
             return Err(err);
         }

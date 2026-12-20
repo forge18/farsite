@@ -539,7 +539,13 @@ fn write_video(
         getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
         let staged = std::path::absolute(path).map_err(|e| e.to_string())?
             .with_extension(format!("{:016x}.{}", u64::from_le_bytes(nonce), extension));
-        let child = Command::new("ffmpeg")
+        let mut cmd = Command::new("ffmpeg");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let child = cmd
             .args([
                 "-nostdin",
                 "-hide_banner",
@@ -643,5 +649,16 @@ mod tests {
         let offset = (32 * 64 + 32) * 4;
         let pixel = &output.rgba[offset..offset + 4];
         assert!(pixel[0] > 200 && pixel[1] < 30 && pixel[2] > 200);
+    }
+
+    #[test]
+    fn mkv_video_uses_the_rust_fallback() {
+        let sandbox = farsite_testkit::TestSandbox::new("video-fallback");
+        let requested = sandbox.file("capture.mkv");
+        let bytes = b"matroska fallback bytes";
+        let (path, codec, encoder) = write_video(&requested, bytes).unwrap();
+        assert_eq!(path, requested);
+        assert_eq!((codec, encoder), ("mjpeg", "rust"));
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 }

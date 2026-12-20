@@ -7,21 +7,48 @@ use farsite_daemon::{DaemonConfig, DaemonServer, default_socket_path};
 use std::io::Write;
 
 fn main() {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if let Err(err) = farsite_cli::config::apply_project_config(&mut cli) {
+        eprintln!("error: {err}");
+        std::process::exit(2);
+    }
     let socket = cli
         .socket
         .as_deref()
         .map(|p| farsite_proto::normalize_os_path(&p.to_string_lossy()))
         .unwrap_or_else(default_socket_path);
 
-    if matches!(
-        cli.command,
-        Commands::Skill {
-            op: SkillSubcommand::Print
-        }
-    ) {
-        print!("{AGENT_SKILL_MD}");
+    if let Commands::Completions { shell } = cli.command {
+        print!("{}", farsite_cli::completions::generate_completions(shell));
         return;
+    }
+
+    if let Commands::Skill { ref op } = cli.command {
+        match op {
+            SkillSubcommand::Print => {
+                print!("{AGENT_SKILL_MD}");
+                return;
+            }
+            SkillSubcommand::Install { target, dir } => {
+                match farsite_cli::completions::install_skill(*target, dir.as_deref()) {
+                    Ok(paths) => {
+                        if cli.json {
+                            let list: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                            println!("{}", serde_json::json!({"installed": list}));
+                        } else {
+                            for path in paths {
+                                println!("installed {}", path.display());
+                            }
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
     }
 
     if matches!(
@@ -38,19 +65,46 @@ fn main() {
             let server = DaemonServer::start(&socket, DaemonConfig::default())
                 .await
                 .expect("start farsite daemon");
+            #[cfg(unix)]
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("install SIGTERM handler");
+            #[cfg(unix)]
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
+                _ = tokio::signal::ctrl_c() => { server.shutdown().await; }
+                _ = sigterm.recv() => { server.shutdown().await; }
+                _ = server.wait_shutdown() => {}
+            }
+            #[cfg(not(unix))]
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => { server.shutdown().await; }
                 _ = server.wait_shutdown() => {}
             }
         });
         return;
     }
 
-    // `daemon status` / `daemon stop` should not auto-start a brand-new daemon just to stop it.
+    if matches!(cli.command, Commands::Stdio) {
+        let transport = SocketTransport::new(socket, true).persistent();
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        if let Err(err) = farsite_cli::stdio::run_stdio_loop(
+            &cli,
+            &transport,
+            stdin.lock(),
+            stdout.lock(),
+        ) {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // `daemon status|stop|drain` should not auto-start a brand-new daemon just to inspect/stop it.
     let auto_start = !matches!(
         cli.command,
         Commands::Daemon {
-            op: Some(DaemonSubcommand::Status | DaemonSubcommand::Stop)
+            op: Some(DaemonSubcommand::Status | DaemonSubcommand::Stop | DaemonSubcommand::Drain { .. })
         }
     );
     let transport = SocketTransport::new(socket, auto_start);

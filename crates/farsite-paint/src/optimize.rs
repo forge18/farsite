@@ -19,6 +19,16 @@ pub fn encode_frame_as_pdf_with_options(
     landscape: bool,
     margin_pt: f32,
 ) -> Result<Vec<u8>, PaintError> {
+    encode_frame_as_pdf_with_margins(frame, format, landscape, [margin_pt; 4])
+}
+
+/// Pure-Rust PDF encoder with top, right, bottom, and left margins in points.
+pub fn encode_frame_as_pdf_with_margins(
+    frame: &RenderedFrame,
+    format: Option<&str>,
+    landscape: bool,
+    margin_pt: [f32; 4],
+) -> Result<Vec<u8>, PaintError> {
     let jpeg = optimize_frame(frame, ShotFormat::Jpeg, 88, None, None)?;
     let img_w = jpeg.width.max(1) as f32;
     let img_h = jpeg.height.max(1) as f32;
@@ -32,14 +42,15 @@ pub fn encode_frame_as_pdf_with_options(
     if landscape && page_h > page_w {
         std::mem::swap(&mut page_w, &mut page_h);
     }
-    let m = margin_pt.max(0.0).min((page_w.min(page_h) / 3.0).max(0.0));
-    let avail_w = (page_w - 2.0 * m).max(1.0);
-    let avail_h = (page_h - 2.0 * m).max(1.0);
+    let max_margin = (page_w.min(page_h) / 3.0).max(0.0);
+    let [top, right, bottom, left] = margin_pt.map(|m| m.max(0.0).min(max_margin));
+    let avail_w = (page_w - left - right).max(1.0);
+    let avail_h = (page_h - top - bottom).max(1.0);
     let scale = (avail_w / img_w).min(avail_h / img_h);
     let draw_w = img_w * scale;
     let draw_h = img_h * scale;
-    let draw_x = m + (avail_w - draw_w) * 0.5;
-    let draw_y = m + (avail_h - draw_h) * 0.5;
+    let draw_x = left + (avail_w - draw_w) * 0.5;
+    let draw_y = bottom + (avail_h - draw_h) * 0.5;
     let w = jpeg.width.max(1);
     let h = jpeg.height.max(1);
     let content =

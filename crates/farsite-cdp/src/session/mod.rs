@@ -152,6 +152,8 @@ pub struct ChromeTab {
     last_snapshot: PageSnapshot,
     frame_routes: Vec<FrameRoute>,
     next_snapshot_frame_idx: u64,
+    cached_snapshot_key: Option<String>,
+    cached_snapshot_generation: u64,
     graph: SemanticGraph,
     shared: Arc<SharedTabState>,
     watcher: JoinHandle<()>,
@@ -356,48 +358,32 @@ impl ChromeTab {
             last_snapshot: placeholder_snap,
             frame_routes: Vec::new(),
             next_snapshot_frame_idx: 1,
+            cached_snapshot_key: None,
+            cached_snapshot_generation: 0,
             graph: placeholder_graph,
             shared,
             watcher,
         };
 
         let initialized = async {
-            tab.enable_downloads().await?;
-            // Enable target discovery so popups opened via window.open / target="_blank" are captured.
-            let _ = tab
-                .cdp
-                .send(
-                    None,
-                    "Target.setDiscoverTargets",
-                    json!({ "discover": true }),
-                )
-                .await;
-
-            // Enable Page, Network, and auto-attach to OOPIFs WITHOUT calling Runtime.enable!
-            tab.cdp
-                .send(Some(&tab.session_id), "Page.enable", json!({}))
-                .await?;
-            tab.cdp
-                .send(Some(&tab.session_id), "Network.enable", json!({}))
-                .await?;
-            if needs_fetch {
-                let has_response_mocks = tab.shared.interceptor.lock().await.has_response_rules();
-                tab.ensure_fetch_enabled(has_response_mocks).await?;
-            }
-            tab.cdp
-                .send(
-                    Some(&tab.session_id),
+            let cdp = tab.cdp.clone();
+            let sid = tab.session_id.clone();
+            let (downloads, _discover, page_en, net_en, auto_attach, metrics, preload) = tokio::join!(
+                tab.enable_downloads(),
+                cdp.send(None, "Target.setDiscoverTargets", json!({ "discover": true })),
+                cdp.send(Some(&sid), "Page.enable", json!({})),
+                cdp.send(Some(&sid), "Network.enable", json!({})),
+                cdp.send(
+                    Some(&sid),
                     "Target.setAutoAttach",
                     json!({
                         "autoAttach": true,
                         "waitForDebuggerOnStart": true,
                         "flatten": true
                     }),
-                )
-                .await?;
-            tab.cdp
-                .send(
-                    Some(&tab.session_id),
+                ),
+                cdp.send(
+                    Some(&sid),
                     "Emulation.setDeviceMetricsOverride",
                     json!({
                         "width": viewport.0,
@@ -405,15 +391,23 @@ impl ChromeTab {
                         "deviceScaleFactor": 1.0,
                         "mobile": false
                     }),
-                )
-                .await?;
-            tab.cdp
-                .send(
-                    Some(&tab.session_id),
+                ),
+                cdp.send(
+                    Some(&sid),
                     "Page.addScriptToEvaluateOnNewDocument",
                     json!({ "source": PRELOAD_SCRIPT }),
-                )
-                .await?;
+                ),
+            );
+            downloads?;
+            page_en?;
+            net_en?;
+            auto_attach?;
+            metrics?;
+            preload?;
+            if needs_fetch {
+                let has_response_mocks = tab.shared.interceptor.lock().await.has_response_rules();
+                tab.ensure_fetch_enabled(has_response_mocks).await?;
+            }
 
             if let Some(state) = initial_storage {
                 tab.restore_storage_for_url(state, url).await?;
@@ -439,6 +433,108 @@ impl ChromeTab {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub async fn extension_targets(&self) -> Result<Vec<Value>, CdpError> {
+        let response = self.cdp.send(None, "Target.getTargets", json!({})).await?;
+        Ok(response["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|target| {
+                let url = target["url"].as_str().unwrap_or_default();
+                let target_type = target["type"].as_str().unwrap_or_default();
+                if !url.starts_with("chrome-extension://")
+                    && !matches!(target_type, "service_worker" | "background_page")
+                {
+                    return None;
+                }
+                let target_id = target["targetId"].as_str()?;
+                let extension_id = url
+                    .strip_prefix("chrome-extension://")
+                    .and_then(|url| url.split('/').next())
+                    .filter(|id| !id.is_empty());
+                Some(json!({
+                    "target_id": target_id,
+                    "type": target_type,
+                    "url": url,
+                    "title": target["title"].as_str().unwrap_or_default(),
+                    "extension_id": extension_id,
+                }))
+            })
+            .collect())
+    }
+
+    pub async fn eval_in_target(&self, target_id: &str, expr: &str) -> Result<String, CdpError> {
+        let attached = self
+            .cdp
+            .send(
+                None,
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+            )
+            .await?;
+        let session_id = attached["sessionId"]
+            .as_str()
+            .ok_or_else(|| CdpError::Protocol {
+                code: -1,
+                message: "missing sessionId from Target.attachToTarget".into(),
+            })?;
+        let result = async {
+            let response = self
+                .cdp
+                .send(
+                    Some(session_id),
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expr,
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                    }),
+                )
+                .await?;
+            if let Some(exception) = response.get("exceptionDetails") {
+                return Err(CdpError::Protocol {
+                    code: -32000,
+                    message: exception["text"]
+                        .as_str()
+                        .or_else(|| exception["exception"]["description"].as_str())
+                        .unwrap_or("extension evaluation failed")
+                        .to_owned(),
+                });
+            }
+            let result = &response["result"];
+            let value = match result.get("value") {
+                Some(value) => value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string()),
+                None => result["unserializableValue"]
+                    .as_str()
+                    .unwrap_or("undefined")
+                    .to_owned(),
+            };
+            Ok(value)
+        }
+        .await;
+        let detached = self
+            .cdp
+            .send(
+                None,
+                "Target.detachFromTarget",
+                json!({ "sessionId": session_id }),
+            )
+            .await;
+        match result {
+            Err(error) => {
+                let _ = detached;
+                Err(error)
+            }
+            Ok(value) => {
+                detached?;
+                Ok(value)
+            }
+        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -467,7 +563,11 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), CdpError> {
-        let _ = self.capture_origins().await;
+        let prev_origin = farsite_runtime::url_origin(&self.last_snapshot.url);
+        let next_origin = farsite_runtime::url_origin(url);
+        if !prev_origin.is_empty() && prev_origin != next_origin {
+            let _ = self.capture_origins().await;
+        }
         let navigation = async {
             if let Err(reason) = self.shared.http_policy.lock().await.check("GET", url) {
                 return Err(CdpError::Protocol {
@@ -496,7 +596,6 @@ impl ChromeTab {
         }
         .await;
         navigation?;
-        self.wait_for_document_ready(settle_timeout).await;
         let _ = self.settle(settle_timeout).await;
         self.generation += 1;
         self.refresh_snapshot(options).await?;
@@ -508,7 +607,6 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), CdpError> {
-        let _ = self.capture_origins().await;
         let hist = self
             .cdp
             .send(Some(&self.session_id), "Page.getNavigationHistory", json!({}))
@@ -524,7 +622,16 @@ impl ChromeTab {
                 message: "no previous history entry".into(),
             });
         }
-        let prev_id = entries[(idx - 1) as usize]["id"].as_i64().unwrap_or(0);
+        let target_entry = &entries[(idx - 1) as usize];
+        let prev_origin = farsite_runtime::url_origin(&self.last_snapshot.url);
+        let next_origin = target_entry["url"]
+            .as_str()
+            .map(farsite_runtime::url_origin)
+            .unwrap_or_default();
+        if !prev_origin.is_empty() && prev_origin != next_origin {
+            let _ = self.capture_origins().await;
+        }
+        let prev_id = target_entry["id"].as_i64().unwrap_or(0);
         self.cdp
             .send(
                 Some(&self.session_id),
@@ -544,7 +651,6 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), CdpError> {
-        let _ = self.capture_origins().await;
         let hist = self
             .cdp
             .send(Some(&self.session_id), "Page.getNavigationHistory", json!({}))
@@ -560,7 +666,16 @@ impl ChromeTab {
                 message: "no forward history entry".into(),
             });
         }
-        let next_id = entries[(idx + 1) as usize]["id"].as_i64().unwrap_or(0);
+        let target_entry = &entries[(idx + 1) as usize];
+        let prev_origin = farsite_runtime::url_origin(&self.last_snapshot.url);
+        let next_origin = target_entry["url"]
+            .as_str()
+            .map(farsite_runtime::url_origin)
+            .unwrap_or_default();
+        if !prev_origin.is_empty() && prev_origin != next_origin {
+            let _ = self.capture_origins().await;
+        }
+        let next_id = target_entry["id"].as_i64().unwrap_or(0);
         self.cdp
             .send(
                 Some(&self.session_id),
@@ -580,7 +695,6 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), CdpError> {
-        let _ = self.capture_origins().await;
         self.cdp
             .send(Some(&self.session_id), "Page.reload", json!({}))
             .await?;
@@ -610,24 +724,49 @@ impl ChromeTab {
             {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
     /// Event-driven settling: waits until Chrome's in-flight network count reaches zero
-    /// AND the preload `MutationObserver` has been quiet for at least 40ms.
+    /// AND the preload `MutationObserver` has been quiet for at least 25ms.
     pub async fn settle(&self, timeout: Duration) -> Result<(), ActionDiagnostic> {
+        const QUIET_MS: u64 = 25;
         let deadline = Instant::now() + timeout;
-        let _ = ensure_preload_installed(&self.cdp, &self.session_id).await;
+        let mut preload_checked = false;
         loop {
             let in_flight = self.in_flight_count();
+            if in_flight > 0 {
+                if Instant::now() >= deadline {
+                    return Err(ActionDiagnostic {
+                        code: DiagnosticCode::SettleTimeout,
+                        message: format!(
+                            "Chrome tab did not settle within {}ms (in_flight={in_flight}, quiet_ms=0)",
+                            timeout.as_millis()
+                        ),
+                        target: None,
+                        blocking_ref: None,
+                        suggested_ref: None,
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(10, 100) as u64;
+            let expression = format!(
+                "typeof globalThis.__farsiteWaitQuiet === 'function' ? globalThis.__farsiteWaitQuiet({QUIET_MS}, {remaining_ms}) : JSON.stringify({{ready: document.readyState === 'complete', installed: typeof globalThis.__farsiteLastMutationAgeMs === 'function', quiet: typeof globalThis.__farsiteLastMutationAgeMs === 'function' ? globalThis.__farsiteLastMutationAgeMs() : 100}})"
+            );
             let eval_res = self
                 .cdp
                 .send_with_timeout(
                     Some(&self.session_id),
                     "Runtime.evaluate",
                     json!({
-                        "expression": "JSON.stringify({ready: document.readyState === 'complete', quiet: typeof globalThis.__farsiteLastMutationAgeMs === 'function' ? globalThis.__farsiteLastMutationAgeMs() : 100})",
+                        "expression": expression,
+                        "awaitPromise": true,
                         "returnByValue": true
                     }),
                     Duration::from_secs(2),
@@ -637,23 +776,31 @@ impl ChromeTab {
                 .and_then(|v| v["result"]["value"].as_str().map(ToString::to_string))
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok());
 
-            let (doc_ready, quiet_ms) = match eval_res {
+            let (doc_ready, installed, quiet_ms) = match eval_res {
                 Some(obj) => (
                     obj["ready"].as_bool().unwrap_or(false),
+                    obj["installed"].as_bool().unwrap_or(true),
                     obj["quiet"].as_u64().unwrap_or(0),
                 ),
                 // Evaluation can fail transiently while Chrome swaps execution contexts mid-navigation.
-                None => (false, 0),
+                None => (false, true, 0),
             };
 
-            if in_flight == 0 && doc_ready && quiet_ms >= 40 {
+            if !installed && !preload_checked {
+                preload_checked = true;
+                let _ = ensure_preload_installed(&self.cdp, &self.session_id).await;
+                continue;
+            }
+
+            let in_flight_after = self.in_flight_count();
+            if in_flight_after == 0 && doc_ready && quiet_ms >= QUIET_MS {
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(ActionDiagnostic {
                     code: DiagnosticCode::SettleTimeout,
                     message: format!(
-                        "Chrome tab did not settle within {}ms (in_flight={in_flight}, quiet_ms={quiet_ms})",
+                        "Chrome tab did not settle within {}ms (in_flight={in_flight_after}, quiet_ms={quiet_ms})",
                         timeout.as_millis()
                     ),
                     target: None,
@@ -661,8 +808,41 @@ impl ChromeTab {
                     suggested_ref: None,
                 });
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// Reuse the cached snapshot and [`SemanticGraph`] on read-only inspect calls when the
+    /// single-frame document state (`docToken`, `domVersion`, viewport, scroll, dialog, options)
+    /// is unchanged since the last collection.
+    pub async fn refresh_snapshot_if_changed(
+        &mut self,
+        options: SemanticOptions,
+    ) -> Result<&PageSnapshot, CdpError> {
+        if self.semantic_options == options
+            && self.cached_snapshot_generation == self.generation
+            && self.frame_routes.len() <= 1
+            && let Some(expected) = self.cached_snapshot_key.as_deref()
+            && self.shared.child_frames.lock().await.is_empty()
+            && self.shared.last_dialog.lock().await.as_deref()
+                == self.last_snapshot.active_dialog.as_deref()
+            && let Ok(res) = self
+                .cdp
+                .send_with_timeout(
+                    Some(&self.session_id),
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "typeof globalThis.__farsiteSnapshotState === 'function' ? globalThis.__farsiteSnapshotState() : ''",
+                        "returnByValue": true
+                    }),
+                    Duration::from_secs(2),
+                )
+                .await
+            && res["result"]["value"].as_str() == Some(expected)
+        {
+            return Ok(&self.last_snapshot);
+        }
+        self.refresh_snapshot(options).await
     }
 
     pub async fn refresh_snapshot(
@@ -671,7 +851,7 @@ impl ChromeTab {
     ) -> Result<&PageSnapshot, CdpError> {
         let children = self.shared.child_frames.lock().await.clone();
         let active_dialog = self.shared.last_dialog.lock().await.clone();
-        let (mut snap, routes) = {
+        let (mut snap, routes, snapshot_key) = {
             let mut attempts = 0;
             loop {
                 match Box::pin(collect_page_snapshot_with_routes(
@@ -741,6 +921,12 @@ impl ChromeTab {
                     .filter(|id| !id.is_empty()),
             );
         }
+        self.cached_snapshot_key = if routes.len() <= 1 && children.is_empty() {
+            snapshot_key
+        } else {
+            None
+        };
+        self.cached_snapshot_generation = self.generation;
         self.frame_routes = routes;
         self.finish_storage_restore().await?;
         Ok(&self.last_snapshot)
@@ -956,6 +1142,8 @@ impl ChromeTab {
             last_snapshot: placeholder_snap,
             frame_routes: Vec::new(),
             next_snapshot_frame_idx: 1,
+            cached_snapshot_key: None,
+            cached_snapshot_generation: 0,
             graph: placeholder_graph,
             shared,
             watcher,

@@ -13,6 +13,7 @@ default = []
 ws = ["dep:futures-util", "dep:tokio", "dep:tokio-tungstenite"]
 
 [dependencies]
+farsite-core.workspace = true
 farsite-proto.workspace = true
 futures-util = { workspace = true, optional = true }
 serde.workspace = true

@@ -102,6 +102,10 @@ pub struct ShotOptions {
     pub mask: Vec<SnapshotRef>,
     #[serde(default)]
     pub disable_animations: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<(u32, u32, u32, u32)>,
+    #[serde(default)]
+    pub omit_background: bool,
 }
 
 impl Default for ShotOptions {
@@ -122,6 +126,8 @@ impl Default for ShotOptions {
             interval_ms: None,
             mask: Vec::new(),
             disable_animations: false,
+            clip: None,
+            omit_background: false,
         }
     }
 }
@@ -141,7 +147,7 @@ pub struct DiffShotReport {
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PdfOptions {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +162,10 @@ pub struct PdfOptions {
     pub header_template: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footer_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_ranges: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
 }
 
 impl PdfOptions {
@@ -168,6 +178,8 @@ impl PdfOptions {
             margin: None,
             header_template: None,
             footer_template: None,
+            page_ranges: None,
+            scale: None,
         }
     }
 }

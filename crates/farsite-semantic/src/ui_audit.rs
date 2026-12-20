@@ -1,6 +1,6 @@
 //! Layout and live-rendering checks layered over the semantic snapshot.
 
-use crate::{SemanticGraph, audit_snapshot};
+use crate::{SemanticGraph, audit_keyboard_navigation, audit_snapshot};
 use farsite_proto::{PageSnapshot, Rect, SnapshotRef, WcagLevel};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -95,6 +95,17 @@ pub fn audit_ui(
         ));
     }
     let raw: HashMap<_, _> = snapshot.nodes.iter().map(|n| (n.id, n)).collect();
+    for item in audit_keyboard_navigation(snapshot) {
+        let rect = item
+            .target
+            .and_then(|target| raw.get(&target.node_id).and_then(|node| node.rect));
+        violations.push(violation(
+            &item.rule,
+            item.target.into_iter().collect(),
+            rect,
+            item.message,
+        ));
+    }
     let mut targets = HashMap::new();
     for region in graph.regions() {
         for node in &region.nodes {
@@ -241,5 +252,40 @@ mod tests {
         for rule in ["horizontal-overflow", "overlapping-targets", "clipped-text", "broken-image", "failed-font"] {
             assert!(report.violations.iter().any(|v| v.rule == rule));
         }
+    }
+
+    #[test]
+    fn reports_keyboard_navigation_findings() {
+        let mut positive = node(1, None, 5.0);
+        positive.attrs.push(("tabindex".into(), "5".into()));
+        let mut unreachable = node(2, None, 40.0);
+        unreachable.tag = "div".into();
+        let snapshot = PageSnapshot {
+            url: "x".into(),
+            title: "x".into(),
+            generation: 1,
+            tab_id: 0,
+            doc_epoch: 0,
+            engine: EngineKind::Chrome,
+            viewport: (100, 100),
+            frames: vec![],
+            nodes: vec![positive, unreachable],
+            dirty_ids: vec![],
+            removed_refs: vec![],
+            active_dialog: None,
+        };
+        let graph = SemanticGraph::from_snapshot(&snapshot, Default::default());
+        let report = audit_ui(&snapshot, &graph, &LiveUiProbe::default(), false);
+        let keyboard: Vec<_> = report
+            .violations
+            .iter()
+            .filter(|item| item.rule.ends_with("positive") || item.rule == "keyboard-unreachable")
+            .collect();
+        assert_eq!(keyboard.len(), 2);
+        assert!(
+            keyboard
+                .iter()
+                .all(|item| !item.targets.is_empty() && item.rect.is_some())
+        );
     }
 }

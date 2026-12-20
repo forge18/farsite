@@ -72,6 +72,9 @@ impl<'a> EngineTab<'a> {
     }
 
     pub async fn capture_shot(&mut self, opts: &ShotOptions) -> Result<ShotCapture, ActionDiagnostic> {
+        if opts.target_ref.is_some() && opts.clip.is_some() {
+            return Err(diag(DiagnosticCode::InvalidQuery, "--ref and --clip cannot be combined"));
+        }
         let tab_id = self.tab_id();
         let initial = self.snapshot();
         let mut options = opts.clone();
@@ -85,8 +88,18 @@ impl<'a> EngineTab<'a> {
         options.target_ref = opts.target_ref.map(qualify).transpose()?;
         options.mask = opts.mask.iter().copied().map(qualify).collect::<Result<_,_>>()?;
         let opts = &options;
+        let omit_background = opts.omit_background && matches!(self, Self::Chrome(_));
         if opts.disable_animations {
             self.eval_js(FREEZE_ANIMATIONS, None, Duration::from_millis(500)).await?;
+        }
+        if omit_background
+            && let Self::Chrome(tab) = self
+            && let Err(error) = tab.set_default_background_transparent(true).await
+        {
+            if opts.disable_animations {
+                let _ = self.eval_js(RESTORE_ANIMATIONS, None, Duration::from_millis(500)).await;
+            }
+            return Err(diag(DiagnosticCode::Detached, error.to_string()));
         }
         let capture_res = async {
             let mut frames = Vec::new();
@@ -111,13 +124,23 @@ impl<'a> EngineTab<'a> {
             }
             Ok::<_, ActionDiagnostic>((frames, annotated_count))
         }.await;
-        if opts.disable_animations {
-            let restore = self.eval_js(RESTORE_ANIMATIONS, None, Duration::from_millis(500)).await;
-            if capture_res.is_ok() {
-                restore?;
-            }
-        }
+        let animation_restore = if opts.disable_animations {
+            Some(self.eval_js(RESTORE_ANIMATIONS, None, Duration::from_millis(500)).await)
+        } else {
+            None
+        };
+        let background_restore = if omit_background {
+            if let Self::Chrome(tab) = self { Some(tab.set_default_background_transparent(false).await) } else { None }
+        } else {
+            None
+        };
         let (mut frames, annotated_count) = capture_res?;
+        if let Some(restore) = animation_restore {
+            restore?;
+        }
+        if let Some(restore) = background_restore {
+            restore.map_err(|error| diag(DiagnosticCode::Detached, error.to_string()))?;
+        }
         let frame_count = frames.len();
         let frame = if opts.filmstrip {
             compose_filmstrip(&frames, 320).map_err(|e| diag(DiagnosticCode::Detached, format!("filmstrip failed: {e}")))?
@@ -138,7 +161,7 @@ impl<'a> EngineTab<'a> {
             }
             Ok(snap.node_ref(target.node_id))
         };
-        let clip = opts.target_ref.map(|target| {
+        let target_clip = opts.target_ref.map(|target| {
             resolve_mask_rects(&snap, &[rebase(target)?]).map(|rects| rects[0])
         }).transpose()?;
         let live_masks = opts.mask.iter().copied().map(rebase).collect::<Result<Vec<_>,_>>()?;
@@ -148,13 +171,13 @@ impl<'a> EngineTab<'a> {
         // DOM rectangles are viewport-relative. Resolve live scroll, DPR, and document dimensions for every raster.
         let metrics = self.eval_js("JSON.stringify([devicePixelRatio,scrollX,scrollY,innerWidth,Math.max(document.documentElement.scrollWidth,innerWidth),Math.max(document.documentElement.scrollHeight,innerHeight)])", None, Duration::from_millis(500)).await.ok().and_then(|v| serde_json::from_str::<[f32; 6]>(&v).ok());
         let valid_metrics = metrics.filter(|m| m.iter().all(|v| v.is_finite()) && m[0] > 0.0 && m[3..].iter().all(|v| *v > 0.0));
-        if (!masks.is_empty() || clip.is_some()) && valid_metrics.is_none() {
+        if (!masks.is_empty() || target_clip.is_some() || opts.clip.is_some()) && valid_metrics.is_none() {
             return Err(diag(DiagnosticCode::Detached, "cannot resolve screenshot coordinate transform"));
         }
         let [dpr, scroll_x, scroll_y, viewport_width, document_width, document_height] = valid_metrics.unwrap_or([
             1.0, 0.0, 0.0, snap.viewport.0 as f32, snap.viewport.0 as f32, snap.viewport.1 as f32,
         ]);
-        let native_clip = clip.map(|mut rect| {
+        let native_clip = target_clip.map(|mut rect| {
             if matches!(self, Self::Chrome(_)) || opts.full_page {
                 rect.x += scroll_x;
                 rect.y += scroll_y;
@@ -163,7 +186,7 @@ impl<'a> EngineTab<'a> {
         }).or_else(|| (opts.full_page && matches!(self, Self::Chrome(_)) && valid_metrics.is_some()).then_some(
             Rect { x:0.0, y:0.0, width:document_width, height:document_height }
         ));
-        let (clip_x, clip_y, css_width) = if let Some(r) = clip.filter(|_| !webkit) {
+        let (clip_x, clip_y, css_width) = if let Some(r) = target_clip.filter(|_| !webkit) {
             (r.x,r.y,r.width)
         } else if opts.full_page {
             (-scroll_x,-scroll_y,document_width)
@@ -182,10 +205,18 @@ impl<'a> EngineTab<'a> {
         }
         annotate_frame_scaled(&mut frame, &targets, transform);
         mask_frame_rects_scaled(&mut frame, &masks, transform);
-        if let Some(rect) = clip.filter(|_| webkit) {
+        if let Some(rect) = target_clip.filter(|_| webkit) {
             let rect = transform.pixel_rect(rect, &frame)
                 .ok_or_else(|| diag(DiagnosticCode::Detached, "shot target is outside the image"))?;
             frame = crop_frame(&frame, rect).map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
+        }
+        if let Some((x, y, width, height)) = opts.clip {
+            let rect = Rect { x: x as f32, y: y as f32, width: width as f32, height: height as f32 };
+            let rect = transform.pixel_rect(rect, &frame)
+                .ok_or_else(|| diag(DiagnosticCode::InvalidQuery, "--clip is outside the captured image"))?;
+            frame = crop_frame(&frame, rect).map_err(|error| {
+                diag(DiagnosticCode::InvalidQuery, format!("invalid --clip: {error}"))
+            })?;
         }
         Ok((frame, targets.len()))
     }

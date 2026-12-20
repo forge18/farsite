@@ -34,6 +34,10 @@ struct EngineJob {
     reply: oneshot::Sender<IpcResponse>,
 }
 
+enum EngineExit {
+    Drained(oneshot::Sender<IpcResponse>),
+}
+
 pub struct DaemonServer {
     pub socket_path: PathBuf,
     tx: mpsc::UnboundedSender<EngineJob>,
@@ -83,19 +87,40 @@ impl DaemonServer {
                 local.block_on(&rt, async move {
                     let tick_period = config.reaper_interval.max(Duration::from_millis(50));
                     let state = Arc::new(DaemonState::new(config));
+                    crate::daemon_log::log_event(
+                        "INFO",
+                        &format!("daemon started: {}", sock_for_actor.display()),
+                    );
                     let mut jobs = JoinSet::new();
+                    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
                     let mut reaper: Option<JoinHandle<()>> = None;
                     let mut ticker = tokio::time::interval(tick_period);
                     ticker.tick().await;
-                    let mut stop_reply = None;
+                    let mut shutdown_reply = None;
+                    let mut drain_completed = false;
 
                     loop {
                         tokio::select! {
                             maybe_job = rx.recv() => {
                                 let Some(job) = maybe_job else { break };
                                 if matches!(job.request.request.command, IpcCommand::DaemonStop) {
-                                    stop_reply = Some(job.reply);
+                                    crate::daemon_log::log_event("INFO", "daemon stop requested");
+                                    shutdown_reply = Some((
+                                        job.reply,
+                                        IpcResponse::Text {
+                                            content: "farsite daemon stopped cleanly".into(),
+                                        },
+                                    ));
                                     break;
+                                }
+                                if let IpcCommand::DaemonDrain { timeout_ms } = &job.request.request.command {
+                                    let state = Arc::clone(&state);
+                                    let exit_tx = exit_tx.clone();
+                                    let timeout_ms = *timeout_ms;
+                                    jobs.spawn_local(async move {
+                                        run_drain(&state, timeout_ms, job.reply, exit_tx).await;
+                                    });
+                                    continue;
                                 }
                                 let state = Arc::clone(&state);
                                 jobs.spawn_local(async move {
@@ -105,6 +130,19 @@ impl DaemonServer {
                             _ = jobs.join_next(), if !jobs.is_empty() => {
                                 if let Some((pids, dirs)) = state.try_child_resources() {
                                     write_pid_record_in(&sock_for_actor, runtime_dir.as_deref(), pids, dirs);
+                                }
+                            }
+                            maybe_exit = exit_rx.recv() => {
+                                if let Some(EngineExit::Drained(reply)) = maybe_exit {
+                                    drain_completed = true;
+                                    shutdown_reply = Some((reply, IpcResponse::Json {
+                                        value: serde_json::json!({
+                                            "draining": true,
+                                            "drained": true,
+                                            "active_sessions": 0,
+                                        }),
+                                    }));
+                                    break;
                                 }
                             }
                             _ = ticker.tick() => {
@@ -125,17 +163,29 @@ impl DaemonServer {
                     }
 
                     rx.close();
-                    jobs.shutdown().await;
+                    if drain_completed {
+                        while jobs.join_next().await.is_some() {}
+                    } else {
+                        jobs.shutdown().await;
+                    }
                     if let Some(reaper) = reaper {
                         reaper.abort();
                         let _ = reaper.await;
                     }
                     state.shutdown().await;
-                    if let Some(reply) = stop_reply {
-                        let _ = reply.send(IpcResponse::Text { content: "farsite daemon stopped cleanly".into() });
-                    }
                     remove_pid_record_in(&sock_for_actor, runtime_dir.as_deref());
-                    let _ = std::fs::remove_file(&sock_for_actor);
+                    if let Err(error) = std::fs::remove_file(&sock_for_actor)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        crate::daemon_log::log_event(
+                            "ERROR",
+                            &format!("socket removal failed: {error}"),
+                        );
+                    }
+                    crate::daemon_log::log_event("INFO", "daemon shutdown complete");
+                    if let Some((reply, response)) = shutdown_reply {
+                        let _ = reply.send(response);
+                    }
                     let _ = shutdown_tx.send(true);
                 });
             }).inspect_err(|_| {
@@ -198,6 +248,20 @@ impl DaemonServer {
                 suggested_ref: None,
             },
         })
+    }
+
+    pub async fn shutdown(&self) {
+        let (reply, reply_rx) = oneshot::channel();
+        let _ = self.tx.send(EngineJob {
+            request: IpcRequest {
+                command: IpcCommand::DaemonStop,
+                options: Default::default(),
+            }
+            .into(),
+            reply,
+        });
+        let _ = reply_rx.await;
+        self.wait_shutdown().await;
     }
 }
 
@@ -371,6 +435,7 @@ fn protocol_version_error(request: &WireRequest) -> Option<IpcResponse> {
         || matches!(
             request.request.command,
             IpcCommand::DaemonStop | IpcCommand::DaemonStatus
+                | IpcCommand::DaemonDrain { .. } | IpcCommand::DaemonLogs { .. }
         )
     {
         return None;
@@ -396,6 +461,35 @@ fn error_response(code: DiagnosticCode, message: impl Into<String>) -> IpcRespon
     }
 }
 
+async fn run_drain(
+    state: &DaemonState,
+    timeout_ms: Option<u64>,
+    reply: oneshot::Sender<IpcResponse>,
+    exit_tx: mpsc::UnboundedSender<EngineExit>,
+) {
+    state.begin_drain();
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(timeout_ms.unwrap_or(30_000));
+    loop {
+        let active_sessions = state.session_count();
+        if active_sessions == 0 {
+            let _ = exit_tx.send(EngineExit::Drained(reply));
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = reply.send(IpcResponse::Json {
+                value: serde_json::json!({
+                    "draining": true,
+                    "drained": false,
+                    "active_sessions": active_sessions,
+                }),
+            });
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 async fn run_job(state: &DaemonState, mut job: EngineJob) {
     let WireRequest {
         mut request,
@@ -403,15 +497,17 @@ async fn run_job(state: &DaemonState, mut job: EngineJob) {
         timeout_ms,
         ..
     } = job.request;
-    if let Some(cwd) = caller_cwd {
-        crate::daemon::resolve_request_paths(&mut request, &cwd);
-    }
     request.options.timeout_ms = request.options.timeout_ms.or(timeout_ms);
-    let operation = state.dispatch_request(request);
+    let operation = state.dispatch_request_with_cwd(request, caller_cwd.as_deref());
     tokio::select! {
         biased;
         _ = job.reply.closed() => {}
-        response = operation => { let _ = job.reply.send(response); }
+        response = operation => {
+            if let IpcResponse::Error { diagnostic } = &response {
+                crate::daemon_log::log_event("ERROR", &format!("request failed: {:?}", diagnostic.code));
+            }
+            let _ = job.reply.send(response);
+        }
     }
 }
 
@@ -441,6 +537,8 @@ mod tests {
         );
         assert!(protocol_version_error(&wire(IpcCommand::DaemonStatus, 1)).is_none());
         assert!(protocol_version_error(&wire(IpcCommand::DaemonStop, 1)).is_none());
+        assert!(protocol_version_error(&wire(IpcCommand::DaemonDrain { timeout_ms: None }, 1)).is_none());
+        assert!(protocol_version_error(&wire(IpcCommand::DaemonLogs { lines: None }, 1)).is_none());
     }
 
     #[tokio::test]

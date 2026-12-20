@@ -61,11 +61,11 @@ async fn dispatch_unified(
         IpcCommand::Storage { scope, op } => {
             Some(storage::dispatch_storage(session, engine, *scope, op, &req.options).await)
         }
-        IpcCommand::StorageStateSave { path } => {
-            Some(storage::dispatch_storage_state_save(session, engine, path).await)
+        IpcCommand::StorageStateSave { path, encrypt } => {
+            Some(storage::dispatch_storage_state_save(session, engine, path, *encrypt).await)
         }
         IpcCommand::Pdf(_) | IpcCommand::DiffShot { .. } | IpcCommand::Probe(_) | IpcCommand::Media { .. } => {
-            capture::dispatch_capture_cmd(session, engine, req, sem_opts).await
+            Box::pin(capture::dispatch_capture_cmd(session, engine, req, sem_opts)).await
         }
         IpcCommand::Har { .. }
         | IpcCommand::ScanJs { .. }
@@ -76,8 +76,9 @@ async fn dispatch_unified(
         | IpcCommand::Bidi { .. }
         | IpcCommand::Workers
         | IpcCommand::WorkerEval { .. }
+        | IpcCommand::Extension { .. }
         | IpcCommand::Env { .. }
-        | IpcCommand::Cassette { .. } => net::dispatch_net_cmd(session, engine, req).await,
+        | IpcCommand::Cassette { .. } => Box::pin(net::dispatch_net_cmd(session, engine, req)).await,
         IpcCommand::Map
         | IpcCommand::Zoom { .. }
         | IpcCommand::Find(_)
@@ -98,9 +99,10 @@ async fn dispatch_unified(
         | IpcCommand::DomInspect { .. }
         | IpcCommand::Perf
         | IpcCommand::Diag
+        | IpcCommand::Tail { .. }
         | IpcCommand::Scene { .. }
         | IpcCommand::Coverage { .. } => {
-            inspect::dispatch_inspect_cmd(session, engine, req, sem_opts).await
+            Box::pin(inspect::dispatch_inspect_cmd(session, engine, req, sem_opts)).await
         }
         IpcCommand::Window { .. }
         | IpcCommand::Mouse { .. }
@@ -117,6 +119,7 @@ async fn dispatch_unified(
         | IpcCommand::Speech { .. }
         | IpcCommand::Attach { .. }
         | IpcCommand::Detach { .. }
+        | IpcCommand::Goto { .. }
         | IpcCommand::Back
         | IpcCommand::Forward
         | IpcCommand::Reload
@@ -137,9 +140,9 @@ async fn dispatch_unified(
         | IpcCommand::Collect { .. }
         | IpcCommand::ExportRecipe { .. }
         | IpcCommand::Replay { .. } => {
-            interact::dispatch_interact_cmd(
+            Box::pin(interact::dispatch_interact_cmd(
                 session, engine, req, sem_opts, settle_timeout, max_tabs, default_viewport,
-            ).await
+            )).await
         }
         _ => None,
     }
@@ -210,9 +213,7 @@ pub fn prepare_batch_step(
             options.state_path = step.options.state_path.or(options.state_path);
             options.proxy = step.options.proxy.or(options.proxy);
             options.mask_untrusted |= step.options.mask_untrusted;
-            if step.options.http_policy != farsite_proto::HttpPolicy::default() {
-                options.http_policy = step.options.http_policy;
-            }
+            options.http_policy.restrict_with(&step.options.http_policy);
             options.engine = step.options.engine.unwrap_or(options.engine);
             options.dry_run |= step.options.dry_run;
             options.confirm_writes |= step.options.confirm_writes;
@@ -473,7 +474,7 @@ mod tests {
             options: BatchStepOptions { engine: Some(EngineKind::Chrome), ..Default::default() },
         });
         let prepared = prepare_batch_step(global, &base).unwrap();
-        assert!(matches!(prepared.command, IpcCommand::SessionList));
+        assert!(matches!(prepared.command, IpcCommand::SessionList { .. }));
         assert_eq!(prepared.options.engine, EngineKind::Chrome);
         let mut shot_json = serde_json::to_value(IpcCommand::Shot(Default::default())).unwrap();
         shot_json["out"] = json!("b.png");
@@ -489,8 +490,8 @@ mod tests {
     #[test]
     fn plain_batch_commands_use_the_same_typed_preparation() {
         let base = RequestOptions { engine: EngineKind::Chrome, session: Some("demo".into()), ..Default::default() };
-        let prepared = prepare_batch_step(IpcCommand::SessionList, &base).unwrap();
-        assert!(matches!(prepared.command, IpcCommand::SessionList));
+        let prepared = prepare_batch_step(IpcCommand::SessionList { owner: None }, &base).unwrap();
+        assert!(matches!(prepared.command, IpcCommand::SessionList { .. }));
         assert_eq!(prepared.options.engine, EngineKind::Chrome);
         assert_eq!(prepared.options.session.as_deref(), Some("demo"));
     }

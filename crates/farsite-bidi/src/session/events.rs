@@ -900,6 +900,7 @@ async fn track_realm(bidi: &BidiConnection, shared: &SharedBidiState, mut params
     };
     if owned {
         params["id"] = json!(id);
+        params["worker_id"] = json!(id);
         shared.realms.lock().await.insert(id, params);
     }
 }
@@ -944,6 +945,7 @@ pub(super) async fn discover_shared_workers(
         {
             let mut info = worker.clone();
             info["id"] = json!(id);
+            info["worker_id"] = json!(id);
             tracked.insert(id.to_owned(), info);
         }
     }

@@ -34,7 +34,10 @@ pub async fn apply_session_policy_and_transport(
         farsite_proto::EngineKind::Webkit => !session.webkit_tabs.is_empty(),
     };
     if has_existing_tabs
-        && (opts.proxy.is_some() || !opts.proxy_bypass.is_empty() || opts.ignore_https_errors)
+        && (opts.proxy.is_some()
+            || !opts.proxy_bypass.is_empty()
+            || opts.ignore_https_errors
+            || !opts.client_certificates.is_empty())
         && (!matches!(req.command, farsite_proto::IpcCommand::Open { .. }
             | farsite_proto::IpcCommand::Tab { op: farsite_proto::TabOp::New { .. } })
             || opts.engine == farsite_proto::EngineKind::Webkit)
@@ -43,18 +46,8 @@ pub async fn apply_session_policy_and_transport(
             "proxy and TLS settings require opening a tab on a new browser host"));
     }
     let mut policy = session.net.policy();
-    for origin in &opts.http_policy.allow_origins {
-        if !policy.allow_origins.contains(origin) {
-            policy.allow_origins.push(origin.clone());
-        }
-    }
-    for origin in &opts.http_policy.block_origins {
-        if !policy.block_origins.contains(origin) {
-            policy.block_origins.push(origin.clone());
-        }
-    }
-    policy.read_only_http |= opts.http_policy.read_only_http;
-    policy.gate_mutations |= opts.http_policy.gate_mutations || opts.confirm_writes;
+    policy.restrict_with(&opts.http_policy);
+    policy.gate_mutations |= opts.confirm_writes;
     session.net.set_policy(policy.clone());
     if !policy.is_empty() {
         for tab in session.chrome_tabs.values() {
@@ -178,9 +171,7 @@ pub fn resolve_open_profile(
 
 /// Best-effort load of `--state <auth.json>` for initial tab open.
 pub fn load_optional_storage_state(state_path: Option<&str>) -> Option<BrowserStorageState> {
-    state_path
-        .and_then(|p| std::fs::read_to_string(farsite_proto::normalize_os_path(p)).ok())
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+    load_optional_storage_state_checked(state_path).ok().flatten()
 }
 
 /// Construct a local, intercepted document on the destination origin. Only use
@@ -237,7 +228,9 @@ pub(crate) fn load_optional_storage_state_checked(
         let norm = farsite_proto::normalize_os_path(path);
         let raw = std::fs::read_to_string(&norm)
             .map_err(|e| bridge_diag(DiagnosticCode::Detached, format!("read storage state '{path}': {e}")))?;
-        serde_json::from_str(&raw)
+        let plain = crate::vault::decrypt_storage_state_if_encrypted(&raw)
+            .map_err(|e| bridge_diag(DiagnosticCode::Detached, format!("decrypt storage state '{path}': {e}")))?;
+        serde_json::from_str(&plain)
             .map_err(|e| bridge_diag(DiagnosticCode::Detached, format!("parse storage state '{path}': {e}")))
     }).transpose()
 }

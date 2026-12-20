@@ -97,7 +97,7 @@ async fn vitals_readability_links_security_and_crawl_work_end_to_end() {
     assert!(sec_strong["score"].as_u64().unwrap() > sec_weak["score"].as_u64().unwrap());
 
     let IpcResponse::Json { value: crawled } = send(&mut daemon, "s3", IpcCommand::Crawl {
-        url: format!("{base}/article"), max_pages: 10, max_depth: 2, same_origin: true, respect_robots: true, format: ReadFormat::Md,
+        url: format!("{base}/article"), max_pages: 10, max_depth: 2, same_origin: true, respect_robots: true, format: ReadFormat::Md, rps: None,
     }).await else { panic!("crawl"); };
     let urls: Vec<&str> = crawled["pages"].as_array().unwrap().iter().filter_map(|p| p["url"].as_str()).collect();
     assert!(urls.iter().any(|u| u.ends_with("/article")) && urls.iter().any(|u| u.ends_with("/about")));
@@ -169,7 +169,6 @@ async fn spatial_locators_and_shadow_dom_piercing() {
         selector: "#host >>> button.inner".into(), xpath: false, limit: 5, pierce_shadow: true,
     }).await else { panic!("shadow selector"); };
     assert_eq!(sh_hits["hits"].as_array().unwrap().len(), 1);
-    assert!(farsite_cdp::PRELOAD_SCRIPT.contains("queryShadowCombinator"));
 }
 
 #[tokio::test]

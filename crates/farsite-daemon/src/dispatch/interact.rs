@@ -7,19 +7,48 @@ use crate::js_shims::{
     build_tag_inject_js, sw_js_expression, ws_js_expression,
 };
 use crate::page_audit::{heal_adaptive_target, record_adaptive_target};
+use crate::profiles::{resolve_device_preset, supported_device_presets};
 use crate::session_state::Session;
 use crate::speech::{build_speech_emit_js, synthesize_speech_wav};
 use crate::trace::{export_recipe_to_path, record_step_from_graph, replay_recipe_from_path};
 use crate::widgets::{
-    clear_blocking_overlays, execute_collect_detailed, execute_fill_with_popups, execute_pick_with_popups, execute_set_date_with_popups,
+    clear_blocking_overlays, collect_list_items_from_snapshot, execute_collect_detailed,
+    execute_fill_with_popups, execute_pick_with_popups, execute_set_date_with_popups, CollectReport,
 };
 use farsite_proto::{
-    DiagnosticCode, EngineKind, InitScriptOp, IpcCommand, IpcRequest, IpcResponse, SnapshotRef,
+    ActionOp, DiagnosticCode, EmulateConfig, EngineKind, InitScriptOp, IpcCommand, IpcRequest, IpcResponse,
+    NodeState, SnapshotRef,
 };
 use farsite_runtime::KeyDispatchMode;
 use farsite_semantic::{SemanticOptions, compute_diff_from_snapshot};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
+
+fn overlay_emulate_config(mut base: EmulateConfig, overrides: &EmulateConfig) -> EmulateConfig {
+    base.viewport = overrides.viewport.or(base.viewport);
+    base.dpr = overrides.dpr.or(base.dpr);
+    base.is_mobile = overrides.is_mobile.or(base.is_mobile);
+    base.has_touch = overrides.has_touch.or(base.has_touch);
+    base.user_agent = overrides.user_agent.clone().or(base.user_agent);
+    base.locale = overrides.locale.clone().or(base.locale);
+    base.timezone = overrides.timezone.clone().or(base.timezone);
+    base.geolocation = overrides.geolocation.or(base.geolocation);
+    base.offline = overrides.offline.or(base.offline);
+    base.landscape = overrides.landscape.or(base.landscape);
+    base.color_scheme = overrides.color_scheme.clone().or(base.color_scheme);
+    base.reduced_motion = overrides.reduced_motion.or(base.reduced_motion);
+    base.throttle = overrides.throttle.clone().or(base.throttle);
+    if !overrides.grant_permissions.is_empty() {
+        base.grant_permissions.clone_from(&overrides.grant_permissions);
+    }
+    base.clear_permissions = overrides.clear_permissions;
+    base.prefers_contrast = overrides.prefers_contrast.clone().or(base.prefers_contrast);
+    base.forced_colors = overrides.forced_colors.clone().or(base.forced_colors);
+    base.media = overrides.media.clone().or(base.media);
+    base.cpu_throttle = overrides.cpu_throttle.or(base.cpu_throttle);
+    base
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch_interact_cmd(
@@ -295,6 +324,18 @@ pub(super) async fn dispatch_interact_cmd(
                 Err(d) => IpcResponse::Error { diagnostic: d },
             },
         ),
+        IpcCommand::Goto { url } => {
+            let mut tab = match EngineTab::from_session(session, engine) {
+                Ok(t) => t,
+                Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
+            };
+            Some(
+                match tab.navigate_to(url, settle_timeout, sem_opts).await {
+                    Ok(map) => IpcResponse::Map(map),
+                    Err(d) => IpcResponse::Error { diagnostic: d },
+                },
+            )
+        }
         IpcCommand::Back | IpcCommand::Forward | IpcCommand::Reload => {
             let delta = match req.command {
                 IpcCommand::Back => -1,
@@ -376,16 +417,35 @@ pub(super) async fn dispatch_interact_cmd(
             }
         }),
         IpcCommand::Emulate(cfg) => {
+            let resolved = if let Some(name) = cfg.device.as_deref() {
+                let Some(mut profile) = resolve_device_preset(name) else {
+                    return Some(IpcResponse::Error {
+                        diagnostic: diag(
+                            DiagnosticCode::InvalidQuery,
+                            format!(
+                                "unknown device preset '{name}'; supported presets: {}",
+                                supported_device_presets().join(", ")
+                            ),
+                        ),
+                    });
+                };
+                if let Some(landscape) = cfg.landscape {
+                    profile.set_landscape(landscape);
+                }
+                overlay_emulate_config(profile.to_emulate_config(), cfg)
+            } else {
+                cfg.clone()
+            };
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            let status = tab.emulation_status(cfg);
+            let status = tab.emulation_status(&resolved);
             if status["emulated"] == false {
                 return Some(IpcResponse::Json { value: status });
             }
             // Do not install marker variables that claim to emulate unsupported fields.
-            let mut supported = serde_json::to_value(cfg).expect("emulation serializes");
+            let mut supported = serde_json::to_value(&resolved).expect("emulation serializes");
             if let Some(fields) = supported.as_object_mut() {
                 for name in status["unsupported"].as_array().into_iter().flatten() {
                     if let Some(name) = name.as_str() {
@@ -540,14 +600,93 @@ pub(super) async fn dispatch_interact_cmd(
             })
         }
 
-        IpcCommand::Collect { list, limit, out, format, schema } => {
+        IpcCommand::Collect { list, limit, out, format, schema, scroll_all, next_ref, max_pages } => {
             let mut popups = Vec::new();
             let result = {
                 let mut tab = match EngineTab::from_session(session, engine) {
                     Ok(t) => t,
                     Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
                 };
-                execute_collect_detailed(&mut tab, *list, *limit, settle_timeout, sem_opts, &mut popups).await
+                if !scroll_all && next_ref.is_none() {
+                    let allow_mutate = !req.options.dry_run && !req.options.confirm_writes;
+                    execute_collect_detailed(&mut tab, *list, *limit, settle_timeout, sem_opts, allow_mutate, &mut popups).await
+                } else {
+                    async {
+                        let initial = tab.snapshot();
+                        let (next_role, next_name) = if let Some(target) = next_ref {
+                            let Some(node) = initial.nodes.iter().find(|node| node.id == target.node_id)
+                                .filter(|_| target.matches_snapshot(&initial)) else {
+                                return Err(diag(DiagnosticCode::StaleRef, format!("stale next ref {target}")));
+                            };
+                            (Some(node.role.clone()), Some(node.name.as_deref().unwrap_or(&node.text).trim().to_string()))
+                        } else { (None, None) };
+                        let max_items = limit.unwrap_or(50);
+                        if max_items == 0 {
+                            return Ok(CollectReport { items: Vec::new(), pages_traversed: 0, complete: false, stop_reason: "item_limit" });
+                        }
+                        let mut items = Vec::new();
+                        let mut seen = HashSet::new();
+                        let mut pages = 0;
+                        let mut complete = false;
+                        let mut stop_reason = "page_limit";
+                        for page in 0..max_pages.unwrap_or(10).clamp(1, 50) {
+                            tab.refresh_snapshot_checked(sem_opts).await?;
+                            let snapshot = tab.snapshot();
+                            let rows = collect_list_items_from_snapshot(&snapshot, tab.graph(), *list)?;
+                            pages = page + 1;
+                            let before = items.len();
+                            for item in rows {
+                                let key = serde_json::to_string(&item).unwrap_or_default();
+                                if seen.insert(key) {
+                                    items.push(item);
+                                    if items.len() == max_items {
+                                        complete = false;
+                                        stop_reason = "item_limit";
+                                        return Ok(CollectReport { items, pages_traversed: pages, complete, stop_reason });
+                                    }
+                                }
+                            }
+                            if items.len() == before {
+                                complete = false;
+                                stop_reason = "no_progress";
+                                break;
+                            }
+                            if *scroll_all {
+                                let Some(root) = tab.graph().region_entry(*list).map(|entry| entry.raw_node_id) else {
+                                    return Err(diag(DiagnosticCode::Detached, format!("list region {list} disappeared")));
+                                };
+                                let (frame, local_id) = farsite_runtime::split_frame_node_id(root);
+                                let expression = format!(r#"(()=>{{const root=globalThis.__farsiteNodeById({local_id});if(!root)return JSON.stringify({{moved:false}});const wait=moved=>moved?new Promise(r=>requestAnimationFrame(()=>setTimeout(()=>r(JSON.stringify({{moved:true}})),0))):JSON.stringify({{moved:false}});const can=e=>e.clientHeight>0&&e.scrollHeight>e.clientHeight+1&&/auto|scroll|overlay/.test(getComputedStyle(e).overflowY);let el=root;while(el&&el!==document.body&&el!==document.documentElement&&!can(el))el=el.parentElement;if(!el||el===document.body||el===document.documentElement)el=Array.from(root.querySelectorAll('*')).find(can);if(el){{const before=el.scrollTop;el.scrollBy(0,Math.max(el.clientHeight,1));return wait(el.scrollTop>before)}}const before=window.scrollY;window.scrollBy(0,Math.max(window.innerHeight,1));return wait(window.scrollY>before)}})()"#);
+                                let raw = tab.eval_js(&expression, Some(frame), settle_timeout).await?;
+                                let moved = serde_json::from_str::<Value>(&raw).ok().and_then(|value| value["moved"].as_bool()).unwrap_or(false);
+                                if !moved {
+                                    complete = true;
+                                    stop_reason = "end_of_list";
+                                    break;
+                                }
+                                tab.settle(settle_timeout).await?;
+                            } else if let (Some(role), Some(name)) = (&next_role, &next_name) {
+                                let next = tab.snapshot().nodes.into_iter().find(|node| {
+                                    node.role == *role
+                                        && node.name.as_deref().unwrap_or(&node.text).trim() == name
+                                        && !node.states.contains(&NodeState::Disabled)
+                                        && node.attr("disabled").is_none()
+                                        && node.attr("aria-disabled").is_none_or(|value| !value.eq_ignore_ascii_case("true"))
+                                });
+                                let Some(next) = next else {
+                                    complete = true;
+                                    stop_reason = "end_of_list";
+                                    break;
+                                };
+                                let action = ActionOp::Click { modifiers: Vec::new(), force: false, trial: false, button: None, click_count: None };
+                                let outcome = tab.act(tab.snapshot().node_ref(next.id), &action, settle_timeout, sem_opts).await?;
+                                popups.extend(outcome.popups);
+                                tab.settle(settle_timeout).await?;
+                            }
+                        }
+                        Ok(CollectReport { items, pages_traversed: pages, complete, stop_reason })
+                    }.await
+                }
             };
             let popup = EngineTab::open_popup_targets(session, popups, max_tabs, default_viewport).await;
             Some(match result {
@@ -724,12 +863,43 @@ pub(crate) async fn dispatch_act(
         }
         let rec = record_step_from_graph(&tab.url(), tab.graph(), target, action);
         match tab.act(target, action, settle_timeout, sem_opts).await {
-            Ok(out) => (opener_tab_id, rec, out),
-            Err(d) => return IpcResponse::Error { diagnostic: d },
+            Ok(out) => Ok((opener_tab_id, rec, out)),
+            Err(d) => Err((opener_tab_id, d)),
         }
     };
 
-    let (opener_tab_id, rec, mut out) = outcome;
+    let (opener_tab_id, rec, mut out) = match outcome {
+        Ok(ok) => ok,
+        Err((tab_id, d))
+            if d.code == DiagnosticCode::Detached
+                && session.has_popup_opener(engine, tab_id) =>
+        {
+            // Self-closing OAuth/SSO popup: clean up the closed popup and return focus to its opener.
+            let _ = session.close_tab(engine, Some(tab_id)).await;
+            if let Ok(mut opener_tab) = EngineTab::from_session(session, engine) {
+                let _ = opener_tab.refresh_snapshot_checked(sem_opts).await;
+                let url = opener_tab.url();
+                let generation = opener_tab.generation();
+                let diff = farsite_proto::SemanticDiff {
+                    from_gen: generation,
+                    to_gen: generation,
+                    url_changed: Some(url),
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    updated: Vec::new(),
+                    dialogs_opened: Vec::new(),
+                    errors_appeared: Vec::new(),
+                    focused: None,
+                    popup_opened: None,
+                    expectations: Vec::new(),
+                    no_effect: false,
+                };
+                return IpcResponse::Diff { diff, diagnostic: None };
+            }
+            return IpcResponse::Error { diagnostic: d };
+        }
+        Err((_, d)) => return IpcResponse::Error { diagnostic: d },
+    };
     if let Some(mut step) = rec
         && out.diagnostic.is_none()
         && let Ok(tab) = EngineTab::from_session(session, engine)

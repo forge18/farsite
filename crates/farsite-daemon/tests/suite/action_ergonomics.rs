@@ -3,12 +3,12 @@ use farsite_daemon::widgets::{
     DateTarget, collect_list_items_from_snapshot, find_date_target, find_option_ref,
     find_overlay_dismiss_ref, find_pagination_trigger_ref,
 };
-use farsite_daemon::{DaemonConfig, DaemonState};
 use farsite_proto::{
     EngineKind, PageSnapshot, RawNode, Rect, RegionId, SnapshotRef,
 };
 use farsite_scan::{CapturedApiExchange, synthesize_api_actions_from_exchanges};
 use farsite_semantic::{SemanticGraph, SemanticOptions};
+use crate::common::standalone_daemon;
 use farsite_testkit::{TestSandbox, start_http_server};
 
 use farsite_proto::{ActionOp, FindQuery, IpcCommand, IpcRequest, IpcResponse, RequestOptions};
@@ -109,12 +109,8 @@ fn engine_agnostic_shadow_api_synthesizer_merges_network_and_js() {
 
 #[tokio::test]
 async fn isolated_sandbox_daemon_constructs_cleanly() {
-    let sb = TestSandbox::new("phase9_5_unit");
-    let daemon = DaemonState::new(DaemonConfig {
-        runtime_dir: Some(sb.path().join("runtime")),
-        chrome_disk_cache_dir: Some(sb.path().join("chrome-cache")),
-        ..DaemonConfig::default()
-    });
+    let sb = TestSandbox::new("isolated-daemon");
+    let daemon = standalone_daemon(&sb);
     daemon.shutdown().await;
 }
 
@@ -199,7 +195,7 @@ const PARITY_HTML: &str = r#"<!doctype html>
 
 async fn open_parity_page() -> (SessionGuard, RequestOptions, farsite_proto::RegionMap) {
     let base = start_parity_server().await;
-    let mut daemon = shared_daemon("phase9_5_live_chrome").await;
+    let mut daemon = shared_daemon("action-ergonomics-live").await;
     let mut opts = RequestOptions {
         engine: EngineKind::Chrome,
         session: Some("chrome-parity".into()),
@@ -286,12 +282,27 @@ async fn chrome_parity_collect_list() {
         .unwrap_or(RegionId(0));
     let IpcResponse::Json { value } = daemon
         .handle_request(IpcRequest {
-            command: IpcCommand::Collect { list: main_region, limit: Some(10), out: None, format: None, schema: None },
+            command: IpcCommand::Collect { list: main_region, limit: Some(10), out: None, format: None, schema: None, scroll_all: false, next_ref: None, max_pages: None },
             options: opts.clone(),
         })
         .await
     else { panic!("expected Json from Chrome collect"); };
     assert_eq!(value["count"], 3);
+}
+
+#[tokio::test]
+async fn chrome_collect_traverses_pages_and_virtual_rows() {
+    let _sandbox = TestSandbox::new("collect-traversal");
+    let (mut daemon, opts, map) = open_parity_page().await;
+    let region = map.regions.iter().find(|r| r.kind == farsite_proto::RegionKind::Main).unwrap().id;
+    let request = |next_ref, scroll_all| IpcRequest { command: IpcCommand::Collect { list: region, limit: Some(10), out: None, format: None, schema: None, scroll_all, next_ref, max_pages: Some(4) }, options: opts.clone() };
+    let next = find_first_ref(&mut daemon, &opts, "Load More").await;
+    let IpcResponse::Json { value } = daemon.handle_request(request(Some(next), false)).await else { panic!("expected paginated collect"); };
+    assert_eq!(value["items"], serde_json::json!(["One", "Two", "Three"]));
+    assert_eq!(value["pages_traversed"], 2);
+    let _ = daemon.handle_request(IpcRequest { command: IpcCommand::Eval { expression: "(()=>{const l=document.querySelector('#items');l.style.cssText='height:20px;overflow:auto';l.innerHTML='<li data-index=0>Virtual 1</li><li data-index=1>Virtual 2</li>';let p=0;l.addEventListener('scroll',()=>{if(p++===0)l.innerHTML='<li data-index=2>Virtual 3</li><li data-index=3>Virtual 4</li>'})})()".into() }, options: opts.clone() }).await;
+    let IpcResponse::Json { value } = daemon.handle_request(request(None, true)).await else { panic!("expected virtualized collect"); };
+    assert_eq!(value["items"], serde_json::json!(["Virtual 1", "Virtual 2", "Virtual 3", "Virtual 4"]));
 }
 
 #[tokio::test]
@@ -319,7 +330,7 @@ async fn chrome_parity_shadow_api() {
 
 #[tokio::test]
 async fn chrome_recipe_record_export_and_replay() {
-    let sb = TestSandbox::new("phase9_5_recipe");
+    let sb = TestSandbox::new("recipe-ergonomics");
     let (mut daemon, opts, _) = open_parity_page().await;
     // Record Act -> ExportRecipe -> Replay on Chrome.
     let btn_ref = find_first_ref(&mut daemon, &opts, "Count").await;

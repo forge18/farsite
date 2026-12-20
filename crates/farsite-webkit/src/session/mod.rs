@@ -13,6 +13,7 @@ mod network;
 mod webdriver;
 
 use crate::inspector::PageSettings;
+use crate::launcher::parse_proxy;
 use crate::transport::{WebDriverClient, WebKitError};
 use farsite_net::MockRule;
 use farsite_proto::{
@@ -131,26 +132,33 @@ impl WebKitTab {
             client
         };
         let page = if client.inspector.is_some() {
+            let proxy_settings = parse_proxy(proxy)?;
             let mut upstream = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(30))
                 .danger_accept_invalid_certs(ignore_https_errors);
-            if let Some(proxy) = proxy {
-                let url = if proxy.contains("://") {
-                    proxy.to_string()
-                } else {
-                    format!("http://{proxy}")
-                };
-                upstream = upstream.proxy(
-                    reqwest::Proxy::all(url).map_err(|e| WebKitError::Transport(e.to_string()))?,
-                );
+            if let Some(proxy) = &proxy_settings {
+                let mut upstream_proxy = reqwest::Proxy::all(&proxy.server)
+                    .map_err(|e| WebKitError::Transport(e.to_string()))?;
+                if let Some((username, password)) = &proxy.credentials {
+                    upstream_proxy = upstream_proxy.basic_auth(username, password);
+                }
+                upstream = upstream.proxy(upstream_proxy);
+            }
+            let mut headers = extra_headers.to_vec();
+            if let Some(authorization) = proxy_settings
+                .as_ref()
+                .and_then(|settings| settings.authorization.as_ref())
+            {
+                headers.retain(|(name, _)| !name.eq_ignore_ascii_case("proxy-authorization"));
+                headers.push(("Proxy-Authorization".into(), authorization.clone()));
             }
             let settings = PageSettings {
                 viewport,
                 bootstrap: bootstrap_script(init_scripts),
                 policy: http_policy.clone(),
                 routes: farsite_net::RouteInterceptor::from_rules(mocks.clone()),
-                headers: extra_headers.to_vec(),
+                headers,
                 auth_origin: reqwest::Url::parse(url)
                     .ok()
                     .map(|u| u.origin().ascii_serialization()),
@@ -162,7 +170,13 @@ impl WebKitTab {
             };
             Some(
                 client
-                    .open_page(settings, ignore_https_errors, proxy)
+                    .open_page(
+                        settings,
+                        ignore_https_errors,
+                        proxy_settings
+                            .as_ref()
+                            .map(|settings| settings.server.as_str()),
+                    )
                     .await?,
             )
         } else {
@@ -367,13 +381,24 @@ impl WebKitTab {
             let headers: serde_json::Map<String, Value> = self
                 .extra_headers
                 .iter()
-                .filter(|(k, _)| !k.eq_ignore_ascii_case("authorization"))
+                .filter(|(k, _)| {
+                    !k.eq_ignore_ascii_case("authorization")
+                        && !k.eq_ignore_ascii_case("proxy-authorization")
+                })
                 .map(|(k, v)| (k.clone(), json!(v)))
                 .collect();
             {
                 let mut state = page.state.lock().unwrap();
                 state.settings.policy = self.http_policy.clone();
+                let proxy_authorization = state
+                    .settings
+                    .headers
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("proxy-authorization"))
+                    .cloned()
+                    .collect::<Vec<_>>();
                 state.settings.headers = self.extra_headers.clone();
+                state.settings.headers.extend(proxy_authorization);
             }
             page.target("Network.setExtraHTTPHeaders", json!({"headers":headers}))
                 .await?;

@@ -264,6 +264,340 @@ pub(crate) fn spawn(
     Ok((child, parent_read, parent_write))
 }
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn spawn(
+    program: &std::path::Path,
+    args: &[&str],
+) -> Result<(WindowsChild, std::fs::File, std::fs::File), WebKitError> {
+    use std::ffi::{OsStr, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    type Handle = *mut c_void;
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: Handle,
+        inherit: i32,
+    }
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        reserved: *mut u16,
+        desktop: *mut u16,
+        title: *mut u16,
+        x: u32,
+        y: u32,
+        x_size: u32,
+        y_size: u32,
+        x_chars: u32,
+        y_chars: u32,
+        fill_attribute: u32,
+        flags: u32,
+        show_window: u16,
+        reserved_size: u16,
+        reserved_data: *mut u8,
+        stdin: Handle,
+        stdout: Handle,
+        stderr: Handle,
+    }
+    #[repr(C)]
+    struct ProcessInformation {
+        process: Handle,
+        thread: Handle,
+        process_id: u32,
+        thread_id: u32,
+    }
+    #[allow(non_snake_case)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreatePipe(
+            read: *mut Handle,
+            write: *mut Handle,
+            attributes: *mut SecurityAttributes,
+            size: u32,
+        ) -> i32;
+        fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+        fn CreateProcessW(
+            application: *const u16,
+            command: *mut u16,
+            process_attributes: *mut SecurityAttributes,
+            thread_attributes: *mut SecurityAttributes,
+            inherit_handles: i32,
+            flags: u32,
+            environment: *const c_void,
+            directory: *const u16,
+            startup: *mut StartupInfoW,
+            information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+        fn TerminateProcess(process: Handle, code: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn wide(value: &OsStr) -> Vec<u16> {
+        value.encode_wide().chain(Some(0)).collect()
+    }
+    fn quoted(value: &OsStr) -> Vec<u16> {
+        let value: Vec<u16> = value.encode_wide().collect();
+        let mut result = vec![b'"' as u16];
+        let mut slashes = 0usize;
+        for unit in value {
+            if unit == b'\\' as u16 {
+                slashes += 1;
+            } else if unit == b'"' as u16 {
+                result.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2 + 1));
+                result.push(unit);
+                slashes = 0;
+            } else {
+                result.extend(std::iter::repeat_n(b'\\' as u16, slashes));
+                result.push(unit);
+                slashes = 0;
+            }
+        }
+        result.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2));
+        result.push(b'"' as u16);
+        result
+    }
+
+    let mut attributes = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: std::ptr::null_mut(),
+        inherit: 1,
+    };
+    let (mut child_read, mut parent_write) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let (mut parent_read, mut child_write) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: output pointers refer to writable HANDLE values and the attributes remain alive.
+    if unsafe { CreatePipe(&mut child_read, &mut parent_write, &mut attributes, 0) } == 0 {
+        return Err(WebKitError::Launch(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    // SAFETY: CreatePipe returned owned handles; wrap them before creating the second pipe.
+    let child_read = unsafe { OwnedHandle::from_raw_handle(child_read) };
+    let parent_write = unsafe { OwnedHandle::from_raw_handle(parent_write) };
+    // SAFETY: output pointers refer to writable HANDLE values and the attributes remain alive.
+    if unsafe { CreatePipe(&mut parent_read, &mut child_write, &mut attributes, 0) } == 0 {
+        return Err(WebKitError::Launch(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    let parent_read = unsafe { OwnedHandle::from_raw_handle(parent_read) };
+    let child_write = unsafe { OwnedHandle::from_raw_handle(child_write) };
+    // SAFETY: these handle values are owned, and only the child ends should be inherited.
+    if unsafe {
+        SetHandleInformation(
+            child_read.as_raw_handle() as Handle,
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    } == 0
+        || unsafe {
+            SetHandleInformation(
+                child_write.as_raw_handle() as Handle,
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        } == 0
+        || unsafe {
+            SetHandleInformation(
+                parent_write.as_raw_handle() as Handle,
+                HANDLE_FLAG_INHERIT,
+                0,
+            )
+        } == 0
+        || unsafe {
+            SetHandleInformation(
+                parent_read.as_raw_handle() as Handle,
+                HANDLE_FLAG_INHERIT,
+                0,
+            )
+        } == 0
+    {
+        return Err(WebKitError::Launch(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+
+    let mut reserved = vec![0u8; 1 + 5 + 5 * std::mem::size_of::<Handle>()];
+    reserved[0] = 5;
+    reserved[1 + 3] = 0x09;
+    reserved[1 + 4] = 0x09;
+    let handle_offset = 1 + 5;
+    for (slot, handle) in [
+        (3usize, child_read.as_raw_handle() as Handle),
+        (4usize, child_write.as_raw_handle() as Handle),
+    ] {
+        // SAFETY: the reserved block has space for five pointer-sized handle slots.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&handle as *const Handle).cast::<u8>(),
+                reserved
+                    .as_mut_ptr()
+                    .add(handle_offset + slot * std::mem::size_of::<Handle>()),
+                std::mem::size_of::<Handle>(),
+            );
+        }
+    }
+    let mut startup = StartupInfoW {
+        cb: std::mem::size_of::<StartupInfoW>() as u32,
+        reserved: std::ptr::null_mut(),
+        desktop: std::ptr::null_mut(),
+        title: std::ptr::null_mut(),
+        x: 0,
+        y: 0,
+        x_size: 0,
+        y_size: 0,
+        x_chars: 0,
+        y_chars: 0,
+        fill_attribute: 0,
+        flags: 0,
+        show_window: 0,
+        reserved_size: reserved.len() as u16,
+        reserved_data: reserved.as_mut_ptr(),
+        stdin: std::ptr::null_mut(),
+        stdout: std::ptr::null_mut(),
+        stderr: std::ptr::null_mut(),
+    };
+    let mut command = quoted(program.as_os_str());
+    for arg in args {
+        command.push(b' ' as u16);
+        command.extend(quoted(OsStr::new(arg)));
+    }
+    command.push(0);
+    let application = wide(program.as_os_str());
+    let mut information = ProcessInformation {
+        process: std::ptr::null_mut(),
+        thread: std::ptr::null_mut(),
+        process_id: 0,
+        thread_id: 0,
+    };
+    // SAFETY: all pointers refer to live, NUL-terminated or sized buffers for this call.
+    if unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            1,
+            CREATE_NO_WINDOW,
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut startup,
+            &mut information,
+        )
+    } == 0
+    {
+        return Err(WebKitError::Launch(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    // SAFETY: CreateProcessW returned a valid thread handle owned by the caller.
+    unsafe { CloseHandle(information.thread) };
+    let process = unsafe { OwnedHandle::from_raw_handle(information.process) };
+    Ok((
+        WindowsChild {
+            process,
+            process_id: information.process_id,
+            exit_status: None,
+        },
+        std::fs::File::from(parent_read),
+        std::fs::File::from(parent_write),
+    ))
+}
+
+#[cfg(windows)]
+pub(crate) struct WindowsChild {
+    process: std::os::windows::io::OwnedHandle,
+    process_id: u32,
+    exit_status: Option<std::process::ExitStatus>,
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+impl WindowsChild {
+    pub(crate) fn id(&self) -> u32 {
+        self.process_id
+    }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::ExitStatusExt;
+        #[allow(non_snake_case)]
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+            fn GetExitCodeProcess(process: *mut std::ffi::c_void, code: *mut u32) -> i32;
+        }
+        if self.exit_status.is_some() {
+            return Ok(self.exit_status);
+        }
+        // SAFETY: the owned process handle remains live for both calls.
+        let result = unsafe { WaitForSingleObject(self.process.as_raw_handle() as _, 0) };
+        if result == 258 {
+            return Ok(None);
+        }
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut code = 0;
+        // SAFETY: code is writable and the process handle is valid.
+        if unsafe { GetExitCodeProcess(self.process.as_raw_handle() as _, &mut code) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let status = std::process::ExitStatus::from_raw(code);
+        self.exit_status = Some(status);
+        Ok(Some(status))
+    }
+
+    pub(crate) fn kill(&mut self) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        #[allow(non_snake_case)]
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn TerminateProcess(process: *mut std::ffi::c_void, code: u32) -> i32;
+        }
+        if self.try_wait()?.is_some() {
+            return Ok(());
+        }
+        // SAFETY: the owned process handle remains live for this call.
+        if unsafe { TerminateProcess(self.process.as_raw_handle() as _, 1) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::ExitStatusExt;
+        #[allow(non_snake_case)]
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+            fn GetExitCodeProcess(process: *mut std::ffi::c_void, code: *mut u32) -> i32;
+        }
+        if let Some(status) = self.exit_status {
+            return Ok(status);
+        }
+        // SAFETY: the owned process handle remains live for both calls.
+        if unsafe { WaitForSingleObject(self.process.as_raw_handle() as _, u32::MAX) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut code = 0;
+        // SAFETY: code is writable and the process handle is valid.
+        if unsafe { GetExitCodeProcess(self.process.as_raw_handle() as _, &mut code) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let status = std::process::ExitStatus::from_raw(code);
+        self.exit_status = Some(status);
+        Ok(status)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
