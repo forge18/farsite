@@ -10,6 +10,164 @@ use farsite_semantic::{SemanticGraph, SemanticOptions};
 use std::path::Path;
 use std::time::Duration;
 
+/// Collect bounded, viewport-sized forensic evidence around a daemon action.
+pub async fn capture_trace_page(tab: &mut EngineTab<'_>) -> crate::trace_bundle::TracePageEvidence {
+    use farsite_paint::optimize_frame;
+    use farsite_proto::ShotFormat;
+    use serde_json::json;
+    let snapshot = tab.snapshot();
+    let regions: Vec<_> = tab
+        .graph()
+        .regions()
+        .iter()
+        .take(12)
+        .map(|r| {
+            json!({"id": r.summary.id, "kind": r.summary.kind,
+            "label": r.summary.label.as_deref().map(|label| bounded_text(label, 100)),
+            "interactive_count": r.summary.interactive_count})
+        })
+        .collect();
+    let dom = json!({"title": bounded_text(&snapshot.title, 160), "generation": snapshot.generation,
+        "nodes": snapshot.nodes.len(), "frames": snapshot.frames.len(), "regions": regions});
+    let thumbnail = match tab.capture_inline_frame().await {
+        Ok(frame) => {
+            let width =
+                320.min((frame.width as u64 * 240 / u64::from(frame.height.max(1))).max(1) as u32);
+            optimize_frame(&frame, ShotFormat::Jpeg, 55, Some(width), None)
+                .ok()
+                .map(|img| img.to_data_uri())
+        }
+        Err(_) => None,
+    };
+    let diagnostics = tab.diagnostics().await;
+    let mut console_errors: Vec<String> = diagnostics["js_errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .rev()
+        .take(10)
+        .map(|s| bounded_text(s, 240))
+        .collect();
+    console_errors.extend(
+        diagnostics["console"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|v| v["level"] == "error")
+            .rev()
+            .take(10)
+            .map(|v| bounded_text(&v.to_string(), 240)),
+    );
+    let mut network = Vec::new();
+    for entry in tab
+        .network_history_json(false)
+        .await
+        .into_iter()
+        .rev()
+        .take(8)
+    {
+        let body_summary = if let Some(body) = entry["body"].as_str() {
+            Some(summarize_trace_body(body))
+        } else if let Some(id) = entry["id"].as_u64() {
+            tokio::time::timeout(Duration::from_millis(250), tab.response_body(id))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|body| summarize_trace_body(&body))
+        } else {
+            None
+        };
+        network.push(json!({"id": entry["id"], "method": entry["method"],
+            "url": bounded_text(entry["url"].as_str().unwrap_or_default(), 400),
+            "status": entry["status"], "failed": entry["failed"], "mime_type": entry["mime_type"],
+            "request_body_bytes": entry["request_body"].as_str().map(str::len), "response_body": body_summary}));
+    }
+    crate::trace_bundle::TracePageEvidence {
+        url: snapshot.url,
+        dom,
+        thumbnail,
+        console_errors,
+        network,
+    }
+}
+
+// Retain response size and JSON structure without storing arbitrary secret values.
+fn summarize_trace_body(body: &str) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let mut summary = json!({"bytes": body.len()});
+    if body.len() <= 16_384 {
+        match serde_json::from_str::<Value>(body) {
+            Ok(Value::Object(fields)) => {
+                summary["json_fields"] = json!(
+                    fields
+                        .keys()
+                        .take(12)
+                        .map(|key| bounded_text(key, 80))
+                        .collect::<Vec<_>>()
+                );
+            }
+            Ok(Value::Array(items)) => summary["json_items"] = json!(items.len()),
+            _ => {}
+        }
+    }
+    summary
+}
+
+/// Capture command shape and target parameters while omitting credential-bearing payloads.
+pub fn trace_parameters(command: &farsite_proto::IpcCommand) -> serde_json::Value {
+    use farsite_proto::IpcCommand;
+    use serde_json::{Value, json};
+    if matches!(
+        command,
+        IpcCommand::Vault { .. } | IpcCommand::Env { .. } | IpcCommand::Storage { .. }
+    ) {
+        return json!({"redacted": true});
+    }
+    fn bound(value: &mut Value) {
+        match value {
+            Value::Object(object) => {
+                for (key, value) in object {
+                    if matches!(
+                        key.as_str(),
+                        "text"
+                            | "value"
+                            | "values"
+                            | "fields"
+                            | "data"
+                            | "headers"
+                            | "secret"
+                            | "password"
+                            | "token"
+                            | "private_key_b64"
+                            | "expression"
+                            | "html"
+                            | "script"
+                            | "content"
+                    ) {
+                        *value = json!("[redacted]");
+                    } else {
+                        bound(value);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                items.truncate(25);
+                items.iter_mut().for_each(bound);
+            }
+            Value::String(s) => *s = bounded_text(s, 400),
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(command).unwrap_or(Value::Null);
+    bound(&mut value);
+    value
+}
+
+fn bounded_text(text: &str, chars: usize) -> String {
+    text.chars().take(chars).collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct RecordedStep {
     pub origin: String,

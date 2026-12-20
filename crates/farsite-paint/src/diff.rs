@@ -1,7 +1,7 @@
 //! Perceptual visual diff (`farsite diff-shot`) using YIQ color distance,
 //! dirty-region bounding box clustering, and `@g:e` semantic ref correlation.
 
-use crate::annotate::draw_rect_outline;
+use crate::annotate::{RasterTransform, draw_rect_outline};
 use crate::offscreen::{PaintError, RenderedFrame};
 use farsite_proto::{DiffShotReport, Rect, SnapshotRef};
 
@@ -14,10 +14,29 @@ pub fn diff_frames(
     threshold: f32,
     layout_nodes: &[(SnapshotRef, Rect)],
 ) -> Result<(DiffShotReport, RenderedFrame), PaintError> {
+    diff_frames_scaled(
+        baseline,
+        current,
+        threshold,
+        layout_nodes,
+        RasterTransform::IDENTITY,
+    )
+}
+
+pub fn diff_frames_scaled(
+    baseline: &RenderedFrame,
+    current: &RenderedFrame,
+    threshold: f32,
+    layout_nodes: &[(SnapshotRef, Rect)],
+    transform: RasterTransform,
+) -> Result<(DiffShotReport, RenderedFrame), PaintError> {
     let w = baseline.width.max(current.width);
     let h = baseline.height.max(current.height);
     if w == 0 || h == 0 {
-        return Err(PaintError::InvalidDimensions { width: w, height: h });
+        return Err(PaintError::InvalidDimensions {
+            width: w,
+            height: h,
+        });
     }
 
     let max_delta = 35_215.0_f32 * threshold.clamp(0.0, 1.0).powi(2);
@@ -44,7 +63,8 @@ pub fn diff_frames(
                 diff_rgba[out_idx..out_idx + 4].copy_from_slice(&[255, 0, 110, 255]);
             } else {
                 // Dimmed grayscale context pixel
-                let gray = (((p2[0] as u32 * 30) + (p2[1] as u32 * 59) + (p2[2] as u32 * 11)) / 100) as u8;
+                let gray =
+                    (((p2[0] as u32 * 30) + (p2[1] as u32 * 59) + (p2[2] as u32 * 11)) / 100) as u8;
                 let dim = gray / 2 + 120;
                 diff_rgba[out_idx..out_idx + 4].copy_from_slice(&[dim, dim, dim, 255]);
             }
@@ -64,7 +84,10 @@ pub fn diff_frames(
 
     let mut affected_refs = Vec::new();
     for (sref, nrect) in layout_nodes {
-        if diff_boxes.iter().any(|b| rects_intersect(*b, *nrect)) && !affected_refs.contains(sref) {
+        if let Some(pixel_rect) = transform.pixel_rect(*nrect, current)
+            && diff_boxes.iter().any(|b| rects_intersect(*b, pixel_rect))
+            && !affected_refs.contains(sref)
+        {
             affected_refs.push(*sref);
         }
     }
@@ -189,4 +212,50 @@ fn rects_intersect(a: Rect, b: Rect) -> bool {
         && (a.x + a.width) > b.x
         && a.y < (b.y + b.height)
         && (a.y + a.height) > b.y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_refs_intersect_physical_pixels_at_dpr_two() {
+        let baseline = RenderedFrame {
+            width: 128,
+            height: 128,
+            rgba: vec![0; 128 * 128 * 4],
+        };
+        let mut current = baseline.clone();
+        let offset = (100 * 128 + 100) * 4;
+        current.rgba[offset..offset + 4].copy_from_slice(&[255; 4]);
+        let changed = SnapshotRef::new(1, 1);
+        let other = SnapshotRef::new(1, 2);
+        let nodes = [
+            (
+                changed,
+                Rect {
+                    x: 60.0,
+                    y: 60.0,
+                    width: 2.0,
+                    height: 2.0,
+                },
+            ),
+            (
+                other,
+                Rect {
+                    x: 100.0,
+                    y: 100.0,
+                    width: 2.0,
+                    height: 2.0,
+                },
+            ),
+        ];
+        let transform = RasterTransform {
+            dpr: 2.0,
+            clip_x: 10.0,
+            clip_y: 10.0,
+        };
+        let (report, _) = diff_frames_scaled(&baseline, &current, 0.1, &nodes, transform).unwrap();
+        assert_eq!(report.affected_refs, vec![changed]);
+    }
 }

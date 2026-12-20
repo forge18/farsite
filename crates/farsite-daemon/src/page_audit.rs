@@ -278,110 +278,114 @@ pub fn run_security_audit(
         });
     }
 
-    // Locate main document response headers (most recent matching URL or first exchange).
-    let main_headers: &[(String, String)] = exchanges
-        .iter()
-        .rev()
-        .find(|e| e.url == page_url || page_url.starts_with(&e.url))
-        .or_else(|| exchanges.first())
-        .map(|e| e.response_headers.as_slice())
-        .unwrap_or(&[]);
+    let main_exchange = document_exchange(page_url, exchanges);
+    if let Some(main) = main_exchange {
+        let main_headers = &main.response_headers;
+        let hdr = |name: &str| -> Option<&str> {
+            main_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
 
-    let hdr = |name: &str| -> Option<&str> {
-        main_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    };
-
-    // Content-Security-Policy
-    match hdr("content-security-policy") {
-        None => findings.push(SecurityFinding {
-            id: "header-missing-csp".into(),
-            severity: "high".into(),
-            category: "headers".into(),
-            message: "Missing Content-Security-Policy header".into(),
-            evidence: "no Content-Security-Policy header on document response".into(),
-            remediation: "Set a strict Content-Security-Policy header without 'unsafe-inline' or 'unsafe-eval'.".into(),
-        }),
-        Some(csp) => {
-            let low = csp.to_ascii_lowercase();
-            if low.contains("'unsafe-inline'") || low.contains("'unsafe-eval'") {
-                findings.push(SecurityFinding {
-                    id: "header-weak-csp".into(),
-                    severity: "medium".into(),
-                    category: "headers".into(),
-                    message: "Content-Security-Policy permits unsafe-inline or unsafe-eval".into(),
-                    evidence: csp.to_string(),
-                    remediation: "Replace unsafe-inline/unsafe-eval with nonces or hashes.".into(),
-                });
-            }
-        }
-    }
-
-    // Strict-Transport-Security
-    if is_https {
-        match hdr("strict-transport-security") {
+        // Content-Security-Policy
+        match hdr("content-security-policy") {
             None => findings.push(SecurityFinding {
-                id: "header-missing-hsts".into(),
-                severity: "medium".into(),
+                id: "header-missing-csp".into(),
+                severity: "high".into(),
                 category: "headers".into(),
-                message: "Missing Strict-Transport-Security (HSTS) header on HTTPS page".into(),
-                evidence: page_url.to_string(),
-                remediation: "Set Strict-Transport-Security: max-age=31536000; includeSubDomains.".into(),
+                message: "Missing Content-Security-Policy header".into(),
+                evidence: "no Content-Security-Policy header on document response".into(),
+                remediation: "Set a strict Content-Security-Policy header without 'unsafe-inline' or 'unsafe-eval'.".into(),
             }),
-            Some(hsts) => {
-                let max_age = parse_hsts_max_age(hsts).unwrap_or(0);
-                if max_age < 15_552_000 {
+            Some(csp) => {
+                let low = csp.to_ascii_lowercase();
+                if low.contains("'unsafe-inline'") || low.contains("'unsafe-eval'") {
                     findings.push(SecurityFinding {
-                        id: "header-weak-hsts".into(),
-                        severity: "low".into(),
+                        id: "header-weak-csp".into(),
+                        severity: "medium".into(),
                         category: "headers".into(),
-                        message: "HSTS max-age is below 180 days".into(),
-                        evidence: hsts.to_string(),
-                        remediation: "Increase HSTS max-age to at least 31536000.".into(),
+                        message: "Content-Security-Policy permits unsafe-inline or unsafe-eval".into(),
+                        evidence: csp.to_string(),
+                        remediation: "Replace unsafe-inline/unsafe-eval with nonces or hashes.".into(),
                     });
                 }
             }
         }
-    }
 
-    if !hdr("x-content-type-options")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("nosniff"))
-    {
-        findings.push(SecurityFinding {
-            id: "header-missing-nosniff".into(),
-            severity: "low".into(),
-            category: "headers".into(),
-            message: "Missing X-Content-Type-Options: nosniff header".into(),
-            evidence: "header absent or not 'nosniff'".into(),
-            remediation: "Send X-Content-Type-Options: nosniff on all responses.".into(),
-        });
-    }
+        // Strict-Transport-Security
+        if is_https {
+            match hdr("strict-transport-security") {
+                None => {
+                    findings.push(SecurityFinding {
+                        id: "header-missing-hsts".into(),
+                        severity: "medium".into(),
+                        category: "headers".into(),
+                        message: "Missing Strict-Transport-Security (HSTS) header on HTTPS page"
+                            .into(),
+                        evidence: page_url.to_string(),
+                        remediation:
+                            "Set Strict-Transport-Security: max-age=31536000; includeSubDomains."
+                                .into(),
+                    })
+                }
+                Some(hsts) => {
+                    let max_age = parse_hsts_max_age(hsts).unwrap_or(0);
+                    if max_age < 15_552_000 {
+                        findings.push(SecurityFinding {
+                            id: "header-weak-hsts".into(),
+                            severity: "low".into(),
+                            category: "headers".into(),
+                            message: "HSTS max-age is below 180 days".into(),
+                            evidence: hsts.to_string(),
+                            remediation: "Increase HSTS max-age to at least 31536000.".into(),
+                        });
+                    }
+                }
+            }
+        }
 
-    let has_frame_guard = hdr("x-frame-options").is_some()
-        || hdr("content-security-policy")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("frame-ancestors"));
-    if !has_frame_guard {
-        findings.push(SecurityFinding {
-            id: "header-missing-clickjacking-guard".into(),
-            severity: "medium".into(),
-            category: "headers".into(),
-            message: "Missing clickjacking protection (X-Frame-Options or CSP frame-ancestors)".into(),
-            evidence: "neither X-Frame-Options nor CSP frame-ancestors set".into(),
-            remediation: "Add Content-Security-Policy: frame-ancestors 'none' (or X-Frame-Options: DENY).".into(),
-        });
-    }
+        if !hdr("x-content-type-options")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("nosniff"))
+        {
+            findings.push(SecurityFinding {
+                id: "header-missing-nosniff".into(),
+                severity: "low".into(),
+                category: "headers".into(),
+                message: "Missing X-Content-Type-Options: nosniff header".into(),
+                evidence: "header absent or not 'nosniff'".into(),
+                remediation: "Send X-Content-Type-Options: nosniff on all responses.".into(),
+            });
+        }
 
-    if hdr("referrer-policy").is_none() {
-        findings.push(SecurityFinding {
-            id: "header-missing-referrer-policy".into(),
-            severity: "low".into(),
-            category: "headers".into(),
-            message: "Missing Referrer-Policy header".into(),
-            evidence: "header absent".into(),
-            remediation: "Set Referrer-Policy: strict-origin-when-cross-origin or no-referrer.".into(),
-        });
+        let has_frame_guard = hdr("x-frame-options").is_some()
+            || hdr("content-security-policy")
+                .is_some_and(|v| v.to_ascii_lowercase().contains("frame-ancestors"));
+        if !has_frame_guard {
+            findings.push(SecurityFinding {
+                id: "header-missing-clickjacking-guard".into(),
+                severity: "medium".into(),
+                category: "headers".into(),
+                message: "Missing clickjacking protection (X-Frame-Options or CSP frame-ancestors)"
+                    .into(),
+                evidence: "neither X-Frame-Options nor CSP frame-ancestors set".into(),
+                remediation:
+                    "Add Content-Security-Policy: frame-ancestors 'none' (or X-Frame-Options: DENY)."
+                        .into(),
+            });
+        }
+
+        if hdr("referrer-policy").is_none() {
+            findings.push(SecurityFinding {
+                id: "header-missing-referrer-policy".into(),
+                severity: "low".into(),
+                category: "headers".into(),
+                message: "Missing Referrer-Policy header".into(),
+                evidence: "header absent".into(),
+                remediation: "Set Referrer-Policy: strict-origin-when-cross-origin or no-referrer."
+                    .into(),
+            });
+        }
     }
 
     // Mixed content checks on HTTPS pages (network exchanges + DOM resource elements).
@@ -505,6 +509,7 @@ pub fn run_security_audit(
 
     json!({
         "url": page_url,
+        "document_headers_captured": main_exchange.is_some(),
         "score": score,
         "grade": grade,
         "summary": {
@@ -516,6 +521,32 @@ pub fn run_security_audit(
         },
         "findings": findings,
     })
+}
+
+// Navigation metadata is not exposed on SecurityExchange. Prefer a matching HTML
+// response, falling back to the latest exact URL match for other document types.
+fn document_exchange<'a>(
+    page_url: &str,
+    exchanges: &'a [SecurityExchange],
+) -> Option<&'a SecurityExchange> {
+    let current = page_url.split('#').next();
+    let candidates = exchanges.iter().rev().filter(|e| {
+        e.url.split('#').next() == current && e.status >= 200 && !(300..400).contains(&e.status)
+    });
+    let content_type = |e: &SecurityExchange| {
+        e.response_headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.to_ascii_lowercase())
+    };
+    candidates
+        .clone()
+        .find(|e| {
+            content_type(e).is_some_and(|v| {
+                v.starts_with("text/html") || v.starts_with("application/xhtml+xml")
+            })
+        })
+        .or_else(|| candidates.into_iter().next())
 }
 
 fn parse_hsts_max_age(hsts: &str) -> Option<u64> {
@@ -547,6 +578,8 @@ pub fn append_pixel_contrast_violations(
         return;
     }
 
+    let transform =
+        farsite_paint::RasterTransform::for_capture(frame, snapshot.viewport.0 as f32, 0.0, 0.0);
     for node in &snapshot.nodes {
         if node.states.contains(&NodeState::Hidden) || node.text.trim().is_empty() {
             continue;
@@ -568,10 +601,19 @@ pub fn append_pixel_contrast_violations(
         } else {
             1.0
         };
-        let x0 = ((rect.x + inset).max(0.0) as usize).min(w.saturating_sub(1));
-        let y0 = ((rect.y + inset).max(0.0) as usize).min(h.saturating_sub(1));
-        let x1 = ((rect.x + rect.width - inset).floor().max(0.0) as usize).min(w);
-        let y1 = ((rect.y + rect.height - inset).floor().max(0.0) as usize).min(h);
+        let inset_rect = farsite_proto::Rect {
+            x: rect.x + inset,
+            y: rect.y + inset,
+            width: rect.width - 2.0 * inset,
+            height: rect.height - 2.0 * inset,
+        };
+        let Some(pixels) = transform.pixel_rect(inset_rect, frame) else {
+            continue;
+        };
+        let x0 = pixels.x as usize;
+        let y0 = pixels.y as usize;
+        let x1 = (pixels.x + pixels.width).floor() as usize;
+        let y1 = (pixels.y + pixels.height).floor() as usize;
         if x1 <= x0 || y1 <= y0 {
             continue;
         }
@@ -584,11 +626,8 @@ pub fn append_pixel_contrast_violations(
         for y in (y0..y1).step_by(step_y) {
             for x in (x0..x1).step_by(step_x) {
                 let idx = (y * w + x) * 4;
-                let lum = relative_luminance(
-                    frame.rgba[idx],
-                    frame.rgba[idx + 1],
-                    frame.rgba[idx + 2],
-                );
+                let lum =
+                    relative_luminance(frame.rgba[idx], frame.rgba[idx + 1], frame.rgba[idx + 2]);
                 if lum < min_lum {
                     min_lum = lum;
                 }
@@ -632,4 +671,26 @@ fn relative_luminance(r: u8, g: u8, b: u8) -> f64 {
         }
     }
     0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn security_headers_belong_to_current_document() {
+        let exchange = |url: &str, content_type: &str| SecurityExchange {
+            url: url.into(),
+            status: 200,
+            response_headers: vec![("Content-Type".into(), content_type.into())],
+        };
+        let exchanges = [
+            exchange("https://example.test/", "text/html"),
+            exchange("https://example.test/page", "text/html; charset=utf-8"),
+            exchange("https://example.test/page", "application/json"),
+        ];
+        let current = document_exchange("https://example.test/page#section", &exchanges).unwrap();
+        assert_eq!(current.response_headers[0].1, "text/html; charset=utf-8");
+        assert!(document_exchange("https://example.test/page2", &exchanges).is_none());
+    }
 }
