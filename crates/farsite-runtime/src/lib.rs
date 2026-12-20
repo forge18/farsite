@@ -121,6 +121,7 @@ mod tests {
             request_headers: vec![],
             response_headers: vec![],
             body_text: Some("{}".into()),
+            body_base64: None,
             duration_ms: Some(12),
         }]);
         assert_eq!(har["log"]["entries"].as_array().unwrap().len(), 1);
