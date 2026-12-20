@@ -21,7 +21,7 @@ Use `--json` for structured output and `--session <name>` to isolate browser sta
 - Adopt and close OAuth popups: `act <ref> --wait-popup click`, then `tab close`
 - Audit layout and assets: `audit-ui`
 - Ignore a changing area in screenshot comparison: `diff-shot baseline.png --mask <ref>`
-- Record and replay GraphQL traffic: `cassette record file.json`, `cassette stop`, `cassette replay file.json` (WebKit may match by HTTP method and URL when request bodies are unavailable)
+- Record and replay GraphQL traffic: `cassette record file.json`, `cassette stop`, `cassette replay file.json`
 - Wait for a browser download: `download wait [--out <path>]`
 - Export a replayable recipe or a script: `export --recipe flow.json --format json|shell|playwright`
 

@@ -45,8 +45,13 @@ pub(super) fn response_patterns(routes: &RouteInterceptor) -> BTreeSet<String> {
         .collect()
 }
 
-fn request_body(req: &Value) -> Option<&[u8]> {
-    req["postData"].as_str().map(str::as_bytes)
+pub(super) fn request_body(req: &Value) -> Option<Vec<u8>> {
+    let raw = req["postData"].as_str()?;
+    base64::engine::general_purpose::STANDARD.decode(raw).ok()
+}
+
+fn request_body_utf8(req: &Value) -> Option<String> {
+    request_body(req).and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
 fn select_response(
@@ -55,12 +60,13 @@ fn select_response(
     url: &str,
     original_url: &str,
 ) -> Option<MockRule> {
+    let body = request_body(req);
     routes
         .match_response_with_body(
             req["method"].as_str().unwrap_or("GET"),
             url,
             Some(original_url),
-            request_body(req),
+            body.as_deref(),
         )
         .or_else(|| {
             routes
@@ -122,8 +128,9 @@ fn rewritten_request(
             effective["method"] = params["method"].clone();
         }
         if let Some(data) = &rule.rewrite_post_data {
-            params["postData"] = json!(base64::engine::general_purpose::STANDARD.encode(data));
-            effective["postData"] = json!(data);
+            let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+            params["postData"] = json!(encoded);
+            effective["postData"] = json!(encoded);
             hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
             changed = true;
         }
@@ -245,6 +252,12 @@ impl Page {
                     params["documentURL"].as_str().unwrap_or("").to_string(),
                 );
                 let req = &params["request"];
+                let request_body = request_body_utf8(req).or_else(|| {
+                    state
+                        .effective_requests
+                        .get(&key)
+                        .and_then(request_body_utf8)
+                });
                 state.requests.insert(
                     id,
                     WebKitNetworkEntry {
@@ -256,7 +269,7 @@ impl Page {
                         truncated: false,
                         mime_type: None,
                         request_headers: headers(&req["headers"]),
-                        request_body: req["postData"].as_str().map(str::to_string),
+                        request_body,
                         response_headers: Vec::new(),
                         failed: false,
                         body: None,
@@ -391,11 +404,12 @@ impl Page {
             if state.settings.policy.check(method, url).is_err() {
                 return abort("AccessControl");
             }
+            let req_body = request_body(req);
             let rule =
                 state
                     .settings
                     .routes
-                    .match_request_with_body(method, url, request_body(req));
+                    .match_request_with_body(method, url, req_body.as_deref());
             (state.settings.clone(), rule)
         };
         if let Some(rule) = &rule {
@@ -445,7 +459,9 @@ impl Page {
                 entry.url = effective["url"].as_str().unwrap_or(url).to_string();
                 entry.method = effective["method"].as_str().unwrap_or("GET").to_string();
                 entry.request_headers = headers(&effective["headers"]);
-                entry.request_body = effective["postData"].as_str().map(str::to_string);
+                if let Some(body) = request_body_utf8(&effective) {
+                    entry.request_body = Some(body);
+                }
             }
         }
         let guarded =
@@ -513,7 +529,15 @@ impl Page {
                 .request_ids
                 .get(&key)
                 .and_then(|id| state.requests.get(id));
-            let req = state.effective_requests.get(&key).cloned().unwrap_or_else(|| json!({"method":original.map(|e| e.method.as_str()).unwrap_or("GET"),"postData":original.and_then(|e| e.request_body.as_deref())}));
+            let req = state.effective_requests.get(&key).cloned().unwrap_or_else(|| {
+                let encoded = original
+                    .and_then(|e| e.request_body.as_deref())
+                    .map(|body| base64::engine::general_purpose::STANDARD.encode(body));
+                json!({
+                    "method": original.map(|e| e.method.as_str()).unwrap_or("GET"),
+                    "postData": encoded,
+                })
+            });
             let original_url = req["originalUrl"]
                 .as_str()
                 .or_else(|| original.map(|e| e.url.as_str()))
