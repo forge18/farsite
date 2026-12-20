@@ -630,9 +630,20 @@ impl DaemonState {
         let mut failed_at_step: Option<usize> = None;
         let mut error_detail: Option<serde_json::Value> = None;
         for (idx, cmd) in commands.into_iter().enumerate() {
-            let sub_req = IpcRequest {
-                command: cmd,
-                options: base_opts.clone(),
+            let sub_req = match crate::dispatch::resolve_batch_step(cmd, &base_opts, &results) {
+                Ok(req) => req,
+                Err(diagnostic) => {
+                    let resp = IpcResponse::Error { diagnostic };
+                    let val = serde_json::to_value(&resp).unwrap_or_default();
+                    results.push(serde_json::json!({
+                        "step": idx,
+                        "ok": false,
+                        "response": val,
+                    }));
+                    failed_at_step = Some(idx);
+                    error_detail = Some(val);
+                    break;
+                }
             };
             let resp = if let Some(session) = session.as_deref_mut() {
                 Box::pin(self.handle_session_request(session, sub_req)).await
@@ -647,6 +658,7 @@ impl DaemonState {
                 IpcResponse::Json { value } => {
                     let result = value.get("result").unwrap_or(value);
                     result["ok"] == false
+                        || result["passed"] == false
                         || result["replayed"] == false
                         || result["expectations"]
                             .as_array()
@@ -701,6 +713,12 @@ impl DaemonState {
                 TraceOp::Inspect { .. } => inspect_trace_op(op).expect("trace inspection response"),
             };
         }
+        if let IpcCommand::Video { op } = req.command {
+            let mut recorder = session.video_recorder.take();
+            let resp = crate::dispatch::dispatch_video(session, preferred_engine, &op, &mut recorder).await;
+            session.video_recorder = recorder;
+            return resp;
+        }
         if let IpcCommand::Batch { commands } = req.command {
             return Box::pin(self.run_batch(Some(session), req.options, commands)).await;
         }
@@ -750,6 +768,10 @@ impl DaemonState {
         }
 
         let mut resp = Box::pin(self.handle_request_inner(session, req)).await;
+        if let Some(mut recorder) = session.video_recorder.take() {
+            let _ = crate::dispatch::sample_video(session, &mut recorder).await;
+            session.video_recorder = Some(recorder);
+        }
         {
             record_trace_step(
                 session,
@@ -962,9 +984,14 @@ impl DaemonState {
                 EngineKind::Webkit => None,
             };
         }
+        let open_expect = if matches!(req.command, IpcCommand::Open { .. }) {
+            req.options.expect.clone()
+        } else {
+            Vec::new()
+        };
         let explicit_launch =
             config != LaunchConfig::default() || matches!(req.command, IpcCommand::Open { .. });
-        match resolved_engine {
+        let response = match resolved_engine {
             EngineKind::Webkit => {
                 let host = self.webkit_host.clone();
                 let response = handle_webkit_request(
@@ -1052,7 +1079,9 @@ impl DaemonState {
                 }
                 response
             }
-        }
+        };
+        crate::dispatch::attach_command_expectations(session, resolved_engine, &open_expect, response)
+            .await
     }
 }
 
@@ -1151,6 +1180,10 @@ fn resolve_command_paths(command: &mut IpcCommand, resolve: &impl Fn(&mut String
         }
         | IpcCommand::Assert {
             op: AssertOp::Snapshot { baseline: path, .. },
+            ..
+        }
+        | IpcCommand::Video {
+            op: farsite_proto::VideoOp::Start { path, .. },
         } => resolve(path),
         IpcCommand::Act {
             action: ActionOp::UploadFiles { paths },

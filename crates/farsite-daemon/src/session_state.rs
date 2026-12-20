@@ -1,6 +1,7 @@
 //! Isolated multi-engine session state container (`Session`) holding per-session tabs,
 //! checkpoints, network client, clipboard, downloads, trace recorder, and vault/env state.
 
+use crate::capture::VideoRecorder;
 use crate::downloads::DownloadRecord;
 use crate::page_audit::MemorySnapshot;
 use crate::trace::RecordedStep;
@@ -50,6 +51,7 @@ pub struct Session {
     next_download_id: u64,
     pub last_a11y: Option<A11yReport>,
     pub trace_recording: Option<TraceRecorder>,
+    pub video_recorder: Option<VideoRecorder>,
     pub init_scripts: Vec<String>,
     pub active_frame: Option<u64>,
     pub coverage_active: bool,
@@ -89,6 +91,7 @@ impl Session {
             next_download_id: 1,
             last_a11y: None,
             trace_recording: None,
+            video_recorder: None,
             init_scripts: Vec::new(),
             active_frame: None,
             coverage_active: false,
