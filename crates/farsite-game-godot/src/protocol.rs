@@ -405,6 +405,14 @@ fn parse_single_inspect(data: &[GodotVariant]) -> Option<(u64, String, BTreeMap<
             && let Some(name) = fields.first().and_then(GodotVariant::as_str)
             && let Some(val) = fields.last()
         {
+            // Godot 4 inspector entries are 6-tuples `[name, type, hint, hint_string, usage, value]`.
+            // Skip UI section headers (`PROPERTY_USAGE_GROUP = 64`, `CATEGORY = 128`, `SUBGROUP = 256`).
+            if fields.len() >= 6
+                && let Some(usage) = fields.get(4).and_then(GodotVariant::as_u64)
+                && (usage & (64 | 128 | 256)) != 0
+            {
+                continue;
+            }
             props.insert(name.to_string(), val.to_json());
         }
     }
