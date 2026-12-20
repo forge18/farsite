@@ -413,6 +413,125 @@ fn platform_archive() -> Result<(u32, String), WebKitError> {
     }
 }
 
+pub(crate) fn validate_webkit_download_url(url: &str) -> Result<(), WebKitError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| transport(format!("invalid WebKit download URL: {e}")))?;
+    if parsed.scheme() != "https" || parsed.host_str() != Some("cdn.playwright.dev") {
+        return Err(transport(
+            "WebKit download URL must use HTTPS on cdn.playwright.dev",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_zip_entries(archive: &Path) -> Result<(), WebKitError> {
+    let bytes = std::fs::read(archive).map_err(|e| transport(e.to_string()))?;
+    let tail_start = bytes.len().saturating_sub(22 + u16::MAX as usize);
+    let eocd = (tail_start..bytes.len().saturating_sub(21))
+        .rev()
+        .find(|offset| {
+            bytes.get(*offset..*offset + 4) == Some(&[0x50, 0x4b, 0x05, 0x06])
+                && bytes
+                    .get(*offset + 20..*offset + 22)
+                    .and_then(|v| v.try_into().ok())
+                    .map(u16::from_le_bytes)
+                    .is_some_and(|comment| *offset + 22 + usize::from(comment) == bytes.len())
+        })
+        .ok_or_else(|| transport("invalid WebKit ZIP central directory"))?;
+    let entries = zip_u16(&bytes, eocd + 10)?;
+    let central_size = zip_u32(&bytes, eocd + 12)? as usize;
+    let central_start = zip_u32(&bytes, eocd + 16)? as usize;
+    let mut cursor = central_start;
+    if zip_u16(&bytes, eocd + 4)? != 0
+        || zip_u16(&bytes, eocd + 6)? != 0
+        || zip_u16(&bytes, eocd + 8)? != entries
+    {
+        return Err(transport("multi-disk WebKit ZIP archives are unsupported"));
+    }
+    let central_end = cursor
+        .checked_add(central_size)
+        .filter(|end| *end <= eocd)
+        .ok_or_else(|| transport("invalid WebKit ZIP central directory bounds"))?;
+    if entries == u16::MAX || central_size == u32::MAX as usize || cursor == u32::MAX as usize {
+        return Err(transport("ZIP64 WebKit archives are unsupported"));
+    }
+    for _ in 0..entries {
+        if bytes.get(cursor..cursor + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
+            return Err(transport("invalid WebKit ZIP entry"));
+        }
+        let name_len = usize::from(zip_u16(&bytes, cursor + 28)?);
+        let extra_len = usize::from(zip_u16(&bytes, cursor + 30)?);
+        let comment_len = usize::from(zip_u16(&bytes, cursor + 32)?);
+        let name_start = cursor
+            .checked_add(46)
+            .ok_or_else(|| transport("invalid WebKit ZIP entry"))?;
+        let name_end = name_start
+            .checked_add(name_len)
+            .filter(|end| *end <= central_end)
+            .ok_or_else(|| transport("invalid WebKit ZIP filename bounds"))?;
+        let name = &bytes[name_start..name_end];
+        validate_zip_name(name)?;
+        let local = zip_u32(&bytes, cursor + 42)? as usize;
+        if bytes.get(local..local + 4) != Some(&[0x50, 0x4b, 0x03, 0x04]) {
+            return Err(transport("invalid WebKit ZIP local header"));
+        }
+        let local_name_start = local
+            .checked_add(30)
+            .ok_or_else(|| transport("invalid WebKit ZIP local header"))?;
+        let local_name_len = usize::from(zip_u16(&bytes, local + 26)?);
+        let local_name_end = local_name_start
+            .checked_add(local_name_len)
+            .filter(|end| *end <= central_start)
+            .ok_or_else(|| transport("invalid WebKit ZIP local filename bounds"))?;
+        let local_name = &bytes[local_name_start..local_name_end];
+        validate_zip_name(local_name)?;
+        if local_name != name {
+            return Err(transport("mismatched WebKit ZIP filenames"));
+        }
+        cursor = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .filter(|next| *next <= central_end)
+            .ok_or_else(|| transport("invalid WebKit ZIP entry bounds"))?;
+    }
+    if cursor != central_end {
+        return Err(transport("invalid WebKit ZIP central directory length"));
+    }
+    Ok(())
+}
+
+fn validate_zip_name(name: &[u8]) -> Result<(), WebKitError> {
+    if name.contains(&0)
+        || name.starts_with(b"/")
+        || name.starts_with(b"\\")
+        || name
+            .windows(2)
+            .any(|pair| pair == b".." || (pair[0].is_ascii_alphabetic() && pair[1] == b':'))
+    {
+        return Err(transport(format!(
+            "unsafe WebKit ZIP entry: {}",
+            String::from_utf8_lossy(name)
+        )));
+    }
+    Ok(())
+}
+
+fn zip_u16(bytes: &[u8], offset: usize) -> Result<u16, WebKitError> {
+    bytes
+        .get(offset..offset + 2)
+        .and_then(|value| value.try_into().ok())
+        .map(u16::from_le_bytes)
+        .ok_or_else(|| transport("invalid WebKit ZIP metadata"))
+}
+
+fn zip_u32(bytes: &[u8], offset: usize) -> Result<u32, WebKitError> {
+    bytes
+        .get(offset..offset + 4)
+        .and_then(|value| value.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| transport("invalid WebKit ZIP metadata"))
+}
+
 /// Download and extract the published Playwright browser distribution.
 pub async fn install_webkit_binary() -> Result<PathBuf, WebKitError> {
     let (revision, platform) = platform_archive()?;
@@ -426,7 +545,14 @@ pub async fn install_webkit_binary() -> Result<PathBuf, WebKitError> {
     let result = async {
         let url =
             format!("https://cdn.playwright.dev/builds/webkit/{revision}/webkit-{platform}.zip");
-        let mut response = reqwest::get(&url)
+        validate_webkit_download_url(&url)?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if validate_webkit_download_url(attempt.url().as_str()).is_ok() { attempt.follow() } else { attempt.stop() }
+            }))
+            .build().map_err(|e| transport(e.to_string()))?;
+        let mut response = client.get(&url)
+            .send()
             .await
             .map_err(|e| transport(e.to_string()))?
             .error_for_status()
@@ -449,6 +575,7 @@ pub async fn install_webkit_binary() -> Result<PathBuf, WebKitError> {
         }
         file.flush().await.map_err(|e| transport(e.to_string()))?;
         drop(file);
+        validate_zip_entries(&archive)?;
         #[cfg(unix)]
         let status = Command::new("unzip")
             .arg("-q")
@@ -457,11 +584,10 @@ pub async fn install_webkit_binary() -> Result<PathBuf, WebKitError> {
             .arg(&extracted)
             .status();
         #[cfg(windows)]
-        let status = Command::new("tar.exe")
-            .arg("-xf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&extracted)
+        let status = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Expand-Archive -LiteralPath $env:FARSITE_WEBKIT_ARCHIVE -DestinationPath $env:FARSITE_WEBKIT_DESTINATION -Force"])
+            .env("FARSITE_WEBKIT_ARCHIVE", &archive)
+            .env("FARSITE_WEBKIT_DESTINATION", &extracted)
             .status();
         #[cfg(not(any(unix, windows)))]
         let status: std::io::Result<std::process::ExitStatus> =
@@ -491,4 +617,55 @@ pub async fn install_webkit_binary() -> Result<PathBuf, WebKitError> {
     .await;
     let _ = std::fs::remove_dir_all(staging);
     result
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::{validate_webkit_download_url, validate_zip_entries};
+
+    fn zip_with_entry(name: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 30];
+        bytes[..4].copy_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        bytes[26..28].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(name);
+        let central_offset = bytes.len() as u32;
+        let mut header = vec![0; 46];
+        header[..4].copy_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        header[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        bytes.extend(header);
+        bytes.extend_from_slice(name);
+        let central_size = bytes.len() as u32 - central_offset;
+        let mut eocd = [0; 22];
+        eocd[..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        eocd[8..10].copy_from_slice(&1u16.to_le_bytes());
+        eocd[10..12].copy_from_slice(&1u16.to_le_bytes());
+        eocd[12..16].copy_from_slice(&central_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&central_offset.to_le_bytes());
+        bytes.extend(eocd);
+        bytes
+    }
+
+    #[test]
+    fn webkit_download_url_requires_allowlisted_https_host() {
+        assert!(
+            validate_webkit_download_url("https://cdn.playwright.dev/builds/webkit.zip").is_ok()
+        );
+        assert!(validate_webkit_download_url("http://cdn.playwright.dev/file.zip").is_err());
+        assert!(
+            validate_webkit_download_url("https://cdn.playwright.dev.evil.test/file.zip").is_err()
+        );
+    }
+
+    #[test]
+    fn webkit_zip_rejects_traversal_and_accepts_nested_entries() {
+        let sandbox = farsite_testkit::TestSandbox::new("webkit-zip-slip");
+        for entry in [b"../evil".as_slice(), b"/etc/passwd", b"C:\\evil"] {
+            let path = sandbox.path().join("bad.zip");
+            std::fs::write(&path, zip_with_entry(entry)).unwrap();
+            assert!(validate_zip_entries(&path).is_err());
+        }
+        let path = sandbox.path().join("valid.zip");
+        std::fs::write(&path, zip_with_entry(b"nested/browser.bin")).unwrap();
+        assert!(validate_zip_entries(&path).is_ok());
+    }
 }
