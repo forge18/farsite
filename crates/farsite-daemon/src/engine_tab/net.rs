@@ -704,6 +704,14 @@ impl<'a> EngineTab<'a> {
         }
     }
 
+    pub async fn unmatched_requests(&self) -> Vec<String> {
+        match self {
+            Self::Chrome(t) => t.unmatched_requests().await,
+            Self::Firefox(t) => t.unmatched_requests().await,
+            Self::WebKit(t) => t.unmatched_requests(),
+        }
+    }
+
     pub async fn unroute(&mut self, url_pattern: Option<&str>) -> usize {
         match self {
             Self::Chrome(t) => t.unroute(url_pattern).await,

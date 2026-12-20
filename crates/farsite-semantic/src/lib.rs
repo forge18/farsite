@@ -8,6 +8,7 @@ pub mod graph;
 pub mod health;
 pub mod readability;
 pub mod schema;
+pub mod ui_audit;
 pub mod validate;
 
 pub use a11y::{A11yDiff, A11yReport, A11ySeverity, A11yViolation, audit_snapshot, diff_a11y_reports};
@@ -29,6 +30,7 @@ pub use schema::{
     AriaSnapshotDiff, SchemaExtractionReport, diff_aria_snapshots, extract_with_schema,
     render_aria_snapshot_yaml,
 };
+pub use ui_audit::{LiveUiProbe, UiAuditReport, UiViolation, audit_ui};
 pub use validate::{
     find_dismiss_in_snapshot, validate_action_target_in_snapshot, validate_target_in_snapshot,
 };

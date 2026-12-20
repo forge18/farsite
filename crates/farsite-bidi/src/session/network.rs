@@ -562,6 +562,10 @@ impl FirefoxTab {
         self.shared.interceptor.lock().await.rules().to_vec()
     }
 
+    pub async fn unmatched_requests(&self) -> Vec<String> {
+        self.shared.interceptor.lock().await.unmatched_requests().to_vec()
+    }
+
     pub async fn route_hits(&self, url_pattern: Option<&str>) -> BTreeMap<String, usize> {
         self.shared.interceptor.lock().await.route_hits(url_pattern)
     }

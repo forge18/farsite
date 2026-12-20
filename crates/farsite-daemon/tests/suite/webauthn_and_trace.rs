@@ -121,3 +121,15 @@ async fn chrome_webauthn_virtual_authenticator_and_pixel_a11y() {
     let rules: Vec<&str> = value["violations"].as_array().unwrap().iter().filter_map(|v| v["rule"].as_str()).collect();
     assert!(rules.contains(&"image-alt") && rules.contains(&"color-contrast"), "rules: {rules:?}");
 }
+
+#[tokio::test]
+async fn chrome_ui_audit_finds_live_layout_and_resource_failures() {
+    let _sandbox = TestSandbox::new("ui-audit-live");
+    let base = start_html_server(r#"<main><div style="width:1600px">overflow</div><div style="width:20px;white-space:nowrap;overflow:hidden">clipped text</div><button style="position:absolute;left:20px;top:80px;width:100px;height:50px">One</button><button style="position:absolute;left:40px;top:90px;width:100px;height:50px">Two</button><img src="/missing.png"></main>"#).await;
+    let mut daemon = shared_daemon("ui-audit-live").await;
+    let opts = RequestOptions::default();
+    let _ = daemon.handle_request(req(IpcCommand::Open { url: base, headed: false }, opts.clone())).await;
+    let IpcResponse::Json { value } = daemon.handle_request(req(IpcCommand::AuditUi { check_contrast: false }, opts)).await else { panic!("expected AuditUi JSON"); };
+    let rules: Vec<_> = value["violations"].as_array().unwrap().iter().filter_map(|v| v["rule"].as_str()).collect();
+    assert!(rules.contains(&"horizontal-overflow") && rules.contains(&"clipped-text") && rules.contains(&"overlapping-targets") && rules.contains(&"broken-image"), "rules: {rules:?}");
+}

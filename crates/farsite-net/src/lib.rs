@@ -1,6 +1,7 @@
 //! Networking, per-session cookie jars, request capture, and mocking for farsite.
 
 pub mod asset_cache;
+pub mod cassette;
 pub mod client;
 pub mod corpus_server;
 mod digest;

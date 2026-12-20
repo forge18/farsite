@@ -14,7 +14,7 @@ use farsite_proto::{
     PageSnapshot, SnapshotRef,
 };
 use farsite_semantic::{
-    MASKED_PLACEHOLDER, SemanticGraph, SemanticOptions, audit_snapshot, diff_a11y_reports,
+    MASKED_PLACEHOLDER, LiveUiProbe, SemanticGraph, SemanticOptions, audit_snapshot, audit_ui, diff_a11y_reports,
     extract_links_from_snapshot, extract_region, extract_with_schema, find_targets_strict, TextMatcher,
 };
 use serde_json::{Value, json};
@@ -377,6 +377,16 @@ pub(super) async fn dispatch_inspect_cmd(
             Some(IpcResponse::Json {
                 value: run_security_audit(&snap.url, &snap, &exchanges, &cookies),
             })
+        }
+        IpcCommand::AuditUi { check_contrast } => {
+            let mut tab = match EngineTab::from_session(session, engine) { Ok(t) => t, Err(d) => return Some(IpcResponse::Error { diagnostic: d }) };
+            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await { return Some(IpcResponse::Error { diagnostic }); }
+            let expression = r#"JSON.stringify((()=>{const box=e=>{const r=e.getBoundingClientRect();return{x:r.x,y:r.y,width:r.width,height:r.height}},visible=e=>e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden'&&getComputedStyle(e).display!=='none';const all=[...document.querySelectorAll('body *')];return{scroll_width:document.documentElement.scrollWidth,viewport_width:innerWidth,clipped:all.filter(e=>visible(e)&&e.textContent.trim()&&(e.scrollWidth>e.clientWidth+1||e.scrollHeight>e.clientHeight+1)).slice(0,100).map(box),broken_images:[...document.images].filter(i=>!i.complete||i.naturalWidth===0).slice(0,100).map(box),failed_fonts:[...document.fonts].filter(f=>f.status==='error').map(f=>f.family)}})())"#;
+            let raw = match tab.eval_js(expression, None, Duration::from_millis(500)).await { Ok(value) => value, Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }) };
+            let probe: LiveUiProbe = match serde_json::from_str(&raw) { Ok(probe) => probe, Err(e) => return Some(IpcResponse::Error { diagnostic: diag(DiagnosticCode::Detached, format!("invalid UI probe: {e}")) }) };
+            let snapshot = tab.snapshot();
+            let report = audit_ui(&snapshot, tab.graph(), &probe, *check_contrast);
+            Some(IpcResponse::Json { value: serde_json::to_value(report).unwrap_or_default() })
         }
         IpcCommand::Memory {
             set_baseline,

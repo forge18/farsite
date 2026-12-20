@@ -64,6 +64,8 @@ pub struct MockRule {
     pub replace_body: Option<String>,
     pub extra_headers: Vec<(String, String)>,
     pub delay_ms: u64,
+    pub graphql_operation: Option<String>,
+    pub graphql_variables: Option<String>,
 }
 
 impl MockRule {
@@ -95,6 +97,8 @@ impl MockRule {
             replace_body: None,
             extra_headers: Vec::new(),
             delay_ms: 0,
+            graphql_operation: None,
+            graphql_variables: None,
         }
     }
 
@@ -161,6 +165,24 @@ impl MockRule {
             })
         {
             return false;
+        }
+        if self.graphql_operation.is_some() || self.graphql_variables.is_some() {
+            let body = body.and_then(|bytes| std::str::from_utf8(bytes).ok());
+            let Some((operation, variables)) = crate::cassette::extract_graphql_signature(body)
+            else {
+                return false;
+            };
+            if self
+                .graphql_operation
+                .as_ref()
+                .is_some_and(|expected| expected != &operation)
+                || self
+                    .graphql_variables
+                    .as_ref()
+                    .is_some_and(|expected| expected != &variables)
+            {
+                return false;
+            }
         }
         self.matches_url(url)
     }
@@ -495,6 +517,13 @@ impl NetClient {
         self.interceptor
             .read()
             .map(|ic| ic.route_hits(url_pattern))
+            .unwrap_or_default()
+    }
+
+    pub fn unmatched_requests(&self) -> Vec<String> {
+        self.interceptor
+            .read()
+            .map(|ic| ic.unmatched_requests().to_vec())
             .unwrap_or_default()
     }
 

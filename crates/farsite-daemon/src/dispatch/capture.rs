@@ -4,7 +4,7 @@ use super::{diag, inspect::eval_in_target_frame};
 use crate::capture::{VideoRecorder, encode_query_shot, encode_shot_frame};
 use crate::engine_tab::EngineTab;
 use crate::session_state::Session;
-use farsite_paint::{RasterTransform, decode_image_to_frame, diff_frames_scaled, optimize_frame};
+use farsite_paint::{RasterTransform, decode_image_to_frame, diff_frames_scaled, mask_frame_rects_scaled, optimize_frame};
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, EngineKind, IpcCommand, IpcRequest, IpcResponse, MediaOp, Rect, ShotFormat, ShotOptions,
     SnapshotRef, VideoOp,
@@ -54,7 +54,7 @@ pub(super) async fn dispatch_capture_cmd(
             threshold,
             out,
             base64,
-            ..
+            mask,
         } => {
             let norm_base = farsite_proto::normalize_os_path(baseline);
             let base_bytes = match std::fs::read(&norm_base) {
@@ -68,7 +68,7 @@ pub(super) async fn dispatch_capture_cmd(
                     });
                 }
             };
-            let base_frame = match decode_image_to_frame(&base_bytes) {
+            let mut base_frame = match decode_image_to_frame(&base_bytes) {
                 Ok(f) => f,
                 Err(e) => {
                     return Some(IpcResponse::Error {
@@ -83,11 +83,23 @@ pub(super) async fn dispatch_capture_cmd(
             if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
                 return Some(IpcResponse::Error { diagnostic });
             }
-            let cur_frame = match tab.capture_frame(false, None).await {
+            let mut cur_frame = match tab.capture_frame(false, None).await {
                 Ok(f) => f,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
             let snap = tab.snapshot();
+            if !mask.is_empty() {
+                let mut mask_rects = Vec::with_capacity(mask.len());
+                for target in mask {
+                    if !target.matches_snapshot(&snap) { return Some(IpcResponse::Error { diagnostic: diag(DiagnosticCode::StaleRef, format!("stale diff mask ref {target}")) }); }
+                    let Some(rect) = snap.nodes.iter().find(|n| n.id == target.node_id).and_then(|n| n.rect) else { return Some(IpcResponse::Error { diagnostic: diag(DiagnosticCode::StaleRef, format!("diff mask ref {target} not found")) }); };
+                    mask_rects.push(rect);
+                }
+                let base_transform = RasterTransform::for_capture(&base_frame, snap.viewport.0 as f32, 0.0, 0.0);
+                let curr_transform = RasterTransform::for_capture(&cur_frame, snap.viewport.0 as f32, 0.0, 0.0);
+                mask_frame_rects_scaled(&mut base_frame, &mask_rects, base_transform);
+                mask_frame_rects_scaled(&mut cur_frame, &mask_rects, curr_transform);
+            }
             let layout_nodes: Vec<(SnapshotRef, Rect)> = snap
                 .nodes
                 .iter()
@@ -142,6 +154,7 @@ pub(super) async fn dispatch_capture_cmd(
                     obj.insert("data_uri".into(), json!(uri));
                 }
             }
+            if let Some(obj) = val.as_object_mut() { obj.insert("masked_count".into(), json!(mask.len())); }
             Some(IpcResponse::Json { value: val })
         }
         IpcCommand::Probe(op) => {

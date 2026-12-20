@@ -23,6 +23,7 @@ pub struct MutatedResponse {
 pub struct RouteInterceptor {
     rules: Vec<MockRule>,
     hits: BTreeMap<String, usize>,
+    unmatched_requests: Vec<String>,
     pub strict_unmatched_abort: bool,
 }
 
@@ -61,7 +62,12 @@ impl RouteInterceptor {
     pub fn clear(&mut self) {
         self.rules.clear();
         self.hits.clear();
+        self.unmatched_requests.clear();
         self.strict_unmatched_abort = false;
+    }
+
+    pub fn unmatched_requests(&self) -> &[String] {
+        &self.unmatched_requests
     }
 
     pub fn unroute(&mut self, url_pattern: Option<&str>) -> usize {
@@ -199,6 +205,10 @@ impl RouteInterceptor {
                 .iter()
                 .any(|r| r.stage == InterceptStage::Request && r.strict_unmatched_abort)
         {
+            if self.unmatched_requests.len() == 200 {
+                self.unmatched_requests.remove(0);
+            }
+            self.unmatched_requests.push(format!("{method} {url}"));
             chain.push(MockRule::new("*", 0, "", Vec::new()).with_action(InterceptAction::Abort));
         } else if !chain.is_empty() {
             chain.push(
