@@ -65,16 +65,19 @@ pub fn evaluate_assert(
             }))
         }
         AssertOp::Count { query, expected } => {
-            let hits = find_targets(
-                snapshot,
-                graph,
-                &FindQuery {
-                    query: query.clone(),
-                    role: None,
-                    region: None,
-                    limit: (*expected).saturating_add(50).max(50), ..FindQuery::default() },
-            );
-            let actual = hits.len();
+            let mut query_spec = FindQuery {
+                query: query.clone(),
+                limit: usize::MAX,
+                ..FindQuery::default()
+            };
+            // Preserve normal semantic search matches (roles, attributes and names) and
+            // count matching non-interactive DOM content without the presentation limit.
+            let mut matched: std::collections::HashSet<_> = find_targets(snapshot, graph, &query_spec)
+                .into_iter().map(|hit| hit.r#ref.node_id).collect();
+            query_spec.include_non_interactive = true;
+            matched.extend(find_targets(snapshot, graph, &query_spec)
+                .into_iter().map(|hit| hit.r#ref.node_id));
+            let actual = matched.len();
             let passed = actual == *expected;
             Ok(json!({
                 "passed": passed,
@@ -163,8 +166,9 @@ pub fn evaluate_assert(
         }
         AssertOp::Value { target, expected } => {
             let node = assertion_target(snapshot, *target)?;
-            let actual = node.value.as_deref().unwrap_or_default();
-            let passed = TextMatcher::new(expected).map_err(invalid_pattern)?.matches(actual);
+            let actual = node.value.as_deref();
+            let matcher = TextMatcher::new(expected).map_err(invalid_pattern)?;
+            let passed = actual.is_some_and(|value| matcher.matches(value));
             Ok(json!({
                 "passed": passed,
                 "assert": "value",
@@ -482,17 +486,7 @@ pub fn evaluate_get_prop(
             blocking_ref: None,
             suggested_ref: None,
         })?;
-        snapshot
-            .nodes
-            .iter()
-            .find(|n| n.id == tref.node_id)
-            .ok_or_else(|| ActionDiagnostic {
-                code: DiagnosticCode::Detached,
-                message: format!("target {tref} not found in current snapshot"),
-                target: Some(tref),
-                blocking_ref: None,
-                suggested_ref: None,
-            })
+        assertion_target(snapshot, tref)
     };
     match prop {
         GetProp::Title => Ok(json!({ "prop": "title", "value": snapshot.title })),
@@ -546,7 +540,7 @@ pub fn evaluate_get_prop(
         }
         GetProp::Html => {
             let n = find_node()?;
-            let html = extra_html.unwrap_or_else(|| format!("<{}>{}</{}>", n.tag, n.text, n.tag));
+            let html = extra_html.ok_or_else(|| detached_assertion(snapshot.node_ref(n.id)))?;
             Ok(json!({ "prop": "html", "target": target, "value": html }))
         }
         GetProp::Styles => {
@@ -563,7 +557,7 @@ pub fn evaluate_is_state(
     target: SnapshotRef,
     snapshot: &PageSnapshot,
 ) -> Value {
-    let node = snapshot.nodes.iter().find(|n| n.id == target.node_id);
+    let node = target.matches_snapshot(snapshot).then(|| snapshot.nodes.iter().find(|n| n.id == target.node_id)).flatten();
     let value = match state {
         IsState::Visible => node.is_some_and(|n| !n.is_visually_hidden()),
         IsState::Enabled => node.is_some_and(|n| !n.states.contains(&NodeState::Disabled)),
@@ -871,6 +865,37 @@ mod assertion_tests {
             let negated = AssertOp::Not { inner: Box::new(value) };
             assert_eq!(evaluate_assert(&negated, &snapshot, &graph).unwrap_err().code, code);
         }
+    }
+
+    #[test]
+    fn missing_value_is_not_an_empty_value() {
+        let mut snapshot = fixture();
+        let target = snapshot.node_ref(1);
+        let op = AssertOp::Value { target, expected: String::new() };
+        let graph = SemanticGraph::from_snapshot(&snapshot, SemanticOptions::default());
+        let missing = evaluate_assert(&op, &snapshot, &graph).unwrap();
+        assert_eq!(missing["passed"], false);
+        assert!(missing["actual"].is_null());
+        snapshot.nodes[0].value = Some(String::new());
+        let graph = SemanticGraph::from_snapshot(&snapshot, SemanticOptions::default());
+        let empty = evaluate_assert(&op, &snapshot, &graph).unwrap();
+        assert_eq!(empty["passed"], true);
+        assert_eq!(empty["actual"], "");
+    }
+
+    #[test]
+    fn count_includes_noninteractive_content() {
+        let mut snapshot = fixture();
+        let node = &mut snapshot.nodes[0];
+        node.tag = "span".into();
+        node.role = "generic".into();
+        node.text = "Repeated".into();
+        let mut another = node.clone();
+        another.id = 2;
+        snapshot.nodes.push(another);
+        let graph = SemanticGraph::from_snapshot(&snapshot, SemanticOptions::default());
+        let op = AssertOp::Count { query: "Repeated".into(), expected: 2 };
+        assert_eq!(evaluate_assert(&op, &snapshot, &graph).unwrap()["actual"], 2);
     }
 
     #[test]

@@ -8,8 +8,8 @@ use crate::external_bridge::apply_session_policy_and_transport;
 use crate::firefox_bridge::{FirefoxHost, handle_firefox_request};
 use crate::listen::attach_listen_to_response;
 use crate::middleware::{
-    VaultDispatchAction, capture_active_frame, collect_active_listen, finalize_vault_fill_response,
-    inspect_trace_op, prepare_vault_action, record_trace_step, run_inline_capture,
+    VaultDispatchAction, capture_active_annotated_frame, collect_active_listen, finalize_vault_fill_response,
+    inspect_trace_op, prepare_vault_action, record_trace_step, run_inline_capture_on_tab, collect_listen_on_tab,
     start_active_listen, stop_trace_session,
 };
 use crate::resources::current_process_rss_bytes;
@@ -294,6 +294,9 @@ impl DaemonState {
         let reaped = self.reap_expired_sessions(Instant::now()).await;
         for (_, slot) in self.session_slots() {
             if let Ok(mut session) = slot.try_lock() {
+                if session.trace_recording.is_some() {
+                    crate::trace::TraceEvents::sample(&mut session).await;
+                }
                 session.prune_dead_tabs().await;
                 let mut registry = self.sessions.write().unwrap();
                 if registry
@@ -351,17 +354,13 @@ impl DaemonState {
                 host.try_lock()
                     .is_ok_and(|host| host.config.connect.is_some())
             });
+        close_tabs(&mut session).await;
         if detach {
-            session.chrome_tabs.clear();
-            session.firefox_tabs.clear();
-            session.webkit_tabs.clear();
-            session.release_unused_hosts();
             session.chrome_external = None;
             session.firefox_external = None;
-        } else {
-            close_tabs(&mut session).await;
-            self.reap_unused_hosts().await;
+            session.webkit_external = None;
         }
+        self.reap_unused_hosts().await;
         (true, external)
     }
 
@@ -429,6 +428,9 @@ impl DaemonState {
     }
 
     pub(crate) async fn dispatch_request(&self, req: IpcRequest) -> IpcResponse {
+        if let Some(diagnostic) = crate::guardrails::check_request_guardrail(&req) {
+            return IpcResponse::Error { diagnostic };
+        }
         *self.last_activity.lock().unwrap() = Instant::now();
         let session_id = req
             .options
@@ -484,6 +486,9 @@ impl DaemonState {
                 registry: &self.sessions,
             };
             session.last_active = Instant::now();
+            if session.trace_recording.is_some() {
+                crate::trace::TraceEvents::sample(&mut session).await;
+            }
             session.prune_dead_tabs().await;
             let response = self.handle_session_request(&mut session, req).await;
             *self.last_activity.lock().unwrap() = Instant::now();
@@ -650,22 +655,7 @@ impl DaemonState {
             } else {
                 Box::pin(self.dispatch_request(sub_req)).await
             };
-            let is_err = match &resp {
-                IpcResponse::Error { .. } => true,
-                IpcResponse::Diff { diff, diagnostic } => {
-                    diagnostic.is_some() || diff.expectations.iter().any(|e| !e.passed)
-                }
-                IpcResponse::Json { value } => {
-                    let result = value.get("result").unwrap_or(value);
-                    result["ok"] == false
-                        || result["passed"] == false
-                        || result["replayed"] == false
-                        || result["expectations"]
-                            .as_array()
-                            .is_some_and(|items| items.iter().any(|item| item["passed"] == false))
-                }
-                _ => false,
-            };
+            let is_err = crate::dispatch::batch_response_failed(&resp);
             let val = serde_json::to_value(&resp).unwrap_or_default();
             results.push(serde_json::json!({
                 "step": idx,
@@ -690,20 +680,20 @@ impl DaemonState {
     }
 
     async fn handle_session_request(&self, session: &mut Session, req: IpcRequest) -> IpcResponse {
+        if let Some(diagnostic) = crate::guardrails::check_request_guardrail(&req) {
+            return IpcResponse::Error { diagnostic };
+        }
         let session_id = session.id.clone();
         let preferred_engine = req.options.engine;
-        if let IpcCommand::Listen(ref opts) = req.command {
-            start_active_listen(session, preferred_engine, true).await;
-            return match collect_active_listen(session, preferred_engine, opts).await {
-                Ok(value) => IpcResponse::Json { value },
-                Err(e) => IpcResponse::Error {
-                    diagnostic: diag_err(DiagnosticCode::Detached, e),
-                },
-            };
+        let active_tab = crate::engine_tab::EngineTab::from_session(session, preferred_engine).ok().map(|tab| tab.tab_id());
+        if session.active_frame_tab != active_tab {
+            session.active_frame = None;
+            session.active_frame_tab = None;
         }
         if let IpcCommand::Trace { ref op } = req.command {
             return match op {
                 TraceOp::Start => {
+                    crate::trace::TraceEvents::start(session).await;
                     session.trace_recording = Some(TraceRecorder::default());
                     IpcResponse::Json {
                         value: serde_json::json!({"tracing": true, "session": session_id}),
@@ -713,14 +703,15 @@ impl DaemonState {
                 TraceOp::Inspect { .. } => inspect_trace_op(op).expect("trace inspection response"),
             };
         }
-        if let IpcCommand::Video { op } = req.command {
-            let mut recorder = session.video_recorder.take();
-            let resp = crate::dispatch::dispatch_video(session, preferred_engine, &op, &mut recorder).await;
-            session.video_recorder = recorder;
-            return resp;
-        }
         if let IpcCommand::Batch { commands } = req.command {
             return Box::pin(self.run_batch(Some(session), req.options, commands)).await;
+        }
+
+        let clock_command = matches!(req.command, IpcCommand::Clock { .. });
+        if !clock_command
+            && let Err(diagnostic) = session.restore_clock_frames(preferred_engine, self.config.settle_timeout).await
+        {
+            return IpcResponse::Error { diagnostic };
         }
 
         let trace_cmd_label = format!("{:?}", req.command)
@@ -729,10 +720,21 @@ impl DaemonState {
             .unwrap_or("cmd")
             .to_string();
         let trace_started = Instant::now();
+        let tracing = session.trace_recording.is_some();
+        let parameters = tracing.then(|| crate::trace::trace_parameters(&req.command));
+        let capture_evidence = tracing && !matches!(req.command, IpcCommand::Vault { .. });
+        if tracing {
+            crate::trace::TraceEvents::sample(session).await;
+        }
+        let trace_before = if capture_evidence {
+            crate::trace::TraceEvents::capture(session, preferred_engine).await
+        } else {
+            None
+        };
 
         let skip_inline = matches!(
             req.command,
-            IpcCommand::Shot(_)
+            IpcCommand::Shot(_) | IpcCommand::Listen(_) | IpcCommand::Video { .. }
                 | IpcCommand::DaemonStatus
                 | IpcCommand::DaemonStop
                 | IpcCommand::SessionList
@@ -754,66 +756,97 @@ impl DaemonState {
             req.options.listen.clone()
         };
 
+        // A lifecycle command chooses its new active tab. Other inline operations
+        // retain the source tab even when the action adopts a popup.
+        let inline_tab_id = if matches!(req.command,
+            IpcCommand::Open { .. } | IpcCommand::Tab { .. } | IpcCommand::AttachTarget { .. }
+            | IpcCommand::Fork { .. } | IpcCommand::Rewind { .. } | IpcCommand::StorageStateLoad { .. })
+        {
+            None
+        } else {
+            crate::engine_tab::EngineTab::from_session(session, preferred_engine).ok().map(|tab| tab.tab_id())
+        };
         let pre_frame = if let Some(ref cap) = capture_opts
+            && inline_tab_id.is_some()
             && cap.filmstrip
             && matches!(cap.start, FilmstripStart::Before)
         {
-            capture_active_frame(session, preferred_engine).await
+            capture_active_annotated_frame(session, preferred_engine, cap.annotate).await
         } else {
             None
         };
 
-        if listen_opts.is_some() {
+        if listen_opts.is_some() && inline_tab_id.is_some() {
             start_active_listen(session, preferred_engine, false).await;
         }
 
+        let vault_command = matches!(req.command, IpcCommand::Vault { .. });
+        let expressions = req.options.expect.clone();
+        let expectations = if expressions.is_empty() {
+            None
+        } else {
+            Some(crate::dispatch::CommandExpectations::capture(session, &req.options).await)
+        };
         let mut resp = Box::pin(self.handle_request_inner(session, req)).await;
+        let current_tab = crate::engine_tab::EngineTab::from_session(session, preferred_engine).ok().map(|tab| tab.tab_id());
+        if session.active_frame_tab != current_tab {
+            session.active_frame = None;
+            session.active_frame_tab = None;
+        }
+        if !clock_command && !matches!(resp, IpcResponse::Error { .. })
+            && let Err(diagnostic) = session.restore_clock_frames(preferred_engine, self.config.settle_timeout).await
+        {
+            resp = IpcResponse::Error { diagnostic };
+        }
+        if let Some(expectations) = expectations {
+            resp = expectations.attach(session, preferred_engine, &expressions, resp).await;
+            if vault_command && !matches!(resp, IpcResponse::Error { .. }) && crate::dispatch::batch_response_failed(&resp) {
+                resp = IpcResponse::Error {
+                    diagnostic: diag_err(DiagnosticCode::BlockedByGuardrail, "--expect failed"),
+                };
+            }
+        }
         if let Some(mut recorder) = session.video_recorder.take() {
             let _ = crate::dispatch::sample_video(session, &mut recorder).await;
             session.video_recorder = Some(recorder);
         }
-        {
+        if !matches!(resp, IpcResponse::Error { .. }) {
+            if let Some(ref lo) = listen_opts {
+                if inline_tab_id.is_none() {
+                    start_active_listen(session, preferred_engine, true).await;
+                }
+                resp = match collect_listen_on_tab(session, preferred_engine, inline_tab_id, lo).await {
+                    Ok(listen_json) => attach_listen_to_response(resp, listen_json),
+                    Err(e) => IpcResponse::Error {
+                        diagnostic: diag_err(DiagnosticCode::Detached, format!("inline listen failed: {e}")),
+                    },
+                };
+            }
+            if !matches!(resp, IpcResponse::Error { .. }) && let Some(ref cap) = capture_opts {
+                resp = match run_inline_capture_on_tab(session, preferred_engine, inline_tab_id, pre_frame, cap).await {
+                    Ok(capture_json) => attach_capture_to_response(resp, capture_json),
+                    Err(e) => IpcResponse::Error {
+                        diagnostic: diag_err(DiagnosticCode::Detached, format!("inline capture failed: {e}")),
+                    },
+                };
+            }
+        }
+        if tracing {
+            crate::trace::TraceEvents::sample(session).await;
+            let trace_after = if capture_evidence {
+                crate::trace::TraceEvents::capture(session, preferred_engine).await
+            } else {
+                None
+            };
             record_trace_step(
-                session,
-                preferred_engine,
-                trace_cmd_label,
-                trace_started.elapsed().as_millis() as u64,
-                &resp,
+                session, preferred_engine, trace_cmd_label,
+                trace_started.elapsed().as_millis() as u64, &resp,
             );
-        }
-        if matches!(resp, IpcResponse::Error { .. }) {
-            return resp;
-        }
-        if let Some(ref lo) = listen_opts {
-            let listen_res = collect_active_listen(session, preferred_engine, lo).await;
-            match listen_res {
-                Ok(listen_json) => {
-                    resp = attach_listen_to_response(resp, listen_json);
-                }
-                Err(e) => {
-                    return IpcResponse::Error {
-                        diagnostic: diag_err(
-                            DiagnosticCode::Detached,
-                            format!("inline listen failed: {e}"),
-                        ),
-                    };
-                }
+            if let (Some(rec), Some(parameters)) = (session.trace_recording.as_mut(), parameters) {
+                rec.attach_evidence(parameters, trace_before, trace_after);
             }
         }
-        if let Some(ref cap) = capture_opts {
-            let cap_res = run_inline_capture(session, preferred_engine, pre_frame, cap).await;
-            match cap_res {
-                Ok(capture_json) => attach_capture_to_response(resp, capture_json),
-                Err(e) => IpcResponse::Error {
-                    diagnostic: diag_err(
-                        DiagnosticCode::Detached,
-                        format!("inline capture failed: {e}"),
-                    ),
-                },
-            }
-        } else {
-            resp
-        }
+        resp
     }
 
     async fn handle_request_inner(&self, session: &mut Session, req: IpcRequest) -> IpcResponse {
@@ -822,18 +855,43 @@ impl DaemonState {
         let settle_timeout = self.config.settle_timeout;
 
         match &req.command {
+            IpcCommand::Listen(opts) => {
+                start_active_listen(session, req.options.engine, true).await;
+                return match collect_active_listen(session, req.options.engine, opts).await {
+                    Ok(value) => IpcResponse::Json { value },
+                    Err(e) => IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, e) },
+                };
+            }
+            IpcCommand::Video { op } => {
+                let mut recorder = session.video_recorder.take();
+                let resp = crate::dispatch::dispatch_video(session, req.options.engine, op, &mut recorder).await;
+                session.video_recorder = recorder;
+                return resp;
+            }
             IpcCommand::Vault { op } => {
+                let mut vault_req = req.clone();
+                let live_url = if matches!(op, farsite_proto::VaultOp::Fill { .. } | farsite_proto::VaultOp::FillTotp { .. }) {
+                    if let Err(diagnostic) = apply_session_policy_and_transport(session, &req).await {
+                        return IpcResponse::Error { diagnostic };
+                    }
+                    match crate::middleware::verify_live_vault_target(session, &mut vault_req).await {
+                        Ok(url) => Some(url),
+                        Err(diagnostic) => return IpcResponse::Error { diagnostic },
+                    }
+                } else {
+                    None
+                };
+                let IpcCommand::Vault { op } = &vault_req.command else { unreachable!() };
                 let action = {
                     let _guard = self.vault_lock.lock().unwrap();
-                    prepare_vault_action(Some(session), &req, op)
+                    crate::middleware::prepare_vault_action_verified(&vault_req, op, live_url.as_deref())
                 };
                 match action {
                     VaultDispatchAction::Immediate(resp) => return *resp,
-                    VaultDispatchAction::ExecuteFill {
-                        fill_req,
-                        success_payload,
-                    } => {
-                        let inner = Box::pin(self.handle_session_request(session, *fill_req)).await;
+                    VaultDispatchAction::ExecuteFill { fill_req, success_payload } => {
+                        let inner = crate::middleware::execute_verified_vault_fill(
+                            session, &fill_req, settle_timeout,
+                        ).await;
                         return finalize_vault_fill_response(inner, success_payload);
                     }
                 }
@@ -938,6 +996,9 @@ impl DaemonState {
                 | IpcCommand::FindSelector { .. }
                 | IpcCommand::Get { .. }
                 | IpcCommand::Query { .. }
+                | IpcCommand::Read { .. }
+                | IpcCommand::Extract { .. }
+                | IpcCommand::DomInspect { .. }
         );
         let active_id = match resolved_engine {
             EngineKind::Chrome => session.active_chrome_tab,
@@ -953,8 +1014,8 @@ impl DaemonState {
         let unified_sem_opts = SemanticOptions {
             mask_untrusted: req.options.mask_untrusted
                 || (retain_mask && active_id.is_some_and(|id| session.masked_tabs.contains(&id))),
-            scope_active_modal: false,
-            collapse_repeating: false,
+            scope_active_modal: true,
+            collapse_repeating: true,
         };
         if let Some(resp) = Box::pin(crate::dispatch::try_dispatch_unified(
             session,
@@ -984,14 +1045,9 @@ impl DaemonState {
                 EngineKind::Webkit => None,
             };
         }
-        let open_expect = if matches!(req.command, IpcCommand::Open { .. }) {
-            req.options.expect.clone()
-        } else {
-            Vec::new()
-        };
         let explicit_launch =
             config != LaunchConfig::default() || matches!(req.command, IpcCommand::Open { .. });
-        let response = match resolved_engine {
+        match resolved_engine {
             EngineKind::Webkit => {
                 let host = self.webkit_host.clone();
                 let response = handle_webkit_request(
@@ -1079,15 +1135,15 @@ impl DaemonState {
                 }
                 response
             }
-        };
-        crate::dispatch::attach_command_expectations(session, resolved_engine, &open_expect, response)
-            .await
+        }
     }
 }
 
 fn batch_has_global_command(command: &IpcCommand) -> bool {
     match command {
         IpcCommand::Batch { commands } => commands.iter().any(batch_has_global_command),
+        IpcCommand::BatchStep(step) => serde_json::from_value::<IpcCommand>(step.command.clone())
+            .is_ok_and(|command| batch_has_global_command(&command)),
         IpcCommand::DaemonStatus
         | IpcCommand::DaemonStop
         | IpcCommand::SessionList
@@ -1150,6 +1206,16 @@ fn resolve_command_paths(command: &mut IpcCommand, resolve: &impl Fn(&mut String
                 resolve_command_paths(cmd, resolve);
             }
         }
+        IpcCommand::BatchStep(step) => resolve_batch_json_paths(&mut step.command, resolve),
+        IpcCommand::Assert { op, .. } => {
+            let mut op = op;
+            while let AssertOp::Not { inner } = op {
+                op = inner;
+            }
+            if let AssertOp::Snapshot { baseline, .. } = op {
+                resolve(baseline);
+            }
+        }
         IpcCommand::Shot(opts) => optional(&mut opts.out),
         IpcCommand::Listen(opts) => optional(&mut opts.out),
         IpcCommand::Pdf(opts) => resolve(&mut opts.path),
@@ -1178,10 +1244,6 @@ fn resolve_command_paths(command: &mut IpcCommand, resolve: &impl Fn(&mut String
             action: ActionOp::Upload { path },
             ..
         }
-        | IpcCommand::Assert {
-            op: AssertOp::Snapshot { baseline: path, .. },
-            ..
-        }
         | IpcCommand::Video {
             op: farsite_proto::VideoOp::Start { path, .. },
         } => resolve(path),
@@ -1206,6 +1268,75 @@ fn resolve_command_paths(command: &mut IpcCommand, resolve: &impl Fn(&mut String
     }
 }
 
+/// Declarative steps may contain unresolved refs; handle their path-bearing fields
+/// without deserializing the target or changing placeholder strings.
+fn resolve_batch_json_paths(value: &mut serde_json::Value, resolve: &impl Fn(&mut String)) {
+    let kind = value["type"].as_str().unwrap_or_default().to_owned();
+    if kind == "batch" {
+        if let Some(commands) = value["commands"].as_array_mut() {
+            for command in commands {
+                resolve_batch_json_paths(command, resolve);
+            }
+        }
+        return;
+    }
+    if kind == "batch_step" {
+        resolve_batch_json_paths(&mut value["command"], resolve);
+        return;
+    }
+    let (container, field) = match kind.as_str() {
+        "storage_state_save" | "storage_state_load" | "har" | "export_recipe" | "replay"
+        | "pdf" | "add_style_tag" | "add_script_tag" => (value, "path"),
+        "shot" | "listen" | "diff_shot" | "probe" => {
+            if kind == "diff_shot" && let Some(path) = value["baseline"].as_str() {
+                let mut path = path.to_owned();
+                resolve(&mut path);
+                value["baseline"] = path.into();
+            }
+            (value, "out")
+        }
+        "speech" => (value, "wav_out"),
+        "env" | "video" => (&mut value["op"], "path"),
+        "trace" => {
+            let op = &mut value["op"];
+            let field = if op["op"] == "stop" { "out" } else { "path" };
+            (op, field)
+        }
+        "net" => {
+            let op = &mut value["op"];
+            let field = if op["cmd"] == "intercept" { "body_file" } else { "path" };
+            (op, field)
+        }
+        "download" => (&mut value["op"], "out"),
+        "assert" => {
+            let mut op = &mut value["op"];
+            while op["op"] == "not" {
+                op = &mut op["inner"];
+            }
+            (op, "baseline")
+        },
+        "act" => (&mut value["action"], "path"),
+        "file_chooser" => (&mut value["op"], "paths"),
+        _ => return,
+    };
+    if let Some(path) = container.get_mut(field).and_then(|field| field.as_str().map(ToOwned::to_owned)) {
+        let mut path = path;
+        resolve(&mut path);
+        container[field] = path.into();
+    }
+    if matches!(kind.as_str(), "act" | "file_chooser")
+        && let Some(paths) = container.get_mut("paths").and_then(serde_json::Value::as_array_mut)
+    {
+        for path in paths {
+            if let Some(raw) = path.as_str() {
+                let mut raw = raw.to_owned();
+                resolve(&mut raw);
+                *path = raw.into();
+            }
+        }
+    }
+}
+
 fn idle_hosts<H>(hosts: &HostRegistry<H>) -> Vec<OwnedMutexGuard<H>> {
     hosts
         .write()
@@ -1217,10 +1348,8 @@ fn idle_hosts<H>(hosts: &HostRegistry<H>) -> Vec<OwnedMutexGuard<H>> {
 }
 
 async fn close_tabs(session: &mut Session) {
-    for (id, tab) in std::mem::take(&mut session.chrome_tabs) {
-        if !session.borrowed_chrome_tabs.contains(&id) {
-            tab.close().await;
-        }
+    for (_, tab) in std::mem::take(&mut session.chrome_tabs) {
+        tab.close().await;
     }
     for (_, tab) in std::mem::take(&mut session.firefox_tabs) {
         tab.close().await;
@@ -1262,5 +1391,34 @@ fn diag_err(code: DiagnosticCode, message: impl Into<String>) -> ActionDiagnosti
         target: None,
         blocking_ref: None,
         suggested_ref: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn declarative_upload_paths_resolve_without_consuming_reference_placeholders() {
+        let sandbox = farsite_testkit::TestSandbox::new("batch-path");
+        let cwd = farsite_proto::format_display_path(sandbox.path());
+        let mut req = IpcRequest {
+            command: IpcCommand::BatchStep(farsite_proto::BatchStep {
+                command: json!({
+                    "type": "act", "target": "$last_ref",
+                    "action": {"op": "upload_files", "paths": ["a.txt", "b.txt"]}
+                }),
+                options: Default::default(),
+            }),
+            options: Default::default(),
+        };
+        resolve_request_paths(&mut req, &cwd);
+        let IpcCommand::BatchStep(step) = req.command else { panic!("batch step changed type") };
+        assert_eq!(step.command["target"], "$last_ref");
+        assert_eq!(step.command["action"]["paths"], json!([
+            farsite_proto::format_display_path(&sandbox.path().join("a.txt")),
+            farsite_proto::format_display_path(&sandbox.path().join("b.txt")),
+        ]));
     }
 }

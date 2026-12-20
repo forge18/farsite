@@ -2,7 +2,7 @@
 //! `--clear-overlays`) operating strictly through the [`EngineTab`] seam across Chrome,
 //! Firefox, and WebKit.
 
-use crate::engine_tab::EngineTab;
+use crate::engine_tab::{EngineTab, PopupTarget};
 use farsite_proto::{
     ActionDiagnostic, ActionOp, DiagnosticCode, FindQuery, NodeState, PageSnapshot, RawNode,
     RegionId, RegionKind, SemanticDiff, SnapshotRef,
@@ -24,11 +24,15 @@ pub async fn clear_blocking_overlays(
         let Some(btn_ref) = find_overlay_dismiss_ref(tab.graph()) else {
             break;
         };
-        if tab
-            .act(btn_ref, &plain_click(), settle_timeout, sem_opts)
-            .await
-            .is_err()
-        {
+        let snapshot = tab.snapshot();
+        let index = NodeIndex::new(&snapshot);
+        // A default submit button inside a form can perform a write despite a dismiss label.
+        let submits = index.by_id.get(&btn_ref.node_id).is_none_or(|node| {
+            let write_control = (node.tag == "button" && node.attr("type").is_none_or(|kind| !kind.eq_ignore_ascii_case("button")))
+                || (node.tag == "input" && node.attr("type").is_some_and(|kind| matches!(kind.to_ascii_lowercase().as_str(), "submit" | "image" | "reset")));
+            write_control && (node.attr("form").is_some() || index.ancestors(node.id).any(|ancestor| ancestor.tag == "form"))
+        });
+        if submits || tab.act(btn_ref, &plain_click(), settle_timeout, sem_opts).await.is_err() {
             break;
         }
         dismissed += 1;
@@ -44,6 +48,17 @@ pub async fn execute_fill(
     settle_timeout: Duration,
     sem_opts: SemanticOptions,
 ) -> Result<SemanticDiff, ActionDiagnostic> {
+    execute_fill_with_popups(tab, form_region, fields, settle_timeout, sem_opts, &mut Vec::new()).await
+}
+
+pub(crate) async fn execute_fill_with_popups(
+    tab: &mut EngineTab<'_>,
+    form_region: RegionId,
+    fields: &[(String, String)],
+    settle_timeout: Duration,
+    sem_opts: SemanticOptions,
+    popups: &mut Vec<PopupTarget>,
+) -> Result<SemanticDiff, ActionDiagnostic> {
     if fields.is_empty() {
         return Err(ActionDiagnostic {
             code: DiagnosticCode::Detached,
@@ -58,18 +73,11 @@ pub async fn execute_fill(
 
     for (key, value) in fields {
         let snap = tab.snapshot();
-        let (target_ref, op) = resolve_form_field_op(&snap, tab.graph(), form_region, key, value)
-            .ok_or_else(|| ActionDiagnostic {
-            code: DiagnosticCode::Detached,
-            message: format!("field '{key}' not found in form region {form_region}"),
-            target: None,
-            blocking_ref: None,
-            suggested_ref: None,
-        })?;
-        if let Some(action) = op {
-            let _ = tab
-                .act(target_ref, &action, settle_timeout, sem_opts)
-                .await?;
+        let (target_ref, op) = resolve_form_field_op(&snap, tab.graph(), form_region, key, value)?;
+        if snap.nodes.iter().any(|node| node.id == target_ref.node_id && node.role == "combobox" && node.tag != "select") {
+            execute_pick_with_popups(tab, target_ref, value, settle_timeout, sem_opts, popups).await?;
+        } else if let Some(action) = op {
+            act_widget(tab, target_ref, &action, settle_timeout, sem_opts, popups).await?;
         }
     }
 
@@ -88,55 +96,47 @@ fn resolve_form_field_op(
     form_region: RegionId,
     key: &str,
     value: &str,
-) -> Option<(SnapshotRef, Option<ActionOp>)> {
+) -> Result<(SnapshotRef, Option<ActionOp>), ActionDiagnostic> {
     let needle = key.trim().to_ascii_lowercase();
-    let by_id: HashMap<u64, &farsite_proto::RawNode> =
-        snap.nodes.iter().map(|n| (n.id, n)).collect();
-
-    let mut matched_ref: Option<SnapshotRef> = None;
-    if let Some(entry) = graph.region_entry(form_region) {
-        for node in &entry.nodes {
-            let raw = by_id.get(&node.r#ref.node_id);
-            let attr_match = raw.is_some_and(|r| {
-                r.attr("name")
-                    .is_some_and(|v| v.eq_ignore_ascii_case(&needle))
-                    || r.attr("id")
-                        .is_some_and(|v| v.eq_ignore_ascii_case(&needle))
-            });
-            let name_match = node
-                .name
-                .as_deref()
-                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle));
-            if attr_match || name_match {
-                matched_ref = Some(node.r#ref);
-                break;
-            }
-        }
-    }
-    if matched_ref.is_none() {
-        let hits = find_targets(
-            snap,
-            graph,
-            &FindQuery {
-                query: key.to_string(),
-                region: Some(form_region),
-                limit: 1,
-                ..FindQuery::default()
-            },
-        );
-        matched_ref = hits.first().map(|h| h.r#ref);
-    }
-
-    let tref = matched_ref?;
+    let by_id: HashMap<u64, &RawNode> = snap.nodes.iter().map(|node| (node.id, node)).collect();
+    // Enumerate uncollapsed controls instead of the presentation region's possibly compressed rows.
+    let controls = find_targets(snap, graph, &FindQuery {
+        region: Some(form_region),
+        limit: usize::MAX,
+        ..FindQuery::default()
+    });
+    let matches: Vec<_> = controls.iter().filter(|hit| {
+        let raw = by_id.get(&hit.r#ref.node_id);
+        let attr_match = raw.is_some_and(|node| ["name", "id"].iter()
+            .any(|attr| node.attr(attr).is_some_and(|v| v.eq_ignore_ascii_case(&needle))));
+        let name_match = hit.name.as_ref().is_some_and(|name| name.to_ascii_lowercase().contains(&needle));
+        attr_match || name_match
+    }).map(|hit| hit.r#ref).collect();
+    let matches = if matches.is_empty() {
+        find_targets(snap, graph, &FindQuery {
+            query: key.to_string(), region: Some(form_region), limit: 2, ..FindQuery::default()
+        }).into_iter().map(|hit| hit.r#ref).collect()
+    } else {
+        matches
+    };
+    let tref = match matches.as_slice() {
+        [target] => *target,
+        _ => return Err(ActionDiagnostic {
+            code: if matches.is_empty() { DiagnosticCode::Detached } else { DiagnosticCode::AmbiguousMatch },
+            message: format!("field '{key}' matched {} controls in form region {form_region}", matches.len()),
+            target: None,
+            blocking_ref: None,
+            suggested_ref: None,
+        }),
+    };
     let raw = by_id.get(&tref.node_id);
     let tag = raw.map(|r| r.tag.as_str()).unwrap_or("");
-    let role = raw.map(|r| r.role.as_str()).unwrap_or("");
     let input_type = raw
         .and_then(|r| r.attr("type"))
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let op = if tag == "select" || role == "combobox" {
+    let op = if tag == "select" {
         Some(ActionOp::Select {
             value: value.to_string(),
         })
@@ -158,7 +158,7 @@ fn resolve_form_field_op(
             clear: true,
         })
     };
-    Some((tref, op))
+    Ok((tref, op))
 }
 
 /// Type into an async combobox/typeahead, wait for options, and click the matching option.
@@ -169,31 +169,44 @@ pub async fn execute_pick(
     settle_timeout: Duration,
     sem_opts: SemanticOptions,
 ) -> Result<SemanticDiff, ActionDiagnostic> {
+    execute_pick_with_popups(tab, target, value, settle_timeout, sem_opts, &mut Vec::new()).await
+}
+
+pub(crate) async fn execute_pick_with_popups(
+    tab: &mut EngineTab<'_>,
+    target: SnapshotRef,
+    value: &str,
+    settle_timeout: Duration,
+    sem_opts: SemanticOptions,
+    popups: &mut Vec<PopupTarget>,
+) -> Result<SemanticDiff, ActionDiagnostic> {
     let before_graph = tab.graph().clone();
     let prev_url = tab.url();
     let before = tab.snapshot();
+    let node = before.nodes.iter().find(|node| node.id == target.node_id)
+        .filter(|_| target.matches_snapshot(&before))
+        .ok_or_else(|| widget_error(DiagnosticCode::StaleRef, target, "stale combobox target"))?;
+    if node.tag == "select" {
+        return act_widget(tab, target, &ActionOp::Select { value: value.to_string() }, settle_timeout, sem_opts, popups).await;
+    }
     let open_before: HashSet<u64> = before
         .nodes
         .iter()
         .filter(|n| is_option_popup(n) && !n.is_visually_hidden())
         .map(|n| n.id)
         .collect();
-    let _ = tab
-        .act(
-            target,
-            &ActionOp::Type {
-                text: value.to_string(),
-                clear: true,
-            },
-            settle_timeout,
-            sem_opts,
-        )
-        .await?;
+    let action = if matches!(node.tag.as_str(), "input" | "textarea") || node.is_content_editable {
+        ActionOp::Type { text: value.to_string(), clear: true }
+    } else {
+        plain_click()
+    };
+    act_widget(tab, target, &action, settle_timeout, sem_opts, popups).await?;
 
     let opt_ref = wait_for_widget_ref(tab, sem_opts, |snap| {
-        (snap.tab_id == before.tab_id && snap.doc_epoch == before.doc_epoch)
-            .then(|| find_option_in_popup(snap, target.node_id, value, Some(&open_before)))
-            .flatten()
+        if snap.tab_id != before.tab_id || snap.doc_epoch != before.doc_epoch {
+            return Ok(None);
+        }
+        find_option_in_popup(snap, target.node_id, value, Some(&open_before))
     })
     .await?
     .ok_or_else(|| ActionDiagnostic {
@@ -204,9 +217,7 @@ pub async fn execute_pick(
         suggested_ref: None,
     })?;
 
-    let _ = tab
-        .act(opt_ref, &plain_click(), settle_timeout, sem_opts)
-        .await?;
+    act_widget(tab, opt_ref, &plain_click(), settle_timeout, sem_opts, popups).await?;
     let after_snap = tab.snapshot();
     Ok(compute_diff_from_snapshot(
         &after_snap,
@@ -224,6 +235,23 @@ pub async fn execute_set_date(
     settle_timeout: Duration,
     sem_opts: SemanticOptions,
 ) -> Result<SemanticDiff, ActionDiagnostic> {
+    execute_set_date_with_popups(tab, target, iso_date, settle_timeout, sem_opts, &mut Vec::new()).await
+}
+
+pub(crate) async fn execute_set_date_with_popups(
+    tab: &mut EngineTab<'_>,
+    target: SnapshotRef,
+    iso_date: &str,
+    settle_timeout: Duration,
+    sem_opts: SemanticOptions,
+    popups: &mut Vec<PopupTarget>,
+) -> Result<SemanticDiff, ActionDiagnostic> {
+    let valid = iso_date.len() == 10 && iso_date.bytes().enumerate().all(|(index, byte)| {
+        if matches!(index, 4 | 7) { byte == b'-' } else { byte.is_ascii_digit() }
+    });
+    if !valid {
+        return Err(widget_error(DiagnosticCode::InvalidQuery, target, "date must use YYYY-MM-DD"));
+    }
     let snap = tab.snapshot();
     let input = snap.nodes.iter().find(|n| n.id == target.node_id);
     if !target.matches_snapshot(&snap) || input.is_none() {
@@ -234,18 +262,36 @@ pub async fn execute_set_date(
         ));
     }
     if input.is_some_and(|n| n.tag == "input" && n.attr("type") == Some("date")) {
-        return Ok(tab
-            .act(
-                target,
-                &ActionOp::Type {
-                    text: iso_date.to_string(),
-                    clear: true,
-                },
-                settle_timeout,
-                sem_opts,
-            )
-            .await?
-            .diff);
+        let before_graph = tab.graph().clone();
+        tab.refresh_snapshot_checked(sem_opts).await?;
+        let live = tab.snapshot();
+        if live.tab_id != snap.tab_id || live.doc_epoch != snap.doc_epoch {
+            return Err(widget_error(DiagnosticCode::StaleRef, target, "date input document changed"));
+        }
+        farsite_semantic::validate_action_target_in_snapshot(
+            &live,
+            live.node_ref(target.node_id),
+            &ActionOp::Type { text: iso_date.to_string(), clear: true },
+        )?;
+
+        let prev_url = tab.url();
+        let (frame, local_id) = farsite_runtime::split_frame_node_id(target.node_id);
+        let expression = farsite_runtime::set_typed_value_js(local_id, iso_date);
+        let raw = tab.eval_js(&expression, Some(frame), settle_timeout).await?;
+        let value: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|error| widget_error(DiagnosticCode::Detached, target, format!("invalid date setter result: {error}")))?;
+        if value["ok"] != true || value["value"].as_str() != Some(iso_date) {
+            return Err(widget_error(DiagnosticCode::InvalidQuery, target, format!("date input did not accept '{iso_date}'")));
+        }
+        tab.settle(settle_timeout).await?;
+        tab.refresh_snapshot_checked(sem_opts).await?;
+        popups.extend(tab.drain_popups().await);
+        let after = tab.snapshot();
+        if after.tab_id != snap.tab_id || after.doc_epoch != snap.doc_epoch
+            || !after.nodes.iter().any(|node| node.id == target.node_id && node.value.as_deref() == Some(iso_date)) {
+            return Err(widget_error(DiagnosticCode::Detached, target, "date input did not retain requested value"));
+        }
+        return Ok(compute_diff_from_snapshot(&after, &before_graph, tab.graph(), &prev_url));
     }
 
     let before_graph = tab.graph().clone();
@@ -259,14 +305,11 @@ pub async fn execute_set_date(
     let cell = match find_date_target(&snap, target, iso_date) {
         Ok(DateTarget::CalendarCell(cell)) => Some(cell),
         _ => {
-            tab.act(target, &plain_click(), settle_timeout, sem_opts)
-                .await?;
+            act_widget(tab, target, &plain_click(), settle_timeout, sem_opts, popups).await?;
             wait_for_widget_ref(tab, sem_opts, |after| {
-                (after.tab_id == snap.tab_id && after.doc_epoch == snap.doc_epoch)
-                    .then(|| {
-                        find_calendar_cell(after, target.node_id, iso_date, Some(&open_before))
-                    })
-                    .flatten()
+                Ok((after.tab_id == snap.tab_id && after.doc_epoch == snap.doc_epoch)
+                    .then(|| find_calendar_cell(after, target.node_id, iso_date, Some(&open_before)))
+                    .flatten())
             })
             .await?
         }
@@ -278,14 +321,26 @@ pub async fn execute_set_date(
             format!("no active datepicker cell with data-date='{iso_date}'"),
         )
     })?;
-    tab.act(cell, &plain_click(), settle_timeout, sem_opts)
-        .await?;
+    act_widget(tab, cell, &plain_click(), settle_timeout, sem_opts, popups).await?;
     Ok(compute_diff_from_snapshot(
         &tab.snapshot(),
         &before_graph,
         tab.graph(),
         &prev_url,
     ))
+}
+
+async fn act_widget(
+    tab: &mut EngineTab<'_>,
+    target: SnapshotRef,
+    action: &ActionOp,
+    settle_timeout: Duration,
+    sem_opts: SemanticOptions,
+    popups: &mut Vec<PopupTarget>,
+) -> Result<SemanticDiff, ActionDiagnostic> {
+    let outcome = tab.act(target, action, settle_timeout, sem_opts).await?;
+    popups.extend(outcome.popups);
+    Ok(outcome.diff)
 }
 
 fn plain_click() -> ActionOp {
@@ -315,12 +370,12 @@ fn widget_error(
 async fn wait_for_widget_ref(
     tab: &mut EngineTab<'_>,
     sem_opts: SemanticOptions,
-    lookup: impl Fn(&PageSnapshot) -> Option<SnapshotRef>,
+    lookup: impl Fn(&PageSnapshot) -> Result<Option<SnapshotRef>, ActionDiagnostic>,
 ) -> Result<Option<SnapshotRef>, ActionDiagnostic> {
     let initial = tab.snapshot();
     let mut ticks = interval(Duration::from_millis(50));
     let deadline = Instant::now() + Duration::from_millis(2000);
-    if let Some(found) = lookup(&initial) {
+    if let Some(found) = lookup(&initial)? {
         return Ok(Some(found));
     }
     loop {
@@ -337,7 +392,7 @@ async fn wait_for_widget_ref(
         if snap.tab_id != initial.tab_id || snap.doc_epoch != initial.doc_epoch {
             return Ok(None);
         }
-        if let Some(found) = lookup(&snap) {
+        if let Some(found) = lookup(&snap)? {
             return Ok(Some(found));
         }
     }
@@ -352,10 +407,32 @@ pub async fn execute_collect(
     settle_timeout: Duration,
     sem_opts: SemanticOptions,
 ) -> Result<(Vec<String>, usize), ActionDiagnostic> {
+    let report = execute_collect_detailed(tab, list_region, limit, settle_timeout, sem_opts, &mut Vec::new()).await?;
+    Ok((report.items, report.pages_traversed))
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct CollectReport {
+    pub items: Vec<String>,
+    pub pages_traversed: usize,
+    pub complete: bool,
+    pub stop_reason: &'static str,
+}
+
+pub(crate) async fn execute_collect_detailed(
+    tab: &mut EngineTab<'_>,
+    list_region: RegionId,
+    limit: Option<usize>,
+    settle_timeout: Duration,
+    sem_opts: SemanticOptions,
+    popups: &mut Vec<PopupTarget>,
+) -> Result<CollectReport, ActionDiagnostic> {
+    let report = |items, pages_traversed, complete, stop_reason| CollectReport { items, pages_traversed, complete, stop_reason };
     let max_items = limit.unwrap_or(50);
     if max_items == 0 {
-        return Ok((Vec::new(), 0));
+        return Ok(report(Vec::new(), 0, false, "item_limit"));
     }
+    let before = tab.snapshot();
     let root = tab
         .graph()
         .region_entry(list_region)
@@ -364,6 +441,11 @@ pub async fn execute_collect(
     tab.refresh_snapshot_checked(sem_opts).await?;
     let initial = tab.snapshot();
     let root_ref = initial.node_ref(root);
+    if initial.tab_id != before.tab_id || initial.doc_epoch != before.doc_epoch
+        || !initial.nodes.iter().any(|node| node.id == root)
+    {
+        return Err(widget_error(DiagnosticCode::StaleRef, before.node_ref(root), "list container document changed"));
+    }
     let (frame, local_id) = farsite_runtime::split_frame_node_id(root);
     let mut seen = HashSet::new();
     let mut collected = Vec::new();
@@ -376,6 +458,7 @@ pub async fn execute_collect(
         scroll_list(tab, frame, local_id, true, settle_timeout).await?;
         tab.refresh_snapshot_checked(sem_opts).await?;
         let mut page_added = false;
+        let mut reached_end = false;
         for _ in 0..500 {
             let snap = tab.snapshot();
             if snap.tab_id != initial.tab_id
@@ -399,34 +482,44 @@ pub async fn execute_collect(
                     page_added = true;
                     collected.push(item);
                     if collected.len() >= max_items {
-                        return Ok((collected, pages));
+                        return Ok(report(collected, pages, false, "item_limit"));
                     }
                 }
             }
-            if !scroll_list(tab, frame, local_id, false, settle_timeout).await? {
+            let moved = scroll_list(tab, frame, local_id, false, settle_timeout).await?;
+            tab.refresh_snapshot_checked(sem_opts).await?;
+            if !moved {
+                let after = tab.snapshot();
+                if after.tab_id != initial.tab_id || after.doc_epoch != initial.doc_epoch
+                    || !after.nodes.iter().any(|node| node.id == root)
+                {
+                    return Err(widget_error(DiagnosticCode::Detached, root_ref, "list container disappeared"));
+                }
+                reached_end = true;
                 break;
             }
-            tab.refresh_snapshot_checked(sem_opts).await?;
         }
-        if !page_added {
-            break;
+        if !reached_end {
+            return Ok(report(collected, pages, false, "scroll_limit"));
         }
         let snap = tab.snapshot();
         let Some(next_ref) = find_pagination_trigger_ref(&snap, root) else {
-            break;
+            return Ok(report(collected, pages, true, "end_of_list"));
         };
+        if !page_added {
+            return Ok(report(collected, pages, false, "no_progress"));
+        }
         let load_more = snap
             .nodes
             .iter()
             .find(|n| n.id == next_ref.node_id)
             .is_some_and(|n| pagination_label(n) == "load more");
-        tab.act(next_ref, &plain_click(), settle_timeout, sem_opts)
-            .await?;
+        act_widget(tab, next_ref, &plain_click(), settle_timeout, sem_opts, popups).await?;
         if !load_more {
             page_index += 1;
         }
     }
-    Ok((collected, pages))
+    Ok(report(collected, pages, false, "page_limit"))
 }
 
 // Scroll only a container around the list or a scrollable descendant containing its rows.
@@ -495,12 +588,12 @@ pub fn find_overlay_dismiss_ref(graph: &SemanticGraph) -> Option<SnapshotRef> {
             }
             if let Some(name) = &node.name {
                 let low = name.to_ascii_lowercase();
-                if low.contains("accept")
-                    || low.contains("close")
-                    || low.contains("dismiss")
-                    || low.contains("reject")
-                    || low.contains("ok")
-                {
+                let safe_label = matches!(low.trim(), "close" | "close dialog" | "close modal" | "dismiss" | "dismiss dialog" | "not now" | "no thanks" | "no, thanks" | "×" | "x");
+                let consent = region.summary.label.as_deref().is_some_and(|label| {
+                    let label = label.to_ascii_lowercase();
+                    label.contains("cookie") && (label.contains("consent") || label.contains("preferences") || label.contains("notice"))
+                });
+                if safe_label || (consent && matches!(low.trim(), "accept" | "accept all" | "accept cookies" | "reject" | "reject all" | "reject cookies" | "only necessary")) {
                     return Some(node.r#ref);
                 }
             }
@@ -515,7 +608,7 @@ pub fn find_option_ref(
     target_id: u64,
     value: &str,
 ) -> Option<SnapshotRef> {
-    find_option_in_popup(snapshot, target_id, value, None)
+    find_option_in_popup(snapshot, target_id, value, None).ok().flatten()
 }
 
 fn is_option_popup(node: &RawNode) -> bool {
@@ -527,14 +620,14 @@ fn find_option_in_popup(
     target_id: u64,
     value: &str,
     previously_open: Option<&HashSet<u64>>,
-) -> Option<SnapshotRef> {
-    let target = snapshot.nodes.iter().find(|n| n.id == target_id)?;
+) -> Result<Option<SnapshotRef>, ActionDiagnostic> {
+    let Some(target) = snapshot.nodes.iter().find(|n| n.id == target_id) else { return Ok(None) };
     let index = NodeIndex::new(snapshot);
-    let scopes = index.popup_scopes(target, is_option_popup, |n| {
+    let scopes = index.popup_scopes(target, is_option_popup, true, |n| {
         previously_open.is_none_or(|open| !open.contains(&n.id))
     });
     let needle = value.trim().to_ascii_lowercase();
-    snapshot
+    let mut matches: Vec<_> = snapshot
         .nodes
         .iter()
         .filter(|n| {
@@ -558,8 +651,15 @@ fn find_option_in_popup(
             let exact = name == needle || text == needle;
             (exact || name.contains(&needle) || text.contains(&needle)).then_some((!exact, n.id))
         })
-        .min_by_key(|(partial, _)| *partial)
-        .map(|(_, id)| snapshot.node_ref(id))
+        .collect();
+    if matches.iter().any(|(partial, _)| !partial) {
+        matches.retain(|(partial, _)| !partial);
+    }
+    match matches.as_slice() {
+        [] => Ok(None),
+        [(_, id)] => Ok(Some(snapshot.node_ref(*id))),
+        _ => Err(widget_error(DiagnosticCode::AmbiguousMatch, snapshot.node_ref(target_id), format!("multiple combobox options match '{value}'"))),
+    }
 }
 
 /// Classification of a `set-date` target inside a [`PageSnapshot`].
@@ -611,7 +711,7 @@ fn find_calendar_cell(
 ) -> Option<SnapshotRef> {
     let target = snapshot.nodes.iter().find(|n| n.id == target_id)?;
     let index = NodeIndex::new(snapshot);
-    let scopes = index.popup_scopes(target, is_calendar_popup, |n| {
+    let scopes = index.popup_scopes(target, is_calendar_popup, false, |n| {
         previously_open.is_some_and(|open| !open.contains(&n.id))
     });
     let mut cells = snapshot.nodes.iter().filter(|n| {
@@ -658,6 +758,7 @@ impl<'a> NodeIndex<'a> {
         &self,
         target: &RawNode,
         is_popup: impl Fn(&RawNode) -> bool,
+        allow_global_fallback: bool,
         fallback: impl Fn(&RawNode) -> bool,
     ) -> Vec<u64> {
         // The ARIA owner can be a wrapper around the focused input.
@@ -741,6 +842,9 @@ impl<'a> NodeIndex<'a> {
             {
                 return vec![first.id];
             }
+        }
+        if !allow_global_fallback {
+            return Vec::new();
         }
         let mut open = candidates.into_iter().filter(|n| fallback(n));
         match (open.next(), open.next()) {
@@ -831,7 +935,7 @@ fn collect_rows(snapshot: &PageSnapshot, root: u64) -> Vec<(String, String)> {
                 let identity = ["row-id", "data-row-id", "data-key", "data-id"]
                     .into_iter()
                     .find_map(|key| n.attr(key))
-                    .map(|key| format!("key:{key}"))
+                    .map(|key| format!("key:{index_scope}:{key}"))
                     .or_else(|| row_index.map(|i| format!("index:{index_scope}:{i}")))
                     .or_else(|| n.attr("id").map(|id| format!("id:{id}")))
                     .or_else(|| {
@@ -847,7 +951,7 @@ fn collect_rows(snapshot: &PageSnapshot, root: u64) -> Vec<(String, String)> {
                             format!("position:{index_scope}:{}", position.trim())
                         })
                     })
-                    .unwrap_or_else(|| format!("ordinal:{ordinal}"));
+                    .unwrap_or_else(|| format!("ordinal:{ordinal}:{}:{text}", n.id));
                 out.push((identity, text));
             }
         } else if let Some(cs) = children.get(&n.id) {

@@ -11,7 +11,7 @@ use farsite_proto::{
     SnapshotRef, WcagLevel,
 };
 use farsite_semantic::{
-    A11yReport, A11ySeverity, A11yViolation, SemanticGraph, extract_readability, find_targets,
+    A11yReport, A11ySeverity, A11yViolation, SemanticGraph, extract_readability, find_targets, find_targets_strict,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -164,7 +164,7 @@ pub fn run_find_with_adaptive(
                 adaptive_saved = true;
             }
         } else if let Some(healed) = store.heal(&snapshot.url, key, snapshot, &pairs)
-            && query.frame_id.is_none_or(|frame| snapshot.nodes.iter().any(|node| node.id == healed.r#ref.node_id && node.frame_id == frame))
+            && healed_satisfies_constraints(snapshot, graph, query, &healed)
         {
             hits.push(healed);
             adaptive_healed = true;
@@ -177,6 +177,24 @@ pub fn run_find_with_adaptive(
         "adaptive_key": query.adaptive_key,
         "adaptive_saved": adaptive_saved,
         "adaptive_healed": adaptive_healed,
+    })
+}
+
+// Healing may recover a changed free-text label; every explicit locator constraint still applies.
+fn healed_satisfies_constraints(
+    snapshot: &PageSnapshot,
+    graph: &SemanticGraph,
+    query: &FindQuery,
+    healed: &FindHit,
+) -> bool {
+    let mut filters = query.clone();
+    if !filters.exact {
+        filters.query.clear();
+    }
+    filters.adaptive_key = None;
+    filters.limit = usize::MAX;
+    find_targets_strict(snapshot, graph, &filters).is_ok_and(|hits| {
+        hits.iter().any(|hit| hit.r#ref == healed.r#ref)
     })
 }
 

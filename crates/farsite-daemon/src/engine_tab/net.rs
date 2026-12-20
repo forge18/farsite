@@ -6,10 +6,11 @@ use crate::page_audit::{SecurityCookie, SecurityExchange};
 use crate::session_state::Session;
 use base64::Engine as _;
 use farsite_net::{MockRule, NetClient};
-use farsite_proto::{ActionDiagnostic, DiagnosticCode, SnapshotRef};
+use farsite_proto::{ActionDiagnostic, DiagnosticCode, EngineKind, SnapshotRef};
 use farsite_scan::CapturedApiExchange;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 impl<'a> EngineTab<'a> {
@@ -199,34 +200,44 @@ impl<'a> EngineTab<'a> {
         }
     }
 
-    pub async fn network_events_after(&mut self, cursor: u64) -> (u64, Vec<(String, u16)>) {
-        let events: Vec<_> = match self {
+    pub(crate) async fn network_event_records(&mut self) -> Vec<(u64, String, u16, bool)> {
+        match self {
             Self::Chrome(t) => t
                 .network_history()
                 .await
                 .into_iter()
-                .map(|e| (e.id, e.url, e.status))
+                .map(|e| (e.id, e.url, e.status, e.failed))
                 .collect(),
             Self::Firefox(t) => t
                 .network_history()
                 .await
                 .into_iter()
-                .map(|e| (e.id, e.url, e.status))
+                .map(|e| (e.id, e.url, e.status, e.failed))
                 .collect(),
             Self::WebKit(t) => t
                 .network_history()
                 .await
                 .into_iter()
-                .map(|e| (e.id, e.url, e.status))
+                .map(|e| (e.id, e.url, e.status, e.failed))
                 .collect(),
-        };
-        let latest = events.iter().map(|(id, _, _)| *id).max().unwrap_or(cursor);
-        let fresh = events
-            .into_iter()
-            .filter(|(id, _, _)| *id > cursor)
-            .map(|(_, url, status)| (url, status))
+        }
+    }
+
+    pub async fn network_events_after(&mut self, cursor: u64) -> (u64, Vec<(String, u16)>) {
+        let events = self.network_event_records().await;
+        let latest = events.iter().map(|(id, _, _, _)| *id).max().unwrap_or(cursor).max(cursor);
+        let fresh = events.into_iter()
+            .filter(|(id, _, _, _)| *id > cursor)
+            .map(|(_, url, status, failed)| (url, if failed && status < 400 { 0 } else { status }))
             .collect();
         (latest, fresh)
+    }
+
+    pub(crate) async fn completed_network_events_after(&mut self, cursor: u64) -> Vec<(String, u16)> {
+        self.network_event_records().await.into_iter()
+            .filter(|(id, _, status, failed)| *id > cursor && (*status > 0 || *failed))
+            .map(|(_, url, status, failed)| (url, if failed && status < 400 { 0 } else { status }))
+            .collect()
     }
 
     pub async fn last_failed_request(&mut self) -> Option<String> {
@@ -558,7 +569,7 @@ impl<'a> EngineTab<'a> {
                     if d["status"] != "complete" {
                         return None;
                     }
-                    let path = farsite_proto::normalize_os_path(d["filepath"].as_str()?);
+                    let path = PathBuf::from(d["filepath"].as_str()?);
                     let name = d["suggestedFilename"]
                         .as_str()
                         .or_else(|| path.file_name()?.to_str())?;
@@ -569,7 +580,66 @@ impl<'a> EngineTab<'a> {
                     ))
                 })
                 .collect(),
-            Self::WebKit(_) => Vec::new(),
+            Self::WebKit(t) => t.downloads().await.into_iter().filter_map(|download| {
+                if download["finished"] != true || !(download["error"].is_null() || download["error"] == "") {
+                    return None;
+                }
+                let path = PathBuf::from(download["path"].as_str()?);
+                let name = download["suggestedFilename"].as_str()
+                    .or_else(|| path.file_name()?.to_str())?.to_owned();
+                Some((download["url"].as_str().unwrap_or_default().to_owned(), name, path))
+            }).collect(),
+        }
+    }
+
+    /// Validate the browser report against daemon-managed directories before reading bytes.
+    pub(crate) async fn validate_download_path(
+        session: &Session, engine: EngineKind, path: &Path,
+    ) -> Result<PathBuf, ActionDiagnostic> {
+        let reject = || diag(DiagnosticCode::BlockedByGuardrail, "download path escaped managed directory");
+        if path.components().any(|component| matches!(component, std::path::Component::ParentDir)) {
+            return Err(reject());
+        }
+        let canonical = path.canonicalize().map_err(|_| reject())?;
+        let parent = canonical.parent().ok_or_else(reject)?;
+        let allowed = match engine {
+            EngineKind::Chrome => {
+                let root = std::env::temp_dir().canonicalize().map_err(|_| reject())?;
+                let prefix = format!("farsite-downloads-{}-", std::process::id());
+                parent.parent() == Some(root.as_path())
+                    && parent.file_name().and_then(|name| name.to_str())
+                        .and_then(|name| name.strip_prefix(&prefix))
+                        .is_some_and(|seq| seq.parse::<u64>().is_ok())
+                    && path.parent().and_then(|p| p.canonicalize().ok()).as_deref() == Some(parent)
+                    && path.parent().and_then(|p| p.file_name()) == parent.file_name()
+            }
+            EngineKind::Firefox => {
+                let mut allowed = false;
+                for host in session.firefox_hosts.values() {
+                    let Some(root) = host.lock().await.managed_download_directory() else {
+                        continue;
+                    };
+                    let Ok(profile) = root.parent().ok_or_else(reject)?.canonicalize() else {
+                        continue;
+                    };
+                    let Ok(root) = root.canonicalize() else { continue };
+                    if root == profile.join("downloads") && canonical.starts_with(&root) {
+                        allowed = true;
+                        break;
+                    }
+                }
+                allowed
+            }
+            EngineKind::Webkit => {
+                let cache = farsite_proto::farsite_cache_dir().canonicalize().map_err(|_| reject())?;
+                let root = cache.join("webkit-downloads");
+                parent == root
+            }
+        };
+        if allowed && canonical.is_file() {
+            Ok(canonical)
+        } else {
+            Err(reject())
         }
     }
 
@@ -626,11 +696,11 @@ impl<'a> EngineTab<'a> {
         }
     }
 
-    pub async fn list_mocks(&self, net: &NetClient) -> Vec<MockRule> {
+    pub async fn list_mocks(&self, _net: &NetClient) -> Vec<MockRule> {
         match self {
             Self::Chrome(t) => t.list_mocks().await,
             Self::Firefox(t) => t.list_mocks().await,
-            Self::WebKit(_) => net.mocks(),
+            Self::WebKit(t) => t.list_mocks(),
         }
     }
 
@@ -670,6 +740,9 @@ impl<'a> EngineTab<'a> {
             Self::Chrome(t) => t.href_for_ref(target).await,
             Self::Firefox(t) => t.href_for_ref(target).await,
             Self::WebKit(t) => {
+                if !target.matches_snapshot(t.snapshot()) {
+                    return Err(diag(DiagnosticCode::StaleRef, format!("ref {target} is stale")));
+                }
                 let node = t
                     .snapshot()
                     .nodes
@@ -690,11 +763,35 @@ impl<'a> EngineTab<'a> {
     }
 
     pub async fn har_json(&mut self) -> Value {
-        match self {
+        let before = self.network_history_json(false).await;
+        let mut har = match self {
             Self::Chrome(t) => t.har_json().await,
             Self::Firefox(t) => t.har_json().await,
             Self::WebKit(t) => t.har_json().await,
+        };
+        let after = self.network_history_json(false).await;
+        if let Some(entries) = har["log"]["entries"].as_array_mut() {
+            let stable = before.len() == after.len()
+                && before.iter().zip(&after).all(|(a,b)| a["id"] == b["id"])
+                && entries.len() == after.len()
+                && entries.iter().zip(&after).all(|(entry, event)| {
+                    entry["request"]["url"] == event["url"] && entry["request"]["method"] == event["method"]
+                        && entry["response"]["status"] == event["status"]
+                });
+            for (index, entry) in entries.iter_mut().enumerate() {
+                let method = entry["request"]["method"].as_str().unwrap_or_default();
+                let may_have_body = !matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE");
+                if stable && let Some(body) = after[index]["request_body"].as_str() {
+                    let mime = entry["request"]["headers"].as_array().and_then(|headers| {
+                        headers.iter().find(|h| h["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case("content-type")))
+                    }).and_then(|h| h["value"].as_str()).unwrap_or("application/octet-stream");
+                    entry["request"]["postData"] = json!({"mimeType":mime,"text":body});
+                } else if !stable && may_have_body {
+                    entry["request"]["_farsiteRequestBodyUnavailable"] = json!(true);
+                }
+            }
         }
+        har
     }
 }
 

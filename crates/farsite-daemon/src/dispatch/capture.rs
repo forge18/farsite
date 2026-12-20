@@ -1,10 +1,10 @@
 //! Unified cross-engine screenshots, query bundles, PDF export, and pixel diffs.
 
 use super::{diag, inspect::eval_in_target_frame};
-use crate::capture::{VideoRecorder, encode_query_shot};
+use crate::capture::{VideoRecorder, encode_query_shot, encode_shot_frame};
 use crate::engine_tab::EngineTab;
 use crate::session_state::Session;
-use farsite_paint::{decode_image_to_frame, diff_frames, optimize_frame};
+use farsite_paint::{RasterTransform, decode_image_to_frame, diff_frames_scaled, optimize_frame};
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, EngineKind, IpcCommand, IpcRequest, IpcResponse, MediaOp, Rect, ShotFormat, ShotOptions,
     SnapshotRef, VideoOp,
@@ -79,6 +79,9 @@ pub(super) async fn dispatch_capture_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
+            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+                return Some(IpcResponse::Error { diagnostic });
+            }
             let cur_frame = match tab.capture_frame(false, None).await {
                 Ok(f) => f,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
@@ -90,7 +93,7 @@ pub(super) async fn dispatch_capture_cmd(
                 .filter_map(|n| n.rect.map(|r| (snap.node_ref(n.id), r)))
                 .collect();
             let (report, diff_img) =
-                match diff_frames(&base_frame, &cur_frame, *threshold, &layout_nodes) {
+                match diff_frames_scaled(&base_frame, &cur_frame, *threshold, &layout_nodes, RasterTransform::for_capture(&cur_frame, snap.viewport.0 as f32, 0.0, 0.0)) {
                     Ok(pair) => pair,
                     Err(e) => {
                         return Some(IpcResponse::Error {
@@ -169,20 +172,8 @@ pub(super) async fn dispatch_shot(
         Ok(s) => s,
         Err(d) => return IpcResponse::Error { diagnostic: d },
     };
-    let max_width = if opts.max_width.is_some() {
-        opts.max_width
-    } else if opts.base64 {
-        Some(1024)
-    } else {
-        None
-    };
-    let format = if opts.base64 && opts.format == ShotFormat::Png {
-        ShotFormat::Jpeg
-    } else {
-        opts.format
-    };
     let optimized =
-        match optimize_frame(&shot.frame, format, opts.quality, max_width, shot.crop_rect) {
+        match encode_shot_frame(&shot, opts) {
             Ok(o) => o,
             Err(e) => {
                 return IpcResponse::Error {

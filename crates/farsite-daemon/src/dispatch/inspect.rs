@@ -1,8 +1,8 @@
 //! Unified cross-engine inspection, semantic queries, audits, assertions, and diagnostics.
 
-use super::{diag, engine_label};
+use super::diag;
 use crate::assertions::{evaluate_assert_with_extras, evaluate_get_prop, evaluate_is_state};
-use crate::crawl::enrich_links_report;
+use crate::crawl::enrich_links_report_with_cookies;
 use crate::engine_tab::EngineTab;
 use crate::page_audit::{
     append_pixel_contrast_violations, diff_memory, read_page_response, run_find_with_adaptive,
@@ -173,6 +173,7 @@ pub(super) async fn dispatch_inspect_cmd(
         IpcCommand::Frame { op } => Some(match op {
             FrameOp::Main => {
                 session.active_frame = None;
+                session.active_frame_tab = None;
                 IpcResponse::Json {
                     value: json!({ "frame_id": 0, "is_main": true }),
                 }
@@ -186,14 +187,17 @@ pub(super) async fn dispatch_inspect_cmd(
             FrameOp::Switch { frame_id } => {
                 if *frame_id == 0 {
                     session.active_frame = None;
+                    session.active_frame_tab = None;
                     IpcResponse::Json {
                         value: json!({ "frame_id": 0, "is_main": true }),
                     }
                 } else {
-                    let exists = EngineTab::from_session(session, engine)
-                        .is_ok_and(|t| t.snapshot().frames.iter().any(|f| f.frame_id == *frame_id));
-                    if exists {
+                    let owner = EngineTab::from_session(session, engine).ok()
+                        .filter(|tab| tab.snapshot().frames.iter().any(|f| f.frame_id == *frame_id))
+                        .map(|tab| tab.tab_id());
+                    if let Some(tab_id) = owner {
                         session.active_frame = Some(*frame_id);
+                        session.active_frame_tab = Some(tab_id);
                         IpcResponse::Json {
                             value: json!({ "frame_id": frame_id, "is_main": false }),
                         }
@@ -258,7 +262,7 @@ pub(super) async fn dispatch_inspect_cmd(
                         v["outer_html"].as_str().map(ToString::to_string),
                         v.get("styles").cloned(),
                     ),
-                    Err(_) => (None, None),
+                    Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }),
                 }
             } else {
                 (None, None)
@@ -275,13 +279,23 @@ pub(super) async fn dispatch_inspect_cmd(
             )
         }
         IpcCommand::Is { state, target } => {
-            let tab = match EngineTab::from_session(session, engine) {
+            let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
+            let before = tab.snapshot();
+            if !target.matches_snapshot(&before) || req.options.frame.is_some_and(|frame| frame != farsite_runtime::split_frame_node_id(target.node_id).0) {
+                return Some(IpcResponse::Error { diagnostic: diag(DiagnosticCode::StaleRef, "stale is target") });
+            }
+            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+                return Some(IpcResponse::Error { diagnostic });
+            }
             let snap = tab.snapshot();
+            if snap.tab_id != before.tab_id || snap.doc_epoch != before.doc_epoch {
+                return Some(IpcResponse::Error { diagnostic: diag(DiagnosticCode::StaleRef, "is target document changed") });
+            }
             Some(IpcResponse::Json {
-                value: evaluate_is_state(*state, *target, &snap),
+                value: evaluate_is_state(*state, snap.node_ref(target.node_id), &snap),
             })
         }
         IpcCommand::Vitals => {
@@ -316,17 +330,28 @@ pub(super) async fn dispatch_inspect_cmd(
             check_broken,
             include_sitemap,
         } => {
-            let (url, links) = match EngineTab::from_session(session, engine) {
-                Ok(tab) => {
+            let (url, links, cookies) = match EngineTab::from_session(session, engine) {
+                Ok(mut tab) => {
                     let snap = tab.snapshot();
-                    let l = extract_links_from_snapshot(&snap, *same_origin);
-                    (snap.url, l)
+                    let links = extract_links_from_snapshot(&snap, *same_origin);
+                    let mut cookies = HashMap::new();
+                    if *check_broken {
+                        for link in &links {
+                            if !cookies.contains_key(&link.href) && url::Url::parse(&link.href).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+                                match tab.cookies_for_url(&link.href).await {
+                                    Ok(pairs) => { cookies.insert(link.href.clone(), pairs); }
+                                    Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }),
+                                }
+                            }
+                        }
+                    }
+                    (snap.url, links, cookies)
                 }
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
             let net = session.net.clone();
             Some(IpcResponse::Json {
-                value: enrich_links_report(&net, &url, links, *check_broken, *include_sitemap)
+                value: enrich_links_report_with_cookies(&net, &url, links, *check_broken, *include_sitemap, &cookies)
                     .await,
             })
         }
@@ -389,10 +414,15 @@ pub(super) async fn dispatch_inspect_cmd(
                 };
                 let snap = tab.snapshot();
                 let mut rep = audit_snapshot(&snap, opts.wcag);
-                if opts.check_pixels
-                    && let Ok(frame) = tab.capture_frame(false, None).await
-                {
-                    append_pixel_contrast_violations(&mut rep, &snap, &frame, opts.wcag);
+                if opts.check_pixels {
+                    match tab.capture_frame(false, None).await {
+                        Ok(frame) if frame.width > 0 && frame.height > 0
+                            && frame.rgba.len() == (frame.width as usize).saturating_mul(frame.height as usize).saturating_mul(4) => {
+                            append_pixel_contrast_violations(&mut rep, &snap, &frame, opts.wcag);
+                        }
+                        Ok(_) => return Some(IpcResponse::Error { diagnostic: diag(DiagnosticCode::Detached, "invalid pixel-check screenshot") }),
+                        Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }),
+                    }
                 }
                 rep
             };
@@ -539,24 +569,54 @@ pub(super) async fn dispatch_inspect_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            let local_id = target
-                .map(|t| farsite_runtime::split_frame_node_id(t.node_id).1)
-                .unwrap_or(0);
-            let out = {
-                let eng_name = tab.engine_name();
-                let expr = format!(
-                    "globalThis.__farsiteInspectScene ? globalThis.__farsiteInspectScene({local_id}, {limit}) : JSON.stringify({{adapter:'none',count:0,nodes:[]}})"
-                );
-                tab.eval_js(&expr, None, std::time::Duration::from_millis(2000))
-                    .await
-                    .map(|raw| {
-                        let mut v: Value = serde_json::from_str(&raw).unwrap_or_else(
-                            |_| json!({ "adapter": "none", "count": 0, "nodes": [] }),
-                        );
-                        v["engine"] = json!(eng_name);
-                        v
-                    })
+            let snap = tab.snapshot();
+            let (frame, local_id) = if let Some(target) = target {
+                let (frame, local_id) = farsite_runtime::split_frame_node_id(target.node_id);
+                if !target.matches_snapshot(&snap) || !snap.nodes.iter().any(|node| node.id == target.node_id && node.frame_id == frame)
+                    || req.options.frame.is_some_and(|selected| selected != frame)
+                {
+                    return Some(IpcResponse::Error { diagnostic: diag(DiagnosticCode::StaleRef, "stale scene target") });
+                }
+                (frame, local_id)
+            } else {
+                (req.options.frame.unwrap_or(0), 0)
             };
+            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+                return Some(IpcResponse::Error { diagnostic });
+            }
+            let live = tab.snapshot();
+            if target.is_some_and(|target| live.tab_id != snap.tab_id || live.doc_epoch != snap.doc_epoch
+                || !live.nodes.iter().any(|node| node.id == target.node_id && node.frame_id == frame)) {
+                return Some(IpcResponse::Error { diagnostic: diag(DiagnosticCode::StaleRef, "scene target document changed") });
+            }
+            let eng_name = tab.engine_name();
+            let expr = format!(r#"(() => {{
+                const target = {local_id} ? globalThis.__farsiteResolveElement({local_id}) : null;
+                if ({local_id} && !target?.isConnected) throw new Error("scene target detached");
+                if (typeof globalThis.__farsiteScene === "function") {{
+                    const result = globalThis.__farsiteScene(target);
+                    if (!result || !Array.isArray(result.nodes)) throw new Error("malformed custom scene");
+                    return JSON.stringify({{adapter: result.engine || result.adapter || "custom",
+                        count: result.nodes.length, nodes: result.nodes.slice(0, Math.max(1, Math.min(200, {limit} || 64)))}});
+                }}
+                return globalThis.__farsiteInspectScene({local_id}, {limit});
+            }})()"#);
+            let out = tab.eval_js(&expr, Some(frame), Duration::from_millis(2000)).await.and_then(|raw| {
+                let mut value: Value = serde_json::from_str(&raw)
+                    .map_err(|error| diag(DiagnosticCode::Detached, format!("invalid scene result: {error}")))?;
+                if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+                    return Err(diag(DiagnosticCode::Detached, format!("scene adapter failed: {error}")));
+                }
+                let valid_nodes = value["nodes"].as_array().is_some_and(|nodes| {
+                    nodes.iter().all(Value::is_object)
+                        && value["count"].as_u64().is_some_and(|count| count >= nodes.len() as u64)
+                });
+                if value["adapter"].as_str().is_none() || !valid_nodes {
+                    return Err(diag(DiagnosticCode::Detached, "malformed scene adapter result"));
+                }
+                value["engine"] = json!(eng_name);
+                Ok(value)
+            });
             Some(match out {
                 Ok(value) => IpcResponse::Json { value },
                 Err(d) => IpcResponse::Error { diagnostic: d },
@@ -564,38 +624,40 @@ pub(super) async fn dispatch_inspect_cmd(
         }
         IpcCommand::Coverage { op } => Some(match op {
             CoverageOp::Start { js, css } => {
-                session.coverage_active = true;
-                match EngineTab::from_session(session, engine) {
-                    Ok(mut tab) => match tab.coverage_start(*js, *css).await {
-                        Ok(()) => IpcResponse::Json {
-                            value: json!({
-                                "coverage": "started",
-                                "engine": tab.engine_name(),
-                                "js": js,
-                                "css": css,
-                            }),
-                        },
-                        Err(d) => IpcResponse::Error { diagnostic: d },
-                    },
-                    Err(_) if !matches!(engine, EngineKind::Chrome) => IpcResponse::Json {
-                        value: json!({
-                            "coverage": "started",
-                            "engine": engine_label(engine),
-                            "js": js,
-                            "css": css,
-                        }),
-                    },
-                    Err(d) => IpcResponse::Error { diagnostic: d },
+                if engine != EngineKind::Chrome {
+                    return Some(IpcResponse::Error { diagnostic: diag(DiagnosticCode::Detached, "coverage requires Chrome") });
+                }
+                let result = match EngineTab::from_session(session, engine) {
+                    Ok(mut tab) => tab.coverage_start(*js, *css).await,
+                    Err(diagnostic) => Err(diagnostic),
+                };
+                match result {
+                    Ok(()) => {
+                        session.coverage_active = true;
+                        session.coverage_modes = (*js, *css);
+                        IpcResponse::Json {
+                            value: json!({"coverage": "started", "engine": "chrome", "js": js, "css": css}),
+                        }
+                    }
+                    Err(diagnostic) => IpcResponse::Error { diagnostic },
                 }
             }
             CoverageOp::Stop => {
-                session.coverage_active = false;
-                match EngineTab::from_session(session, engine) {
-                    Ok(mut tab) => match tab.coverage_stop().await {
-                        Ok(value) => IpcResponse::Json { value },
-                        Err(d) => IpcResponse::Error { diagnostic: d },
-                    },
-                    Err(d) => IpcResponse::Error { diagnostic: d },
+                if !session.coverage_active {
+                    return Some(IpcResponse::Error { diagnostic: diag(DiagnosticCode::Detached, "coverage is not active") });
+                }
+                let (js, css) = session.coverage_modes;
+                let result = match EngineTab::from_session(session, engine) {
+                    Ok(mut tab) => tab.coverage_stop_modes(js, css).await,
+                    Err(diagnostic) => Err(diagnostic),
+                };
+                match result {
+                    Ok(value) => {
+                        session.coverage_active = false;
+                        session.coverage_modes = (false, false);
+                        IpcResponse::Json { value }
+                    }
+                    Err(diagnostic) => IpcResponse::Error { diagnostic },
                 }
             }
         }),
@@ -749,7 +811,23 @@ async fn evaluate_live_assert(
         inner = next;
         negations += 1;
     }
-    let mut value = if let AssertOp::Css { target, property, expected } = inner {
+    let mut value = if let AssertOp::Value { target, expected } = inner {
+        let node = snapshot.nodes.iter().find(|node| node.id == target.node_id)
+            .ok_or_else(|| diag(DiagnosticCode::Detached, format!("ref {target} is detached")))?;
+        let actual = if node.value.is_none() && matches!(node.tag.as_str(), "input" | "textarea" | "select") {
+            let (frame, local) = farsite_runtime::split_frame_node_id(target.node_id);
+            let expression = format!(
+                "(() => {{const el = globalThis.__farsiteResolveElement({local}); if (!el?.isConnected) throw new Error('target detached'); return JSON.stringify(el.value === '' ? '' : el.type === 'password' ? '[REDACTED]' : el.value ?? null);}})()"
+            );
+            let raw = eval_in_target_frame(tab, frame, &expression).await?;
+            serde_json::from_str::<Option<String>>(&raw)
+                .map_err(|error| diag(DiagnosticCode::Detached, error.to_string()))?
+        } else {
+            node.value.clone()
+        };
+        let matcher = TextMatcher::new(expected).map_err(|message| diag(DiagnosticCode::InvalidQuery, message))?;
+        json!({"passed": actual.as_deref().is_some_and(|value| matcher.matches(value)), "assert": "value", "target": target, "expected": expected, "actual": actual})
+    } else if let AssertOp::Css { target, property, expected } = inner {
         let matcher = TextMatcher::new(expected)
             .map_err(|message| diag(DiagnosticCode::InvalidQuery, message))?;
         if !snapshot.nodes.iter().any(|node| node.id == target.node_id) {

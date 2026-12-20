@@ -5,7 +5,7 @@ use crate::capture::{FilmstripSchedule, encode_inline_capture};
 use crate::engine_tab::EngineTab;
 use crate::listen::{clamp_listen_duration_ms, finalize_listen_payload};
 use crate::session_state::Session;
-use crate::trace_bundle::{TraceBundle, inspect_trace_file};
+use crate::trace_bundle::{inspect_trace_file, save_trace_recording};
 use crate::vault::{
     VaultResolveError, default_vault_path, normalize_vault_origin, vault_delete,
     vault_generate_totp_for_origin, vault_list, vault_resolve_secret_for_origin,
@@ -32,8 +32,32 @@ pub async fn capture_active_frame(
     session: &mut Session,
     preferred_engine: EngineKind,
 ) -> Option<RenderedFrame> {
-    let mut tab = EngineTab::from_active_session(session, preferred_engine)?;
+    let mut tab = EngineTab::from_session(session, preferred_engine).ok()?;
     tab.capture_inline_frame().await.ok()
+}
+
+pub(crate) async fn capture_active_annotated_frame(
+    session: &mut Session,
+    engine: EngineKind,
+    annotate: bool,
+) -> Option<RenderedFrame> {
+    let mut tab = EngineTab::from_session(session, engine).ok()?;
+    tab.capture_inline_annotated_frame(annotate).await.ok()
+}
+
+fn inline_tab(
+    session: &mut Session,
+    engine: EngineKind,
+    tab_id: Option<u64>,
+) -> Result<EngineTab<'_>, String> {
+    let Some(tab_id) = tab_id else {
+        return EngineTab::from_session(session, engine).map_err(|d| d.message);
+    };
+    match engine {
+        EngineKind::Chrome => session.chrome_tabs.get_mut(&tab_id).map(EngineTab::Chrome),
+        EngineKind::Firefox => session.firefox_tabs.get_mut(&tab_id).map(EngineTab::Firefox),
+        EngineKind::Webkit => session.webkit_tabs.get_mut(&tab_id).map(EngineTab::WebKit),
+    }.ok_or_else(|| format!("inline capture/listen tab {tab_id} is no longer available"))
 }
 
 pub async fn run_inline_capture(
@@ -42,8 +66,17 @@ pub async fn run_inline_capture(
     pre_frame: Option<RenderedFrame>,
     cap: &InlineCaptureOptions,
 ) -> Result<serde_json::Value, String> {
-    let mut tab = EngineTab::from_active_session(session, preferred_engine)
-        .ok_or_else(|| "no active tab for inline capture".to_string())?;
+    run_inline_capture_on_tab(session, preferred_engine, None, pre_frame, cap).await
+}
+
+pub(crate) async fn run_inline_capture_on_tab(
+    session: &mut Session,
+    preferred_engine: EngineKind,
+    tab_id: Option<u64>,
+    pre_frame: Option<RenderedFrame>,
+    cap: &InlineCaptureOptions,
+) -> Result<serde_json::Value, String> {
+    let mut tab = inline_tab(session, preferred_engine, tab_id)?;
     let active_engine = tab.engine_name();
 
     let frames = if cap.filmstrip {
@@ -67,7 +100,7 @@ pub async fn run_inline_capture(
                 }
             }
             prev_offset = offset;
-            let frame = tab.capture_inline_frame().await?;
+            let frame = tab.capture_inline_annotated_frame(cap.annotate).await?;
             let ts = if has_pre {
                 started.elapsed().as_millis().max(1) as u64
             } else {
@@ -77,7 +110,7 @@ pub async fn run_inline_capture(
         }
         captured
     } else {
-        vec![(0, tab.capture_inline_frame().await?)]
+        vec![(0, tab.capture_inline_annotated_frame(cap.annotate).await?)]
     };
 
     encode_inline_capture(active_engine, frames, cap)
@@ -92,7 +125,7 @@ pub async fn start_active_listen(
         "globalThis.__farsiteListenStart && globalThis.__farsiteListenStart({})",
         preserve_cursors
     );
-    if let Some(mut tab) = EngineTab::from_active_session(session, preferred_engine) {
+    if let Ok(mut tab) = EngineTab::from_session(session, preferred_engine) {
         let _ = tab.eval_js(&js, None, Duration::from_millis(500)).await;
     }
 }
@@ -102,9 +135,17 @@ pub async fn collect_active_listen(
     preferred_engine: EngineKind,
     opts: &ListenOptions,
 ) -> Result<serde_json::Value, String> {
+    collect_listen_on_tab(session, preferred_engine, None, opts).await
+}
+
+pub(crate) async fn collect_listen_on_tab(
+    session: &mut Session,
+    preferred_engine: EngineKind,
+    tab_id: Option<u64>,
+    opts: &ListenOptions,
+) -> Result<serde_json::Value, String> {
     let duration_ms = clamp_listen_duration_ms(opts.duration_ms);
-    let mut tab = EngineTab::from_active_session(session, preferred_engine)
-        .ok_or_else(|| "no active tab to listen to".to_string())?;
+    let mut tab = inline_tab(session, preferred_engine, tab_id)?;
     let active_engine = tab.engine_name();
 
     let mut remaining = duration_ms;
@@ -136,8 +177,8 @@ pub fn record_trace_step(
         return;
     }
     let active_url =
-        EngineTab::from_active_session(session, preferred_engine).map(|t| t.url());
-    let (ok, summary, error) = match resp {
+        EngineTab::from_session(session, preferred_engine).ok().map(|t| t.url());
+    let (_, summary, error) = match resp {
         IpcResponse::Error { diagnostic } => (
             false,
             None,
@@ -176,7 +217,9 @@ pub fn record_trace_step(
         _ => (true, None, None),
     };
     if let Some(rec) = session.trace_recording.as_mut() {
-        rec.push(command, duration_ms, ok, active_url, summary, error);
+        let ok = !crate::dispatch::batch_response_failed(resp);
+        rec.push(command, duration_ms, ok, active_url, summary,
+            error.or_else(|| (!ok).then(|| "command failed".into())));
     }
 }
 
@@ -186,73 +229,21 @@ pub async fn stop_trace_session(
     out: &str,
 ) -> IpcResponse {
     let norm = farsite_proto::normalize_os_path(out);
-    let Some(recorder) = session.trace_recording.take() else {
-        return IpcResponse::Error {
-            diagnostic: diag_err(
-                DiagnosticCode::Detached,
-                "trace recording is not active; run `farsite trace start` first",
-            ),
-        };
-    };
-    let mut failed_requests: Vec<String> = session.net.filter_map_history(|e| {
-        (e.failed || e.status >= 400)
-            .then(|| format!("{} {} -> {}", e.method, e.final_url, e.status))
-    });
-    let mut js_errors = Vec::new();
-
-    for engine in [
-        EngineKind::Chrome,
-        EngineKind::Firefox,
-        EngineKind::Webkit,
-    ] {
-        if let Ok(mut tab) = EngineTab::from_session(session, engine) {
-            let diag = tab.diagnostics().await;
-            if let Some(arr) = diag["js_errors"].as_array() {
-                for e in arr {
-                    if let Some(msg) = e.as_str() {
-                        js_errors.push(msg.to_string());
-                    }
-                }
-            }
-            {
-                for entry in tab.network_history_json(true).await {
-                    let m = entry["method"].as_str().unwrap_or("GET");
-                    let u = entry["url"].as_str().unwrap_or("");
-                    let st = entry["status"].as_u64().unwrap_or(0);
-                    failed_requests.push(format!("{m} {u} -> {st}"));
-                }
-            }
-        }
+    if session.trace_recording.is_some() {
+        crate::trace::TraceEvents::sample(session).await;
     }
-    let bundle = TraceBundle {
-        version: 1,
-        session: session_id.to_string(),
-        steps: recorder.steps,
-        failed_requests,
-        js_errors,
-    };
-    if let Some(parent) = norm.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    match std::fs::write(
+    match save_trace_recording(
+        &mut session.trace_recording,
+        session_id,
         &norm,
-        serde_json::to_string_pretty(&bundle).unwrap_or_default(),
+        session.trace_events.failed_requests.clone(),
+        session.trace_events.js_errors.clone(),
     ) {
-        Ok(()) => IpcResponse::Json {
-            value: serde_json::json!({
-                "tracing": false,
-                "out": farsite_proto::format_display_path(&norm),
-                "steps": bundle.steps.len(),
-                "failed_requests": bundle.failed_requests.len(),
-                "js_errors": bundle.js_errors.len(),
-            }),
-        },
-        Err(e) => IpcResponse::Error {
-            diagnostic: diag_err(
-                DiagnosticCode::Detached,
-                format!("failed to write trace bundle: {e}"),
-            ),
-        },
+        Ok(value) => {
+            session.trace_events = Default::default();
+            IpcResponse::Json { value }
+        }
+        Err(diagnostic) => IpcResponse::Error { diagnostic },
     }
 }
 
@@ -300,6 +291,99 @@ pub fn resolve_target_frame_url(
         .filter(|u| !u.is_empty())
 }
 
+/// Revalidate the reference against the live browser before resolving a secret.
+pub(crate) async fn verify_live_vault_target(
+    session: &mut Session,
+    req: &mut IpcRequest,
+) -> Result<String, ActionDiagnostic> {
+    use farsite_semantic::SemanticOptions;
+    let target = match &mut req.command {
+        IpcCommand::Vault { op: VaultOp::Fill { target, .. } | VaultOp::FillTotp { target, .. } } => target,
+        _ => return Err(diag_err(DiagnosticCode::InvalidQuery, "invalid vault fill")),
+    };
+    let frame_override = req.options.frame.or(session.active_frame);
+    let mut tab = EngineTab::from_session(session, req.options.engine)?;
+    let before = tab.snapshot();
+    let blocked = || diag_err(DiagnosticCode::BlockedByGuardrail, "vault target frame cannot be verified");
+    resolve_target_frame_url(&before, *target, frame_override).ok_or_else(blocked)?;
+    let frame = farsite_runtime::split_frame_node_id(target.node_id).0;
+    tab.refresh_snapshot_checked(SemanticOptions {
+        mask_untrusted: req.options.mask_untrusted,
+        scope_active_modal: true,
+        collapse_repeating: true,
+    }).await?;
+    let refreshed = tab.snapshot();
+    if before.tab_id != refreshed.tab_id || before.doc_epoch != refreshed.doc_epoch {
+        return Err(blocked());
+    }
+    let current = refreshed.node_ref(target.node_id);
+    let snapshot_url = resolve_target_frame_url(&refreshed, current, frame_override).ok_or_else(blocked)?;
+    let live_url = tab.eval_js("location.href", Some(frame), Duration::from_millis(500)).await?;
+    let same_location = match (normalize_vault_origin(&snapshot_url), normalize_vault_origin(&live_url)) {
+        (Ok(snapshot), Ok(live)) => snapshot == live,
+        _ => snapshot_url == live_url,
+    };
+    if !same_location {
+        return Err(blocked());
+    }
+    req.options.clear_overlays = false;
+    *target = current;
+    Ok(live_url)
+}
+
+/// Set the value in one frame-routed evaluation with an origin check in that same
+/// evaluation. Native pointer focus followed by keyboard input could type into a
+/// new document if a focus or click listener navigates between protocol messages.
+pub(crate) async fn execute_verified_vault_fill(
+    session: &mut Session,
+    req: &IpcRequest,
+    settle_timeout: Duration,
+) -> IpcResponse {
+    let IpcCommand::Act { target, action: ActionOp::Type { text, .. }, .. } = &req.command else {
+        return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::InvalidQuery, "invalid vault fill") };
+    };
+    let mut tab = match EngineTab::from_session(session, req.options.engine) {
+        Ok(tab) => tab,
+        Err(diagnostic) => return IpcResponse::Error { diagnostic },
+    };
+    let snapshot = tab.snapshot();
+    let blocked = || diag_err(DiagnosticCode::BlockedByGuardrail, "vault target frame cannot be verified");
+    let Some(url) = resolve_target_frame_url(&snapshot, *target, req.options.frame) else {
+        return IpcResponse::Error { diagnostic: blocked() };
+    };
+    if let Err(diagnostic) = farsite_semantic::validate_action_target_in_snapshot(
+        &snapshot, *target, &ActionOp::Type { text: String::new(), clear: true },
+    ) {
+        return IpcResponse::Error { diagnostic };
+    }
+    let (frame, local) = farsite_runtime::split_frame_node_id(target.node_id);
+    let guard = match normalize_vault_origin(&url) {
+        Ok(origin) => format!("location.origin === {}", serde_json::json!(origin)),
+        Err(_) => format!("location.href === {}", serde_json::json!(url)),
+    };
+    let set = farsite_runtime::set_value_js(local, text, true);
+    let expression = format!("(() => {{ if (!({guard})) return 'origin-mismatch'; return {set} ? 'filled' : 'detached'; }})()");
+    match tab.eval_js(&expression, Some(frame), settle_timeout).await.as_deref() {
+        Ok("filled") => {}
+        Ok("origin-mismatch") => return IpcResponse::Error { diagnostic: blocked() },
+        _ => return IpcResponse::Error {
+            diagnostic: diag_err(DiagnosticCode::Detached, "vault fill failed in target frame"),
+        },
+    }
+    if let Err(diagnostic) = tab.settle(settle_timeout).await {
+        return IpcResponse::Error { diagnostic };
+    }
+    let sem_opts = farsite_semantic::SemanticOptions {
+        mask_untrusted: req.options.mask_untrusted,
+        scope_active_modal: true,
+        collapse_repeating: true,
+    };
+    if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+        return IpcResponse::Error { diagnostic };
+    }
+    IpcResponse::Json { value: serde_json::json!({"filled": true}) }
+}
+
 pub enum VaultDispatchAction {
     Immediate(Box<IpcResponse>),
     ExecuteFill {
@@ -314,15 +398,19 @@ fn immediate(resp: IpcResponse) -> VaultDispatchAction {
 
 /// Handle `VaultOp` commands, enforcing frame-aware origin binding on `Fill`/`FillTotp`.
 pub fn prepare_vault_action(
-    session: Option<&mut Session>,
+    _session: Option<&mut Session>,
     req: &IpcRequest,
     op: &VaultOp,
 ) -> VaultDispatchAction {
+    prepare_vault_action_verified(req, op, None)
+}
+
+pub(crate) fn prepare_vault_action_verified(
+    req: &IpcRequest,
+    op: &VaultOp,
+    verified_url: Option<&str>,
+) -> VaultDispatchAction {
     let vp = default_vault_path();
-    let frame_override = req
-        .options
-        .frame
-        .or_else(|| session.as_ref().and_then(|s| s.active_frame));
     match op {
         VaultOp::Set {
             name,
@@ -383,8 +471,8 @@ pub fn prepare_vault_action(
                     value: serde_json::json!({
                         "vault": "set_totp",
                         "name": name,
-                        "digits": digits,
-                        "period": period,
+                        "digits": if *digits == 0 { 6 } else { (*digits).clamp(6, 8) },
+                        "period": if *period == 0 { 30 } else { *period },
                         "origin": bound,
                     }),
                 })
@@ -402,10 +490,7 @@ pub fn prepare_vault_action(
                     ),
                 });
             }
-            let target_url = session
-                .and_then(|s| EngineTab::from_session(s, req.options.engine).ok())
-                .and_then(|t| resolve_target_frame_url(&t.snapshot(), *target, frame_override));
-            let Some(target_url) = target_url else {
+            let Some(target_url) = verified_url else {
                 return immediate(IpcResponse::Error {
                     diagnostic: diag_err(
                         DiagnosticCode::BlockedByGuardrail,
@@ -413,7 +498,7 @@ pub fn prepare_vault_action(
                     ),
                 });
             };
-            let secret = match vault_resolve_secret_for_origin(&vp, name, Some(&target_url)) {
+            let secret = match vault_resolve_secret_for_origin(&vp, name, Some(target_url)) {
                 Ok(s) => s,
                 Err(VaultResolveError::OriginMismatch(msg)) => {
                     return immediate(IpcResponse::Error {
@@ -429,6 +514,7 @@ pub fn prepare_vault_action(
             let mut fill_req = req.clone();
             fill_req.options.capture = None;
             fill_req.options.listen = None;
+            fill_req.options.clear_overlays = false;
             fill_req.command = IpcCommand::Act {
                 target: *target,
                 action: ActionOp::Type {
@@ -455,10 +541,7 @@ pub fn prepare_vault_action(
                     ),
                 });
             }
-            let target_url = session
-                .and_then(|s| EngineTab::from_session(s, req.options.engine).ok())
-                .and_then(|t| resolve_target_frame_url(&t.snapshot(), *target, frame_override));
-            let Some(target_url) = target_url else {
+            let Some(target_url) = verified_url else {
                 return immediate(IpcResponse::Error {
                     diagnostic: diag_err(
                         DiagnosticCode::BlockedByGuardrail,
@@ -466,7 +549,7 @@ pub fn prepare_vault_action(
                     ),
                 });
             };
-            let totp = match vault_generate_totp_for_origin(&vp, name, Some(&target_url)) {
+            let totp = match vault_generate_totp_for_origin(&vp, name, Some(target_url)) {
                 Ok(t) => t,
                 Err(VaultResolveError::OriginMismatch(msg)) => {
                     return immediate(IpcResponse::Error {
@@ -482,6 +565,7 @@ pub fn prepare_vault_action(
             let mut fill_req = req.clone();
             fill_req.options.capture = None;
             fill_req.options.listen = None;
+            fill_req.options.clear_overlays = false;
             fill_req.command = IpcCommand::Act {
                 target: *target,
                 action: ActionOp::Type {

@@ -317,6 +317,7 @@ pub fn finalize_listen_payload(
         .unwrap_or_default();
 
     let (rms_db, has_sound, pcm_samples) = analyze_pcm_i16(&pcm_bytes);
+    let mut synthesized_fallback = false;
     let mut wav_bytes: Option<Vec<u8>> = if !pcm_bytes.is_empty() {
         Some(wrap_pcm_i16_as_wav(&pcm_bytes, raw.sample_rate.max(8_000)))
     } else {
@@ -337,6 +338,7 @@ pub fn finalize_listen_payload(
         ));
         if synthesize_speech_wav(&joined_direct, &tmp_wav).is_ok() {
             wav_bytes = std::fs::read(&tmp_wav).ok();
+            synthesized_fallback = wav_bytes.is_some();
             let _ = std::fs::remove_file(&tmp_wav);
         }
     }
@@ -397,7 +399,10 @@ pub fn finalize_listen_payload(
         "duration_ms": duration_ms,
         "sample_rate": raw.sample_rate,
         "pcm_samples": pcm_samples,
-        "has_sound": has_sound || !raw.speech_synthesis.is_empty(),
+        "has_sound": has_sound,
+        "has_measured_audio": pcm_samples > 0,
+        "has_speech_metadata": !raw.speech_synthesis.is_empty() || !raw.captions.is_empty(),
+        "synthesized_fallback": synthesized_fallback,
         "rms_db": (rms_db * 10.0).round() / 10.0,
         "speech_synthesis": raw.speech_synthesis,
         "captions": raw.captions,
@@ -466,6 +471,20 @@ pub fn attach_listen_to_response(resp: IpcResponse, listen: serde_json::Value) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_metadata_is_not_measured_sound() {
+        let result = finalize_listen_payload(
+            "chrome",
+            50,
+            r#"{"speech_synthesis":[{"text":"Hello"}]}"#,
+            &ListenOptions::default(),
+        ).unwrap();
+        assert_eq!(result["has_sound"], false);
+        assert_eq!(result["has_measured_audio"], false);
+        assert_eq!(result["has_speech_metadata"], true);
+        assert_eq!(result["synthesized_fallback"], false);
+    }
 
     #[test]
     fn parse_stt_command_preserves_quoted_windows_paths_and_blocks_shells() {

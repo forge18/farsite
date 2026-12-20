@@ -25,13 +25,14 @@ pub(super) async fn dispatch_storage_state_save(
         Err(d) => return IpcResponse::Error { diagnostic: d },
     };
     let norm = farsite_proto::normalize_os_path(path);
-    if let Some(parent) = norm.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    match std::fs::write(
-        &norm,
-        serde_json::to_string_pretty(&state).unwrap_or_default(),
-    ) {
+    let written = (|| -> std::io::Result<()> {
+        if let Some(parent) = norm.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::crypto::create_owner_only_dir(parent)?;
+        }
+        let bytes = serde_json::to_vec_pretty(&state).map_err(std::io::Error::other)?;
+        crate::crypto::write_owner_only_file(&norm, &bytes, false)
+    })();
+    match written {
         Ok(()) => IpcResponse::Json {
             value: json!({
                 "path": farsite_proto::format_display_path(&norm),
@@ -88,17 +89,18 @@ pub(super) async fn dispatch_clipboard(
 ) -> IpcResponse {
     match op {
         ClipboardOp::Read => {
-            if let Ok(mut tab) = EngineTab::from_session(session, engine)
-                && let Ok(val) = tab
-                    .eval_js(
-                        "String(globalThis.__farsiteClipboard || '')",
-                        None,
-                        settle_timeout,
-                    )
+            if session.total_tab_count() > 0 {
+                let mut tab = match EngineTab::from_session(session, engine) {
+                    Ok(tab) => tab,
+                    Err(diagnostic) => return IpcResponse::Error { diagnostic },
+                };
+                session.clipboard = match tab
+                    .eval_js("String(globalThis.__farsiteClipboard || '')", None, settle_timeout)
                     .await
-                && !val.is_empty()
-            {
-                session.clipboard = val;
+                {
+                    Ok(value) => value,
+                    Err(diagnostic) => return IpcResponse::Error { diagnostic },
+                };
             }
             IpcResponse::Json {
                 value: json!({
@@ -109,17 +111,24 @@ pub(super) async fn dispatch_clipboard(
             }
         }
         ClipboardOp::Write { text } => {
-            session.clipboard = text.clone();
-            if let Ok(mut tab) = EngineTab::from_session(session, engine) {
+            if session.total_tab_count() > 0 {
+                let mut tab = match EngineTab::from_session(session, engine) {
+                    Ok(tab) => tab,
+                    Err(diagnostic) => return IpcResponse::Error { diagnostic },
+                };
                 let enc = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
-                let _ = tab
+                if let Err(diagnostic) = tab
                     .eval_js(
                         &format!("globalThis.__farsiteClipboard = {enc};"),
                         None,
                         settle_timeout,
                     )
-                    .await;
+                    .await
+                {
+                    return IpcResponse::Error { diagnostic };
+                }
             }
+            session.clipboard = text.clone();
             IpcResponse::Json {
                 value: json!({
                     "session": session.id,
@@ -130,16 +139,19 @@ pub(super) async fn dispatch_clipboard(
             }
         }
         ClipboardOp::Copy => {
-            let copied = if let Ok(mut tab) = EngineTab::from_session(session, engine) {
-                tab.eval_js(
-                    "globalThis.__farsiteClipboardCopy ? globalThis.__farsiteClipboardCopy() : String(window.getSelection ? window.getSelection() : '')",
+            let mut tab = match EngineTab::from_session(session, engine) {
+                Ok(tab) => tab,
+                Err(diagnostic) => return IpcResponse::Error { diagnostic },
+            };
+            let copied = match tab.eval_js(
+                    "globalThis.__farsiteClipboardCopy()",
                     None,
                     settle_timeout,
                 )
                 .await
-                .unwrap_or_default()
-            } else {
-                String::new()
+            {
+                Ok(value) => value,
+                Err(diagnostic) => return IpcResponse::Error { diagnostic },
             };
             session.clipboard = copied.clone();
             IpcResponse::Json {
@@ -153,18 +165,27 @@ pub(super) async fn dispatch_clipboard(
         }
         ClipboardOp::Paste => {
             let enc = serde_json::to_string(&session.clipboard).unwrap_or_else(|_| "\"\"".into());
-            if let Ok(mut tab) = EngineTab::from_session(session, engine) {
-                let _ = tab
-                    .eval_js(
-                        &format!(
-                            "globalThis.__farsiteClipboard = {enc}; globalThis.__farsiteClipboardPaste && globalThis.__farsiteClipboardPaste();"
-                        ),
-                        None,
-                        settle_timeout,
-                    )
-                    .await;
-                let _ = tab.settle(settle_timeout).await;
-                tab.refresh_snapshot(sem_opts).await;
+            let mut tab = match EngineTab::from_session(session, engine) {
+                Ok(tab) => tab,
+                Err(diagnostic) => return IpcResponse::Error { diagnostic },
+            };
+            if let Err(diagnostic) = tab
+                .eval_js(
+                    &format!(
+                        "globalThis.__farsiteClipboard = {enc}; globalThis.__farsiteClipboardPaste();"
+                    ),
+                    None,
+                    settle_timeout,
+                )
+                .await
+            {
+                return IpcResponse::Error { diagnostic };
+            }
+            if let Err(diagnostic) = tab.settle(settle_timeout).await {
+                return IpcResponse::Error { diagnostic };
+            }
+            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+                return IpcResponse::Error { diagnostic };
             }
             IpcResponse::Json {
                 value: json!({

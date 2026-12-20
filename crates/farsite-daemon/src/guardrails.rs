@@ -46,6 +46,73 @@ pub fn check_command_guardrail(
     })
 }
 
+/// Block commands whose side effects cannot be classified from an element target.
+pub(crate) fn check_request_guardrail(req: &farsite_proto::IpcRequest) -> Option<ActionDiagnostic> {
+    use farsite_proto::*;
+    if !req.options.dry_run && !req.options.confirm_writes {
+        return None;
+    }
+    let read_only = match &req.command {
+        IpcCommand::Batch { .. } | IpcCommand::Act { .. } => true,
+        IpcCommand::Tabs | IpcCommand::Map | IpcCommand::Zoom { .. }
+        | IpcCommand::FindSelector { .. } | IpcCommand::Frames
+        | IpcCommand::Get { .. } | IpcCommand::Is { .. } | IpcCommand::Query { .. }
+        | IpcCommand::Extract { .. } | IpcCommand::ScanJs { .. } | IpcCommand::ApiList
+        | IpcCommand::DomInspect { .. } | IpcCommand::Workers | IpcCommand::Perf
+        | IpcCommand::Vitals | IpcCommand::Read { .. } | IpcCommand::Links { .. }
+        | IpcCommand::AuditSecurity | IpcCommand::Crawl { .. } | IpcCommand::Diag
+        | IpcCommand::Targets | IpcCommand::Scene { .. } | IpcCommand::A11y(_)
+        | IpcCommand::SessionList | IpcCommand::DaemonStatus
+        | IpcCommand::InstallList => true,
+        IpcCommand::Find(query) => query.adaptive_key.is_none(),
+        IpcCommand::Assert { op, .. } => {
+            let mut op = op;
+            while let AssertOp::Not { inner } = op {
+                op = inner;
+            }
+            !matches!(op, AssertOp::Snapshot { update: true, .. })
+        }
+        IpcCommand::Wait(spec) => spec.fn_expr.is_none(),
+        IpcCommand::Tab { op } => matches!(op, TabOp::List | TabOp::Switch { .. }),
+        IpcCommand::Frame { .. } => true,
+        IpcCommand::FileChooser { op } => matches!(op, FileChooserOp::Status),
+        IpcCommand::InitScript { op } => matches!(op, InitScriptOp::List),
+        IpcCommand::Vault { op } => matches!(op, VaultOp::List),
+        IpcCommand::Clipboard { op } => matches!(op, ClipboardOp::Read),
+        IpcCommand::Net { op } => matches!(op, NetOp::List | NetOp::Inspect { .. }
+            | NetOp::Body { .. } | NetOp::RouteList | NetOp::Curl { .. }
+            | NetOp::HeadersList | NetOp::RouteHits { .. }),
+        IpcCommand::Storage { op, .. } => matches!(op, StorageOp::List | StorageOp::Get { .. }
+            | StorageOp::IndexedDb { operation: IndexedDbOp::Inspect { .. } | IndexedDbOp::Get { .. } }
+            | StorageOp::CacheStorage { .. }),
+        IpcCommand::Req { method, .. } => matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS"),
+        IpcCommand::Env { op } => matches!(op, EnvOp::List | EnvOp::Get { .. }),
+        IpcCommand::Memory { set_baseline, .. } => !set_baseline,
+        IpcCommand::Window { op } => matches!(op, WindowOp::Get),
+        IpcCommand::Shot(opts) => opts.out.is_none() && (opts.base64 || opts.stdout) && !opts.disable_animations,
+        IpcCommand::DiffShot { out, .. } => out.is_none(),
+        IpcCommand::Probe(ProbeOp::Refs { out, base64, .. }) => out.is_none() && *base64,
+        IpcCommand::Probe(_) => true,
+        IpcCommand::Listen(opts) => opts.out.is_none(),
+        IpcCommand::Media { op } => matches!(op, MediaOp::List),
+        IpcCommand::Video { op } => matches!(op, VideoOp::Status),
+        IpcCommand::Clock { op } => matches!(op, ClockOp::Pending),
+        IpcCommand::Ws { op } => matches!(op, WsOp::List | WsOp::Messages { .. } | WsOp::Wait { .. }),
+        IpcCommand::Sw { op } => matches!(op, SwOp::List),
+        IpcCommand::WebAuthn { op } => matches!(op, WebAuthnOp::List),
+        IpcCommand::Trace { op } => matches!(op, TraceOp::Inspect { .. }),
+        _ => false,
+    };
+    if read_only
+        && !req.options.capture.as_ref().is_some_and(|opts| opts.out.is_some())
+        && !req.options.listen.as_ref().is_some_and(|opts| opts.out.is_some())
+    {
+        None
+    } else {
+        check_command_guardrail(&req.options, "command with side effects")
+    }
+}
+
 /// Evaluate side-effect guardrails against a snapshot-qualified action.
 pub fn check_snapshot_action_guardrail(
     snapshot: &PageSnapshot,
@@ -93,6 +160,9 @@ pub fn check_snapshot_action_guardrail(
     if matches!(
         action,
         ActionOp::Press { .. } | ActionOp::KeyDown { .. } | ActionOp::KeyUp { .. }
+            | ActionOp::Type { .. } | ActionOp::Upload { .. } | ActionOp::UploadFiles { .. }
+            | ActionOp::Select { .. } | ActionOp::SelectMultiple { .. } | ActionOp::Drag { .. }
+            | ActionOp::Swipe { .. } | ActionOp::Scroll { .. }
     ) {
         return check_command_guardrail(options, "keyboard action");
     }
@@ -193,4 +263,30 @@ fn find_snapshot_mutating_form_info(
         cur = anc.parent_id;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use farsite_proto::{IpcCommand, IpcRequest, MouseOp};
+
+    #[test]
+    fn unclassified_browser_writes_are_blocked_before_dispatch() {
+        let commands = [
+            IpcCommand::Open { url: "https://example.test".into(), headed: false },
+            IpcCommand::Back,
+            IpcCommand::Cdp { method: "Runtime.evaluate".into(), params: serde_json::json!({}) },
+            IpcCommand::Mouse { op: MouseOp::Down { button: "left".into() } },
+            IpcCommand::SetContent { html: "<script></script>".into() },
+        ];
+        for command in commands {
+            for options in [
+                RequestOptions { dry_run: true, ..Default::default() },
+                RequestOptions { confirm_writes: true, ..Default::default() },
+            ] {
+                let req = IpcRequest { command: command.clone(), options };
+                assert_eq!(check_request_guardrail(&req).unwrap().code, DiagnosticCode::BlockedByGuardrail);
+            }
+        }
+    }
 }

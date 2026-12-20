@@ -119,9 +119,75 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Create private directories without widening or changing ancestor permissions.
+pub fn create_owner_only_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+/// Stage sensitive output in a private sibling, then publish it atomically.
+/// The exclusive variant also prevents replacement of an existing key.
+pub fn write_owner_only_file(
+    path: &std::path::Path,
+    bytes: &[u8],
+    create_new: bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let nonce = hex_encode(&random_bytes::<16>().map_err(std::io::Error::other)?);
+    let staging = path.with_file_name(format!(".farsite-{nonce}.tmp"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&staging)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        if create_new {
+            std::fs::hard_link(&staging, path)
+        } else {
+            std::fs::rename(&staging, path)
+        }
+    })();
+    if create_new || result.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_file_replacement_preserves_exclusive_keys() {
+        let sandbox = farsite_testkit::TestSandbox::new("private-write");
+        let directory = sandbox.path().join("private");
+        create_owner_only_dir(&directory).unwrap();
+        let path = directory.join("secret");
+        write_owner_only_file(&path, b"original", true).unwrap();
+        assert!(write_owner_only_file(&path, b"overwrite", true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        write_owner_only_file(&path, b"latest", false).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"latest");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(directory).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
 
     #[test]
     fn sha256_matches_nist_test_vector() {

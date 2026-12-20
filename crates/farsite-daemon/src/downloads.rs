@@ -91,7 +91,7 @@ pub fn infer_download_filename(
 }
 
 pub(crate) fn sanitize_filename(raw: &str) -> String {
-    let base = Path::new(raw.rsplit(['/', '\\']).next().unwrap_or(raw))
+    let base = Path::new(raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim_end_matches([' ', '.']))
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("download.bin");
@@ -105,10 +105,18 @@ pub(crate) fn sanitize_filename(raw: &str) -> String {
             }
         })
         .collect();
-    if clean.is_empty() || clean == "." || clean == ".." {
+    let clean = clean.trim_end_matches([' ', '.']);
+    let stem = clean.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    if clean.is_empty() {
         "download.bin".to_string()
+    } else if reserved {
+        format!("_{clean}")
     } else {
-        clean
+        clean.to_owned()
     }
 }
 
@@ -315,6 +323,15 @@ mod tests {
         let (mime, bytes) = decode_data_uri("data:text/csv,a%2Cb%0A1%2C2+3").unwrap();
         assert_eq!(mime, "text/csv");
         assert_eq!(bytes, b"a,b\n1,2+3");
+    }
+    #[test]
+    fn filename_is_safe_on_windows() {
+        for raw in ["CON", "prn.txt", "Aux.csv.", "NUL", "COM1", "lpt9.json "] {
+            assert!(sanitize_filename(raw).starts_with('_'));
+        }
+        assert_eq!(sanitize_filename("report.txt. "), "report.txt");
+        assert_eq!(sanitize_filename(".."), "download.bin");
+        assert_eq!(sanitize_filename("COM10"), "COM10");
     }
 
     #[test]

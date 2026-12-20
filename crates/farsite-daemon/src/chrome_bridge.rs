@@ -3,7 +3,7 @@
 
 use crate::daemon::LaunchConfig;
 use crate::external_bridge::{
-    check_open_preconditions, load_optional_storage_state, resolve_open_profile, tab_list_entries,
+    check_open_preconditions, check_tab_capacity, finish_origin_bootstrap, load_optional_storage_state_checked, origin_bootstrap, resolve_open_profile, tab_list_entries,
 };
 use crate::har::merged_tab_extra_headers;
 use crate::session_state::Session;
@@ -43,17 +43,14 @@ impl ChromeHost {
         if let Some(endpoint) = self.config.connect.as_deref() {
             if let Some((saved, connection)) = &session.chrome_external
                 && saved == endpoint
-                && !matches!(
-                    connection
+                && connection
                         .send_with_timeout(
                             None,
                             "Browser.getVersion",
                             json!({}),
                             Duration::from_secs(1)
                         )
-                        .await,
-                    Err(farsite_cdp::CdpError::Closed | farsite_cdp::CdpError::WebSocket(_))
-                )
+                        .await.is_ok()
             {
                 return Ok(connection.clone());
             }
@@ -65,17 +62,14 @@ impl ChromeHost {
         }
         session.chrome_external = None;
         if let Some(proc) = &self.process
-            && matches!(
-                proc.cdp()
+            && proc.cdp()
                     .send_with_timeout(
                         None,
                         "Browser.getVersion",
                         json!({}),
                         Duration::from_secs(1)
                     )
-                    .await,
-                Err(farsite_cdp::CdpError::Closed | farsite_cdp::CdpError::WebSocket(_))
-            )
+                    .await.is_err()
         {
             self.shutdown().await;
         }
@@ -178,8 +172,8 @@ pub async fn handle_chrome_request(
 ) -> IpcResponse {
     let sem_opts = SemanticOptions {
         mask_untrusted: req.options.mask_untrusted,
-        scope_active_modal: false,
-        collapse_repeating: false,
+        scope_active_modal: true,
+        collapse_repeating: true,
     };
 
     match req.command {
@@ -193,51 +187,93 @@ pub async fn handle_chrome_request(
                 Ok(c) => c,
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
-            let initial_storage: Option<ChromeStorageState> =
-                load_optional_storage_state(req.options.state_path.as_deref());
+            let mut initial_storage = match load_optional_storage_state_checked(req.options.state_path.as_deref()) {
+                Ok(state) => state,
+                Err(diagnostic) => return IpcResponse::Error { diagnostic },
+            };
+            let needs_emulation = has_device_override || !req.options.grant_permissions.is_empty();
+            let mut emulation = if has_device_override { resolved_profile.to_emulate_config() } else { EmulateConfig::default() };
+            emulation.grant_permissions = req.options.grant_permissions.clone();
+            if needs_emulation
+                && let Some(storage) = initial_storage.as_mut()
+                && storage.origin.is_empty() {
+                storage.origin = farsite_runtime::url_origin(&url);
+            }
             let tab_id = session.alloc_tab_id();
-            let pol = session.net.policy();
             let use_default_ctx =
                 session.chrome_external.is_some() || host.lock().await.has_persistent_profile();
             let extra_headers = merged_tab_extra_headers(&session.net, &url);
+            let requires_origin = needs_emulation && extra_headers.iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+            let bootstrap = if requires_origin {
+                if use_default_ctx {
+                    return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached,
+                        "pre-navigation emulation with authorization requires a fresh browser context") };
+                }
+                match origin_bootstrap(&url) {
+                    Ok(bootstrap) => Some(bootstrap),
+                    Err(diagnostic) => return IpcResponse::Error { diagnostic },
+                }
+            } else { None };
+            let initial_url = if let Some((bootstrap, _)) = &bootstrap { bootstrap.as_str() }
+                else if needs_emulation { "about:blank" } else { &url };
+            let initial_policy = if needs_emulation && bootstrap.is_none() {
+                farsite_proto::HttpPolicy::default()
+            } else { session.net.policy() };
+            let initial_mocks = bootstrap.as_ref().map(|(_, rule)| vec![rule.clone()])
+                .unwrap_or_else(|| session.net.mocks());
+            let scripts = if needs_emulation { &[][..] } else { &session.init_scripts };
+            let headers = if needs_emulation { &[][..] } else { &extra_headers };
             match ChromeTab::open_with_options(
                 cdp,
                 tab_id,
-                &url,
+                initial_url,
                 open_viewport,
                 headed,
-                pol,
-                session.net.mocks(),
+                initial_policy,
+                initial_mocks,
                 initial_storage.as_ref(),
                 use_default_ctx,
-                &session.init_scripts,
-                &extra_headers,
+                scripts,
+                headers,
             )
             .await
             {
                 Ok(mut tab) => {
-                    if has_device_override {
-                        let mut emu = resolved_profile.to_emulate_config();
-                        if !req.options.grant_permissions.is_empty() {
-                            emu.grant_permissions = req.options.grant_permissions.clone();
+                    if needs_emulation {
+                        let setup = async {
+                            tab.set_http_policy(session.net.policy()).await?;
+                            tab.set_extra_headers(&extra_headers).await?;
+                            for script in &session.init_scripts {
+                                tab.add_init_script(script).await?;
+                            }
+                            let mut config = emulation.clone();
+                            if !config.grant_permissions.is_empty() {
+                                let origin = url::Url::parse(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))
+                                    .map(|u| u.origin().ascii_serialization())
+                                    .ok_or_else(|| farsite_cdp::CdpError::Launch("permission grants require an HTTP(S) destination".into()))?;
+                                let mut params = json!({"origin":origin,"permissions":config.grant_permissions});
+                                if !tab.browser_context_id().is_empty() {
+                                    params["browserContextId"] = json!(tab.browser_context_id());
+                                }
+                                tab.cdp_connection().send(None, "Browser.grantPermissions", params).await?;
+                                config.grant_permissions.clear();
+                            }
+                            tab.emulate(&config).await?;
+                            if let Some((bootstrap_url, _)) = &bootstrap {
+                                finish_origin_bootstrap(
+                                    crate::engine_tab::EngineTab::Chrome(&mut tab), bootstrap_url, &session.net,
+                                ).await.map_err(|d| farsite_cdp::CdpError::Launch(d.message))?;
+                            }
+                            tab.navigate(&url, settle_timeout, sem_opts).await
+                        }.await;
+                        if let Err(e) = setup {
+                            tab.close().await;
+                            return IpcResponse::Error { diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()) };
                         }
-                        let needs_reload =
-                            emu.has_touch == Some(true) || emu.is_mobile == Some(true);
-                        let _ = tab.emulate(&emu).await;
-                        if needs_reload {
-                            let _ = tab.reload(settle_timeout, sem_opts).await;
-                        } else {
-                            let _ = tab.refresh_snapshot(sem_opts).await;
-                        }
-                    } else if !req.options.grant_permissions.is_empty() {
-                        let _ = tab
-                            .emulate(&EmulateConfig {
-                                grant_permissions: req.options.grant_permissions.clone(),
-                                ..EmulateConfig::default()
-                            })
-                            .await;
+                        session.set_tab_emulation(tab_id, &emulation);
                     }
-                    if sem_opts.mask_untrusted
+                    if !needs_emulation
                         && let Err(e) = tab.refresh_snapshot(sem_opts).await
                     {
                         tab.close().await;
@@ -424,9 +460,8 @@ pub async fn handle_chrome_request(
                         ),
                     };
                 };
-                if !session.borrowed_chrome_tabs.remove(&tid) {
-                    removed.close().await;
-                }
+                session.borrowed_chrome_tabs.remove(&tid);
+                removed.close().await;
                 session.masked_tabs.remove(&tid);
                 if session.active_chrome_tab == Some(tid) {
                     session.active_chrome_tab = session.chrome_tabs.keys().next_back().copied();
@@ -441,7 +476,10 @@ pub async fn handle_chrome_request(
             }
         },
         IpcCommand::StorageStateLoad { path } => {
-            let raw = match std::fs::read_to_string(&path) {
+            if let Err(diagnostic) = check_tab_capacity(session, max_tabs) {
+                return IpcResponse::Error { diagnostic };
+            }
+            let raw = match std::fs::read_to_string(farsite_proto::normalize_os_path(&path)) {
                 Ok(s) => s,
                 Err(e) => {
                     return IpcResponse::Error {
@@ -516,6 +554,9 @@ pub async fn handle_chrome_request(
             Err(d) => IpcResponse::Error { diagnostic: d },
         },
         IpcCommand::Fork { name } => {
+            if let Err(diagnostic) = check_tab_capacity(session, max_tabs) {
+                return IpcResponse::Error { diagnostic };
+            }
             let Some(cp) = session.chrome_checkpoints.get(&name).cloned() else {
                 return IpcResponse::Error {
                     diagnostic: diag_err(
@@ -569,6 +610,9 @@ pub async fn handle_chrome_request(
             }
         }
         IpcCommand::Rewind { name } => {
+            if let Err(diagnostic) = check_tab_capacity(session, max_tabs) {
+                return IpcResponse::Error { diagnostic };
+            }
             let Some(cp) = session.chrome_checkpoints.get(&name).cloned() else {
                 return IpcResponse::Error {
                     diagnostic: diag_err(
