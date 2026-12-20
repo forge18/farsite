@@ -699,12 +699,13 @@ fn evaluate_one_expectation(
         };
     }
     if expr.eq_ignore_ascii_case("no-net-error") {
-        let failed = net_events.iter().find(|(_, st)| *st >= 400);
+        let failed = net_events.iter().find(|(_, st)| *st == 0 || *st >= 400);
         return ExpectationOutcome {
             expr: expr.to_string(),
             passed: failed.is_none(),
             detail: match failed {
-                None => "no HTTP >= 400 responses".to_string(),
+                None => "no failed or HTTP >= 400 responses".to_string(),
+                Some((u, 0)) => format!("network failure (status 0) on {u}"),
                 Some((u, st)) => format!("network error HTTP {st} on {u}"),
             },
         };
