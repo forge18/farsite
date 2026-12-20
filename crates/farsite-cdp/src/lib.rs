@@ -14,8 +14,8 @@ pub use launcher::{
     find_chrome_binary, list_cdp_targets, list_cdp_targets_via_cdp,
 };
 pub use session::{
-    CdpNetworkEntry, ChromeCheckpoint, ChromeStorageState, ChromeTab, KeyDispatchMode,
-    redact_headers,
+    CdpDownload, CdpNetworkEntry, CdpWorker, ChromeCheckpoint, ChromeStorageState, ChromeTab,
+    KeyDispatchMode, redact_headers,
 };
 pub use snapshot::{ChildFrameSession, FRAME_ID_STRIDE, PRELOAD_SCRIPT, split_frame_node_id};
 pub use transport::{CdpConnection, CdpError, CdpEvent};

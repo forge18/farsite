@@ -7,23 +7,26 @@
 mod events;
 mod input;
 mod network;
+mod storage;
 
 use self::events::spawn_event_watcher;
 use crate::snapshot::{
     ChildFrameSession, FrameRoute, PRELOAD_SCRIPT, collect_page_snapshot_with_routes,
     detached_frame, ensure_preload_installed,
 };
-use crate::transport::{CdpConnection, CdpError};
+use crate::transport::{CdpConnection, CdpError, DownloadDirectory};
 use farsite_net::{MockRule, RouteInterceptor};
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, DialogAction, EmulateConfig, EngineKind, HttpPolicy,
     PageSnapshot,
 };
 pub use farsite_runtime::KeyDispatchMode;
+use farsite_runtime::state::OriginStorageState;
 use farsite_semantic::{SemanticGraph, SemanticOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::{Duration, Instant};
@@ -34,6 +37,10 @@ use tokio::task::JoinHandle;
 pub struct CdpNetworkEntry {
     pub id: u64,
     pub request_id: String,
+    #[serde(skip)]
+    pub(crate) session_id: String,
+    #[serde(skip)]
+    pub(crate) completed: bool,
     pub method: String,
     pub url: String,
     pub status: u16,
@@ -49,6 +56,24 @@ pub struct CdpNetworkEntry {
     pub mocked: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpDownload {
+    pub guid: String,
+    pub url: String,
+    pub suggested_filename: String,
+    pub path: PathBuf,
+    pub total_bytes: u64,
+    pub received_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdpWorker {
+    pub worker_id: String,
+    pub session_id: String,
+    pub url: String,
+    pub kind: String,
+}
+
 pub use network::redact_headers;
 
 pub type ChromeStorageState = farsite_runtime::BrowserStorageState;
@@ -57,7 +82,20 @@ pub type ChromeCheckpoint = farsite_runtime::BrowserCheckpoint;
 struct SharedTabState {
     target_id: String,
     main_session_id: String,
+    worker_context_id: String,
+    worker_origin: Mutex<String>,
+    default_context: bool,
     child_frames: Mutex<Vec<ChildFrameSession>>,
+    frame_ids: Mutex<HashSet<String>>,
+    download_dir: Mutex<Option<PathBuf>>,
+    context_download_dir: Mutex<Option<PathBuf>>,
+    downloads: Mutex<Vec<CdpDownload>>,
+    pending_downloads: Mutex<BTreeMap<String, CdpDownload>>,
+    download_guids: Mutex<HashSet<String>>,
+    workers: Mutex<Vec<CdpWorker>>,
+    worker_console: Mutex<Vec<Value>>,
+    worker_errors: Mutex<Vec<Value>>,
+    storage_scripts: Mutex<BTreeMap<String, storage::StorageRestore>>,
     next_frame_idx: AtomicU64,
     in_flight: SyncMutex<HashSet<(String, String)>>,
     next_net_id: AtomicU64,
@@ -86,6 +124,9 @@ pub struct ChromeTab {
     owned_target: bool,
     owns_context: bool,
     init_script_ids: Mutex<Vec<String>>,
+    storage_origins: Mutex<BTreeMap<String, OriginStorageState>>,
+    download_dir: Option<Arc<DownloadDirectory>>,
+    context_download_dir: Option<Arc<DownloadDirectory>>,
     emulate_state: EmulateConfig,
     viewport: (u32, u32),
     generation: u64,
@@ -198,6 +239,19 @@ impl ChromeTab {
             })?
             .to_string();
 
+        let worker_context_id = if browser_context_id.is_empty() {
+            cdp.send(None, "Target.getTargetInfo", json!({"targetId": target_id}))
+                .await
+                .ok()
+                .and_then(|r| {
+                    r["targetInfo"]["browserContextId"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default()
+        } else {
+            browser_context_id.clone()
+        };
         let has_auth_header = extra_headers
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
@@ -205,7 +259,20 @@ impl ChromeTab {
         let shared = Arc::new(SharedTabState {
             target_id: target_id.clone(),
             main_session_id: session_id.clone(),
+            worker_context_id,
+            worker_origin: Mutex::new(farsite_runtime::url_origin(url)),
+            default_context: browser_context_id.is_empty(),
             child_frames: Mutex::new(Vec::new()),
+            frame_ids: Mutex::new(HashSet::from([target_id.clone()])),
+            download_dir: Mutex::new(None),
+            context_download_dir: Mutex::new(None),
+            downloads: Mutex::new(Vec::new()),
+            pending_downloads: Mutex::new(BTreeMap::new()),
+            download_guids: Mutex::new(HashSet::new()),
+            workers: Mutex::new(Vec::new()),
+            worker_console: Mutex::new(Vec::new()),
+            worker_errors: Mutex::new(Vec::new()),
+            storage_scripts: Mutex::new(BTreeMap::new()),
             next_frame_idx: AtomicU64::new(1),
             in_flight: SyncMutex::new(HashSet::new()),
             next_net_id: AtomicU64::new(1),
@@ -253,6 +320,9 @@ impl ChromeTab {
             session_id,
             attached: headed,
             init_script_ids: Mutex::new(Vec::new()),
+            storage_origins: Mutex::new(BTreeMap::new()),
+            download_dir: None,
+            context_download_dir: None,
             emulate_state: EmulateConfig::default(),
             viewport,
             generation: 1,
@@ -269,6 +339,7 @@ impl ChromeTab {
         };
 
         let initialized = async {
+            tab.enable_downloads().await?;
             // Enable target discovery so popups opened via window.open / target="_blank" are captured.
             let _ = tab
                 .cdp
@@ -321,25 +392,9 @@ impl ChromeTab {
                 )
                 .await?;
 
-            let storage_script_id = if let Some(st) = initial_storage {
-                if !st.cookies.is_empty() {
-                    let _ = tab
-                        .cdp
-                        .send(
-                            Some(&tab.session_id),
-                            "Network.setCookies",
-                            json!({ "cookies": st.cookies }),
-                        )
-                        .await;
-                }
-                if let Some(source) = storage_restore_script(st, url) {
-                    Some(tab.register_document_script(&source).await?)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            if let Some(state) = initial_storage {
+                tab.restore_storage_for_url(state, url).await?;
+            }
 
             for script in init_scripts {
                 let _ = tab.add_init_script(script).await;
@@ -348,13 +403,8 @@ impl ChromeTab {
                 let _ = tab.set_extra_headers(extra_headers).await;
             }
 
-            tab.navigate_with_storage_script(
-                url,
-                Duration::from_secs(5),
-                SemanticOptions::default(),
-                storage_script_id.as_deref(),
-            )
-            .await
+            tab.navigate(url, Duration::from_secs(5), SemanticOptions::default())
+                .await
         }
         .await;
         if let Err(err) = initialized {
@@ -394,17 +444,7 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), CdpError> {
-        self.navigate_with_storage_script(url, settle_timeout, options, None)
-            .await
-    }
-
-    async fn navigate_with_storage_script(
-        &mut self,
-        url: &str,
-        settle_timeout: Duration,
-        options: SemanticOptions,
-        storage_script_id: Option<&str>,
-    ) -> Result<(), CdpError> {
+        let _ = self.capture_origins().await;
         let navigation = async {
             if let Err(reason) = self.shared.http_policy.lock().await.check("GET", url) {
                 return Err(CdpError::Protocol {
@@ -432,10 +472,6 @@ impl ChromeTab {
             Ok(())
         }
         .await;
-        // Page.navigate completes at commit; disarm the one-shot restore before settling.
-        if let Some(identifier) = storage_script_id {
-            self.remove_document_script(identifier).await?;
-        }
         navigation?;
         self.wait_for_document_ready(settle_timeout).await;
         let _ = self.settle(settle_timeout).await;
@@ -449,6 +485,7 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), CdpError> {
+        let _ = self.capture_origins().await;
         let hist = self
             .cdp
             .send(Some(&self.session_id), "Page.getNavigationHistory", json!({}))
@@ -484,6 +521,7 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), CdpError> {
+        let _ = self.capture_origins().await;
         let hist = self
             .cdp
             .send(Some(&self.session_id), "Page.getNavigationHistory", json!({}))
@@ -519,6 +557,7 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), CdpError> {
+        let _ = self.capture_origins().await;
         self.cdp
             .send(Some(&self.session_id), "Page.reload", json!({}))
             .await?;
@@ -650,7 +689,17 @@ impl ChromeTab {
         }
         self.graph = graph;
         self.last_snapshot = snap;
+        {
+            let mut frame_ids = self.shared.frame_ids.lock().await;
+            frame_ids.extend(
+                routes
+                    .iter()
+                    .map(|r| r.protocol_id.clone())
+                    .filter(|id| !id.is_empty()),
+            );
+        }
         self.frame_routes = routes;
+        self.finish_storage_restore().await?;
         Ok(&self.last_snapshot)
     }
 
@@ -769,11 +818,38 @@ impl ChromeTab {
                 message: "missing sessionId for popup".into(),
             })?
             .to_string();
+        let target_info = cdp
+            .send(None, "Target.getTargetInfo", json!({"targetId": target_id}))
+            .await
+            .unwrap_or_default();
+        let worker_context_id = if browser_context_id.is_empty() {
+            target_info["targetInfo"]["browserContextId"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        } else {
+            browser_context_id.clone()
+        };
+        let worker_origin =
+            farsite_runtime::url_origin(target_info["targetInfo"]["url"].as_str().unwrap_or(""));
         let needs_fetch = !http_policy.is_empty() || !mocks.is_empty();
         let shared = Arc::new(SharedTabState {
             target_id: target_id.clone(),
             main_session_id: session_id.clone(),
+            worker_context_id,
+            worker_origin: Mutex::new(worker_origin),
+            default_context: browser_context_id.is_empty(),
             child_frames: Mutex::new(Vec::new()),
+            frame_ids: Mutex::new(HashSet::from([target_id.clone()])),
+            download_dir: Mutex::new(None),
+            context_download_dir: Mutex::new(None),
+            downloads: Mutex::new(Vec::new()),
+            pending_downloads: Mutex::new(BTreeMap::new()),
+            download_guids: Mutex::new(HashSet::new()),
+            workers: Mutex::new(Vec::new()),
+            worker_console: Mutex::new(Vec::new()),
+            worker_errors: Mutex::new(Vec::new()),
+            storage_scripts: Mutex::new(BTreeMap::new()),
             next_frame_idx: AtomicU64::new(1),
             in_flight: SyncMutex::new(HashSet::new()),
             next_net_id: AtomicU64::new(1),
@@ -818,6 +894,9 @@ impl ChromeTab {
             session_id,
             attached,
             init_script_ids: Mutex::new(Vec::new()),
+            storage_origins: Mutex::new(BTreeMap::new()),
+            download_dir: None,
+            context_download_dir: None,
             emulate_state: EmulateConfig::default(),
             viewport,
             generation: 1,
@@ -833,6 +912,12 @@ impl ChromeTab {
             watcher,
         };
         let initialized = async {
+            tab.enable_downloads().await?;
+            let _ = tab
+                .cdp
+                .send(None, "Target.setDiscoverTargets", json!({"discover": true}))
+                .await;
+
             tab.cdp
                 .send(Some(&tab.session_id), "Page.enable", json!({}))
                 .await?;
@@ -893,10 +978,43 @@ impl ChromeTab {
     }
 
     pub async fn eval(&mut self, expression: &str) -> Result<String, CdpError> {
+        self.eval_on_session(&self.session_id, expression).await
+    }
+
+    pub async fn raw_cdp(&self, method: &str, params: Value) -> Result<Value, CdpError> {
+        self.cdp.send(Some(&self.session_id), method, params).await
+    }
+
+    pub async fn list_workers(&self) -> Vec<CdpWorker> {
+        self.shared.workers.lock().await.clone()
+    }
+
+    pub async fn eval_in_worker(
+        &self,
+        worker_id: &str,
+        expression: &str,
+    ) -> Result<String, CdpError> {
+        let worker = self
+            .list_workers()
+            .await
+            .into_iter()
+            .find(|w| w.worker_id == worker_id)
+            .ok_or_else(|| CdpError::Protocol {
+                code: -1,
+                message: format!("unknown worker {worker_id}"),
+            })?;
+        self.eval_on_session(&worker.session_id, expression).await
+    }
+
+    async fn eval_on_session(
+        &self,
+        session_id: &str,
+        expression: &str,
+    ) -> Result<String, CdpError> {
         let res = self
             .cdp
             .send(
-                Some(&self.session_id),
+                Some(session_id),
                 "Runtime.evaluate",
                 json!({
                     "expression": expression,
@@ -997,9 +1115,27 @@ impl ChromeTab {
         .await
     }
 
-    pub async fn close(self) {
+    pub async fn close(mut self) {
         let _ = self.configure_file_chooser(None).await;
         self.watcher.abort();
+        let _ = (&mut self.watcher).await;
+        self.cancel_pending_downloads().await;
+        for worker in self
+            .list_workers()
+            .await
+            .into_iter()
+            .filter(|w| w.kind == "shared_worker")
+        {
+            let _ = self
+                .cdp
+                .send_with_timeout(
+                    None,
+                    "Target.detachFromTarget",
+                    json!({"sessionId": worker.session_id}),
+                    Duration::from_secs(2),
+                )
+                .await;
+        }
         let (method, params) = if self.owned_target {
             ("Target.closeTarget", json!({ "targetId": self.target_id }))
         } else {
@@ -1012,6 +1148,7 @@ impl ChromeTab {
             .cdp
             .send_with_timeout(None, method, params, Duration::from_secs(2))
             .await;
+        self.cleanup_download_files().await;
         if self.owns_context && !self.browser_context_id.is_empty() {
             let _ = self
                 .cdp
@@ -1030,34 +1167,6 @@ impl Drop for ChromeTab {
     fn drop(&mut self) {
         self.watcher.abort();
     }
-}
-
-fn storage_restore_script(state: &ChromeStorageState, initial_url: &str) -> Option<String> {
-    if state.local_storage.is_empty() && state.session_storage.is_empty() {
-        return None;
-    }
-    // Legacy state files omit the origin; bind them to the explicitly requested URL.
-    let raw_origin = if state.origin.is_empty() {
-        initial_url
-    } else {
-        &state.origin
-    };
-    let origin = url::Url::parse(raw_origin).ok()?.origin();
-    if !matches!(origin, url::Origin::Tuple(..)) {
-        return None;
-    }
-    let expected_origin = json!(origin.ascii_serialization());
-    let ls = json!(state.local_storage);
-    let ss = json!(state.session_storage);
-    Some(format!(
-        "(function(){{\
-           if (window === window.top && location.origin === {expected_origin} && !globalThis.__farsiteStorageRestored) {{\
-             globalThis.__farsiteStorageRestored = true;\
-             try {{ const ls = {ls}; for (const [k,v] of Object.entries(ls)) localStorage.setItem(k,v); }} catch(_){{}}\
-             try {{ const ss = {ss}; for (const [k,v] of Object.entries(ss)) sessionStorage.setItem(k,v); }} catch(_){{}}\
-           }}\
-         }})();"
-    ))
 }
 
 fn diag_err(code: DiagnosticCode, message: impl Into<String>) -> ActionDiagnostic {

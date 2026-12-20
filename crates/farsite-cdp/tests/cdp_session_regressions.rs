@@ -124,7 +124,19 @@ async fn storage_restore_is_origin_scoped_and_removed_after_navigation() {
         session_storage: [("session".into(), "synthetic-session".into())].into(),
         ..Default::default()
     };
-    let tab = mock.open(Some(&state)).await;
+    let mut tab = mock.open(Some(&state)).await;
+    assert!(
+        mock.calls("Page.removeScriptToEvaluateOnNewDocument")
+            .await
+            .is_empty()
+    );
+    tab.navigate(
+        "https://identity.test/",
+        std::time::Duration::from_secs(5),
+        farsite_semantic::SemanticOptions::default(),
+    )
+    .await
+    .unwrap();
     let scripts = mock.calls("Page.addScriptToEvaluateOnNewDocument").await;
     let restore = &scripts[1];
     let source = restore["params"]["source"].as_str().unwrap();
@@ -138,10 +150,7 @@ async fn storage_restore_is_origin_scoped_and_removed_after_navigation() {
         removal[0]["params"]["identifier"],
         format!("script-{}", restore["id"])
     );
-    assert_eq!(
-        removal[0]["id"].as_u64().unwrap(),
-        navigate[0]["id"].as_u64().unwrap() + 1
-    );
+    assert!(removal[0]["id"].as_u64().unwrap() > navigate[1]["id"].as_u64().unwrap());
     tab.close().await;
 }
 
