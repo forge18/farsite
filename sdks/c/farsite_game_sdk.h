@@ -56,6 +56,7 @@ FG_API void fg_register_ui(uint64_t id, const char* role, const char* name, cons
 }
 FG_API void fg_log(const char* level, const char* message) { (void)level; (void)message; }
 FG_API void fg_set_perf(float fps, float frame_time_ms) { (void)fps; (void)frame_time_ms; }
+FG_API void fg_set_audio(const char* audio_json) { (void)audio_json; }
 FG_API void fg_set_callbacks(FgUiActionCb ui_cb, FgSetPropCb prop_cb, void* user_data) {
     (void)ui_cb; (void)prop_cb; (void)user_data;
 }
@@ -141,6 +142,7 @@ typedef struct {
     uint32_t pending_steps;
     float fps;
     float frame_time_ms;
+    char audio_json[2048];
     FgEntitySlot entities[FG_MAX_ENTITIES];
     size_t entity_count;
     FgUiSlot ui[FG_MAX_UI];
@@ -282,6 +284,14 @@ FG_API void fg_log(const char* level, const char* message) {
 FG_API void fg_set_perf(float fps, float frame_time_ms) {
     g_fg.fps = fps;
     g_fg.frame_time_ms = frame_time_ms;
+}
+
+FG_API void fg_set_audio(const char* audio_json) {
+    if (audio_json && audio_json[0] && strlen(audio_json) < sizeof(g_fg.audio_json)) {
+        memcpy(g_fg.audio_json, audio_json, strlen(audio_json) + 1);
+    } else {
+        g_fg.audio_json[0] = '\0';
+    }
 }
 
 FG_API void fg_set_callbacks(FgUiActionCb ui_cb, FgSetPropCb prop_cb, void* user_data) {
@@ -605,7 +615,13 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
             snprintf(item, sizeof(item), "%s{\"level\":\"%s\",\"message\":\"%s\"}", i ? "," : "", ll, lm);
             if (!fg_send_str(slot, item)) return false;
         }
-        if (!fg_send_str(slot, "]}}\n")) return false;
+        if (g_fg.audio_json[0]) {
+            if (!fg_send_str(slot, "],\"audio\":")) return false;
+            if (!fg_send_str(slot, g_fg.audio_json)) return false;
+            if (!fg_send_str(slot, "}}\n")) return false;
+        } else {
+            if (!fg_send_str(slot, "]}}\n")) return false;
+        }
         g_fg.log_count = 0;
         return true;
     } else if (strcmp(method, "get_props") == 0) {

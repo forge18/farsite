@@ -55,6 +55,7 @@ Sdk :: struct {
 	pending_steps:    u32,
 	fps:              f32,
 	frame_time_ms:    f32,
+	audio_json:       string,
 	listen_sock:      net.TCP_Socket,
 	client_sock:      net.TCP_Socket,
 	has_server:       bool,
@@ -159,6 +160,10 @@ log_msg :: proc(sdk: ^Sdk, level, message: string) {
 set_perf :: proc(sdk: ^Sdk, fps, frame_time_ms: f32) {
 	sdk.fps = fps
 	sdk.frame_time_ms = frame_time_ms
+}
+
+set_audio :: proc(sdk: ^Sdk, audio_json: string) {
+	sdk.audio_json = audio_json
 }
 
 is_paused :: proc(sdk: ^Sdk) -> bool {
@@ -409,7 +414,13 @@ handle_rpc_line :: proc(sdk: ^Sdk, line: string) -> (string, bool) {
 			strings.write_byte(&b, '}')
 		}
 		drain_logs = true
-		strings.write_string(&b, "]}}\n")
+		if len(sdk.audio_json) > 0 {
+			strings.write_string(&b, "],\"audio\":")
+			strings.write_string(&b, sdk.audio_json)
+			strings.write_string(&b, "}}\n")
+		} else {
+			strings.write_string(&b, "]}}\n")
+		}
 	case "get_props":
 		eid := u64(0)
 		if has_params {

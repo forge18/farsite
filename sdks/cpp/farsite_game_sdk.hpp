@@ -126,6 +126,15 @@ public:
 
     void set_perf(float fps, float frame_time_ms) { fg_set_perf(fps, frame_time_ms); }
 
+    void set_audio(std::string_view audio_json) {
+#ifdef FARSITE_GAME_DEV
+        std::string a(audio_json);
+        fg_set_audio(a.c_str());
+#else
+        (void)audio_json;
+#endif
+    }
+
     void on_ui_action(UiActionHandler handler) { ui_handler_ = std::move(handler); }
     void on_set_prop(SetPropHandler handler) { prop_handler_ = std::move(handler); }
 

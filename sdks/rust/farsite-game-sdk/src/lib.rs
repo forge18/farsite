@@ -5,9 +5,9 @@
 //! pay zero cost.
 
 use farsite_game_proto::{
-    CapabilitySet, CapabilitySource, ClockOp, ClockState, LogEntry, LogLevel, PerfMetrics,
-    PluginFramePayload, PluginRpcError, PluginRpcRequest, PluginRpcResponse, UiActionOp, UiNode,
-    WorldEntity,
+    AudioSnapshot, CapabilitySet, CapabilitySource, ClockOp, ClockState, LogEntry, LogLevel,
+    PerfMetrics, PluginFramePayload, PluginRpcError, PluginRpcRequest, PluginRpcResponse,
+    UiActionOp, UiNode, WorldEntity,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -31,6 +31,7 @@ pub struct SdkWorldState {
     pub entities: Vec<WorldEntity>,
     pub ui: Vec<UiNode>,
     pub perf: PerfMetrics,
+    pub audio: Option<AudioSnapshot>,
     pub logs: Vec<LogEntry>,
     pub ui_actions: Vec<(u64, UiActionOp)>,
     pub on_invoke: Option<InvokeCallback>,
@@ -62,6 +63,7 @@ impl SdkWorldState {
             entities: Vec::new(),
             ui: Vec::new(),
             perf: PerfMetrics::default(),
+            audio: None,
             logs: Vec::new(),
             ui_actions: Vec::new(),
             on_invoke: None,
@@ -298,14 +300,35 @@ fn dispatch_rpc(
                 })),
                 "snapshot" => {
                     snapshot_log_count = st.logs.len();
-                    Ok(json!({
+                    let mut obj = json!({
                         "scene": st.scene,
                         "clock": st.clock,
                         "entities": st.entities,
                         "ui": st.ui,
                         "perf": st.perf,
                         "logs": st.logs,
-                    }))
+                    });
+                    if let Some(ref audio) = st.audio {
+                        obj["audio"] = serde_json::to_value(audio).unwrap_or(Value::Null);
+                    }
+                    Ok(obj)
+                }
+                "audio_set_muted" => {
+                    let muted = req.params["muted"].as_bool().unwrap_or(false);
+                    if let Some(ref mut a) = st.audio {
+                        a.muted = muted;
+                        if muted {
+                            a.silent = true;
+                        }
+                    } else {
+                        st.audio = Some(AudioSnapshot {
+                            muted,
+                            silent: muted,
+                            source: Some("sdk".into()),
+                            ..AudioSnapshot::default()
+                        });
+                    }
+                    Ok(json!({ "muted": muted }))
                 }
                 "get_props" => {
                     let id = req.params["id"].as_u64().unwrap_or(0);
@@ -370,6 +393,7 @@ fn dispatch_rpc(
             req.method.as_str(),
             "handshake"
                 | "snapshot"
+                | "audio_set_muted"
                 | "get_props"
                 | "set_prop"
                 | "ui_action"

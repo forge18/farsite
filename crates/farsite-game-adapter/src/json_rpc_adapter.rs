@@ -653,6 +653,29 @@ impl EngineAdapter for JsonRpcEngineAdapter {
             }
         })
     }
+
+    fn audio_set_muted(&mut self, muted: bool) -> AdapterFuture<'_, AdapterResult<()>> {
+        Box::pin(async move {
+            match self
+                .require_client()?
+                .call("audio_set_muted", json!({ "muted": muted }))
+                .await
+            {
+                Ok(_) => {
+                    if let Some(ref mut a) = self.audio {
+                        a.muted = muted;
+                    }
+                    Ok(AdapterDispatch::Handled(()))
+                }
+                Err(e) if e.message.contains("-32601") || e.message.contains("not found") || e.message.contains("unknown SDK method") => {
+                    Ok(AdapterDispatch::Unsupported(
+                        "SDK peer does not implement audio_set_muted".into(),
+                    ))
+                }
+                Err(e) => Err(e),
+            }
+        })
+    }
 }
 
 /// Shell-style argument splitter supporting `'...'`, `"..."`, and `\` escapes for `stdio://` targets.

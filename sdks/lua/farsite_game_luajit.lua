@@ -20,6 +20,7 @@ void fg_register_entity(uint64_t id, const char* name, const char* kind, float x
 void fg_register_ui(uint64_t id, const char* role, const char* name, const char* value, FgRect rect, bool visible, bool enabled);
 void fg_log(const char* level, const char* message);
 void fg_set_perf(float fps, float frame_time_ms);
+void fg_set_audio(const char* audio_json);
 void fg_set_callbacks(FgUiActionCb ui_cb, FgSetPropCb prop_cb, void* user_data);
 void fg_set_ext_callbacks(FgInvokeCb invoke_cb, FgRaycastCb raycast_cb, FgCaptureFrameCb capture_cb, void* user_data);
 void fg_poll(void);
@@ -83,6 +84,7 @@ function M.bind(lib_path)
     end,
     log = function(level, msg) C.fg_log(level or "info", msg or "") end,
     set_perf = function(fps, frame_ms) C.fg_set_perf(fps or 60.0, frame_ms or 16.6) end,
+    set_audio = function(audio_json) C.fg_set_audio(audio_json or "") end,
     set_callbacks = function(ui_cb, prop_cb, ud)
       local new_ui, own_ui = wrap_cb("FgUiActionCb", ui_cb)
       local new_prop, own_prop = wrap_cb("FgSetPropCb", prop_cb)
