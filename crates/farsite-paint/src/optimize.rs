@@ -1,13 +1,14 @@
 //! Screenshot optimization pipeline: optional element crop, aspect-preserving downscale,
 //! compact WebP/JPEG/PNG encoding, and base64 data-URI delivery for agent contexts.
 
-use crate::offscreen::{PaintError, RenderedFrame};
+use crate::frame::{PaintError, RenderedFrame};
+pub use crate::frame::{crop_frame, decode_image_to_frame};
 use base64::Engine as _;
+use farsite_proto::{Rect, ShotFormat};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageEncoder, ImageFormat, RgbaImage};
-use farsite_proto::{Rect, ShotFormat};
 use std::io::Cursor;
 
 #[derive(Debug, Clone)]
@@ -90,11 +91,8 @@ pub fn optimize_frame(
         }
         ShotFormat::Png => {
             let rgba_out = img.to_rgba8();
-            let enc = PngEncoder::new_with_quality(
-                &mut out,
-                CompressionType::Best,
-                PngFilter::Adaptive,
-            );
+            let enc =
+                PngEncoder::new_with_quality(&mut out, CompressionType::Best, PngFilter::Adaptive);
             enc.write_image(&rgba_out, width, height, image::ExtendedColorType::Rgba8)
                 .map_err(|e| PaintError::Image(e.to_string()))?;
             "image/png"
@@ -110,39 +108,6 @@ pub fn optimize_frame(
         height,
         original_bytes,
         encoded_bytes,
-    })
-}
-
-/// Crop an RGBA frame by physical pixel coordinates, without an encode/decode round trip.
-pub fn crop_frame(frame: &RenderedFrame, rect: Rect) -> Result<RenderedFrame, PaintError> {
-    let rect = crate::RasterTransform::IDENTITY
-        .pixel_rect(rect, frame)
-        .ok_or_else(|| PaintError::Image("crop is outside the image".into()))?;
-    let x = rect.x.floor() as u32;
-    let y = rect.y.floor() as u32;
-    let width = (rect.x + rect.width).ceil() as u32 - x;
-    let height = (rect.y + rect.height).ceil() as u32 - y;
-    let img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
-        .ok_or_else(|| PaintError::Image("invalid RGBA buffer length".into()))?;
-    let rgba = image::imageops::crop_imm(&img, x, y, width, height)
-        .to_image()
-        .into_raw();
-    Ok(RenderedFrame {
-        width,
-        height,
-        rgba,
-    })
-}
-
-/// Decode encoded PNG/JPEG/WebP bytes back into a [`RenderedFrame`] (used by `diff-shot`).
-pub fn decode_image_to_frame(bytes: &[u8]) -> Result<RenderedFrame, PaintError> {
-    let img = image::load_from_memory(bytes).map_err(|e| PaintError::Image(e.to_string()))?;
-    let rgba = img.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    Ok(RenderedFrame {
-        width,
-        height,
-        rgba: rgba.into_raw(),
     })
 }
 
@@ -183,7 +148,8 @@ pub fn encode_frame_as_pdf_with_options(
     let draw_y = m + (avail_h - draw_h) * 0.5;
     let w = jpeg.width.max(1);
     let h = jpeg.height.max(1);
-    let content = format!("q\n{draw_w:.2} 0 0 {draw_h:.2} {draw_x:.2} {draw_y:.2} cm\n/Im0 Do\nQ\n");
+    let content =
+        format!("q\n{draw_w:.2} 0 0 {draw_h:.2} {draw_x:.2} {draw_y:.2} cm\n/Im0 Do\nQ\n");
 
     let mut pdf = Vec::with_capacity(jpeg.bytes.len() + 1024);
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");

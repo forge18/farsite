@@ -1,5 +1,7 @@
 //! RGBA frames and PNG encoding.
 
+use farsite_proto::Rect;
+use image::RgbaImage;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -49,4 +51,33 @@ pub fn encode_png(frame: &RenderedFrame) -> Result<Vec<u8>, PaintError> {
         writer.write_image_data(&frame.rgba)?;
     }
     Ok(out)
+}
+
+/// Crop an RGBA frame by physical pixel coordinates, without an encode/decode round trip.
+pub fn crop_frame(frame: &RenderedFrame, rect: Rect) -> Result<RenderedFrame, PaintError> {
+    let (x, y, width, height) = crate::RasterTransform::IDENTITY
+        .pixel_bounds(rect, frame)
+        .ok_or_else(|| PaintError::Image("crop is outside the image".into()))?;
+    let img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
+        .ok_or_else(|| PaintError::Image("invalid RGBA buffer length".into()))?;
+    let rgba = image::imageops::crop_imm(&img, x, y, width, height)
+        .to_image()
+        .into_raw();
+    Ok(RenderedFrame {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// Decode encoded PNG/JPEG/WebP bytes back into a [`RenderedFrame`] (used by `diff-shot`).
+pub fn decode_image_to_frame(bytes: &[u8]) -> Result<RenderedFrame, PaintError> {
+    let img = image::load_from_memory(bytes).map_err(|e| PaintError::Image(e.to_string()))?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(RenderedFrame {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    })
 }

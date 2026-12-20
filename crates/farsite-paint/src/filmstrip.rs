@@ -1,7 +1,7 @@
 //! Change-triggered timestamped filmstrip contact-sheet composer (`farsite shot --filmstrip`).
 
 use crate::annotate::{RasterTransform, draw_text, fill_rect};
-use crate::offscreen::{PaintError, RenderedFrame};
+use crate::frame::{PaintError, RenderedFrame};
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
 
@@ -120,6 +120,7 @@ pub fn compose_filmstrip(
 
 /// Crop padded regions around candidate `@gN:eM` refs from a single rendered frame and
 /// stitch them into one compact labeled contact strip (`farsite probe @g1:e2 @g1:e5`).
+/// Uses the identity transform for 1x frames.
 pub fn compose_probe_strip(
     frame: &RenderedFrame,
     targets: &[(String, farsite_proto::Rect)],
@@ -128,6 +129,7 @@ pub fn compose_probe_strip(
     compose_probe_strip_scaled(frame, targets, padding, RasterTransform::IDENTITY)
 }
 
+/// Compose a labeled contact strip from transformed CSS rectangles.
 pub fn compose_probe_strip_scaled(
     frame: &RenderedFrame,
     targets: &[(String, farsite_proto::Rect)],
@@ -158,13 +160,9 @@ pub fn compose_probe_strip_scaled(
             width: rect.width + 2.0 * pad,
             height: rect.height + 2.0 * pad,
         };
-        let Some(r) = transform.pixel_rect(padded, frame) else {
+        let Some((x0, y0, cw, ch)) = transform.pixel_bounds(padded, frame) else {
             continue;
         };
-        let x0 = r.x.floor() as u32;
-        let y0 = r.y.floor() as u32;
-        let cw = (r.x + r.width).ceil() as u32 - x0;
-        let ch = (r.y + r.height).ceil() as u32 - y0;
         let cropped = src_img.crop_imm(x0, y0, cw, ch);
         let tile = if cw > max_tile_w || ch > max_tile_h {
             cropped
@@ -261,8 +259,24 @@ mod tests {
         let strip = compose_probe_strip(
             &frame,
             &[
-                ("@g1:e2".into(), Rect { x: 5.0, y: 5.0, width: 30.0, height: 20.0 }),
-                ("@g1:e5".into(), Rect { x: 50.0, y: 10.0, width: 40.0, height: 25.0 }),
+                (
+                    "@g1:e2".into(),
+                    Rect {
+                        x: 5.0,
+                        y: 5.0,
+                        width: 30.0,
+                        height: 20.0,
+                    },
+                ),
+                (
+                    "@g1:e5".into(),
+                    Rect {
+                        x: 50.0,
+                        y: 10.0,
+                        width: 40.0,
+                        height: 25.0,
+                    },
+                ),
             ],
             4,
         )
