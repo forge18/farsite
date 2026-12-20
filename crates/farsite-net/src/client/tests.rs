@@ -85,6 +85,23 @@ async fn isolated_cookie_jars_and_redirect_tracking() {
     assert_eq!(history[3].id, redir.id);
 }
 
+#[tokio::test]
+async fn single_hop_fetch_returns_redirect_without_following_it() {
+    let base = spawn_cookie_and_redirect_server().await;
+    let client = NetClient::new().unwrap();
+    let response = client
+        .fetch_single_hop("GET", &format!("{base}/old"), &[], None)
+        .await
+        .unwrap();
+
+    assert_eq!(response.status, 302);
+    assert!(response.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("location") && value == "/new"
+    }));
+    assert_eq!(response.final_url, format!("{base}/old"));
+    assert_eq!(client.history().len(), 1);
+}
+
 async fn assert_digest_retry(proxy: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

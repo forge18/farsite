@@ -25,6 +25,28 @@ impl NetClient {
         headers: &[(String, String)],
         body: Option<Vec<u8>>,
     ) -> Result<NetResponse, NetError> {
+        self.fetch_inner(method, url, headers, body, true).await
+    }
+
+    pub async fn fetch_single_hop(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<NetResponse, NetError> {
+        self.fetch_inner(method, url, headers, body.map(<[u8]>::to_vec), false)
+            .await
+    }
+
+    async fn fetch_inner(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+        follow_redirects: bool,
+    ) -> Result<NetResponse, NetError> {
         let mut parsed = Url::parse(url).map_err(|e| NetError::InvalidUrl(url.to_string(), e))?;
         let mut req_method = Method::from_bytes(method.as_bytes())
             .map_err(|_| NetError::InvalidMethod(method.to_string()))?;
@@ -189,8 +211,8 @@ impl NetClient {
 
         self.in_flight.fetch_add(1, Ordering::SeqCst);
         let _in_flight = InFlight(&self.in_flight);
-        let result = self
-            .send_following_redirects(
+        let result = if follow_redirects {
+            self.send_following_redirects(
                 &clients,
                 req_method.clone(),
                 parsed.clone(),
@@ -198,7 +220,20 @@ impl NetClient {
                 body.clone(),
                 &mut exchange,
             )
-            .await;
+            .await
+        } else {
+            let response = self
+                .send_with_auth(
+                    &clients.for_url(&parsed),
+                    &req_method,
+                    &parsed,
+                    &merged_req_headers,
+                    body.as_deref(),
+                    clients.auth_proxy.as_ref(),
+                )
+                .await;
+            response.map(|response| (response, false))
+        };
         let (resp, redirected) = match result {
             Ok(result) => result,
             Err(err) => return self.fail_exchange(exchange, start, err),
