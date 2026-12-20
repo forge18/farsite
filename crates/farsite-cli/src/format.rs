@@ -6,20 +6,31 @@ pub fn project_json_fields(value: &serde_json::Value, fields: &[String]) -> serd
     if fields.is_empty() {
         return value.clone();
     }
+    project_fields(value, fields, response_value_failed(value))
+}
+
+fn project_fields(
+    value: &serde_json::Value,
+    fields: &[String],
+    failed: bool,
+) -> serde_json::Value {
     match value {
         serde_json::Value::Array(arr) => serde_json::Value::Array(
             arr.iter()
-                .map(|item| project_json_fields(item, fields))
+                .map(|item| project_fields(item, fields, failed || response_value_failed(item)))
                 .collect(),
         ),
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
-                let keep_direct = fields.iter().any(|f| f == k);
+                let keep_direct = fields.iter().any(|f| f == k)
+                    || (failed && matches!(k.as_str(),
+                        "status" | "code" | "error" | "message" | "diagnostic"
+                        | "passed" | "ok" | "replayed" | "detail" | "expectations"));
                 if keep_direct {
                     out.insert(k.clone(), v.clone());
                 } else if matches!(v, serde_json::Value::Array(_) | serde_json::Value::Object(_)) {
-                    let projected = project_json_fields(v, fields);
+                    let projected = project_fields(v, fields, failed || response_value_failed(v));
                     let non_empty = match &projected {
                         serde_json::Value::Object(m) => !m.is_empty(),
                         serde_json::Value::Array(a) => !a.is_empty(),
@@ -45,12 +56,20 @@ pub fn format_response_with_fields(
     as_json: bool,
     fields: &[String],
 ) -> String {
-    if as_json || !fields.is_empty() {
+    let attached_capture = matches!(resp, IpcResponse::Json { value } if value.get("capture").is_some());
+    if as_json || !fields.is_empty() || attached_capture {
         let val = serde_json::to_value(resp).unwrap_or_default();
         let projected = if fields.is_empty() {
             val
         } else {
-            project_json_fields(&val, fields)
+            let mut projected = project_json_fields(&val, fields);
+            if attached_capture {
+                projected["status"] = val["status"].clone();
+                if projected.get("value").is_none() {
+                    projected["value"] = serde_json::json!({});
+                }
+            }
+            projected
         };
         return serde_json::to_string_pretty(&projected)
             .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
@@ -76,3 +95,18 @@ pub fn format_response_with_fields(
     }
 }
 
+/// Recognize command-result failures even when inline capture/listen wraps the result.
+pub(crate) fn response_value_failed(value: &serde_json::Value) -> bool {
+    value["status"] == "error"
+        || value["ok"] == false
+        || value["passed"] == false
+        || value["replayed"] == false
+        || value.get("error").is_some_and(|error| !error.is_null())
+        || value.get("diagnostic").is_some_and(|d| !d.is_null())
+        || value["expectations"].as_array().is_some_and(|items| {
+            items.iter().any(|item| item["passed"] == false)
+        })
+        || value.get("result").is_some_and(response_value_failed)
+        || value.get("value").is_some_and(response_value_failed)
+        || value.get("diff").is_some_and(response_value_failed)
+}

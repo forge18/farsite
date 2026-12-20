@@ -28,8 +28,8 @@ pub struct Cli {
     pub socket: Option<PathBuf>,
 
     /// Browser execution engine (`chrome`, `firefox`, or `webkit`)
-    #[arg(long, global = true, value_enum, default_value_t = CliEngineKind::Chrome)]
-    pub engine: CliEngineKind,
+    #[arg(long, global = true, value_enum)]
+    pub engine: Option<CliEngineKind>,
 
     /// Browser emulation profile (`chrome`, `firefox`, `webkit`)
     #[arg(long, global = true, value_enum)]
@@ -178,6 +178,10 @@ pub struct Cli {
     /// Inline postcondition assertion checked immediately after an action (repeatable, e.g. `url~/done`, `text~Saved`, `!text~Error`, `net-ok:/api`)
     #[arg(long = "expect", global = true)]
     pub expect: Vec<String>,
+
+    /// Request deadline in milliseconds (0 disables the deadline)
+    #[arg(long, global = true)]
+    pub timeout: Option<u64>,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -590,6 +594,16 @@ pub enum Commands {
     },
     /// Lazy-render an optimized screenshot or change-triggered filmstrip
     Shot(Box<ShotArgs>),
+    /// Record video of the active tab
+    Video {
+        #[command(subcommand)]
+        op: VideoSubcommand,
+    },
+    /// Inspect and control HTML audio and video elements
+    Media {
+        #[command(subcommand)]
+        op: MediaSubcommand,
+    },
     /// Perceptual visual diff against a baseline screenshot, mapped back to @g:e refs
     DiffShot {
         baseline: String,
@@ -707,8 +721,6 @@ pub struct WaitArgs {
     /// Race all supplied conditions and return as soon as any one matches
     #[arg(long)]
     pub any: bool,
-    #[arg(long, default_value_t = 5000)]
-    pub timeout: u64,
 }
 
 #[derive(Debug, Args)]

@@ -175,7 +175,7 @@ async fn semantic_locators_get_is_and_assertions_parity() {
         AssertOp::Enabled { target: btn_ref },
         AssertOp::Not { inner: Box::new(AssertOp::Title { pattern: "*404*".into() }) },
     ] {
-        let IpcResponse::Json { value: res } = daemon.handle_request(req(IpcCommand::Assert { op }, opts.clone())).await else {
+        let IpcResponse::Json { value: res } = daemon.handle_request(req(IpcCommand::Assert { op, timeout_ms: None }, opts.clone())).await else {
             panic!("expected Assert Json");
         };
         assert_eq!(res["passed"], true, "assertion failed: {res}");

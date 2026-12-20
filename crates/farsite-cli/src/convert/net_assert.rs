@@ -195,7 +195,7 @@ pub(super) fn convert_clock(op: &ClockSubcommand) -> Result<IpcCommand, CliError
     })
 }
 
-pub(super) fn convert_ws(op: &WsSubcommand) -> IpcCommand {
+pub(super) fn convert_ws(op: &WsSubcommand, timeout: Option<u64>) -> IpcCommand {
     IpcCommand::Ws {
         op: match op {
             WsSubcommand::List => WsOp::List,
@@ -206,8 +206,8 @@ pub(super) fn convert_ws(op: &WsSubcommand) -> IpcCommand {
                 url_pattern: url_pattern.clone(), message: message.clone(),
             },
             WsSubcommand::Send { id, message } => WsOp::Send { id: *id, message: message.clone() },
-            WsSubcommand::Wait { pattern, timeout } => WsOp::Wait {
-                pattern: pattern.clone(), timeout_ms: *timeout,
+            WsSubcommand::Wait { pattern } => WsOp::Wait {
+                pattern: pattern.clone(), timeout_ms: timeout.unwrap_or(5000),
             },
         },
     }
@@ -231,7 +231,7 @@ pub(super) fn convert_webauthn(op: &WebAuthnSubcommand) -> IpcCommand {
     }
 }
 
-pub(super) fn convert_assert(negate: bool, op: &AssertSubcommand) -> IpcCommand {
+pub(super) fn convert_assert(negate: bool, op: &AssertSubcommand, timeout_ms: Option<u64>) -> IpcCommand {
     let inner = match op {
         AssertSubcommand::Text { needle } => AssertOp::Text { needle: needle.clone() },
         AssertSubcommand::Url { pattern } => AssertOp::Url { pattern: pattern.clone() },
@@ -254,6 +254,12 @@ pub(super) fn convert_assert(negate: bool, op: &AssertSubcommand) -> IpcCommand 
         AssertSubcommand::Css { target, property, expected } => AssertOp::Css {
             target: *target, property: property.clone(), expected: expected.clone(),
         },
+        AssertSubcommand::Class { target, class_name, exact } => AssertOp::Class {
+            target: *target, class_name: class_name.clone(), exact: *exact,
+        },
+        AssertSubcommand::Focused { target } => AssertOp::Focused { target: *target },
+        AssertSubcommand::Editable { target } => AssertOp::Editable { target: *target },
+        AssertSubcommand::TextRegex { pattern } => AssertOp::TextRegex { pattern: pattern.clone() },
         AssertSubcommand::Checked { target } => AssertOp::Checked { target: *target },
         AssertSubcommand::Enabled { target } => AssertOp::Enabled { target: *target },
         AssertSubcommand::Title { pattern } => AssertOp::Title { pattern: pattern.clone() },
@@ -266,5 +272,6 @@ pub(super) fn convert_assert(negate: bool, op: &AssertSubcommand) -> IpcCommand 
     };
     IpcCommand::Assert {
         op: if negate { AssertOp::Not { inner: Box::new(inner) } } else { inner },
+        timeout_ms,
     }
 }

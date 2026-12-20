@@ -156,6 +156,34 @@ pub struct FindArgs {
     pub no_pierce_shadow: bool,
     #[arg(long)]
     pub xpath: Option<String>,
+    #[arg(long)]
+    pub has_text: Option<String>,
+    #[arg(long)]
+    pub has_not_text: Option<String>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub visible: Option<bool>,
+    #[arg(long)]
+    pub exact: bool,
+    #[arg(long)]
+    pub strict: bool,
+    #[arg(long, allow_negative_numbers = true, conflicts_with_all = ["first", "last"])]
+    pub nth: Option<i32>,
+    #[arg(long, conflicts_with = "last")]
+    pub first: bool,
+    #[arg(long)]
+    pub last: bool,
+    #[arg(long, alias = "all-nodes")]
+    pub include_non_interactive: bool,
+    #[arg(long)]
+    pub level: Option<u8>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub checked: Option<bool>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub pressed: Option<bool>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub expanded: Option<bool>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub disabled: Option<bool>,
     #[arg(long, default_value_t = 8)]
     pub limit: usize,
 }
@@ -517,3 +545,33 @@ pub enum ActSubcommand {
     },
 }
 
+
+#[derive(Debug, Subcommand)]
+pub enum VideoSubcommand {
+    Start {
+        path: String,
+        #[arg(long, value_delimiter = ',')]
+        mask: Vec<SnapshotRef>,
+    },
+    Stop,
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MediaSubcommand {
+    List,
+    Play { target: SnapshotRef },
+    Pause { target: SnapshotRef },
+    Seek { target: SnapshotRef, value: f64 },
+    Mute {
+        target: SnapshotRef,
+        #[arg(default_value = "true", action = clap::ArgAction::Set)]
+        value: bool,
+    },
+    Volume { target: SnapshotRef, value: f64 },
+    Rate {
+        target: SnapshotRef,
+        #[arg(allow_negative_numbers = true)]
+        value: f64,
+    },
+}

@@ -738,6 +738,50 @@ pub struct RequestOptions {
     pub frame: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expect: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum VideoOp {
+    Start {
+        path: String,
+        #[serde(default)]
+        mask: Vec<SnapshotRef>,
+    },
+    Stop,
+    Status,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum MediaOp {
+    List,
+    Play { target: SnapshotRef },
+    Pause { target: SnapshotRef },
+    Seek { target: SnapshotRef, value: f64 },
+    Mute { target: SnapshotRef, value: bool },
+    Volume { target: SnapshotRef, value: f64 },
+    Rate { target: SnapshotRef, value: f64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchStep {
+    pub command: serde_json::Value,
+    #[serde(default)]
+    pub options: BatchStepOptions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BatchStepOptions {
+    pub engine: Option<EngineKind>,
+    pub dry_run: bool,
+    pub confirm_writes: bool,
+    pub expect: Vec<String>,
+    pub frame: Option<u64>,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -803,6 +847,8 @@ pub enum IpcCommand {
     Vault { op: VaultOp },
     InitScript { op: InitScriptOp },
     Batch { commands: Vec<IpcCommand> },
+    /// A declarative batch step. The command is decoded after earlier refs are substituted.
+    BatchStep(BatchStep),
     Query { include: Vec<String> },
     Act {
         target: SnapshotRef,
@@ -947,6 +993,8 @@ pub enum IpcCommand {
     },
     Probe(ProbeOp),
     Shot(ShotOptions),
+    Video { op: VideoOp },
+    Media { op: MediaOp },
     DiffShot {
         baseline: String,
         threshold: f32,

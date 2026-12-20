@@ -213,7 +213,7 @@ fn parse_phase11_a11y_webauthn_assert_schema_and_trace() {
     assert!(matches!(wa.command, IpcCommand::WebAuthn { op: WebAuthnOp::AddCredential { ref rp_id, ref user_handle, .. } } if rp_id == "example.test" && user_handle == "alice"));
     assert_eq!(
         parse_req(&["assert", "count", "Add to cart", "3"]).command,
-        IpcCommand::Assert { op: AssertOp::Count { query: "Add to cart".into(), expected: 3 } }
+        IpcCommand::Assert { op: AssertOp::Count { query: "Add to cart".into(), expected: 3 }, timeout_ms: None }
     );
     let ext = parse_req(&["extract", "r0", "--schema", r#"{"properties":{"title":{"type":"string"}}}"#]);
     assert!(matches!(ext.command, IpcCommand::Extract { region: RegionId(0), schema: Some(_), .. }));
@@ -254,7 +254,7 @@ fn parse_competitor_parity_and_webkit_commands() {
     assert!(matches!(parse_req(&["net", "unroute", "*/api/*"]).command, IpcCommand::Net { op: NetOp::Unroute { url_pattern: Some(_) } }));
     assert!(matches!(parse_req(&["net", "inspect", "3"]).command, IpcCommand::Net { op: NetOp::Inspect { request_id: 3 } }));
     assert!(matches!(parse_req(&["storage", "cookies", "delete", "sid"]).command, IpcCommand::Storage { op: StorageOp::Delete { .. }, .. }));
-    assert!(matches!(parse_req(&["assert", "--not", "title", "*Error*"]).command, IpcCommand::Assert { op: AssertOp::Not { .. } }));
+    assert!(matches!(parse_req(&["assert", "--not", "title", "*Error*"]).command, IpcCommand::Assert { op: AssertOp::Not { .. }, .. }));
     assert!(matches!(parse_req(&["get", "title"]).command, IpcCommand::Get { prop: GetProp::Title, target: None }));
     assert!(matches!(parse_req(&["is", "visible", "@g1:e2"]).command, IpcCommand::Is { state: IsState::Visible, .. }));
     assert!(matches!(parse_req(&["mouse", "move", "10", "20"]).command, IpcCommand::Mouse { op: MouseOp::Move { .. } }));
@@ -273,13 +273,13 @@ fn parse_competitor_parity_and_webkit_commands() {
 #[test]
 fn parse_expanded_ecosystem_11_commands() {
     assert_eq!(parse_req(&["vitals"]).command, IpcCommand::Vitals);
-    assert!(matches!(parse_req(&["assert", "vitals", "--lcp-ms", "2500", "--cls", "0.1", "--ttfb-ms", "500"]).command, IpcCommand::Assert { op: AssertOp::Vitals { lcp_ms: Some(2500.0), cls: Some(0.1), ttfb_ms: Some(500.0), .. } }));
+    assert!(matches!(parse_req(&["assert", "vitals", "--lcp-ms", "2500", "--cls", "0.1", "--ttfb-ms", "500"]).command, IpcCommand::Assert { op: AssertOp::Vitals { lcp_ms: Some(2500.0), cls: Some(0.1), ttfb_ms: Some(500.0), .. }, .. }));
     assert!(matches!(parse_req(&["read", "--format", "json"]).command, IpcCommand::Read { format: ReadFormat::Json }));
     assert!(matches!(parse_req(&["links", "--same-origin", "--check-broken", "--sitemap"]).command, IpcCommand::Links { same_origin: true, check_broken: true, include_sitemap: true }));
     assert_eq!(parse_req(&["audit-security"]).command, IpcCommand::AuditSecurity);
     assert!(matches!(parse_req(&["net", "intercept", "*/api/*", "--stage", "response", "--patch-json", "{\"ok\":true}", "--replace-body", "hi"]).command, IpcCommand::Net { op: NetOp::Intercept { stage: InterceptStage::Response, patch_json: Some(_), replace_body: Some(_), .. } }));
     assert!(matches!(parse_req(&["net", "route-hits", "*/api/*"]).command, IpcCommand::Net { op: NetOp::RouteHits { url_pattern: Some(_) } }));
-    assert!(matches!(parse_req(&["assert", "route-hits", "*/api/*", "2"]).command, IpcCommand::Assert { op: AssertOp::RouteHits { expected: 2, .. } }));
+    assert!(matches!(parse_req(&["assert", "route-hits", "*/api/*", "2"]).command, IpcCommand::Assert { op: AssertOp::RouteHits { expected: 2, .. }, .. }));
     assert!(matches!(parse_req(&["vault", "set-totp", "2fa", "JBSWY3DPEHPK3PXP", "--digits", "6", "--period", "30"]).command, IpcCommand::Vault { op: VaultOp::SetTotp { digits: 6, period: 30, .. } }));
     assert!(matches!(parse_req(&["vault", "fill-totp", "2fa", "@g1:e2"]).command, IpcCommand::Vault { op: VaultOp::FillTotp { .. } }));
     assert!(matches!(parse_req(&["find", "Save", "--below", "@g1:e2", "--right-of", "@g1:e3", "--near", "@g1:e4", "--near-px", "80", "--adaptive", "save_btn"]).command, IpcCommand::Find(q) if q.below.is_some() && q.right_of.is_some() && q.near_px == Some(80) && q.adaptive_key.as_deref() == Some("save_btn")));
@@ -516,4 +516,52 @@ fn phase3_client_identity() {
             .ends_with("client.pem")
     );
     assert!(identity.key_path.as_deref().unwrap().ends_with("key.pem"));
+}
+
+#[test]
+fn phase5_locators_and_assertion_deadlines_are_forwarded() {
+    let req = parse_req(&["find", "--has-text", "Ready", "--has-not-text", "Error", "--visible",
+        "--exact", "--strict", "--last", "--level", "2", "--checked=false", "--all-nodes"]);
+    let IpcCommand::Find(query) = req.command else { panic!("find"); };
+    assert_eq!(query.has_text.as_deref(), Some("Ready"));
+    assert_eq!(query.has_not_text.as_deref(), Some("Error"));
+    assert_eq!(query.visible_only, Some(true));
+    assert!(query.exact && query.strict && query.include_non_interactive);
+    assert_eq!((query.nth, query.level, query.checked), (Some(-1), Some(2), Some(false)));
+    let req = parse_req(&["assert", "class", "@g1:e2", "active", "--exact", "--timeout", "900"]);
+    assert_eq!(req.options.timeout_ms, Some(900));
+    assert!(matches!(req.command, IpcCommand::Assert {
+        op: AssertOp::Class { exact: true, .. }, timeout_ms: Some(900),
+    }));
+}
+
+#[test]
+fn declarative_batch_preserves_step_flags_and_ref_variables() {
+    let commands = parse_batch_input("find Save
+act $last_ref click --engine firefox --dry-run --confirm-writes --expect text~Saved --frame 2 --timeout 400
+").unwrap();
+    let IpcCommand::BatchStep(step) = &commands[1] else { panic!("declarative step"); };
+    assert_eq!(step.command["target"], "$last_ref");
+    assert_eq!(step.options.engine, Some(EngineKind::Firefox));
+    assert!(step.options.dry_run && step.options.confirm_writes);
+    assert_eq!(step.options.expect, vec!["text~Saved"]);
+    assert_eq!(step.options.frame, Some(2));
+    assert_eq!(step.options.timeout_ms, Some(400));
+}
+
+#[test]
+fn projection_preserves_capture_wrapped_failure() {
+    let response = IpcResponse::Json { value: serde_json::json!({
+        "result": {"passed": false, "detail": "assertion failed"},
+        "diagnostic": {"code": "invalid_query", "message": "invalid ref"},
+        "capture": {"path": "shot.png"},
+    }) };
+    assert_eq!(format_response(&response, false), format_response(&response, true));
+    let rendered = format_response_with_fields(&response, true, &["ref".into()]);
+    let projected: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(projected["status"], "json");
+    assert_eq!(projected["value"]["result"]["passed"], false);
+    assert_eq!(projected["value"]["diagnostic"]["code"], "invalid_query");
+    assert_eq!(projected["value"]["diagnostic"]["message"], "invalid ref");
+    assert!(projected["value"].get("capture").is_none());
 }

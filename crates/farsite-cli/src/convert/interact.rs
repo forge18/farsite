@@ -11,6 +11,8 @@ pub(super) fn convert_find(args: &FindArgs, frame: Option<u64>) -> IpcCommand {
     let FindArgs {
         query, role, region, label, placeholder, testid, alt, title, above, below, left_of,
         right_of, near, near_px, adaptive, css, no_pierce_shadow, xpath, limit,
+        has_text, has_not_text, visible, exact, strict, nth, first, last,
+        include_non_interactive, level, checked, pressed, expanded, disabled,
     } = args;
     if let Some(sel) = css {
         IpcCommand::FindSelector {
@@ -45,6 +47,18 @@ pub(super) fn convert_find(args: &FindArgs, frame: Option<u64>) -> IpcCommand {
             near: *near,
             near_px: *near_px,
             adaptive_key: adaptive.clone(),
+            has_text: has_text.clone(),
+            has_not_text: has_not_text.clone(),
+            visible_only: *visible,
+            exact: *exact,
+            strict: *strict,
+            nth: nth.or((*first).then_some(0)).or((*last).then_some(-1)),
+            include_non_interactive: *include_non_interactive,
+            level: *level,
+            checked: *checked,
+            pressed: *pressed,
+            expanded: *expanded,
+            disabled: *disabled,
         })
     }
 }

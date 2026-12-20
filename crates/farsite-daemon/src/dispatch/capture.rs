@@ -1,13 +1,13 @@
 //! Unified cross-engine screenshots, query bundles, PDF export, and pixel diffs.
 
-use super::diag;
-use crate::capture::encode_query_shot;
+use super::{diag, inspect::eval_in_target_frame};
+use crate::capture::{VideoRecorder, encode_query_shot};
 use crate::engine_tab::EngineTab;
 use crate::session_state::Session;
 use farsite_paint::{decode_image_to_frame, diff_frames, optimize_frame};
 use farsite_proto::{
-    DiagnosticCode, EngineKind, IpcCommand, IpcRequest, IpcResponse, Rect, ShotFormat, ShotOptions,
-    SnapshotRef,
+    ActionDiagnostic, DiagnosticCode, EngineKind, IpcCommand, IpcRequest, IpcResponse, MediaOp, Rect, ShotFormat, ShotOptions,
+    SnapshotRef, VideoOp,
 };
 use farsite_scan::synthesize_api_actions_from_exchanges;
 use farsite_semantic::SemanticOptions;
@@ -17,8 +17,10 @@ pub(super) async fn dispatch_capture_cmd(
     session: &mut Session,
     engine: EngineKind,
     req: &IpcRequest,
+    sem_opts: SemanticOptions,
 ) -> Option<IpcResponse> {
     match &req.command {
+        IpcCommand::Media { op } => Some(dispatch_media(session, engine, op, req.options.frame, sem_opts).await),
         IpcCommand::Pdf(pdf_opts) => {
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
@@ -360,4 +362,147 @@ pub(super) async fn dispatch_query(
     IpcResponse::Json {
         value: Value::Object(result),
     }
+}
+
+async fn dispatch_media(
+    session: &mut Session,
+    engine: EngineKind,
+    op: &MediaOp,
+    frame: Option<u64>,
+    sem_opts: SemanticOptions,
+) -> IpcResponse {
+    let mut tab = match EngineTab::from_session(session, engine) {
+        Ok(tab) => tab,
+        Err(diagnostic) => return IpcResponse::Error { diagnostic },
+    };
+    match media_value(&mut tab, op, frame, sem_opts).await {
+        Ok(value) => IpcResponse::Json { value },
+        Err(diagnostic) => IpcResponse::Error { diagnostic },
+    }
+}
+
+async fn media_value(
+    tab: &mut EngineTab<'_>,
+    op: &MediaOp,
+    frame: Option<u64>,
+    sem_opts: SemanticOptions,
+) -> Result<Value, ActionDiagnostic> {
+    let target = match op {
+        MediaOp::List => {
+            tab.refresh_snapshot_checked(sem_opts).await?;
+            let snapshot = tab.snapshot();
+            let frames = if let Some(frame) = frame {
+                vec![frame]
+            } else {
+                std::iter::once(0).chain(snapshot.frames.iter()
+                    .map(|frame| frame.frame_id).filter(|id| *id != 0)).collect()
+            };
+            let mut media = Vec::new();
+            for frame in frames {
+                let raw = eval_in_target_frame(tab, frame, "globalThis.__farsiteMediaInspect()").await?;
+                let items: Vec<Value> = serde_json::from_str(&raw)
+                    .map_err(|error| diag(DiagnosticCode::Detached, error.to_string()))?;
+                for mut item in items {
+                    let local = item["ref_id"].as_u64().ok_or_else(|| {
+                        diag(DiagnosticCode::Detached, "media element has no local ID")
+                    })?;
+                    item["ref"] = json!(snapshot.node_ref(frame * farsite_runtime::FRAME_ID_STRIDE + local));
+                    item["frame_id"] = json!(frame);
+                    media.push(item);
+                }
+            }
+            return Ok(json!({ "media": media }));
+        }
+        MediaOp::Play { target } | MediaOp::Pause { target }
+        | MediaOp::Seek { target, .. } | MediaOp::Mute { target, .. }
+        | MediaOp::Volume { target, .. } | MediaOp::Rate { target, .. } => *target,
+    };
+    let snapshot = tab.snapshot();
+    if !target.matches_snapshot(&snapshot) {
+        return Err(diag(DiagnosticCode::StaleRef, format!("stale media target {target}")));
+    }
+    let (frame, local) = farsite_runtime::split_frame_node_id(target.node_id);
+    let expression = format!("(async () => await globalThis.__farsiteMediaControl({local}, {}))()", json!(op));
+    let raw = eval_in_target_frame(tab, frame, &expression).await?;
+    let mut value: Value = serde_json::from_str(&raw)
+        .map_err(|error| diag(DiagnosticCode::Detached, error.to_string()))?;
+    if value["ok"] != true {
+        return Err(diag(DiagnosticCode::Detached, value["error"].as_str().unwrap_or("media control failed")));
+    }
+    value["ref"] = json!(target);
+    value["frame_id"] = json!(frame);
+    Ok(value)
+}
+
+/// Drive a recorder owned by the session lifecycle. Keep a failed stop retryable.
+pub async fn dispatch_video(
+    session: &mut Session,
+    engine: EngineKind,
+    op: &VideoOp,
+    recorder: &mut Option<VideoRecorder>,
+) -> IpcResponse {
+    let result = match op {
+        VideoOp::Start { path, mask } => {
+            if recorder.is_some() {
+                return IpcResponse::Error {
+                    diagnostic: diag(DiagnosticCode::BlockedByGuardrail, "video recording already exists; stop it first"),
+                };
+            }
+            let mut tab = match EngineTab::from_session(session, engine) {
+                Ok(tab) => tab,
+                Err(diagnostic) => return IpcResponse::Error { diagnostic },
+            };
+            match tab.video_start(path, mask).await {
+                Ok(started) => {
+                    let status = started.status();
+                    *recorder = Some(started);
+                    Ok(status)
+                }
+                Err(diagnostic) => return IpcResponse::Error { diagnostic },
+            }
+        }
+        VideoOp::Status => Ok(recorder.as_ref().map_or_else(
+            || json!({"recording": false}),
+            VideoRecorder::status,
+        )),
+        VideoOp::Stop => {
+            let Some(active) = recorder.as_mut() else {
+                return IpcResponse::Error {
+                    diagnostic: diag(DiagnosticCode::Detached, "no video recording to stop"),
+                };
+            };
+            let _ = sample_video(session, active).await;
+            match active.stop().await {
+                Ok(mut value) => {
+                    *recorder = None;
+                    value["recording"] = json!(false);
+                    Ok(value)
+                }
+                Err(error) => Err(error),
+            }
+        }
+    };
+    match result {
+        Ok(value) => IpcResponse::Json { value },
+        Err(error) => IpcResponse::Error { diagnostic: diag(DiagnosticCode::Detached, error) },
+    }
+}
+
+/// Sample a recording's original tab even if the user has switched tabs.
+pub async fn sample_video(
+    session: &mut Session,
+    recorder: &mut VideoRecorder,
+) -> Result<(), ActionDiagnostic> {
+    if !recorder.sample_due() {
+        return Ok(());
+    }
+    let tab = match recorder.engine {
+        EngineKind::Chrome => session.chrome_tabs.get_mut(&recorder.tab_id).map(EngineTab::Chrome),
+        EngineKind::Firefox => session.firefox_tabs.get_mut(&recorder.tab_id).map(EngineTab::Firefox),
+        EngineKind::Webkit => session.webkit_tabs.get_mut(&recorder.tab_id).map(EngineTab::WebKit),
+    };
+    if let Some(mut tab) = tab {
+        tab.video_sample(recorder).await?;
+    }
+    Ok(())
 }

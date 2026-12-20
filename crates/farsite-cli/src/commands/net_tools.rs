@@ -110,8 +110,6 @@ pub enum WsSubcommand {
     Wait {
         #[arg(long = "match")]
         pattern: String,
-        #[arg(long, default_value_t = 5000)]
-        timeout: u64,
     },
 }
 
@@ -195,6 +193,15 @@ pub enum AssertSubcommand {
         property: String,
         expected: String,
     },
+    Class {
+        target: SnapshotRef,
+        class_name: String,
+        #[arg(long)]
+        exact: bool,
+    },
+    Focused { target: SnapshotRef },
+    Editable { target: SnapshotRef },
+    TextRegex { pattern: String },
     Checked {
         target: SnapshotRef,
     },
