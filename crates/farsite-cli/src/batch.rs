@@ -68,7 +68,8 @@ fn parse_batch_line(line: &str) -> Result<IpcCommand, CliError> {
                 options: BatchStepOptions::default(),
             }));
         }
-        return serde_json::from_value(value).map_err(invalid);
+        let command: IpcCommand = serde_json::from_value(value).map_err(invalid)?;
+        return wrap_batch_command(command, BatchStepOptions::default());
     }
 
     // Clap expects a SnapshotRef at parse time. Temporarily replace only complete
@@ -107,11 +108,14 @@ fn parse_batch_line(line: &str) -> Result<IpcCommand, CliError> {
         frame: request.options.frame,
         timeout_ms: request.options.timeout_ms,
     };
-    if replacements.is_empty() && options == BatchStepOptions::default() {
-        return Ok(request.command);
-    }
     let mut command = serde_json::to_value(request.command).map_err(invalid)?;
     restore_variables(&mut command, &replacements);
+    Ok(IpcCommand::BatchStep(BatchStep { command, options }))
+}
+
+fn wrap_batch_command(command: IpcCommand, options: BatchStepOptions) -> Result<IpcCommand, CliError> {
+    let command = serde_json::to_value(command)
+        .map_err(|error| CliError::InvalidArgument(error.to_string()))?;
     Ok(IpcCommand::BatchStep(BatchStep { command, options }))
 }
 

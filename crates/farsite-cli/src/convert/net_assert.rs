@@ -231,7 +231,7 @@ pub(super) fn convert_webauthn(op: &WebAuthnSubcommand) -> IpcCommand {
     }
 }
 
-pub(super) fn convert_assert(negate: bool, op: &AssertSubcommand, timeout_ms: Option<u64>) -> IpcCommand {
+pub(super) fn convert_assert(negate: bool, op: &AssertSubcommand, timeout_ms: Option<u64>) -> Result<IpcCommand, CliError> {
     let inner = match op {
         AssertSubcommand::Text { needle } => AssertOp::Text { needle: needle.clone() },
         AssertSubcommand::Url { pattern } => AssertOp::Url { pattern: pattern.clone() },
@@ -269,9 +269,26 @@ pub(super) fn convert_assert(negate: bool, op: &AssertSubcommand, timeout_ms: Op
         AssertSubcommand::RouteHits { url_pattern, expected } => AssertOp::RouteHits {
             url_pattern: url_pattern.clone(), expected: *expected,
         },
+        AssertSubcommand::External(args) => {
+            let kind = args.first().map(String::as_str).unwrap_or_default();
+            let target = args.get(1).and_then(|word| word.parse().ok()).ok_or_else(|| {
+                CliError::InvalidArgument(format!("assert {kind}: expected a snapshot target and expected text"))
+            })?;
+            let expected = args.get(2..).filter(|tail| !tail.is_empty()).map(|tail| tail.join(" "))
+                .ok_or_else(|| CliError::InvalidArgument(format!("assert {kind}: expected text is required")))?;
+            let op = match kind {
+                "accessible-name" => AssertOp::AccessibleName { target, expected },
+                "accessible-description" => AssertOp::AccessibleDescription { target, expected },
+                _ => return Err(CliError::InvalidArgument(format!("unknown assertion '{kind}'"))),
+            };
+            return Ok(IpcCommand::Assert {
+                op: if negate { AssertOp::Not { inner: Box::new(op) } } else { op },
+                timeout_ms,
+            });
+        }
     };
-    IpcCommand::Assert {
+    Ok(IpcCommand::Assert {
         op: if negate { AssertOp::Not { inner: Box::new(inner) } } else { inner },
         timeout_ms,
-    }
+    })
 }

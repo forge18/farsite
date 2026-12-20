@@ -53,8 +53,7 @@ pub struct Session {
     pub trace_recording: Option<TraceRecorder>,
     pub video_recorder: Option<VideoRecorder>,
     pub init_scripts: Vec<String>,
-    pub active_frame: Option<u64>,
-    pub(crate) active_frame_tab: Option<u64>,
+    active_frames: HashMap<u64, (u64, u64)>,
     pub coverage_active: bool,
     pub(crate) coverage_modes: (bool, bool),
     pub(crate) trace_events: crate::trace::TraceEvents,
@@ -99,8 +98,7 @@ impl Session {
             trace_recording: None,
             video_recorder: None,
             init_scripts: Vec::new(),
-            active_frame: None,
-            active_frame_tab: None,
+            active_frames: HashMap::new(),
             coverage_active: false,
             coverage_modes: (false, false),
             trace_events: Default::default(),
@@ -214,6 +212,7 @@ impl Session {
         self.tab_emulation.retain(|id, _| alive(id));
         self.tab_dialog_policy.retain(|id, _| alive(id));
         self.tab_clock.retain(|id, _| alive(id));
+        self.active_frames.retain(|id, _| alive(id));
         self.release_unused_hosts();
     }
 
@@ -347,5 +346,66 @@ impl Session {
 
     pub fn total_tab_count(&self) -> usize {
         self.chrome_tabs.len() + self.firefox_tabs.len() + self.webkit_tabs.len()
+    }
+
+    pub(crate) fn activate_tab(&mut self, engine: farsite_proto::EngineKind, id: u64) -> bool {
+        match engine {
+            farsite_proto::EngineKind::Chrome if self.chrome_tabs.contains_key(&id) => {
+                self.active_chrome_tab = Some(id);
+                true
+            }
+            farsite_proto::EngineKind::Firefox if self.firefox_tabs.contains_key(&id) => {
+                self.active_firefox_tab = Some(id);
+                true
+            }
+            farsite_proto::EngineKind::Webkit if self.webkit_tabs.contains_key(&id) => {
+                self.active_webkit_tab = Some(id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn active_frame_for_tab(&self, tab_id: u64, doc_epoch: u64) -> Option<u64> {
+        self.active_frames.get(&tab_id)
+            .filter(|(epoch, _)| *epoch == doc_epoch)
+            .map(|(_, frame_id)| *frame_id)
+    }
+
+    pub fn set_active_frame_for_tab(&mut self, tab_id: u64, doc_epoch: u64, frame_id: u64) {
+        if frame_id == 0 {
+            self.active_frames.remove(&tab_id);
+        } else {
+            self.active_frames.insert(tab_id, (doc_epoch, frame_id));
+        }
+    }
+
+    pub fn active_frame_for_active_tab(&self) -> Option<u64> {
+        if let Some(id) = self.active_chrome_tab
+            && let Some(tab) = self.chrome_tabs.get(&id)
+        {
+            return self.active_frame_for_tab(id, tab.snapshot().doc_epoch);
+        }
+        if let Some(id) = self.active_firefox_tab
+            && let Some(tab) = self.firefox_tabs.get(&id)
+        {
+            return self.active_frame_for_tab(id, tab.snapshot().doc_epoch);
+        }
+        self.active_webkit_tab.and_then(|id| self.webkit_tabs.get(&id)
+            .and_then(|tab| self.active_frame_for_tab(id, tab.snapshot().doc_epoch)))
+    }
+}
+
+#[cfg(test)]
+mod frame_context_tests {
+    use super::*;
+
+    #[test]
+    fn frame_context_is_scoped_to_tab_and_document_epoch() {
+        let mut session = Session::new("frame-test".into()).unwrap();
+        session.set_active_frame_for_tab(1, 3, 8);
+        assert_eq!(session.active_frame_for_tab(1, 3), Some(8));
+        assert_eq!(session.active_frame_for_tab(2, 3), None);
+        assert_eq!(session.active_frame_for_tab(1, 4), None);
     }
 }

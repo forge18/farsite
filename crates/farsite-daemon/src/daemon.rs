@@ -109,7 +109,7 @@ impl SessionRegistry {
                 "chrome_tabs": session.chrome_tabs.len(),
                 "firefox_tabs": session.firefox_tabs.len(),
                 "webkit_tabs": session.webkit_tabs.len(),
-                "active_frame": session.active_frame,
+                "active_frame": session.active_frame_for_active_tab(),
             }),
         );
     }
@@ -428,6 +428,19 @@ impl DaemonState {
     }
 
     pub(crate) async fn dispatch_request(&self, req: IpcRequest) -> IpcResponse {
+        let timeout_ms = req.options.timeout_ms.filter(|ms| *ms > 0);
+        if let Some(ms) = timeout_ms.filter(|_| !matches!(&req.command, IpcCommand::Assert { .. })) {
+            return match run_with_request_deadline(ms, self.dispatch_request_inner(req)).await {
+                Ok(response) => response,
+                Err(()) => IpcResponse::Error {
+                    diagnostic: diag_err(DiagnosticCode::SettleTimeout, format!("request timed out after {ms}ms")),
+                },
+            };
+        }
+        self.dispatch_request_inner(req).await
+    }
+
+    async fn dispatch_request_inner(&self, req: IpcRequest) -> IpcResponse {
         if let Some(diagnostic) = crate::guardrails::check_request_guardrail(&req) {
             return IpcResponse::Error { diagnostic };
         }
@@ -444,7 +457,7 @@ impl DaemonState {
         // A batch containing registry-wide commands cannot hold a session lock while
         // closing that very session. Ordinary session-local batches keep one lock.
         if let IpcCommand::Batch { commands } = &req.command
-            && commands.iter().any(batch_has_global_command)
+            && commands.iter().any(|command| batch_has_global_command(command, &req.options))
         {
             return Box::pin(self.run_batch(None, req.options, commands.clone())).await;
         }
@@ -635,7 +648,8 @@ impl DaemonState {
         let mut failed_at_step: Option<usize> = None;
         let mut error_detail: Option<serde_json::Value> = None;
         for (idx, cmd) in commands.into_iter().enumerate() {
-            let sub_req = match crate::dispatch::resolve_batch_step(cmd, &base_opts, &results) {
+            let sub_req = match crate::dispatch::prepare_batch_step(cmd, &base_opts)
+                .and_then(|prepared| crate::dispatch::resolve_batch_step(prepared, &results)) {
                 Ok(req) => req,
                 Err(diagnostic) => {
                     let resp = IpcResponse::Error { diagnostic };
@@ -650,12 +664,21 @@ impl DaemonState {
                     break;
                 }
             };
+            let step_timeout = sub_req.options.timeout_ms.filter(|ms| *ms > 0)
+                .filter(|_| !matches!(&sub_req.command, IpcCommand::Assert { .. }));
             let resp = if let Some(session) = session.as_deref_mut() {
-                Box::pin(self.handle_session_request(session, sub_req)).await
+                if let Some(ms) = step_timeout {
+                    run_with_request_deadline(ms, self.handle_session_request(session, sub_req)).await
+                        .unwrap_or_else(|_| IpcResponse::Error {
+                            diagnostic: diag_err(DiagnosticCode::SettleTimeout, format!("request timed out after {ms}ms")),
+                        })
+                } else {
+                    Box::pin(self.handle_session_request(session, sub_req)).await
+                }
             } else {
                 Box::pin(self.dispatch_request(sub_req)).await
             };
-            let is_err = crate::dispatch::batch_response_failed(&resp);
+            let is_err = resp.is_failure();
             let val = serde_json::to_value(&resp).unwrap_or_default();
             results.push(serde_json::json!({
                 "step": idx,
@@ -685,11 +708,6 @@ impl DaemonState {
         }
         let session_id = session.id.clone();
         let preferred_engine = req.options.engine;
-        let active_tab = crate::engine_tab::EngineTab::from_session(session, preferred_engine).ok().map(|tab| tab.tab_id());
-        if session.active_frame_tab != active_tab {
-            session.active_frame = None;
-            session.active_frame_tab = None;
-        }
         if let IpcCommand::Trace { ref op } = req.command {
             return match op {
                 TraceOp::Start => {
@@ -788,11 +806,6 @@ impl DaemonState {
             Some(crate::dispatch::CommandExpectations::capture(session, &req.options).await)
         };
         let mut resp = Box::pin(self.handle_request_inner(session, req)).await;
-        let current_tab = crate::engine_tab::EngineTab::from_session(session, preferred_engine).ok().map(|tab| tab.tab_id());
-        if session.active_frame_tab != current_tab {
-            session.active_frame = None;
-            session.active_frame_tab = None;
-        }
         if !clock_command && !matches!(resp, IpcResponse::Error { .. })
             && let Err(diagnostic) = session.restore_clock_frames(preferred_engine, self.config.settle_timeout).await
         {
@@ -800,7 +813,7 @@ impl DaemonState {
         }
         if let Some(expectations) = expectations {
             resp = expectations.attach(session, preferred_engine, &expressions, resp).await;
-            if vault_command && !matches!(resp, IpcResponse::Error { .. }) && crate::dispatch::batch_response_failed(&resp) {
+            if vault_command && !matches!(resp, IpcResponse::Error { .. }) && resp.is_failure() {
                 resp = IpcResponse::Error {
                     diagnostic: diag_err(DiagnosticCode::BlockedByGuardrail, "--expect failed"),
                 };
@@ -922,8 +935,11 @@ impl DaemonState {
             _ => {}
         }
         let mut req = req;
-        if req.options.frame.is_none() {
-            req.options.frame = session.active_frame;
+        if req.options.frame.is_none()
+            && let Some((tab_id, epoch)) = crate::engine_tab::EngineTab::from_session(session, req.options.engine)
+                .ok().map(|tab| (tab.tab_id(), tab.snapshot().doc_epoch))
+        {
+            req.options.frame = session.active_frame_for_tab(tab_id, epoch);
         }
         let resolved_engine = req.options.engine;
 
@@ -1139,11 +1155,14 @@ impl DaemonState {
     }
 }
 
-fn batch_has_global_command(command: &IpcCommand) -> bool {
+fn batch_has_global_command(command: &IpcCommand, options: &farsite_proto::RequestOptions) -> bool {
+    let Ok(prepared) = crate::dispatch::prepare_batch_step(command.clone(), options) else {
+        return false;
+    };
+    let command = &prepared.command;
     match command {
-        IpcCommand::Batch { commands } => commands.iter().any(batch_has_global_command),
-        IpcCommand::BatchStep(step) => serde_json::from_value::<IpcCommand>(step.command.clone())
-            .is_ok_and(|command| batch_has_global_command(&command)),
+        IpcCommand::Batch { commands } => commands.iter()
+            .any(|command| batch_has_global_command(command, &prepared.options)),
         IpcCommand::DaemonStatus
         | IpcCommand::DaemonStop
         | IpcCommand::SessionList
@@ -1153,6 +1172,24 @@ fn batch_has_global_command(command: &IpcCommand) -> bool {
         | IpcCommand::Install { .. }
         | IpcCommand::InstallList => true,
         _ => false,
+    }
+}
+
+async fn run_with_request_deadline<F>(timeout_ms: u64, future: F) -> Result<IpcResponse, ()>
+where
+    F: std::future::Future<Output = IpcResponse>,
+{
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), future)
+        .await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod request_deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn request_deadline_stops_a_pending_lifecycle_future() {
+        assert!(run_with_request_deadline(1, std::future::pending()).await.is_err());
     }
 }
 
@@ -1206,7 +1243,10 @@ fn resolve_command_paths(command: &mut IpcCommand, resolve: &impl Fn(&mut String
                 resolve_command_paths(cmd, resolve);
             }
         }
-        IpcCommand::BatchStep(step) => resolve_batch_json_paths(&mut step.command, resolve),
+        IpcCommand::BatchStep(step) => {
+            if let Some(path) = &mut step.options.state_path { resolve(path); }
+            resolve_batch_json_paths(&mut step.command, resolve);
+        }
         IpcCommand::Assert { op, .. } => {
             let mut op = op;
             while let AssertOp::Not { inner } = op {

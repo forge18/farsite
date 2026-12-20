@@ -664,7 +664,7 @@ impl Cli {
                 diff: *diff,
             }),
             Commands::Webauthn { op } => net_assert::convert_webauthn(op),
-            Commands::Assert(a) => net_assert::convert_assert(a.negate, &a.op, self.timeout),
+            Commands::Assert(a) => net_assert::convert_assert(a.negate, &a.op, self.timeout)?,
             Commands::Trace { op } => IpcCommand::Trace {
                 op: match op {
                     TraceSubcommand::Start => TraceOp::Start,

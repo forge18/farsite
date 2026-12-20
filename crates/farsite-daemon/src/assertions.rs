@@ -177,6 +177,20 @@ pub fn evaluate_assert(
                 "actual": actual,
             }))
         }
+        AssertOp::AccessibleName { target, expected } => {
+            let node = assertion_target(snapshot, *target)?;
+            let actual = node.name.as_deref().unwrap_or_default();
+            let matcher = TextMatcher::new(expected).map_err(invalid_pattern)?;
+            Ok(json!({"passed": matcher.matches(actual), "assert": "accessible_name",
+                "target": target, "expected": expected, "actual": actual}))
+        }
+        AssertOp::AccessibleDescription { target, expected } => {
+            let node = assertion_target(snapshot, *target)?;
+            let actual = accessible_description(snapshot, node);
+            let matcher = TextMatcher::new(expected).map_err(invalid_pattern)?;
+            Ok(json!({"passed": matcher.matches(&actual), "assert": "accessible_description",
+                "target": target, "expected": expected, "actual": actual}))
+        }
         AssertOp::Attr {
             target,
             name,
@@ -308,6 +322,18 @@ pub fn evaluate_assert(
             Ok(res)
         }
     }
+}
+
+fn accessible_description(snapshot: &PageSnapshot, node: &RawNode) -> String {
+    if let Some(ids) = node.aria_describedby.as_deref() {
+        let descriptions: Vec<_> = ids.split_ascii_whitespace().filter_map(|id| {
+            snapshot.nodes.iter().find(|candidate| candidate.attr("id") == Some(id))
+                .map(|candidate| candidate.text.trim()).filter(|text| !text.is_empty())
+        }).collect();
+        if !descriptions.is_empty() { return descriptions.join(" "); }
+    }
+    node.attr("aria-description").filter(|text| !text.is_empty())
+        .or_else(|| node.attr("title")).unwrap_or_default().to_owned()
 }
 
 fn assertion_target(snapshot: &PageSnapshot, target: SnapshotRef) -> Result<&RawNode, ActionDiagnostic> {
@@ -896,6 +922,29 @@ mod assertion_tests {
         let graph = SemanticGraph::from_snapshot(&snapshot, SemanticOptions::default());
         let op = AssertOp::Count { query: "Repeated".into(), expected: 2 };
         assert_eq!(evaluate_assert(&op, &snapshot, &graph).unwrap()["actual"], 2);
+    }
+
+    #[test]
+    fn accessible_name_uses_the_snapshot_name() {
+        let mut snapshot = fixture();
+        snapshot.nodes[0].name = Some("Save draft".into());
+        let graph = SemanticGraph::from_snapshot(&snapshot, SemanticOptions::default());
+        let op = AssertOp::AccessibleName { target: snapshot.node_ref(1), expected: "Save draft".into() };
+        assert_eq!(evaluate_assert(&op, &snapshot, &graph).unwrap()["passed"], true);
+    }
+
+    #[test]
+    fn accessible_description_resolves_describedby_text() {
+        let mut snapshot = fixture();
+        snapshot.nodes[0].aria_describedby = Some("hint".into());
+        let mut hint = snapshot.nodes[0].clone();
+        hint.id = 2;
+        hint.attrs = vec![("id".into(), "hint".into())];
+        hint.text = "Saved locally".into();
+        snapshot.nodes.push(hint);
+        let graph = SemanticGraph::from_snapshot(&snapshot, SemanticOptions::default());
+        let op = AssertOp::AccessibleDescription { target: snapshot.node_ref(1), expected: "Saved locally".into() };
+        assert_eq!(evaluate_assert(&op, &snapshot, &graph).unwrap()["passed"], true);
     }
 
     #[test]

@@ -242,7 +242,8 @@ fn parse_intercept_install_detach_batch_and_skill() {
 
     let batch = parse_batch_input("open https://example.com\n# comment\nframes\nfind --css \"h1\"\n").unwrap();
     assert_eq!(batch.len(), 3);
-    assert!(matches!(batch[0], IpcCommand::Open { .. }) && batch[1] == IpcCommand::Frames);
+    assert!(matches!(&batch[0], IpcCommand::BatchStep(step) if step.command["type"] == "open"));
+    assert!(matches!(&batch[1], IpcCommand::BatchStep(step) if step.command["type"] == "frames"));
     assert!(AGENT_SKILL_MD.contains("name: farsite") && AGENT_SKILL_MD.contains("farsite batch") && !AGENT_SKILL_MD.contains("mcp_server"));
 }
 
@@ -646,4 +647,28 @@ fn batch_preserves_empty_quoted_values_and_step_options() {
     let open = parse_batch_input(r#"open https://app.test --state "C:\Users\me\auth.json""#).unwrap();
     let IpcCommand::BatchStep(step) = &open[0] else { panic!("open step") };
     assert_eq!(step.options.state_path.as_deref(), Some(&*crate::batch::norm_path(r"C:\Users\me\auth.json")));
+}
+
+#[test]
+fn accessible_assertions_parse_to_typed_operations() {
+    let name = parse_req(&["assert", "accessible-name", "@g1:e2", "Save draft"]);
+    assert!(matches!(name.command, IpcCommand::Assert {
+        op: AssertOp::AccessibleName { expected, .. }, ..
+    } if expected == "Save draft"));
+    let description = parse_req(&["assert", "accessible-description", "@g1:e2", "Saved locally"]);
+    assert!(matches!(description.command, IpcCommand::Assert {
+        op: AssertOp::AccessibleDescription { expected, .. }, ..
+    } if expected == "Saved locally"));
+}
+
+#[test]
+fn batch_global_engine_flags_keep_commands_and_output_paths() {
+    let list = parse_batch_input("session list --engine chrome").unwrap();
+    let IpcCommand::BatchStep(step) = &list[0] else { panic!("batch step") };
+    assert_eq!(step.options.engine, Some(EngineKind::Chrome));
+    assert_eq!(step.command["type"], "session_list");
+    let shot = parse_batch_input("shot --out b.png --engine chrome").unwrap();
+    let IpcCommand::BatchStep(step) = &shot[0] else { panic!("batch step") };
+    assert_eq!(step.options.engine, Some(EngineKind::Chrome));
+    assert_eq!(step.command["out"], "b.png");
 }

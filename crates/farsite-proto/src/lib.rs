@@ -1096,5 +1096,51 @@ pub enum IpcResponse {
     Error { diagnostic: ActionDiagnostic },
 }
 
+impl IpcResponse {
+    /// Return whether this response reports a command failure, including wrapped
+    /// command results and batch steps.
+    pub fn is_failure(&self) -> bool {
+        match self {
+            Self::Error { .. } => true,
+            Self::Diff { diff, diagnostic } => {
+                diagnostic.is_some() || diff.expectations.iter().any(|outcome| !outcome.passed)
+            }
+            Self::Json { value } => json_response_failed(value),
+            Self::Map(_) | Self::Zoom(_) | Self::Text { .. } => false,
+        }
+    }
+}
+
+#[inline(never)]
+fn json_response_failed(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let mut pending = Vec::new();
+    pending.push(value);
+    while let Some(value) = pending.pop() {
+        if let Some(fields) = value.as_object() {
+            if fields.get("ok") == Some(&Value::Bool(false))
+                || fields.get("passed") == Some(&Value::Bool(false))
+                || fields.get("failed") == Some(&Value::Bool(true))
+                || fields.get("all_ok") == Some(&Value::Bool(false))
+                || fields.get("replayed") == Some(&Value::Bool(false))
+                || fields.get("status") == Some(&Value::String("error".into()))
+                || fields.get("error").is_some_and(|error| !error.is_null())
+                || fields.get("diagnostic").is_some_and(|diagnostic| !diagnostic.is_null())
+            {
+                return true;
+            }
+            if let Some(items) = fields.get("expectations").and_then(Value::as_array)
+                && items.iter().any(|item| item.get("passed") == Some(&Value::Bool(false)))
+            {
+                return true;
+            }
+            pending.extend(fields.values());
+        } else if let Some(items) = value.as_array() {
+            for item in items { pending.push(item); }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests;
