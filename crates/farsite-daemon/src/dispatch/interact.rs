@@ -627,6 +627,7 @@ pub(crate) async fn dispatch_act(
             Ok(t) => t,
             Err(d) => return IpcResponse::Error { diagnostic: d },
         };
+        let opener_tab_id = tab.tab_id();
         let needs_pre_snap =
             adaptive_key.is_some() || req.options.dry_run || req.options.confirm_writes;
         if needs_pre_snap {
@@ -692,12 +693,12 @@ pub(crate) async fn dispatch_act(
         }
         let rec = record_step_from_graph(&tab.url(), tab.graph(), target, action);
         match tab.act(target, action, settle_timeout, sem_opts).await {
-            Ok(out) => (rec, out),
+            Ok(out) => (opener_tab_id, rec, out),
             Err(d) => return IpcResponse::Error { diagnostic: d },
         }
     };
 
-    let (rec, mut out) = outcome;
+    let (opener_tab_id, rec, mut out) = outcome;
     if let Some(mut step) = rec
         && out.diagnostic.is_none()
         && let Ok(tab) = EngineTab::from_session(session, engine)
@@ -707,6 +708,55 @@ pub(crate) async fn dispatch_act(
             step.step.expected_url_pattern = Some(route);
         }
         session.trace.push(step);
+    }
+    if req.options.wait_popup
+        && !req.options.dry_run
+        && !req.options.confirm_writes
+        && out.diagnostic.is_none()
+    {
+        let popup_started = Instant::now();
+        let popup_timeout = Duration::from_millis(req.options.popup_timeout_ms.unwrap_or(5000));
+        let mut popups = std::mem::take(&mut out.popups);
+        while popups.is_empty() && popup_started.elapsed() < popup_timeout {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            if let Ok(mut tab) = EngineTab::from_session(session, engine) {
+                popups = tab.drain_popups().await;
+            } else {
+                break;
+            }
+        }
+        if popups.is_empty() {
+            return IpcResponse::Error {
+                diagnostic: diag(DiagnosticCode::SettleTimeout, "no popup opened after action"),
+            };
+        }
+        if session.total_tab_count().saturating_add(popups.len()) > max_tabs {
+            return IpcResponse::Error {
+                diagnostic: diag(DiagnosticCode::BlockedByGuardrail, "popup would exceed max_tabs_per_session"),
+            };
+        }
+        let adopted = EngineTab::adopt_popup_targets(session, popups, max_tabs, default_viewport).await;
+        let Some(popup_tab_id) = adopted.last().copied() else {
+            return IpcResponse::Error {
+                diagnostic: diag(DiagnosticCode::Detached, "popup opened but could not be adopted"),
+            };
+        };
+        session.activate_tab(engine, popup_tab_id);
+        session.record_popup_opener(engine, popup_tab_id, opener_tab_id);
+        let (popup_url, popup_map) = match EngineTab::from_session(session, engine) {
+            Ok(tab) => (tab.url(), tab.graph().region_map()),
+            Err(diagnostic) => return IpcResponse::Error { diagnostic },
+        };
+        return IpcResponse::Json {
+            value: json!({
+                "popup_opened": true,
+                "popup_tab_id": popup_tab_id,
+                "opener_tab_id": opener_tab_id,
+                "url": popup_url,
+                "map": popup_map,
+                "diff": out.diff,
+            }),
+        };
     }
     if !out.popups.is_empty()
         && let Some(new_id) =

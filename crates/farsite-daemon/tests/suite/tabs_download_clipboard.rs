@@ -7,7 +7,7 @@ use farsite_proto::{
     ActionOp, ClipboardOp, DiagnosticCode, DownloadOp, HttpPolicy, IpcCommand, IpcResponse,
     RequestOptions, TabOp,
 };
-use farsite_testkit::TestSandbox;
+use farsite_testkit::{TestSandbox, start_html_server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -159,6 +159,29 @@ async fn chrome_tabs_and_auto_popup_capture() {
         panic!("expected Json from tab close");
     };
     assert_eq!(value["remaining_tabs"], 2);
+}
+
+#[tokio::test]
+async fn chrome_wait_popup_activates_popup_and_close_returns_to_opener() {
+    let _sandbox = TestSandbox::new("wait-popup");
+    let base = start_html_server(r#"<title>Opener</title><button id="sso">Sign in</button><button id="approve">Approve</button><script>document.getElementById('sso').onclick=()=>window.open('/oauth','_blank')</script>"#).await;
+    let mut daemon = shared_daemon("wait-popup").await;
+    let opts = RequestOptions::default();
+    let IpcResponse::Map(opened) = daemon.handle_request(req(IpcCommand::Open { url: base.clone(), headed: false }, opts.clone())).await else { panic!("expected opener map"); };
+    let opener = opened.tab_id;
+    let IpcResponse::Json { value: bg } = daemon.handle_request(req(IpcCommand::Tab { op: TabOp::New { url: format!("{base}/background") } }, opts.clone())).await else { panic!("expected background tab"); };
+    daemon.handle_request(req(IpcCommand::Tab { op: TabOp::Switch { tab: opener } }, opts.clone())).await;
+    let sso = find_first_ref(&mut daemon, &opts, "Sign in").await;
+    let popup_opts = RequestOptions { wait_popup: true, popup_timeout_ms: Some(2000), ..opts.clone() };
+    let IpcResponse::Json { value } = daemon.handle_request(req(IpcCommand::Act { target: sso, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None }, popup_opts)).await else { panic!("expected popup JSON"); };
+    assert_eq!(value["popup_opened"], true);
+    let popup = value["popup_tab_id"].as_u64().unwrap();
+    let approve = find_first_ref(&mut daemon, &opts, "Approve").await;
+    assert!(matches!(daemon.handle_request(req(IpcCommand::Act { target: approve, action: ActionOp::Hover, adaptive_key: None }, opts.clone())).await, IpcResponse::Diff { .. }));
+    let IpcResponse::Json { value: closed } = daemon.handle_request(req(IpcCommand::Tab { op: TabOp::Close { tab: Some(popup) } }, opts)).await else { panic!("expected popup close"); };
+    assert_eq!(closed["active_tab"], opener);
+    assert_eq!(closed["remaining_tabs"], 2);
+    assert_ne!(bg["tab_id"].as_u64().unwrap(), opener);
 }
 
 #[tokio::test]

@@ -12,6 +12,7 @@ use farsite_cdp::{ChromeCheckpoint, ChromeTab};
 use farsite_net::NetClient;
 use farsite_semantic::A11yReport;
 use farsite_webkit::{WebKitCheckpoint, WebKitTab};
+use farsite_proto::EngineKind;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
@@ -40,6 +41,7 @@ pub struct Session {
     pub webkit_tabs: BTreeMap<u64, WebKitTab>,
     pub active_webkit_tab: Option<u64>,
     pub webkit_checkpoints: HashMap<String, WebKitCheckpoint>,
+    pub popup_openers: HashMap<(u8, u64), u64>,
     next_tab_id: u64,
     pub last_active: Instant,
     pub env_vars: BTreeMap<String, String>,
@@ -85,6 +87,7 @@ impl Session {
             webkit_tabs: BTreeMap::new(),
             active_webkit_tab: None,
             webkit_checkpoints: HashMap::new(),
+            popup_openers: HashMap::new(),
             next_tab_id: 1,
             last_active: Instant::now(),
             env_vars: BTreeMap::new(),
@@ -348,6 +351,76 @@ impl Session {
         self.chrome_tabs.len() + self.firefox_tabs.len() + self.webkit_tabs.len()
     }
 
+    pub fn record_popup_opener(
+        &mut self,
+        engine: farsite_proto::EngineKind,
+        popup_tab_id: u64,
+        opener_tab_id: u64,
+    ) {
+        self.popup_openers.insert((engine_key(engine), popup_tab_id), opener_tab_id);
+    }
+
+    pub fn resolve_opener_after_close(
+        &mut self,
+        engine: farsite_proto::EngineKind,
+        closed_tab_id: u64,
+    ) -> Option<u64> {
+        let key = engine_key(engine);
+        let opener = self.popup_openers.remove(&(key, closed_tab_id));
+        self.popup_openers.retain(|(e, _), opener_id| *e != key || *opener_id != closed_tab_id);
+        let opener_exists = |id: &u64| match engine {
+            farsite_proto::EngineKind::Chrome => self.chrome_tabs.contains_key(id),
+            farsite_proto::EngineKind::Firefox => self.firefox_tabs.contains_key(id),
+            farsite_proto::EngineKind::Webkit => self.webkit_tabs.contains_key(id),
+        };
+        opener.filter(|id| opener_exists(id))
+    }
+
+    pub async fn close_tab(
+        &mut self,
+        engine: farsite_proto::EngineKind,
+        tab_id: Option<u64>,
+    ) -> Result<serde_json::Value, farsite_proto::ActionDiagnostic> {
+        use farsite_proto::{ActionDiagnostic, DiagnosticCode};
+        let active = match engine {
+            farsite_proto::EngineKind::Chrome => self.active_chrome_tab,
+            farsite_proto::EngineKind::Firefox => self.active_firefox_tab,
+            farsite_proto::EngineKind::Webkit => self.active_webkit_tab,
+        };
+        let id = tab_id.or(active).ok_or_else(|| ActionDiagnostic {
+            code: DiagnosticCode::Detached,
+            message: "no active tab to close".into(),
+            target: None,
+            blocking_ref: None,
+            suggested_ref: None,
+        })?;
+        if !crate::engine_tab::EngineTab::close_by_id(self, engine, id).await {
+            return Err(close_missing_tab(engine, id));
+        }
+        let opener = self.resolve_opener_after_close(engine, id);
+        let next = opener.or_else(|| {
+            if active != Some(id) {
+                return active;
+            }
+            match engine {
+                farsite_proto::EngineKind::Chrome => self.chrome_tabs.keys().next_back().copied(),
+                farsite_proto::EngineKind::Firefox => self.firefox_tabs.keys().next_back().copied(),
+                farsite_proto::EngineKind::Webkit => self.webkit_tabs.keys().next().copied(),
+            }
+        });
+        match engine {
+            farsite_proto::EngineKind::Chrome => self.active_chrome_tab = next,
+            farsite_proto::EngineKind::Firefox => self.active_firefox_tab = next,
+            farsite_proto::EngineKind::Webkit => self.active_webkit_tab = next,
+        }
+        let remaining = match engine {
+            farsite_proto::EngineKind::Chrome => self.chrome_tabs.len(),
+            farsite_proto::EngineKind::Firefox => self.firefox_tabs.len(),
+            farsite_proto::EngineKind::Webkit => self.webkit_tabs.len(),
+        };
+        Ok(serde_json::json!({ "closed_tab": id, "active_tab": next, "remaining_tabs": remaining }))
+    }
+
     pub(crate) fn activate_tab(&mut self, engine: farsite_proto::EngineKind, id: u64) -> bool {
         match engine {
             farsite_proto::EngineKind::Chrome if self.chrome_tabs.contains_key(&id) => {
@@ -396,6 +469,20 @@ impl Session {
     }
 }
 
+fn engine_key(e: EngineKind) -> u8 {
+    e as u8
+}
+
+fn close_missing_tab(engine: farsite_proto::EngineKind, id: u64) -> farsite_proto::ActionDiagnostic {
+    farsite_proto::ActionDiagnostic {
+        code: farsite_proto::DiagnosticCode::Detached,
+        message: format!("{engine:?} tab {id} not found"),
+        target: None,
+        blocking_ref: None,
+        suggested_ref: None,
+    }
+}
+
 #[cfg(test)]
 mod frame_context_tests {
     use super::*;
@@ -407,5 +494,18 @@ mod frame_context_tests {
         assert_eq!(session.active_frame_for_tab(1, 3), Some(8));
         assert_eq!(session.active_frame_for_tab(2, 3), None);
         assert_eq!(session.active_frame_for_tab(1, 4), None);
+    }
+}
+
+#[cfg(test)]
+mod popup_opener_tests {
+    use super::*;
+
+    #[test]
+    fn popup_opener_is_removed_when_its_tab_closes() {
+        let mut session = Session::new("popup-test".into()).unwrap();
+        session.record_popup_opener(farsite_proto::EngineKind::Chrome, 8, 3);
+        assert_eq!(session.resolve_opener_after_close(farsite_proto::EngineKind::Chrome, 8), None);
+        assert!(session.popup_openers.is_empty());
     }
 }
