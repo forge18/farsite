@@ -446,6 +446,11 @@ pub(super) async fn dispatch_inspect_cmd(
                         Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }),
                     }
                 }
+                if opts.check_keyboard {
+                    rep.violations
+                        .extend(farsite_semantic::audit_keyboard_navigation(&snap));
+                }
+                rep.violation_count = rep.violations.len();
                 rep
             };
             let diff = if opts.diff {
