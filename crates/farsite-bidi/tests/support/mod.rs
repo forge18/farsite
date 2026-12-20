@@ -126,6 +126,19 @@ impl MockBrowser {
             .unwrap();
     }
 
+    pub async fn wait_for_method(&self, method: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(params) = self.params(method).await.into_iter().next() {
+                    return params;
+                }
+                self.changed.notified().await;
+            }
+        })
+        .await
+        .expect("watcher must handle event")
+    }
+
     pub async fn wait_for_request_action(&self, method: &str, request: &str) -> Value {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {

@@ -82,7 +82,20 @@ async fn chrome_cdp_trusted_inputs_dialogs_and_fetch_policy() {
     tab.act(file_ref, &ActionOp::Upload { path: tmp_file.display().to_string() }, Duration::from_secs(3), SemanticOptions::default()).await.unwrap();
 
     let save_ref = find_ref(&tab, "save profile", Some("button"));
-    tab.act(save_ref, &ActionOp::Click, Duration::from_secs(3), SemanticOptions::default()).await.unwrap();
+    tab.act(
+        save_ref,
+        &ActionOp::Click {
+            modifiers: vec![],
+            force: false,
+            trial: false,
+            button: None,
+            click_count: None,
+        },
+        Duration::from_secs(3),
+        SemanticOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         tab.eval("document.getElementById('out').textContent").await.unwrap(),
         "trusted=true|name=Ada Lovelace|plan=pro|ok=true|note=ship-it|hasFile=true"

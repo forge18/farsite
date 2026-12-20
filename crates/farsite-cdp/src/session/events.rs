@@ -82,6 +82,11 @@ pub(super) fn spawn_event_watcher(
                             frame_idx: fidx,
                             session_id: child_sid.clone(),
                             url: target_url,
+                            target_id: ev.params["targetInfo"]["targetId"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string(),
+                            parent_session_id: sid.clone(),
                         });
                         // Synchronize with policy/mock changes installing Fetch on existing sessions.
                         {
@@ -105,6 +110,7 @@ pub(super) fn spawn_event_watcher(
                             }
                         }
                         let cdp_c = cdp.clone();
+                        let state = shared.clone();
                         tokio::spawn(async move {
                             let _ = cdp_c
                                 .send(
@@ -114,6 +120,17 @@ pub(super) fn spawn_event_watcher(
                                 )
                                 .await;
                             let _ = cdp_c.send(Some(&child_sid), "Page.enable", json!({})).await;
+                            let armed = state.file_chooser_paths.lock().await;
+                            if armed.is_some() {
+                                let _ = cdp_c
+                                    .send(
+                                        Some(&child_sid),
+                                        "Page.setInterceptFileChooserDialog",
+                                        json!({"enabled":true}),
+                                    )
+                                    .await;
+                            }
+                            drop(armed);
                             let _ = cdp_c
                                 .send(
                                     Some(&child_sid),
@@ -205,6 +222,22 @@ pub(super) fn spawn_event_watcher(
                     let mut hist = shared.network_history.lock().await;
                     if let Some(entry) = hist.iter_mut().rev().find(|e| e.request_id == req_id) {
                         entry.failed = true;
+                    }
+                }
+                "Page.fileChooserOpened" => {
+                    let armed = shared.file_chooser_paths.lock().await;
+                    if let (Some(files), Some(backend_id)) =
+                        (armed.as_ref(), ev.params["backendNodeId"].as_u64())
+                    {
+                        let _ = cdp
+                            .send(
+                                Some(sid),
+                                "DOM.setFileInputFiles",
+                                json!({
+                                    "backendNodeId":backend_id, "files":files
+                                }),
+                            )
+                            .await;
                     }
                 }
                 "Page.javascriptDialogOpening" => {

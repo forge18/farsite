@@ -10,13 +10,14 @@ mod network;
 
 use self::events::spawn_event_watcher;
 use crate::snapshot::{
-    ChildFrameSession, PRELOAD_SCRIPT, collect_page_snapshot, ensure_preload_installed,
+    ChildFrameSession, FrameRoute, PRELOAD_SCRIPT, collect_page_snapshot_with_routes,
+    detached_frame, ensure_preload_installed,
 };
 use crate::transport::{CdpConnection, CdpError};
 use farsite_net::{MockRule, RouteInterceptor};
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, DialogAction, EmulateConfig, EngineKind, HttpPolicy,
-    PageSnapshot, SnapshotRef,
+    PageSnapshot,
 };
 pub use farsite_runtime::KeyDispatchMode;
 use farsite_semantic::{SemanticGraph, SemanticOptions};
@@ -65,6 +66,7 @@ struct SharedTabState {
     interceptor: Mutex<RouteInterceptor>,
     dialog_policy: Mutex<(DialogAction, Option<String>)>,
     last_dialog: Mutex<Option<String>>,
+    file_chooser_paths: Mutex<Option<Vec<String>>>,
     fetch_enabled: Mutex<bool>,
     fetch_response_enabled: Mutex<bool>,
     pending_popups: Mutex<Vec<String>>,
@@ -87,7 +89,13 @@ pub struct ChromeTab {
     emulate_state: EmulateConfig,
     viewport: (u32, u32),
     generation: u64,
+    last_mouse_x: f64,
+    last_mouse_y: f64,
+    mouse_buttons: u8,
+    semantic_options: SemanticOptions,
     last_snapshot: PageSnapshot,
+    frame_routes: Vec<FrameRoute>,
+    next_snapshot_frame_idx: u64,
     graph: SemanticGraph,
     shared: Arc<SharedTabState>,
     watcher: JoinHandle<()>,
@@ -206,6 +214,7 @@ impl ChromeTab {
             interceptor: Mutex::new(RouteInterceptor::from_rules(mocks)),
             dialog_policy: Mutex::new((DialogAction::Dismiss, None)),
             last_dialog: Mutex::new(None),
+            file_chooser_paths: Mutex::new(None),
             fetch_enabled: Mutex::new(false),
             fetch_response_enabled: Mutex::new(false),
             pending_popups: Mutex::new(Vec::new()),
@@ -221,6 +230,8 @@ impl ChromeTab {
             url: url.to_string(),
             title: String::new(),
             generation: 1,
+            tab_id: id,
+            doc_epoch: 0,
             engine: EngineKind::Chrome,
             viewport,
             frames: Vec::new(),
@@ -245,7 +256,13 @@ impl ChromeTab {
             emulate_state: EmulateConfig::default(),
             viewport,
             generation: 1,
+            last_mouse_x: 0.0,
+            last_mouse_y: 0.0,
+            mouse_buttons: 0,
+            semantic_options: SemanticOptions::default(),
             last_snapshot: placeholder_snap,
+            frame_routes: Vec::new(),
+            next_snapshot_frame_idx: 1,
             graph: placeholder_graph,
             shared,
             watcher,
@@ -592,12 +609,14 @@ impl ChromeTab {
     ) -> Result<&PageSnapshot, CdpError> {
         let children = self.shared.child_frames.lock().await.clone();
         let active_dialog = self.shared.last_dialog.lock().await.clone();
-        let snap = collect_page_snapshot(
+        let (mut snap, routes) = collect_page_snapshot_with_routes(
             &self.cdp,
             &self.session_id,
             &children,
             self.generation,
             active_dialog,
+            &self.frame_routes,
+            &mut self.next_snapshot_frame_idx,
         )
         .await?;
         let main_status = {
@@ -620,12 +639,18 @@ impl ChromeTab {
                 })
                 .map(|e| e.status)
         };
+        snap.tab_id = self.id;
+        let changed_document =
+            self.frame_routes.first().map(|r| &r.loader_id) != routes.first().map(|r| &r.loader_id);
+        snap.doc_epoch = self.last_snapshot.doc_epoch + u64::from(changed_document);
+        self.semantic_options = options;
         let mut graph = SemanticGraph::from_snapshot(&snap, options);
         if let Some(status) = main_status {
             graph.set_page_health(farsite_semantic::classify_page_health(&snap, Some(status)));
         }
         self.graph = graph;
         self.last_snapshot = snap;
+        self.frame_routes = routes;
         Ok(&self.last_snapshot)
     }
 
@@ -633,14 +658,19 @@ impl ChromeTab {
     pub async fn wait_for_frames(&mut self, min_frames: usize, timeout: Duration) {
         let mut events = self.cdp.subscribe();
         let deadline = tokio::time::Instant::now() + timeout;
-        while self.shared.child_frames.lock().await.len() + 1 < min_frames {
+        loop {
+            if self.refresh_snapshot(self.semantic_options).await.is_ok()
+                && self.last_snapshot.frames.len() >= min_frames
+            {
+                return;
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
             match tokio::time::timeout(remaining, events.recv()).await {
                 Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                    tokio::task::yield_now().await;
+                    tokio::task::yield_now().await
                 }
                 _ => break,
             }
@@ -656,60 +686,16 @@ impl ChromeTab {
     }
 
     pub async fn eval_in_frame(&mut self, frame_id: u64, expression: &str) -> Result<String, CdpError> {
-        let oopif_sid = if frame_id == 0 {
-            Some(self.session_id.clone())
-        } else {
-            let children = self.shared.child_frames.lock().await;
-            children
-                .iter()
-                .find(|c| c.frame_idx == frame_id)
-                .map(|c| c.session_id.clone())
-        };
-        let (target_sid, eval_expr) = if let Some(sid) = oopif_sid {
-            (sid, expression.to_string())
-        } else {
-            let url_hint = self
-                .last_snapshot
-                .frames
-                .iter()
-                .find(|f| f.frame_id == frame_id)
-                .map(|f| f.url.clone())
-                .unwrap_or_default();
-            let u_json = serde_json::to_string(&url_hint).unwrap_or_else(|_| "\"\"".into());
-            let e_json = serde_json::to_string(expression).unwrap_or_else(|_| "\"\"".into());
-            (
-                self.session_id.clone(),
-                format!("globalThis.__farsiteEvalSameOriginFrame({u_json}, {e_json})"),
-            )
-        };
-        let res = self
-            .cdp
-            .send(
-                Some(&target_sid),
-                "Runtime.evaluate",
-                json!({
-                    "expression": eval_expr,
-                    "returnByValue": true,
-                    "awaitPromise": true
-                }),
-            )
-            .await?;
-        if let Some(exc) = res.get("exceptionDetails") {
-            return Err(CdpError::Protocol {
-                code: -1,
-                message: exc["text"].as_str().unwrap_or("JS exception").to_string(),
-            });
-        }
-        let val = &res["result"]["value"];
-        Ok(match val {
+        let route = self.resolve_frame_session(frame_id).await?;
+        let res = route.evaluate(&self.cdp, expression, true).await?;
+        Ok(match &res["result"]["value"] {
             Value::String(s) => s.clone(),
-            Value::Null => "null".to_string(),
             other => other.to_string(),
         })
     }
 
     pub async fn find_by_selector(
-        &self,
+        &mut self,
         selector: &str,
         xpath: bool,
         limit: usize,
@@ -717,61 +703,37 @@ impl ChromeTab {
         pierce_shadow: bool,
     ) -> Result<Value, CdpError> {
         let fid = frame_id.unwrap_or(0);
-        let oopif_sid = if fid == 0 {
-            Some(self.session_id.clone())
-        } else {
-            let children = self.shared.child_frames.lock().await;
-            children
-                .iter()
-                .find(|c| c.frame_idx == fid)
-                .map(|c| c.session_id.clone())
-        };
-        let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
-        let (target_sid, eval_expr) = if let Some(sid) = oopif_sid {
-            (
-                sid,
-                format!(
-                    "globalThis.__farsiteFindSelector({sel_json}, {xpath}, {limit}, {pierce_shadow})"
-                ),
-            )
-        } else {
-            let url_hint = self
-                .last_snapshot
-                .frames
-                .iter()
-                .find(|f| f.frame_id == fid)
-                .map(|f| f.url.clone())
-                .unwrap_or_default();
-            let u_json = serde_json::to_string(&url_hint).unwrap_or_else(|_| "\"\"".into());
-            (
-                self.session_id.clone(),
-                format!(
-                    "globalThis.__farsiteFindSelectorInFrame({u_json}, {sel_json}, {xpath}, {limit}, {pierce_shadow})"
-                ),
-            )
-        };
-        let res = self
-            .cdp
-            .send(
-                Some(&target_sid),
-                "Runtime.evaluate",
-                json!({
-                    "expression": eval_expr,
-                    "returnByValue": true
-                }),
-            )
-            .await?;
-        let raw = res["result"]["value"].as_str().unwrap_or("{\"hits\":[]}");
-        let mut parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({ "hits": [] }));
-        if let Some(arr) = parsed.get_mut("hits").and_then(Value::as_array_mut) {
-            let gen_id = self.generation;
-            let stride_base = fid.saturating_mul(crate::snapshot::FRAME_ID_STRIDE);
-            for item in arr {
-                let local_id = item["id"].as_u64().unwrap_or(0);
-                let global_id = stride_base + local_id;
-                item["ref"] = Value::String(SnapshotRef::new(gen_id, global_id).to_string());
+        let sel_json = json!(selector);
+        let raw = self.eval_in_frame(fid, &format!(
+            "globalThis.__farsiteFindSelector({sel_json}, {xpath}, {limit}, {pierce_shadow})"
+        )).await?;
+        let mut parsed: Value = serde_json::from_str(&raw).map_err(|e| CdpError::Protocol {
+            code: -1,
+            message: e.to_string(),
+        })?;
+        let previous_epoch = self.last_snapshot.doc_epoch;
+        self.refresh_snapshot(self.semantic_options).await?;
+        if let Some(hits) = parsed["hits"].as_array_mut() {
+            hits.retain_mut(|item| {
+                if previous_epoch != self.last_snapshot.doc_epoch {
+                    return false;
+                }
+                let Some(local) = item["id"].as_u64() else {
+                    return false;
+                };
+                let global = fid * crate::snapshot::FRAME_ID_STRIDE + local;
+                if !self
+                    .last_snapshot
+                    .nodes
+                    .iter()
+                    .any(|node| node.id == global)
+                {
+                    return false;
+                }
+                item["ref"] = json!(self.last_snapshot.node_ref(global).to_string());
                 item["frame_id"] = json!(fid);
-            }
+                true
+            });
         }
         Ok(parsed)
     }
@@ -820,6 +782,7 @@ impl ChromeTab {
             interceptor: Mutex::new(RouteInterceptor::from_rules(mocks)),
             dialog_policy: Mutex::new((DialogAction::Dismiss, None)),
             last_dialog: Mutex::new(None),
+            file_chooser_paths: Mutex::new(None),
             fetch_enabled: Mutex::new(false),
             fetch_response_enabled: Mutex::new(false),
             pending_popups: Mutex::new(Vec::new()),
@@ -834,6 +797,8 @@ impl ChromeTab {
             url: "about:blank".into(),
             title: String::new(),
             generation: 1,
+            tab_id: id,
+            doc_epoch: 0,
             viewport,
             frames: Vec::new(),
             nodes: Vec::new(),
@@ -856,7 +821,13 @@ impl ChromeTab {
             emulate_state: EmulateConfig::default(),
             viewport,
             generation: 1,
+            last_mouse_x: 0.0,
+            last_mouse_y: 0.0,
+            mouse_buttons: 0,
+            semantic_options: SemanticOptions::default(),
             last_snapshot: placeholder_snap,
+            frame_routes: Vec::new(),
+            next_snapshot_frame_idx: 1,
             graph: placeholder_graph,
             shared,
             watcher,
@@ -900,22 +871,25 @@ impl ChromeTab {
         Ok(tab)
     }
 
-    async fn resolve_frame_session(&self, frame_id: u64) -> (String, f32, f32) {
+    async fn resolve_frame_session(&self, frame_id: u64) -> Result<FrameRoute, CdpError> {
         if frame_id == 0 {
-            return (self.session_id.clone(), 0.0, 0.0);
+            return Ok(FrameRoute::main(&self.session_id));
         }
-        let offset = self
-            .last_snapshot
-            .frames
+        let route = self
+            .frame_routes
             .iter()
-            .find(|f| f.frame_id == frame_id)
-            .map(|f| (f.offset_x, f.offset_y))
-            .unwrap_or((0.0, 0.0));
-        let children = self.shared.child_frames.lock().await;
-        if let Some(c) = children.iter().find(|c| c.frame_idx == frame_id) {
-            return (c.session_id.clone(), offset.0, offset.1);
-        }
-        (self.session_id.clone(), 0.0, 0.0)
+            .find(|route| route.frame_idx == frame_id)
+            .ok_or_else(|| detached_frame(frame_id))?;
+        // Resolving the owner fails immediately for a detached in-process or remote frame.
+        route
+            .verify_document(&self.cdp)
+            .await
+            .map_err(|_| detached_frame(frame_id))?;
+        route
+            .transform(&self.cdp, &self.frame_routes)
+            .await
+            .map_err(|_| detached_frame(frame_id))?;
+        Ok(route.clone())
     }
 
     pub async fn eval(&mut self, expression: &str) -> Result<String, CdpError> {
@@ -1024,6 +998,7 @@ impl ChromeTab {
     }
 
     pub async fn close(self) {
+        let _ = self.configure_file_chooser(None).await;
         self.watcher.abort();
         let (method, params) = if self.owned_target {
             ("Target.closeTarget", json!({ "targetId": self.target_id }))

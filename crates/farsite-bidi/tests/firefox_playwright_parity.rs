@@ -72,8 +72,10 @@ async fn spawn_full_parity_bidi_server()
                             "iframe_rects": []
                         });
                         json!({ "type": "success", "result": { "type": "string", "value": snap.to_string() } })
-                    } else if expr.contains("__farsiteLocate") {
-                        let loc = json!({ "x": 70.0, "y": 50.0, "left": 20.0, "top": 30.0, "width": 100.0, "height": 40.0 });
+                    } else if expr.contains("__farsiteLocate")
+                        || expr.contains("__farsitePrepareAction")
+                    {
+                        let loc = json!({ "ok": true, "x": 70.0, "y": 50.0, "left": 20.0, "top": 30.0, "width": 100.0, "height": 40.0 });
                         json!({ "type": "success", "result": { "type": "string", "value": loc.to_string() } })
                     } else if expr.contains("__farsiteLastMutationAgeMs") {
                         json!({ "type": "success", "result": { "type": "number", "value": 100 } })
@@ -191,7 +193,13 @@ async fn firefox_tab_drives_bidi_actions_intercepts_dialogs_emulation_pdf_and_fo
     let _ = tab
         .act(
             btn_ref,
-            &ActionOp::Click,
+            &ActionOp::Click {
+                modifiers: vec![],
+                force: false,
+                trial: false,
+                button: None,
+                click_count: None,
+            },
             Duration::from_secs(2),
             SemanticOptions::default(),
         )

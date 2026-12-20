@@ -50,16 +50,15 @@ impl ChromeTab {
     ) -> Result<(Option<String>, Option<String>), ActionDiagnostic> {
         validate_target_in_snapshot(&self.last_snapshot, target)?;
         let (frame_id, local_id) = split_frame_node_id(target.node_id);
-        let (target_sid, _, _) = self.resolve_frame_session(frame_id).await;
-        let res = self
-            .cdp
-            .send(
-                Some(&target_sid),
-                "Runtime.evaluate",
-                json!({
-                    "expression": format!("globalThis.__farsiteGetHref({local_id})"),
-                    "returnByValue": true
-                }),
+        let route = self
+            .resolve_frame_session(frame_id)
+            .await
+            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+        let res = route
+            .evaluate(
+                &self.cdp,
+                &format!("globalThis.__farsiteGetHref({local_id})"),
+                true,
             )
             .await
             .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
@@ -395,21 +394,21 @@ impl ChromeTab {
     ) -> Result<Value, ActionDiagnostic> {
         let raw_node = validate_target_in_snapshot(&self.last_snapshot, target)?;
         let (_, local_id) = split_frame_node_id(target.node_id);
-        let (sid, _, _) = self.resolve_frame_session(raw_node.frame_id).await;
-        let res = self
-            .cdp
-            .send(
-                Some(&sid),
-                "Runtime.evaluate",
-                json!({
-                    "expression": farsite_runtime::inspect_node_js(local_id, styles, html),
-                    "returnByValue": true
-                }),
+        let route = self
+            .resolve_frame_session(raw_node.frame_id)
+            .await
+            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+        let res = route
+            .evaluate(
+                &self.cdp,
+                &farsite_runtime::inspect_node_js(local_id, styles, html),
+                true,
             )
             .await
             .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-        let mut parsed: Value = serde_json::from_str(res["result"]["value"].as_str().unwrap_or("{}"))
-            .unwrap_or_else(|_| json!({}));
+        let mut parsed: Value =
+            serde_json::from_str(res["result"]["value"].as_str().unwrap_or("{}"))
+                .unwrap_or_else(|_| json!({}));
         parsed["ref"] = Value::String(target.to_string());
         if !listeners && let Some(obj) = parsed.as_object_mut() {
             obj.remove("listeners");

@@ -88,6 +88,19 @@ pub(super) fn spawn_bidi_watcher(
             }
 
             match ev.method.as_str() {
+                "input.fileDialogOpened" => {
+                    let armed = shared.file_chooser_paths.lock().await;
+                    if let (Some(files), Some(id)) =
+                        (armed.as_ref(), ev.params["element"]["sharedId"].as_str())
+                    {
+                        let _ = bidi
+                            .send(
+                                "input.setFiles",
+                                json!({"context":ctx, "element":{"sharedId":id}, "files":files}),
+                            )
+                            .await;
+                    }
+                }
                 "network.beforeRequestSent" => {
                     shared.in_flight.fetch_add(1, Ordering::SeqCst);
                     let req_id = ev.params["request"]["request"]

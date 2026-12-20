@@ -14,6 +14,8 @@ pub struct BidiFrameRef {
     pub frame_idx: u64,
     pub context_id: String,
     pub url: String,
+    pub parent_idx: u64,
+    pub owner_node_id: Option<u64>,
 }
 
 /// Register the shared preload observer script across all Firefox realms in `context_id`.
@@ -61,67 +63,135 @@ pub async fn collect_bidi_snapshot(
     generation: u64,
     active_dialog: Option<String>,
 ) -> Result<(PageSnapshot, Vec<BidiFrameRef>), BidiError> {
+    let (snapshot, routes, _) = collect_bidi_snapshot_with_routes(
+        bidi,
+        root_context,
+        generation,
+        active_dialog,
+        &[],
+        &mut 1,
+    )
+    .await?;
+    Ok((snapshot, routes))
+}
+
+pub(crate) async fn collect_bidi_snapshot_with_routes(
+    bidi: &BidiConnection,
+    root_context: &str,
+    generation: u64,
+    active_dialog: Option<String>,
+    previous: &[BidiFrameRef],
+    next_idx: &mut u64,
+) -> Result<(PageSnapshot, Vec<BidiFrameRef>, String), BidiError> {
     ensure_preload_in_context(bidi, root_context).await?;
-    let main_payload = eval_context_snapshot(bidi, root_context, 0, 0.0, 0.0, generation, 0).await?;
-
-    let mut children = Vec::new();
-    let mut child_refs = Vec::new();
-
-    if let Ok(tree) = bidi
-        .send(
-            "browsingContext.getTree",
-            json!({ "root": root_context, "maxDepth": 3 }),
-        )
-        .await
-    {
-        let mut child_contexts = Vec::new();
-        if let Some(ctxs) = tree["contexts"].as_array() {
-            for c in ctxs {
-                collect_child_contexts(c, root_context, &mut child_contexts);
-            }
+    let (main_payload, main_realm) =
+        eval_context_snapshot(bidi, root_context, 0, 0.0, 0.0, generation, 0).await?;
+    let mut children: Vec<(u64, f32, f32, FrameSnapshotPayload)> = Vec::new();
+    let mut child_refs: Vec<BidiFrameRef> = Vec::new();
+    let tree = bidi
+        .send("browsingContext.getTree", json!({"root":root_context}))
+        .await?;
+    let mut child_contexts = Vec::new();
+    if let Some(contexts) = tree["contexts"].as_array() {
+        for context in contexts {
+            collect_child_contexts(context, root_context, root_context, &mut child_contexts);
         }
-
-        for (i, (child_ctx, child_url)) in child_contexts.into_iter().enumerate() {
-            let fidx = (i + 1) as u64;
-            let (ox, oy) = match_iframe_offset(&main_payload.iframe_rects, &child_url);
-            if ensure_preload_in_context(bidi, &child_ctx).await.is_err() {
+    }
+    for (child_ctx, child_url, parent_ctx) in child_contexts {
+        let parent_idx = if parent_ctx == root_context {
+            0
+        } else {
+            let Some(parent) = child_refs.iter().find(|c| c.context_id == parent_ctx) else {
                 continue;
-            }
-            let id_base = fidx * FRAME_ID_STRIDE;
-            let Ok(c_payload) =
-                eval_context_snapshot(bidi, &child_ctx, fidx, ox, oy, generation, id_base).await
+            };
+            parent.frame_idx
+        };
+        let fidx = previous
+            .iter()
+            .find(|c| c.context_id == child_ctx)
+            .map(|c| c.frame_idx)
+            .unwrap_or_else(|| {
+                let id = *next_idx;
+                *next_idx += 1;
+                id
+            });
+        if ensure_preload_in_context(bidi, &child_ctx).await.is_err() {
+            continue;
+        }
+        let parent_payload = if parent_idx == 0 {
+            &main_payload
+        } else {
+            let Some((_, _, _, parent)) = children.iter().find(|(id, _, _, _)| *id == parent_idx)
             else {
                 continue;
             };
-            child_refs.push(BidiFrameRef {
-                frame_idx: fidx,
-                context_id: child_ctx,
-                url: c_payload.url.clone(),
-            });
-            children.push((fidx, ox, oy, c_payload));
-        }
+            parent
+        };
+        let (ox, oy) = match_iframe_offset(&parent_payload.iframe_rects, &child_url);
+        let Ok((mut payload, _)) = eval_context_snapshot(
+            bidi,
+            &child_ctx,
+            fidx,
+            ox,
+            oy,
+            generation,
+            fidx * FRAME_ID_STRIDE,
+        )
+        .await
+        else {
+            continue;
+        };
+        payload.parent_frame_id = Some(parent_idx);
+        let owner_node_id = parent_payload
+            .iframe_rects
+            .iter()
+            .find(|rect| rect.frame_path.is_some() && rect.frame_path == payload.frame_path)
+            .and_then(|rect| rect.owner_node_id);
+        payload.owner_node_id = owner_node_id;
+        child_refs.push(BidiFrameRef {
+            frame_idx: fidx,
+            context_id: child_ctx,
+            url: payload.url.clone(),
+            parent_idx,
+            owner_node_id,
+        });
+        children.push((fidx, ox, oy, payload));
     }
-
-    let snap = stitch_page_snapshot(
+    let mut snap = stitch_page_snapshot(
         EngineKind::Firefox,
         main_payload,
         children,
         generation,
         active_dialog,
     );
-    Ok((snap, child_refs))
+    snap.frames.retain(|frame| {
+        frame.frame_id == 0
+            || child_refs
+                .iter()
+                .any(|child| child.frame_idx == frame.frame_id)
+    });
+    Ok((snap, child_refs, main_realm))
 }
 
-fn collect_child_contexts(node: &Value, root_id: &str, out: &mut Vec<(String, String)>) {
-    if let Some(id) = node["context"].as_str()
-        && id != root_id
-    {
-        let url = node["url"].as_str().unwrap_or("").to_string();
-        out.push((id.to_string(), url));
+fn collect_child_contexts(
+    node: &Value,
+    root_id: &str,
+    parent_id: &str,
+    out: &mut Vec<(String, String, String)>,
+) {
+    let Some(id) = node["context"].as_str() else {
+        return;
+    };
+    if id != root_id {
+        out.push((
+            id.to_string(),
+            node["url"].as_str().unwrap_or("").to_string(),
+            parent_id.to_string(),
+        ));
     }
     if let Some(children) = node["children"].as_array() {
         for child in children {
-            collect_child_contexts(child, root_id, out);
+            collect_child_contexts(child, root_id, id, out);
         }
     }
 }
@@ -134,7 +204,7 @@ async fn eval_context_snapshot(
     offset_y: f32,
     generation: u64,
     id_base: u64,
-) -> Result<FrameSnapshotPayload, BidiError> {
+) -> Result<(FrameSnapshotPayload, String), BidiError> {
     let expr = collect_snapshot_expr(frame_id, offset_x, offset_y, generation, id_base);
     let res = bidi
         .send(
@@ -151,10 +221,14 @@ async fn eval_context_snapshot(
         error: "invalid_result".into(),
         message: format!("snapshot eval returned non-string: {res}"),
     })?;
-    decode_frame_snapshot(raw).map_err(|message| BidiError::Protocol {
+    let payload = decode_frame_snapshot(raw).map_err(|message| BidiError::Protocol {
         error: "decode_error".into(),
         message,
-    })
+    })?;
+    Ok((
+        payload,
+        res["realm"].as_str().unwrap_or_default().to_string(),
+    ))
 }
 
 #[cfg(test)]
@@ -173,12 +247,20 @@ mod tests {
             ]
         });
         let mut out = Vec::new();
-        collect_child_contexts(&tree, "root", &mut out);
+        collect_child_contexts(&tree, "root", "root", &mut out);
         assert_eq!(
             out,
             vec![
-                ("child-1".to_string(), "https://a.test/frame".to_string()),
-                ("grand-1".to_string(), "https://b.test/inner".to_string()),
+                (
+                    "child-1".to_string(),
+                    "https://a.test/frame".to_string(),
+                    "root".to_string()
+                ),
+                (
+                    "grand-1".to_string(),
+                    "https://b.test/inner".to_string(),
+                    "child-1".to_string()
+                ),
             ]
         );
     }

@@ -120,7 +120,13 @@ async fn chrome_event_driven_settling_and_isolated_browser_context_forks() {
     .r#ref;
     tab.act(
         load_ref,
-        &ActionOp::Click,
+        &ActionOp::Click {
+            modifiers: vec![],
+            force: false,
+            trial: false,
+            button: None,
+            click_count: None,
+        },
         Duration::from_secs(4),
         SemanticOptions::default(),
     )
