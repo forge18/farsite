@@ -1,7 +1,5 @@
 //! Prevent modern controls, top-layer regions, and frame-qualified find results from being lost.
-mod common;
-
-use common::{node, snapshot};
+use crate::common::{node, snapshot};
 use farsite_proto::{FindQuery, RegionKind, SnapshotRef, WcagLevel};
 use farsite_semantic::{SemanticGraph, SemanticOptions, audit_snapshot, find_targets};
 

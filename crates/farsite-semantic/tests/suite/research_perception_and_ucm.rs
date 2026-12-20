@@ -1,5 +1,4 @@
-mod common;
-use common::{node, snapshot};
+use crate::common::{node, snapshot};
 use farsite_proto::{DiagnosticCode, ExtractFormat, FindQuery, IpcResponse, NodeState, RegionKind, SnapshotRef};
 use farsite_semantic::{
     MASKED_PLACEHOLDER, SemanticGraph, SemanticOptions, extract_region,

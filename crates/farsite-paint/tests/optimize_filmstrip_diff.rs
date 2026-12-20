@@ -1,6 +1,8 @@
+//! Rendering, image comparison, and annotation pixel contracts.
+
 use farsite_paint::{
-    RenderedFrame, compose_filmstrip, decode_image_to_frame, diff_frames,
-    frames_differ_significantly, optimize_frame,
+    AnnotationTarget, RenderedFrame, annotate_frame, compose_filmstrip, decode_image_to_frame,
+    diff_frames, encode_png, frames_differ_significantly, optimize_frame,
 };
 use farsite_proto::{Rect, ShotFormat, SnapshotRef};
 
@@ -142,4 +144,19 @@ fn encodes_pure_rgba_frames_as_pdf() {
         assert!(bytes.ends_with(b"%%EOF\n"));
         assert!(bytes.windows(5).any(|w| w == b"/Page"));
     }
+}
+
+#[test]
+fn annotated_shot_stamps_bounding_boxes_and_ref_badges() {
+    let targets = [
+        AnnotationTarget { r#ref: SnapshotRef::new(1, 1), rect: Rect { x: 40.0, y: 40.0, width: 100.0, height: 40.0 }, occluded: false },
+        AnnotationTarget { r#ref: SnapshotRef::new(1, 2), rect: Rect { x: 40.0, y: 100.0, width: 100.0, height: 40.0 }, occluded: true },
+    ];
+    let baseline = RenderedFrame { width: 200, height: 200, rgba: vec![255; 200 * 200 * 4] };
+    let mut annotated = baseline.clone();
+    annotate_frame(&mut annotated, &targets);
+    assert_ne!(baseline.rgba, annotated.rgba);
+    assert!(annotated.rgba.chunks_exact(4).any(|p| p == [37, 99, 235, 255]));
+    assert!(annotated.rgba.chunks_exact(4).any(|p| p == [220, 38, 38, 255]));
+    assert!(encode_png(&annotated).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
 }
