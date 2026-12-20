@@ -67,6 +67,7 @@ pub(crate) fn check_request_guardrail(req: &farsite_proto::IpcRequest) -> Option
         IpcCommand::Extract { out, .. } => out.is_none(),
         IpcCommand::Collect { out, .. } => out.is_none(),
         IpcCommand::Cassette { op } => matches!(op, CassetteOp::Status),
+        IpcCommand::Extension { op } => matches!(op, farsite_proto::ExtensionOp::List),
         IpcCommand::Find(query) => query.adaptive_key.is_none(),
         IpcCommand::Assert { op, .. } => {
             let mut op = op;

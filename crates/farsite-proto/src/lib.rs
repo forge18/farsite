@@ -847,6 +847,22 @@ pub struct BatchStepOptions {
     pub save_as: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ExtensionOp {
+    List,
+    Eval {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        expr: String,
+    },
+    OpenPopup {
+        extension_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1001,6 +1017,9 @@ pub enum IpcCommand {
     WorkerEval {
         worker_id: String,
         expr: String,
+    },
+    Extension {
+        op: ExtensionOp,
     },
     Storage {
         scope: StorageScope,

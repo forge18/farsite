@@ -212,6 +212,7 @@ impl ResolvedProfile {
 
     pub fn to_emulate_config(&self) -> EmulateConfig {
         EmulateConfig {
+            device: None,
             viewport: Some(self.viewport),
             dpr: Some(self.dpr),
             is_mobile: Some(self.is_mobile),

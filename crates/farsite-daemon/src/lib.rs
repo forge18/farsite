@@ -28,6 +28,7 @@ pub mod ipc;
 pub mod js_shims;
 pub mod listen;
 pub mod middleware;
+pub mod mtls_proxy;
 pub mod page_audit;
 pub mod profiles;
 pub mod recipes;

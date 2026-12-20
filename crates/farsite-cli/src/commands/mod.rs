@@ -472,6 +472,11 @@ pub enum Commands {
     Workers,
     /// Evaluate JavaScript in a worker
     WorkerEval { worker_id: String, expr: String },
+    /// Inspect, evaluate in, or open popups for loaded Chrome MV3 extensions (`extension list|eval|open-popup`)
+    Extension {
+        #[command(subcommand)]
+        op: ExtensionSubcommand,
+    },
     /// Application panel: inspect, set, or clear cookies and Web Storage
     Storage {
         #[arg(value_enum)]
@@ -603,6 +608,9 @@ pub enum Commands {
         #[arg(long)]
         scrub_pii: bool,
     },
+    /// Replay a HAR 1.2 archive directly into session mocks (alias for `net replay-har`)
+    #[command(name = "har-replay")]
+    HarReplay(Box<HarReplayArgs>),
     /// Deterministic virtual clock (`clock freeze|set|fast-forward|pending|next|resume`)
     Clock {
         #[command(subcommand)]
@@ -760,6 +768,17 @@ pub struct TailArgs {
     /// Maximum events to return (default 100)
     #[arg(long)]
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+pub struct HarReplayArgs {
+    pub path: String,
+    #[arg(long = "ignore-params", value_delimiter = ',')]
+    pub ignore_params: Vec<String>,
+    #[arg(long)]
+    pub scrub_pii: bool,
+    #[arg(long)]
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
