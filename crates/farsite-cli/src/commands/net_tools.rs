@@ -255,6 +255,7 @@ pub enum SwSubcommand {
     },
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 pub enum NetSubcommand {
     List,
