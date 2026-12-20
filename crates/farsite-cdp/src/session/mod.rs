@@ -152,6 +152,8 @@ pub struct ChromeTab {
     last_snapshot: PageSnapshot,
     frame_routes: Vec<FrameRoute>,
     next_snapshot_frame_idx: u64,
+    cached_snapshot_key: Option<String>,
+    cached_snapshot_generation: u64,
     graph: SemanticGraph,
     shared: Arc<SharedTabState>,
     watcher: JoinHandle<()>,
@@ -356,6 +358,8 @@ impl ChromeTab {
             last_snapshot: placeholder_snap,
             frame_routes: Vec::new(),
             next_snapshot_frame_idx: 1,
+            cached_snapshot_key: None,
+            cached_snapshot_generation: 0,
             graph: placeholder_graph,
             shared,
             watcher,
@@ -559,7 +563,11 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), CdpError> {
-        let _ = self.capture_origins().await;
+        let prev_origin = farsite_runtime::url_origin(&self.last_snapshot.url);
+        let next_origin = farsite_runtime::url_origin(url);
+        if !prev_origin.is_empty() && prev_origin != next_origin {
+            let _ = self.capture_origins().await;
+        }
         let navigation = async {
             if let Err(reason) = self.shared.http_policy.lock().await.check("GET", url) {
                 return Err(CdpError::Protocol {
@@ -599,7 +607,6 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), CdpError> {
-        let _ = self.capture_origins().await;
         let hist = self
             .cdp
             .send(Some(&self.session_id), "Page.getNavigationHistory", json!({}))
@@ -615,7 +622,16 @@ impl ChromeTab {
                 message: "no previous history entry".into(),
             });
         }
-        let prev_id = entries[(idx - 1) as usize]["id"].as_i64().unwrap_or(0);
+        let target_entry = &entries[(idx - 1) as usize];
+        let prev_origin = farsite_runtime::url_origin(&self.last_snapshot.url);
+        let next_origin = target_entry["url"]
+            .as_str()
+            .map(farsite_runtime::url_origin)
+            .unwrap_or_default();
+        if !prev_origin.is_empty() && prev_origin != next_origin {
+            let _ = self.capture_origins().await;
+        }
+        let prev_id = target_entry["id"].as_i64().unwrap_or(0);
         self.cdp
             .send(
                 Some(&self.session_id),
@@ -635,7 +651,6 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), CdpError> {
-        let _ = self.capture_origins().await;
         let hist = self
             .cdp
             .send(Some(&self.session_id), "Page.getNavigationHistory", json!({}))
@@ -651,7 +666,16 @@ impl ChromeTab {
                 message: "no forward history entry".into(),
             });
         }
-        let next_id = entries[(idx + 1) as usize]["id"].as_i64().unwrap_or(0);
+        let target_entry = &entries[(idx + 1) as usize];
+        let prev_origin = farsite_runtime::url_origin(&self.last_snapshot.url);
+        let next_origin = target_entry["url"]
+            .as_str()
+            .map(farsite_runtime::url_origin)
+            .unwrap_or_default();
+        if !prev_origin.is_empty() && prev_origin != next_origin {
+            let _ = self.capture_origins().await;
+        }
+        let next_id = target_entry["id"].as_i64().unwrap_or(0);
         self.cdp
             .send(
                 Some(&self.session_id),
@@ -671,7 +695,6 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), CdpError> {
-        let _ = self.capture_origins().await;
         self.cdp
             .send(Some(&self.session_id), "Page.reload", json!({}))
             .await?;
@@ -789,13 +812,46 @@ impl ChromeTab {
         }
     }
 
+    /// Reuse the cached snapshot and [`SemanticGraph`] on read-only inspect calls when the
+    /// single-frame document state (`docToken`, `domVersion`, viewport, scroll, dialog, options)
+    /// is unchanged since the last collection.
+    pub async fn refresh_snapshot_if_changed(
+        &mut self,
+        options: SemanticOptions,
+    ) -> Result<&PageSnapshot, CdpError> {
+        if self.semantic_options == options
+            && self.cached_snapshot_generation == self.generation
+            && self.frame_routes.len() <= 1
+            && let Some(expected) = self.cached_snapshot_key.as_deref()
+            && self.shared.child_frames.lock().await.is_empty()
+            && self.shared.last_dialog.lock().await.as_deref()
+                == self.last_snapshot.active_dialog.as_deref()
+            && let Ok(res) = self
+                .cdp
+                .send_with_timeout(
+                    Some(&self.session_id),
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "typeof globalThis.__farsiteSnapshotState === 'function' ? globalThis.__farsiteSnapshotState() : ''",
+                        "returnByValue": true
+                    }),
+                    Duration::from_secs(2),
+                )
+                .await
+            && res["result"]["value"].as_str() == Some(expected)
+        {
+            return Ok(&self.last_snapshot);
+        }
+        self.refresh_snapshot(options).await
+    }
+
     pub async fn refresh_snapshot(
         &mut self,
         options: SemanticOptions,
     ) -> Result<&PageSnapshot, CdpError> {
         let children = self.shared.child_frames.lock().await.clone();
         let active_dialog = self.shared.last_dialog.lock().await.clone();
-        let (mut snap, routes) = {
+        let (mut snap, routes, snapshot_key) = {
             let mut attempts = 0;
             loop {
                 match Box::pin(collect_page_snapshot_with_routes(
@@ -865,6 +921,12 @@ impl ChromeTab {
                     .filter(|id| !id.is_empty()),
             );
         }
+        self.cached_snapshot_key = if routes.len() <= 1 && children.is_empty() {
+            snapshot_key
+        } else {
+            None
+        };
+        self.cached_snapshot_generation = self.generation;
         self.frame_routes = routes;
         self.finish_storage_restore().await?;
         Ok(&self.last_snapshot)
@@ -1080,6 +1142,8 @@ impl ChromeTab {
             last_snapshot: placeholder_snap,
             frame_routes: Vec::new(),
             next_snapshot_frame_idx: 1,
+            cached_snapshot_key: None,
+            cached_snapshot_generation: 0,
             graph: placeholder_graph,
             shared,
             watcher,

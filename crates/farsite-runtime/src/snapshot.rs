@@ -24,6 +24,8 @@ pub struct FrameSnapshotPayload {
     pub parent_frame_id: Option<u64>,
     #[serde(default)]
     pub owner_node_id: Option<u64>,
+    #[serde(default)]
+    pub snapshot_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
