@@ -45,7 +45,9 @@ impl WebKitHost {
             return Ok(client.clone());
         }
         if let Some(ref c) = self.client {
-            return Ok(c.clone());
+            let isolated = c.isolated();
+            session.webkit_external = Some((isolated.base_url().to_string(), isolated.clone()));
+            return Ok(isolated);
         }
         let proc = WebKitProcess::launch(WebKitLaunchOptions {
             viewport,
@@ -59,7 +61,9 @@ impl WebKitHost {
             .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
         self.process = Some(proc);
         self.client = Some(client.clone());
-        Ok(client)
+        let isolated = client.isolated();
+        session.webkit_external = Some((isolated.base_url().to_string(), isolated.clone()));
+        Ok(isolated)
     }
 
     pub fn shutdown(&mut self) {

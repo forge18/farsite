@@ -37,6 +37,10 @@ pub enum PopupTarget {
         ctx_id: String,
         attached: bool,
     },
+    WebKit {
+        source_tab_id: u64,
+        proxy_id: String,
+    },
 }
 
 /// Outcome of executing a single action through [`EngineTab::act`].

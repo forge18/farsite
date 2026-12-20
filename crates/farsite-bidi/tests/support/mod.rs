@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use farsite_bidi::{BidiConnection, FirefoxStorageState, FirefoxTab};
 use farsite_net::MockRule;
 use farsite_proto::HttpPolicy;
