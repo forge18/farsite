@@ -10,7 +10,6 @@ workspace = true
 
 [features]
 default = []
-live-chrome = ["farsite-cdp/live-chrome"]
 live-firefox = ["farsite-bidi/live-firefox"]
 live-webkit = ["farsite-webkit/live-webkit"]
 

@@ -1,4 +1,3 @@
-#![cfg(feature = "live-chrome")]
 
 mod live_suite;
 

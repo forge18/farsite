@@ -1,4 +1,3 @@
-#![cfg(feature = "live-chrome")]
 
 use crate::chrome_pool::pooled_chrome;
 use farsite_cdp::ChromeTab;
