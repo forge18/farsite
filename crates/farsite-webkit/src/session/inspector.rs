@@ -1,4 +1,4 @@
-use super::{WebKitStorageState, WebKitTab, bootstrap_script};
+use super::{WebKitTab, bootstrap_script};
 use crate::inspector::Page;
 use crate::pipe::transport;
 use crate::transport::WebKitError;
@@ -13,22 +13,73 @@ use std::sync::Arc;
 use std::time::Duration;
 
 impl WebKitTab {
-    pub(super) fn native_page(&self) -> Result<&Arc<Page>, WebKitError> {
+    pub(super) fn inspector_page(&self) -> Result<&Arc<Page>, WebKitError> {
         self.page
             .as_ref()
             .ok_or_else(|| transport("operation requires the WebKit inspector backend"))
     }
 
-    pub(super) async fn native_eval(
+    pub async fn raw_inspector(&self, method: &str, params: Value) -> Result<Value, WebKitError> {
+        let page = self.inspector_page()?;
+        if method.starts_with("Playwright.") {
+            page.pipe.root(method, params).await
+        } else if ["Emulation.", "Dialog.", "Target.", "Input."]
+            .iter()
+            .any(|prefix| method.starts_with(prefix))
+        {
+            page.proxy(method, params).await
+        } else {
+            page.target(method, params).await
+        }
+    }
+
+    pub async fn set_show_paint_rects(&self, enabled: bool) -> Result<(), WebKitError> {
+        self.inspector_page()?
+            .target("Page.setShowPaintRects", json!({"result":enabled}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_workers(&self) -> Vec<Value> {
+        self.page
+            .as_ref()
+            .map(|p| p.list_workers())
+            .unwrap_or_default()
+    }
+
+    pub async fn eval_in_worker(
+        &self,
+        worker_id: &str,
+        expression: &str,
+    ) -> Result<String, WebKitError> {
+        self.inspector_page()?
+            .eval_worker(worker_id, expression)
+            .await
+    }
+
+    pub async fn eval_worker(
+        &self,
+        worker_id: &str,
+        expression: &str,
+    ) -> Result<String, WebKitError> {
+        self.eval_in_worker(worker_id, expression).await
+    }
+
+    pub(super) async fn inspector_eval(
         page: &Page,
         expression: &str,
-        context: Option<i64>,
+        context: Option<(&str, i64)>,
     ) -> Result<String, WebKitError> {
         let expr = json!(expression);
         let wrapper = format!(
             "(()=>{{const stringify=r=>{{if(r===undefined)return 'undefined';if(typeof r==='string')return r;try{{return JSON.stringify(r)}}catch(_){{return String(r)}}}};const r=(0,eval)({expr});return r&&typeof r.then==='function'?r.then(stringify):stringify(r)}})()"
         );
-        let value = page.evaluate(&wrapper, context, true).await?;
+        let value = if let Some((target, context)) = context {
+            page.evaluate_on_target(target, &wrapper, Some(context), true)
+                .await?
+        } else {
+            page.evaluate(&wrapper, None, true).await?
+        };
         Ok(value
             .as_str()
             .map(str::to_string)
@@ -36,37 +87,16 @@ impl WebKitTab {
     }
 
     pub(super) async fn update_bootstrap(&self) -> Result<(), WebKitError> {
-        let page = self.native_page()?;
-        let source = bootstrap_script(&self.init_scripts);
-        page.state.lock().unwrap().settings.bootstrap = source.clone();
-        page.target("Page.setBootstrapScript", json!({"source":source}))
-            .await?;
-        Ok(())
-    }
-
-    pub(super) async fn set_storage_bootstrap(
-        &self,
-        storage: &WebKitStorageState,
-    ) -> Result<(), WebKitError> {
-        let page = self.native_page()?;
-        let origin = json!(storage.origin);
-        let local = json!(storage.local_storage);
-        let session = json!(storage.session_storage);
-        let source = format!(
-            "if(location.origin==={origin}){{for(const [k,v] of Object.entries({local}))localStorage.setItem(k,v);for(const [k,v] of Object.entries({session}))sessionStorage.setItem(k,v);}}\n{}",
-            bootstrap_script(&self.init_scripts)
-        );
-        page.state.lock().unwrap().settings.bootstrap = source.clone();
-        page.target("Page.setBootstrapScript", json!({"source":source}))
-            .await?;
-        Ok(())
+        let page = self.inspector_page()?;
+        page.state.lock().unwrap().settings.bootstrap = bootstrap_script(&self.init_scripts);
+        page.install_bootstrap().await
     }
 
     pub(super) async fn wait_for_navigation(
         &self,
         loader: Option<&str>,
     ) -> Result<(), WebKitError> {
-        let page = self.native_page()?;
+        let page = self.inspector_page()?;
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 {
@@ -88,6 +118,9 @@ impl WebKitTab {
                     && let Ok(ready) = page.evaluate("document.readyState", None, true).await
                     && ready == "complete"
                 {
+                    if let Some(url) = tree["frameTree"]["frame"]["url"].as_str() {
+                        page.state.lock().unwrap().document_url = url.to_string();
+                    }
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -98,7 +131,8 @@ impl WebKitTab {
     }
 
     pub(super) async fn history_navigation(&self, method: &str) -> Result<(), WebKitError> {
-        let page = self.native_page()?;
+        let page = self.inspector_page()?;
+        let _ = page.capture_origins().await;
         self.update_bootstrap().await?;
         let before =
             page.target("Page.getResourceTree", json!({})).await?["frameTree"]["frame"].clone();
@@ -118,18 +152,28 @@ impl WebKitTab {
         .map_err(|_| transport("WebKit history navigation did not settle"))?
     }
 
-    pub(super) async fn frame_context(&self, frame: u64) -> Result<i64, WebKitError> {
-        let page = self.native_page()?;
-        let state = page.state.lock().unwrap();
-        let frame_id = state
+    pub(super) async fn frame_context(&self, frame: u64) -> Result<(String, i64), WebKitError> {
+        let page = self.inspector_page()?;
+        let wire_id = page
+            .state
+            .lock()
+            .unwrap()
             .frame_ids
             .iter()
             .find(|(_, id)| **id == frame)
-            .map(|(id, _)| id);
-        frame_id
-            .and_then(|id| state.contexts.get(&(state.target.clone(), id.clone())))
-            .copied()
-            .ok_or_else(|| transport(format!("frame {frame} has no execution context")))
+            .map(|(id, _)| id.clone())
+            .ok_or_else(|| transport(format!("unknown frame {frame}")))?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let changed = page.changed.notified();
+                if let Some(context) = page.state.lock().unwrap().context_for_frame(&wire_id) {
+                    return context;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .map_err(|_| transport(format!("frame {frame} has no execution context")))
     }
 
     pub(super) async fn eval_node(
@@ -156,11 +200,12 @@ impl WebKitTab {
         }
     }
 
-    pub(super) async fn refresh_native_snapshot(
+    pub(super) async fn refresh_inspector_snapshot(
         &mut self,
         opts: SemanticOptions,
     ) -> Result<&PageSnapshot, WebKitError> {
-        let page = self.native_page()?.clone();
+        let page = self.inspector_page()?.clone();
+        page.finish_storage_restore().await?;
         let next = self.generation + 1;
         let raw = page
             .evaluate(&collect_snapshot_expr(0, 0.0, 0.0, next, 0), None, true)
@@ -174,18 +219,29 @@ impl WebKitTab {
         let mut children = Vec::new();
         let mut frames = Vec::new();
         collect_frames(&tree["frameTree"], &mut frames);
+        let frame_targets = page.state.lock().unwrap().frame_targets.clone();
+        for target in frame_targets {
+            if let Ok(tree) = page
+                .pipe
+                .target(&page.id, &target, "Page.getResourceTree", json!({}))
+                .await
+            {
+                add_frame(&tree["frameTree"]["frame"], &mut frames);
+                collect_frames(&tree["frameTree"], &mut frames);
+            }
+        }
+
         for (wire_id, url, parent) in frames {
             let (id, context) = {
                 let mut state = page.state.lock().unwrap();
                 let next_id = state.frame_ids.values().max().copied().unwrap_or(0) + 1;
                 let id = *state.frame_ids.entry(wire_id.clone()).or_insert(next_id);
-                let context = state
-                    .contexts
-                    .get(&(state.target.clone(), wire_id))
-                    .copied();
+                let context = state.context_for_frame(&wire_id);
                 (id, context)
             };
-            let Some(context) = context else { continue };
+            let Some((target, context)) = context else {
+                continue;
+            };
             let rects = if let Some(parent) = parent.as_ref() {
                 children
                     .iter()
@@ -207,7 +263,9 @@ impl WebKitTab {
             };
             let (x, y) = match_iframe_offset(rects, &url);
             let expr = collect_snapshot_expr(id, x, y, next, id * FRAME_ID_STRIDE);
-            if let Ok(raw) = page.evaluate(&expr, Some(context), true).await
+            if let Ok(raw) = page
+                .evaluate_on_target(&target, &expr, Some(context), true)
+                .await
                 && let Some(raw) = raw.as_str()
                 && let Ok(payload) = decode_frame_snapshot(raw)
             {
@@ -233,7 +291,7 @@ impl WebKitTab {
 
     /// Adopt a popup discovered by drain_popups in the same browser context.
     pub async fn adopt_popup(&self, id: u64, proxy_id: &str) -> Result<Self, WebKitError> {
-        let parent = self.native_page()?;
+        let parent = self.inspector_page()?;
         let page = self
             .client
             .inspector
@@ -273,7 +331,7 @@ impl WebKitTab {
     }
 
     pub async fn file_chooser(&mut self, op: &FileChooserOp) -> Result<Value, WebKitError> {
-        let page = self.native_page()?;
+        let page = self.inspector_page()?;
         let chooser = page.state.lock().unwrap().chooser.clone();
         match op {
             FileChooserOp::Status => Ok(json!({"pending":chooser.is_some()})),
@@ -302,15 +360,20 @@ impl WebKitTab {
 fn collect_frames(tree: &Value, frames: &mut Vec<(String, String, Option<String>)>) {
     if let Some(children) = tree["childFrames"].as_array() {
         for child in children {
-            let frame = &child["frame"];
-            if let Some(id) = frame["id"].as_str() {
-                frames.push((
-                    id.to_string(),
-                    frame["url"].as_str().unwrap_or("").to_string(),
-                    frame["parentId"].as_str().map(str::to_string),
-                ));
-            }
+            add_frame(&child["frame"], frames);
             collect_frames(child, frames);
         }
+    }
+}
+
+fn add_frame(frame: &Value, frames: &mut Vec<(String, String, Option<String>)>) {
+    if let Some(id) = frame["id"].as_str()
+        && !frames.iter().any(|(existing, _, _)| existing == id)
+    {
+        frames.push((
+            id.to_string(),
+            frame["url"].as_str().unwrap_or("").to_string(),
+            frame["parentId"].as_str().map(str::to_string),
+        ));
     }
 }

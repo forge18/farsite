@@ -1,8 +1,8 @@
 use super::{Page, events::headers_object};
-use crate::session::WebKitNetworkEntry;
+use crate::{pipe::transport, session::WebKitNetworkEntry, transport::WebKitError};
 use base64::Engine;
-use farsite_net::RouteInterceptor;
-use farsite_proto::{InterceptAction, InterceptStage};
+use farsite_net::{MockRule, RouteInterceptor};
+use farsite_proto::{HttpPolicy, InterceptAction, InterceptStage};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -15,40 +15,170 @@ pub(super) fn headers(value: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-fn needs_upstream(rule: &farsite_net::MockRule) -> bool {
-    rule.patch_json.is_some() || (rule.replace_body.is_none() && rule.body.is_empty())
+pub(super) fn merge_headers(headers: &mut Vec<(String, String)>, additions: &[(String, String)]) {
+    headers.retain(|(k, _)| {
+        !additions
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(k))
+    });
+    headers.extend_from_slice(additions);
+}
+
+fn needs_upstream(rule: &MockRule) -> bool {
+    let headers_or_status = rule.status_override.is_some() || !rule.extra_headers.is_empty();
+    match rule.action {
+        InterceptAction::Abort => true,
+        InterceptAction::Continue => headers_or_status,
+        InterceptAction::Fulfill => {
+            rule.patch_json.is_some()
+                || (rule.replace_body.is_none() && rule.body.is_empty() && headers_or_status)
+        }
+    }
 }
 
 pub(super) fn response_patterns(routes: &RouteInterceptor) -> BTreeSet<String> {
+    // Match final and original URLs, including rewritten and redirected requests.
     routes
-        .rules()
-        .iter()
-        .filter(|r| r.stage == InterceptStage::Response && !needs_upstream(r))
-        .map(|r| {
-            // MockRule matches a suffix or ordered wildcard segments. Keep intersection
-            // with the inspector broad enough for ignored query parameters.
-            let pattern = if r.ignore_params.is_empty() {
-                r.url_pattern.as_str()
-            } else {
-                r.url_pattern.split('?').next().unwrap_or("")
-            };
-            let mut regex = String::from(".*");
-            for ch in pattern.chars() {
-                if ch == '*' {
-                    regex.push_str(".*");
-                } else {
-                    if ".+?()[]{}^$|\\".contains(ch) {
-                        regex.push('\\');
-                    }
-                    regex.push(ch);
-                }
-            }
-            if r.ignore_params.is_empty() && !pattern.ends_with('*') {
-                regex.push('$');
-            }
-            regex
-        })
+        .has_response_rules()
+        .then(|| ".*".to_string())
+        .into_iter()
         .collect()
+}
+
+fn request_body(req: &Value) -> Option<&[u8]> {
+    req["postData"].as_str().map(str::as_bytes)
+}
+
+fn select_response(
+    routes: &mut RouteInterceptor,
+    req: &Value,
+    url: &str,
+    original_url: &str,
+) -> Option<MockRule> {
+    routes
+        .match_response_with_body(
+            req["method"].as_str().unwrap_or("GET"),
+            url,
+            Some(original_url),
+            request_body(req),
+        )
+        .or_else(|| {
+            routes
+                .rules()
+                .iter()
+                .any(|r| r.stage == InterceptStage::Response && r.strict_unmatched_abort)
+                .then(|| MockRule::new("*", 0, "", vec![]).with_action(InterceptAction::Abort))
+        })
+}
+
+fn requires_upstream(routes: &RouteInterceptor) -> bool {
+    // The inspector can replace a paused response, but cannot read its body or
+    // abort it. Fetch once before fulfillment while such rules are active so a
+    // redirect can be matched against its final URL as well as its original URL.
+    routes.rules().iter().any(|r| {
+        r.stage == InterceptStage::Response
+            && (r.strict_unmatched_abort
+                || (r.remaining_times != Some(0) && !r.fallback && needs_upstream(r)))
+    })
+}
+
+fn rewritten_request(
+    req: &Value,
+    rule: Option<&MockRule>,
+    policy: &HttpPolicy,
+    auth: Option<(&str, &str)>,
+) -> Result<(Value, Value), WebKitError> {
+    let mut effective = req.clone();
+    let url = req["url"].as_str().unwrap_or("");
+    let mut params = json!({});
+    let mut hdrs = headers(&req["headers"]);
+    let mut changed = false;
+    if let Some(rule) = rule {
+        if let Some(rewrite) = &rule.rewrite_url {
+            let rewritten = reqwest::Url::parse(url)
+                .and_then(|base| base.join(rewrite))
+                .map_err(|e| transport(e.to_string()))?;
+            if farsite_runtime::url_origin(url) != farsite_runtime::url_origin(rewritten.as_str()) {
+                hdrs.retain(|(k, _)| {
+                    matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "accept"
+                            | "accept-language"
+                            | "accept-encoding"
+                            | "user-agent"
+                            | "content-type"
+                            | "content-length"
+                            | "content-encoding"
+                            | "transfer-encoding"
+                    )
+                });
+                changed = true;
+            }
+            params["url"] = json!(rewritten.as_str());
+            effective["url"] = params["url"].clone();
+        }
+        if let Some(method) = &rule.rewrite_method {
+            params["method"] = json!(method);
+            effective["method"] = params["method"].clone();
+        }
+        if let Some(data) = &rule.rewrite_post_data {
+            params["postData"] = json!(base64::engine::general_purpose::STANDARD.encode(data));
+            effective["postData"] = json!(data);
+            hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+            changed = true;
+        }
+        merge_headers(&mut hdrs, &rule.extra_headers);
+        changed |= !rule.extra_headers.is_empty();
+    }
+    let effective_url = effective["url"].as_str().unwrap_or("");
+    policy
+        .check(effective["method"].as_str().unwrap_or("GET"), effective_url)
+        .map_err(transport)?;
+    if let Some((origin, value)) = auth
+        && farsite_runtime::url_origin(effective_url) == origin
+        && !hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+    {
+        hdrs.push(("Authorization".into(), value.into()));
+        changed = true;
+    }
+    if changed {
+        params["headers"] = headers_object(&hdrs);
+        effective["headers"] = params["headers"].clone();
+    }
+    Ok((effective, params))
+}
+
+pub(super) fn fulfillment(
+    status: u16,
+    mime: &str,
+    headers: &[(String, String)],
+    bytes: &[u8],
+) -> Value {
+    let mime = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map_or(mime, |(_, v)| v.as_str());
+    json!({"content":base64::engine::general_purpose::STANDARD.encode(bytes),"base64Encoded":true,
+        "mimeType":mime,"status":status,"statusText":reqwest::StatusCode::from_u16(status).ok().and_then(|s|s.canonical_reason()).unwrap_or("OK"),
+        "headers":headers_object(headers)})
+}
+
+pub(super) fn mutate_response(
+    rule: &MockRule,
+    status: u16,
+    hdrs: Vec<(String, String)>,
+    bytes: Vec<u8>,
+) -> farsite_net::intercept::MutatedResponse {
+    if rule.action == InterceptAction::Continue {
+        let mut rule = rule.clone();
+        rule.body.clear();
+        rule.replace_body = None;
+        rule.patch_json = None;
+        return RouteInterceptor::apply_response_mutation(&rule, status, hdrs, bytes);
+    }
+    RouteInterceptor::apply_response_mutation(rule, status, hdrs, bytes)
 }
 
 impl Page {
@@ -56,22 +186,25 @@ impl Page {
         &self,
         before: &RouteInterceptor,
         after: &RouteInterceptor,
-    ) -> Result<(), crate::transport::WebKitError> {
+    ) -> Result<(), WebKitError> {
         let old = response_patterns(before);
         let new = response_patterns(after);
-        for pattern in new.difference(&old) {
-            self.target(
+        let targets = self.state.lock().unwrap().targets.clone();
+        for target in targets {
+            for pattern in new.difference(&old) {
+                self.pipe.target(&self.id, &target,
                 "Network.addInterception",
                 json!({"url":pattern,"stage":"response","isRegex":true,"caseSensitive":true}),
             )
             .await?;
-        }
-        for pattern in old.difference(&new) {
-            self.target(
+            }
+            for pattern in old.difference(&new) {
+                self.pipe.target(&self.id, &target,
                 "Network.removeInterception",
                 json!({"url":pattern,"stage":"response","isRegex":true,"caseSensitive":true}),
             )
             .await?;
+            }
         }
         Ok(())
     }
@@ -82,16 +215,21 @@ impl Page {
         method: &str,
         params: &Value,
     ) {
-        let key = (
-            target.to_string(),
-            params["requestId"].as_str().unwrap_or("").to_string(),
-        );
+        let Some(rid) = params["requestId"].as_str() else {
+            return;
+        };
+        let key = (target.to_string(), rid.to_string());
         let id = {
             let mut state = self.state.lock().unwrap();
             if method == "Network.requestWillBeSent" {
                 let id = state.next_request;
                 state.next_request += 1;
-                state.request_ids.insert(key.clone(), id);
+                if let Some(previous) = state.request_ids.insert(key.clone(), id)
+                    && let Some(entry) = state.requests.get_mut(&previous)
+                {
+                    update_response(entry, &params["redirectResponse"]);
+                }
+                state.in_flight.insert(key.clone());
                 state.request_documents.insert(
                     key.clone(),
                     params["documentURL"].as_str().unwrap_or("").to_string(),
@@ -110,8 +248,15 @@ impl Page {
                         response_headers: Vec::new(),
                         failed: false,
                         body: None,
+                        body_base64: None,
                     },
                 );
+            }
+            if matches!(method, "Network.loadingFinished" | "Network.loadingFailed") {
+                state.in_flight.remove(&key);
+                state.response_bypassed.remove(&key);
+                state.effective_requests.remove(&key);
+                state.request_documents.remove(&key);
             }
             let Some(id) = state.request_ids.get(&key).copied() else {
                 return;
@@ -120,10 +265,7 @@ impl Page {
                 return;
             };
             if method == "Network.responseReceived" {
-                let response = &params["response"];
-                entry.status = response["status"].as_u64().unwrap_or(0) as u16;
-                entry.mime_type = response["mimeType"].as_str().map(str::to_string);
-                entry.response_headers = headers(&response["headers"]);
+                update_response(entry, &params["response"]);
             } else if method == "Network.loadingFailed" {
                 entry.failed = true;
             }
@@ -132,218 +274,74 @@ impl Page {
         if method == "Network.loadingFinished" {
             let page = self.clone();
             tokio::spawn(async move {
-                let result = page
-                    .pipe
-                    .target(
-                        &page.id,
-                        &key.0,
-                        "Network.getResponseBody",
-                        json!({"requestId":key.1}),
-                    )
-                    .await;
-                if let Ok(body) = result
-                    && let Some(text) = body["body"].as_str()
-                {
-                    let mut state = page.state.lock().unwrap();
-                    if let Some(entry) = state.requests.get_mut(&id) {
-                        entry.body = Some(text.to_string());
-                    }
-                }
+                let _ = page.capture_response_body(id).await;
             });
         }
+    }
+
+    pub(crate) async fn capture_response_body(&self, id: u64) -> Result<(), WebKitError> {
+        let key = {
+            let state = self.state.lock().unwrap();
+            if state
+                .requests
+                .get(&id)
+                .is_some_and(|e| e.body.is_some() || e.body_base64.is_some())
+            {
+                return Ok(());
+            }
+            state
+                .request_ids
+                .iter()
+                .find(|(_, entry_id)| **entry_id == id)
+                .map(|(key, _)| key.clone())
+                .ok_or_else(|| transport(format!("request {id} is unavailable")))?
+        };
+        let result = self
+            .pipe
+            .target(
+                &self.id,
+                &key.0,
+                "Network.getResponseBody",
+                json!({"requestId":key.1}),
+            )
+            .await?;
+        let mut state = self.state.lock().unwrap();
+        if state.request_ids.get(&key) == Some(&id)
+            && let Some(entry) = state.requests.get_mut(&id)
+        {
+            store_response_body(entry, &result)?;
+        }
+        Ok(())
     }
 
     pub(super) async fn intercept(&self, target: &str, method: &str, params: &Value, proxy: bool) {
         let rid = &params["requestId"];
         let request_stage = method == "Network.requestIntercepted";
-        let stage = if request_stage { "request" } else { "response" };
-        let mut command = "Network.interceptContinue";
-        let mut body = json!({"requestId":rid,"stage":stage});
-        if request_stage {
-            let req = &params["request"];
-            let url = req["url"].as_str().unwrap_or("");
-            let method = req["method"].as_str().unwrap_or("GET");
-            let (allowed, rule, auth) = {
-                let mut state = self.state.lock().unwrap();
-                let allowed = state.settings.policy.check(method, url).is_ok();
-                let rule = if allowed {
-                    state.settings.routes.match_request(method, url)
-                } else {
-                    None
-                };
-                let auth = state
-                    .settings
-                    .auth_origin
-                    .as_ref()
-                    .filter(|origin| {
-                        reqwest::Url::parse(url)
-                            .is_ok_and(|u| u.origin().ascii_serialization() == **origin)
-                    })
-                    .and_then(|_| {
-                        state
-                            .settings
-                            .headers
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                    })
-                    .map(|(_, v)| v.clone());
-                (allowed, rule, auth)
-            };
-            if !allowed {
-                command = "Network.interceptRequestWithError";
-                body = json!({"requestId":rid,"errorType":"AccessControl"});
-            } else if let Some(rule) = rule {
-                if rule.delay_ms > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(rule.delay_ms)).await;
-                }
-                match rule.action {
-                    InterceptAction::Abort => {
-                        command = "Network.interceptRequestWithError";
-                        body = json!({"requestId":rid,"errorType":"Cancellation"});
-                    }
-                    InterceptAction::Fulfill => {
-                        command = "Network.interceptRequestWithResponse";
-                        let mut hdrs = headers_object(&rule.extra_headers);
-                        hdrs["Content-Type"] = json!(rule.content_type);
-                        body = json!({"requestId":rid,"content":base64::engine::general_purpose::STANDARD.encode(rule.body),
-                            "base64Encoded":true,"mimeType":rule.content_type,"status":rule.status,
-                            "statusText":reqwest::StatusCode::from_u16(rule.status).ok().and_then(|s| s.canonical_reason()).unwrap_or("OK"),
-                            "headers":hdrs});
-                    }
-                    InterceptAction::Continue => {}
-                }
-            }
-            if command == "Network.interceptContinue"
-                && let Some(auth) = auth
-            {
-                let mut hdrs = headers(&req["headers"]);
-                hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
-                hdrs.push(("Authorization".into(), auth));
-                command = "Network.interceptWithRequest";
-                body = json!({"requestId":rid,"headers":headers_object(&hdrs)});
-            }
-            // WebKit pauses responses before their body is available. For mutations
-            // that depend on the original body, fetch the intercepted request once
-            // and fulfill it with the mutated response instead of replaying a request.
-            if matches!(
-                command,
-                "Network.interceptContinue" | "Network.interceptWithRequest"
-            ) {
-                let upstream = {
-                    let mut state = self.state.lock().unwrap();
-                    let policy = state.settings.policy.clone();
-                    let guarded =
-                        !policy.allow_origins.is_empty() || !policy.block_origins.is_empty();
-                    let rule = state
-                        .settings
-                        .routes
-                        .rules()
-                        .iter()
-                        .rev()
-                        .find(|r| {
-                            r.stage == InterceptStage::Response && r.matches_request(method, url)
-                        })
-                        .filter(|r| guarded || needs_upstream(r))
-                        .cloned();
-                    if let Some(rule) = &rule {
-                        state.settings.routes.record_hit(&rule.url_pattern);
-                    }
-                    (guarded || rule.is_some())
-                        .then(|| (state.settings.upstream.clone(), policy, rule))
-                };
-                if let Some((client, policy, rule)) = upstream {
-                    let req_headers = if command == "Network.interceptWithRequest" {
-                        body["headers"].clone()
-                    } else {
-                        req["headers"].clone()
-                    };
-                    let result = self
-                        .fetch_upstream(
-                            &client,
-                            &policy,
-                            rule.as_ref(),
-                            target,
-                            rid.as_str().unwrap_or(""),
-                            req,
-                            req_headers,
-                        )
-                        .await;
-                    match result {
-                        Ok(response) => {
-                            command = "Network.interceptRequestWithResponse";
-                            body = response;
-                            body["requestId"] = rid.clone();
-                        }
-                        Err(_) => {
-                            // Never continue after an upstream attempt: it may already
-                            // have applied a non-idempotent request.
-                            command = "Network.interceptRequestWithError";
-                            body = json!({"requestId":rid,"errorType":"General"});
-                        }
-                    }
-                }
-            }
+        let (command, mut body) = if request_stage {
+            self.request_command(target, rid, &params["request"]).await
         } else {
-            let resp = &params["response"];
-            let url = resp["url"].as_str().unwrap_or("");
-            let rule = {
-                let mut state = self.state.lock().unwrap();
-                let key = (target.to_string(), rid.as_str().unwrap_or("").to_string());
-                let method = state
-                    .request_ids
-                    .get(&key)
-                    .and_then(|id| state.requests.get(id))
-                    .map(|e| e.method.clone())
-                    .unwrap_or_else(|| "GET".into());
-                state.settings.routes.match_response(&method, url, None)
-            };
-            if let Some(rule) = rule {
-                if rule.delay_ms > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(rule.delay_ms)).await;
-                }
-                let bytes = if rule.patch_json.is_none()
-                    && (rule.replace_body.is_some() || !rule.body.is_empty())
-                {
-                    Some(Vec::new())
-                } else {
-                    self.pipe
-                        .target(
-                            &self.id,
-                            target,
-                            "Network.getResponseBody",
-                            json!({"requestId":rid}),
-                        )
-                        .await
-                        .ok()
-                        .and_then(|v| {
-                            let text = v["body"].as_str()?;
-                            if v["base64Encoded"] == true {
-                                base64::engine::general_purpose::STANDARD.decode(text).ok()
-                            } else {
-                                Some(text.as_bytes().to_vec())
-                            }
-                        })
-                };
-                if let Some(bytes) = bytes {
-                    let mutated = RouteInterceptor::apply_response_mutation(
-                        &rule,
-                        resp["status"].as_u64().unwrap_or(200) as u16,
-                        headers(&resp["headers"]),
-                        bytes,
-                    );
-                    command = "Network.interceptWithResponse";
-                    body = json!({"requestId":rid,"content":base64::engine::general_purpose::STANDARD.encode(mutated.body),"base64Encoded":true,
-                        "mimeType":resp["mimeType"],"status":mutated.status,"statusText":reqwest::StatusCode::from_u16(mutated.status).ok().and_then(|s|s.canonical_reason()).unwrap_or("OK"),
-                        "headers":headers_object(&mutated.headers)});
-                }
-            }
-        }
+            self.response_command(target, rid, &params["response"])
+                .await
+        };
+        body["requestId"] = rid.clone();
+        let response_override = (command == "Network.interceptWithResponse").then(|| body.clone());
         let result = if proxy {
             self.proxy(command, body).await
         } else {
             self.pipe.target(&self.id, target, command, body).await
         };
-        if result.is_err() && request_stage && command == "Network.interceptRequestWithResponse" {
+        if result.is_ok()
+            && let Some(body) = response_override
+        {
+            self.remember_fulfillment(target, rid, &body, false);
+        }
+        if let Err(error) = result {
+            self.state.lock().unwrap().error = Some(format!("{command}: {error}"));
+            if command == "Network.interceptRequestWithError" || !request_stage {
+                return;
+            }
+
+            // Never replay a request after fetching it upstream or failing a rewrite.
             let fallback = json!({"requestId":rid,"errorType":"General"});
             let _ = if proxy {
                 self.proxy("Network.interceptRequestWithError", fallback)
@@ -358,18 +356,275 @@ impl Page {
                     )
                     .await
             };
-        } else if result.is_err() && command != "Network.interceptContinue" {
-            let fallback = json!({"requestId":rid,"stage":stage});
-            // Fail closed for rejected requests. A failed abort must not release the request.
-            if command != "Network.interceptRequestWithError" {
-                let _ = if proxy {
-                    self.proxy("Network.interceptContinue", fallback).await
-                } else {
-                    self.pipe
-                        .target(&self.id, target, "Network.interceptContinue", fallback)
-                        .await
-                };
-            }
         }
     }
+
+    async fn request_command(
+        &self,
+        target: &str,
+        rid: &Value,
+        req: &Value,
+    ) -> (&'static str, Value) {
+        let url = req["url"].as_str().unwrap_or("");
+        let method = req["method"].as_str().unwrap_or("GET");
+        let (settings, rule) = {
+            let mut state = self.state.lock().unwrap();
+            if state.settings.policy.check(method, url).is_err() {
+                return abort("AccessControl");
+            }
+            let rule =
+                state
+                    .settings
+                    .routes
+                    .match_request_with_body(method, url, request_body(req));
+            (state.settings.clone(), rule)
+        };
+        if let Some(rule) = &rule {
+            delay(rule).await;
+            match rule.action {
+                InterceptAction::Abort => return abort("Cancellation"),
+                InterceptAction::Fulfill => {
+                    let mut hdrs = vec![
+                        ("Content-Type".into(), rule.content_type.clone()),
+                        ("Access-Control-Allow-Origin".into(), "*".into()),
+                    ];
+                    merge_headers(&mut hdrs, &rule.extra_headers);
+                    let body = fulfillment(
+                        rule.status_override.unwrap_or(rule.status),
+                        &rule.content_type,
+                        &hdrs,
+                        &rule.body,
+                    );
+                    self.remember_fulfillment(target, rid, &body, true);
+                    return ("Network.interceptRequestWithResponse", body);
+                }
+                InterceptAction::Continue => {}
+            }
+        }
+        let auth = settings.auth_origin.as_deref().zip(
+            settings
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.as_str()),
+        );
+        let Ok((mut effective, overrides)) =
+            rewritten_request(req, rule.as_ref(), &settings.policy, auth)
+        else {
+            return abort("AccessControl");
+        };
+        effective["originalUrl"] = json!(url);
+        let key = (target.to_string(), rid.as_str().unwrap_or("").to_string());
+        {
+            let mut state = self.state.lock().unwrap();
+            state
+                .effective_requests
+                .insert(key.clone(), effective.clone());
+            if let Some(id) = state.request_ids.get(&key).copied()
+                && let Some(entry) = state.requests.get_mut(&id)
+            {
+                entry.url = effective["url"].as_str().unwrap_or(url).to_string();
+                entry.method = effective["method"].as_str().unwrap_or("GET").to_string();
+                entry.request_headers = headers(&effective["headers"]);
+                entry.request_body = effective["postData"].as_str().map(str::to_string);
+            }
+        }
+        let guarded =
+            !settings.policy.allow_origins.is_empty() || !settings.policy.block_origins.is_empty();
+        if guarded
+            || (requires_upstream(&settings.routes)
+                && reqwest::Url::parse(effective["url"].as_str().unwrap_or(""))
+                    .is_ok_and(|u| matches!(u.scheme(), "http" | "https")))
+        {
+            let result = self
+                .fetch_upstream(
+                    &settings.upstream,
+                    &settings.policy,
+                    target,
+                    rid.as_str().unwrap_or(""),
+                    &effective,
+                    url,
+                )
+                .await;
+            return match result {
+                Ok(body) => {
+                    self.remember_fulfillment(target, rid, &body, true);
+                    ("Network.interceptRequestWithResponse", body)
+                }
+                Err(_) => abort("General"),
+            };
+        }
+        if overrides.as_object().is_some_and(|o| !o.is_empty()) {
+            ("Network.interceptWithRequest", overrides)
+        } else {
+            continue_stage("request")
+        }
+    }
+
+    fn remember_fulfillment(&self, target: &str, rid: &Value, body: &Value, bypass_response: bool) {
+        let mut state = self.state.lock().unwrap();
+        let key = (target.to_string(), rid.as_str().unwrap_or("").to_string());
+        if bypass_response {
+            state.response_bypassed.insert(key.clone());
+        }
+        if let Some(id) = state.request_ids.get(&key).copied()
+            && let Some(entry) = state.requests.get_mut(&id)
+        {
+            entry.status = body["status"].as_u64().unwrap_or(0) as u16;
+            entry.mime_type = body["mimeType"].as_str().map(str::to_string);
+            entry.response_headers = headers(&body["headers"]);
+            let _ =
+                store_response_body(entry, &json!({"body":body["content"],"base64Encoded":true}));
+        }
+    }
+
+    async fn response_command(
+        &self,
+        target: &str,
+        rid: &Value,
+        resp: &Value,
+    ) -> (&'static str, Value) {
+        let rule = {
+            let mut state = self.state.lock().unwrap();
+            let key = (target.to_string(), rid.as_str().unwrap_or("").to_string());
+            if state.response_bypassed.remove(&key) {
+                return continue_stage("response");
+            }
+            let original = state
+                .request_ids
+                .get(&key)
+                .and_then(|id| state.requests.get(id));
+            let req = state.effective_requests.get(&key).cloned().unwrap_or_else(|| json!({"method":original.map(|e| e.method.as_str()).unwrap_or("GET"),"postData":original.and_then(|e| e.request_body.as_deref())}));
+            let original_url = req["originalUrl"]
+                .as_str()
+                .or_else(|| original.map(|e| e.url.as_str()))
+                .unwrap_or("")
+                .to_string();
+            select_response(
+                &mut state.settings.routes,
+                &req,
+                resp["url"].as_str().unwrap_or(""),
+                &original_url,
+            )
+        };
+        let Some(rule) = rule else {
+            return continue_stage("response");
+        };
+        delay(&rule).await;
+        if rule.action == InterceptAction::Abort {
+            return abort("Cancellation");
+        }
+        if !needs_upstream(&rule)
+            && (rule.action == InterceptAction::Continue
+                || (rule.replace_body.is_none() && rule.body.is_empty()))
+        {
+            return continue_stage("response");
+        }
+        let bytes = if needs_upstream(&rule) {
+            let result = self
+                .pipe
+                .target(
+                    &self.id,
+                    target,
+                    "Network.getResponseBody",
+                    json!({"requestId":rid}),
+                )
+                .await;
+            match result.ok().and_then(|v| response_bytes(&v).ok()) {
+                Some(bytes) => bytes,
+                None => return continue_stage("response"),
+            }
+        } else {
+            Vec::new()
+        };
+        let modified = mutate_response(
+            &rule,
+            resp["status"].as_u64().unwrap_or(200) as u16,
+            headers(&resp["headers"]),
+            bytes,
+        );
+        (
+            "Network.interceptWithResponse",
+            fulfillment(
+                modified.status,
+                resp["mimeType"]
+                    .as_str()
+                    .unwrap_or("application/octet-stream"),
+                &modified.headers,
+                &modified.body,
+            ),
+        )
+    }
+
+    pub(super) fn match_upstream_response(
+        &self,
+        req: &Value,
+        url: &str,
+        original_url: &str,
+    ) -> Option<MockRule> {
+        select_response(
+            &mut self.state.lock().unwrap().settings.routes,
+            req,
+            url,
+            original_url,
+        )
+    }
 }
+
+fn update_response(entry: &mut WebKitNetworkEntry, response: &Value) {
+    if response.is_object() {
+        entry.status = response["status"].as_u64().unwrap_or(0) as u16;
+        entry.mime_type = response["mimeType"].as_str().map(str::to_string);
+        entry.response_headers = headers(&response["headers"]);
+    }
+}
+
+fn response_bytes(body: &Value) -> Result<Vec<u8>, WebKitError> {
+    let content = body["body"]
+        .as_str()
+        .ok_or_else(|| transport("missing response body"))?;
+    if body["base64Encoded"] == true {
+        base64::engine::general_purpose::STANDARD
+            .decode(content)
+            .map_err(|e| transport(e.to_string()))
+    } else {
+        Ok(content.as_bytes().to_vec())
+    }
+}
+
+fn store_response_body(
+    entry: &mut WebKitNetworkEntry,
+    response: &Value,
+) -> Result<(), WebKitError> {
+    let bytes = response_bytes(response)?;
+    match String::from_utf8(bytes) {
+        Ok(text) => {
+            entry.body = Some(text);
+            entry.body_base64 = None;
+        }
+        Err(error) => {
+            entry.body = None;
+            entry.body_base64 =
+                Some(base64::engine::general_purpose::STANDARD.encode(error.into_bytes()));
+        }
+    }
+    Ok(())
+}
+
+fn abort(reason: &str) -> (&'static str, Value) {
+    (
+        "Network.interceptRequestWithError",
+        json!({"errorType":reason}),
+    )
+}
+fn continue_stage(stage: &str) -> (&'static str, Value) {
+    ("Network.interceptContinue", json!({"stage":stage}))
+}
+async fn delay(rule: &MockRule) {
+    if rule.delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(rule.delay_ms)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests;

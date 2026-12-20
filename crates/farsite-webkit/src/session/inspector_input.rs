@@ -26,7 +26,7 @@ fn button_mask(button: &str) -> u8 {
 }
 
 impl WebKitTab {
-    pub(super) async fn native_click(
+    pub(super) async fn inspector_click(
         &self,
         x: i32,
         y: i32,
@@ -34,15 +34,15 @@ impl WebKitTab {
         count: u8,
         modifiers: &[String],
     ) -> Result<(), WebKitError> {
-        let page = self.native_page()?;
+        let page = self.inspector_page()?;
         let old = page.state.lock().unwrap().modifiers;
         page.state.lock().unwrap().modifiers =
             old | modifiers.iter().fold(0, |mask, key| mask | modifier(key));
         let result = async {
-            self.native_pointer("move", x, y, "none", 0).await?;
+            self.inspector_pointer("move", x, y, "none", 0).await?;
             for click in 1..=count.max(1) {
-                self.native_pointer("down", x, y, button, click).await?;
-                self.native_pointer("up", x, y, button, click).await?;
+                self.inspector_pointer("down", x, y, button, click).await?;
+                self.inspector_pointer("up", x, y, button, click).await?;
             }
             Ok(())
         }
@@ -51,7 +51,7 @@ impl WebKitTab {
         result
     }
 
-    async fn native_pointer(
+    async fn inspector_pointer(
         &self,
         kind: &str,
         x: i32,
@@ -59,7 +59,7 @@ impl WebKitTab {
         button: &str,
         count: u8,
     ) -> Result<(), WebKitError> {
-        let page = self.native_page()?;
+        let page = self.inspector_page()?;
         let (buttons, modifiers) = {
             let mut state = page.state.lock().unwrap();
             state.mouse = (x, y);
@@ -75,19 +75,19 @@ impl WebKitTab {
         Ok(())
     }
 
-    pub(super) async fn native_mouse(&self, op: &MouseOp) -> Result<(), WebKitError> {
-        let page = self.native_page()?;
+    pub(super) async fn inspector_mouse(&self, op: &MouseOp) -> Result<(), WebKitError> {
+        let page = self.inspector_page()?;
         let (x, y, modifiers) = {
             let state = page.state.lock().unwrap();
             (state.mouse.0, state.mouse.1, state.modifiers)
         };
         match op {
             MouseOp::Move { x, y } => {
-                self.native_pointer("move", x.round() as i32, y.round() as i32, "none", 0)
+                self.inspector_pointer("move", x.round() as i32, y.round() as i32, "none", 0)
                     .await
             }
-            MouseOp::Down { button } => self.native_pointer("down", x, y, button, 1).await,
-            MouseOp::Up { button } => self.native_pointer("up", x, y, button, 1).await,
+            MouseOp::Down { button } => self.inspector_pointer("down", x, y, button, 1).await,
+            MouseOp::Up { button } => self.inspector_pointer("up", x, y, button, 1).await,
             MouseOp::Click {
                 x,
                 y,
@@ -95,7 +95,7 @@ impl WebKitTab {
                 click_count,
                 modifiers,
             } => {
-                self.native_click(
+                self.inspector_click(
                     x.round() as i32,
                     y.round() as i32,
                     button,
@@ -105,7 +105,7 @@ impl WebKitTab {
                 .await
             }
             MouseOp::DoubleClick { x, y, button } => {
-                self.native_click(x.round() as i32, y.round() as i32, button, 2, &[])
+                self.inspector_click(x.round() as i32, y.round() as i32, button, 2, &[])
                     .await
             }
             MouseOp::Wheel { dx, dy } => {
@@ -119,8 +119,8 @@ impl WebKitTab {
         }
     }
 
-    pub(super) async fn native_key(&self, kind: &str, key: &str) -> Result<(), WebKitError> {
-        let page = self.native_page()?;
+    pub(super) async fn inspector_key(&self, kind: &str, key: &str) -> Result<(), WebKitError> {
+        let page = self.inspector_page()?;
         if !matches!(kind, "keyDown" | "keyUp") {
             return Err(transport(format!("invalid key event {kind}")));
         }
@@ -163,7 +163,7 @@ impl WebKitTab {
     }
 
     pub async fn touch(&mut self, op: &TouchOp) -> Result<Value, WebKitError> {
-        let page = self.native_page()?;
+        let page = self.inspector_page()?;
         match op {
             TouchOp::Tap { x, y } => {
                 page.proxy(

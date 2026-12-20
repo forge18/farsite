@@ -62,7 +62,12 @@ impl Pipe {
                     } else {
                         None
                     };
-                    let reply = inner.as_ref().unwrap_or(&message);
+                    let worker_reply = inner
+                        .as_ref()
+                        .filter(|v| v["method"] == "Worker.dispatchMessageFromWorker")
+                        .and_then(|v| v["params"]["message"].as_str())
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    let reply = worker_reply.as_ref().or(inner.as_ref()).unwrap_or(&message);
                     if let Some(id) = reply["id"].as_i64() {
                         if let Some(waiter) = replies.lock().unwrap().remove(&id) {
                             let _ = waiter.send(reply.clone());
@@ -140,6 +145,20 @@ impl Pipe {
             json!({"targetId":target,"message":message}),
         )
         .await?;
+        wait_reply(rx).await
+    }
+
+    pub(crate) async fn worker(
+        &self,
+        page: &str,
+        target: &str,
+        worker: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, WebKitError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (_call, rx) = self.register(id)?;
+        self.target(page, target, "Worker.sendMessageToWorker", json!({"workerId":worker,"message":json!({"id":id,"method":method,"params":params}).to_string()})).await?;
         wait_reply(rx).await
     }
 
@@ -276,5 +295,39 @@ mod tests {
         assert_eq!(events.recv().await.unwrap()["pageProxyId"], "p");
         peer.join().unwrap();
         assert!(client.root("Playwright.enable", json!({})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn worker_replies_traverse_both_inspector_envelopes() {
+        let (browser_read, client_write) = std::io::pipe().unwrap();
+        let (client_read, mut browser_write) = std::io::pipe().unwrap();
+        let (client, _events) = Pipe::connect(client_read, client_write);
+        let peer = std::thread::spawn(move || {
+            let mut reader = BufReader::new(browser_read);
+            let mut buffer = Vec::new();
+            reader.read_until(0, &mut buffer).unwrap();
+            let outer: Value = serde_json::from_slice(&buffer[..buffer.len() - 1]).unwrap();
+            let inner: Value =
+                serde_json::from_str(outer["params"]["message"].as_str().unwrap()).unwrap();
+            assert_eq!(inner["method"], "Worker.sendMessageToWorker");
+            let worker: Value =
+                serde_json::from_str(inner["params"]["message"].as_str().unwrap()).unwrap();
+            let worker_reply = json!({"method":"Worker.dispatchMessageFromWorker","params":{"workerId":"w","message":json!({"id":worker["id"],"result":{"value":42}}).to_string()}});
+            let messages = [worker_reply, json!({"id":inner["id"],"result":{}})];
+            for message in messages {
+                let envelope = json!({"method":"Target.dispatchMessageFromTarget","params":{"targetId":"t","message":message.to_string()}});
+                serde_json::to_writer(&mut browser_write, &envelope).unwrap();
+                browser_write.write_all(&[0]).unwrap();
+            }
+            serde_json::to_writer(&mut browser_write, &json!({"id":outer["id"],"result":{}}))
+                .unwrap();
+            browser_write.write_all(&[0]).unwrap();
+        });
+        let result = client
+            .worker("p", "t", "w", "Runtime.evaluate", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result["value"], 42);
+        peer.join().unwrap();
     }
 }
