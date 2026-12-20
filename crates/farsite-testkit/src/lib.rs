@@ -415,6 +415,41 @@ mod hygiene {
                             &mut violations,
                         );
                     }
+                    let lines: Vec<&str> = src.lines().collect();
+                    let mut i = 0;
+                    while i < lines.len() {
+                        if matches!(lines[i].trim(), "#[test]" | "#[tokio::test]") {
+                            let mut j = i + 1;
+                            while j < lines.len() && !lines[j].contains("fn ") {
+                                j += 1;
+                            }
+                            let (mut depth, mut started, mut k) = (0i32, false, j);
+                            while k < lines.len() {
+                                for ch in lines[k].chars() {
+                                    if ch == '{' {
+                                        depth += 1;
+                                        started = true;
+                                    } else if ch == '}' {
+                                        depth -= 1;
+                                    }
+                                }
+                                if started && depth == 0 {
+                                    break;
+                                }
+                                k += 1;
+                            }
+                            let len = k.saturating_sub(i) + 1;
+                            if len > 60 {
+                                violations.push(format!(
+                                    "{label}:{}: integration test is {len} lines (>60)",
+                                    i + 1
+                                ));
+                            }
+                            i = k + 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
                 }
             }
             let src_dir = entry.path().join("src");
