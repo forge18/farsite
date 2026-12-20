@@ -55,125 +55,137 @@ fn req(session: &str, opts: RequestOptions, command: IpcCommand) -> IpcRequest {
     }
 }
 
-#[tokio::test]
-async fn tablet_landscape_dark_mode_and_touch_gestures_work_on_chrome() {
+async fn run_tablet_scenario(
+    device: &str,
+    metrics: &str,
+    expected: &str,
+    steps: u8,
+    throttle: Option<String>,
+) {
     let base = spawn_touch_page().await;
     let mut state = shared_daemon("tablet-chrome").await;
 
-    for (device, metrics, expected, steps, throttle) in [
-        (
-            "ipad-pro",
-            "window.innerWidth + 'x' + window.innerHeight + '|' + screen.orientation.type + '|' + matchMedia('(orientation: landscape)').matches + '|' + matchMedia('(pointer: coarse)').matches",
-            "1366x1024|landscape-primary|true|true",
-            5,
-            None,
-        ),
-        (
-            "galaxy-tab",
-            "window.innerWidth + 'x' + window.innerHeight + '@' + window.devicePixelRatio",
-            "1280x800@2",
-            4,
-            Some("4g".into()),
-        ),
-    ] {
-        let open = state
-            .handle_request(req(
-                device,
-                RequestOptions {
-                    device: Some(device.into()),
-                    landscape: true,
-                    ..Default::default()
-                },
-                IpcCommand::Open {
-                    url: format!("{base}/"),
-                    headed: false,
-                },
-            ))
-            .await;
-        assert!(matches!(open, IpcResponse::Map(_)), "{device}: {open:?}");
+    let open = state
+        .handle_request(req(
+            device,
+            RequestOptions {
+                device: Some(device.into()),
+                landscape: true,
+                ..Default::default()
+            },
+            IpcCommand::Open {
+                url: format!("{base}/"),
+                headed: false,
+            },
+        ))
+        .await;
+    assert!(matches!(open, IpcResponse::Map(_)), "{device}: {open:?}");
 
-        let IpcResponse::Text { content: info } = state
-            .handle_request(req(
-                device,
-                RequestOptions::default(),
-                IpcCommand::Eval {
-                    expression: metrics.into(),
-                },
-            ))
-            .await
-        else {
-            panic!("expected device metrics");
-        };
-        assert_eq!(info, expected, "{device}");
+    let IpcResponse::Text { content: info } = state
+        .handle_request(req(
+            device,
+            RequestOptions::default(),
+            IpcCommand::Eval {
+                expression: metrics.into(),
+            },
+        ))
+        .await
+    else {
+        panic!("expected device metrics");
+    };
+    assert_eq!(info, expected, "{device}");
 
-        let _ = state
-            .handle_request(req(
-                device,
-                RequestOptions::default(),
-                IpcCommand::Emulate(EmulateConfig {
-                    color_scheme: Some("dark".into()),
-                    reduced_motion: Some(true),
-                    throttle,
-                    ..Default::default()
-                }),
-            ))
-            .await;
-        let IpcResponse::Text { content: media } = state.handle_request(req(device, RequestOptions::default(), IpcCommand::Eval {
+    let _ = state
+        .handle_request(req(
+            device,
+            RequestOptions::default(),
+            IpcCommand::Emulate(EmulateConfig {
+                color_scheme: Some("dark".into()),
+                reduced_motion: Some(true),
+                throttle,
+                ..Default::default()
+            }),
+        ))
+        .await;
+    let IpcResponse::Text { content: media } = state.handle_request(req(device, RequestOptions::default(), IpcCommand::Eval {
             expression: "matchMedia('(prefers-color-scheme: dark)').matches + '|' + matchMedia('(prefers-reduced-motion: reduce)').matches".into(),
         })).await else { panic!("expected media preferences"); };
-        assert_eq!(media, "true|true", "{device}");
+    assert_eq!(media, "true|true", "{device}");
 
-        let IpcResponse::Json { value: f } = state
-            .handle_request(req(
-                device,
-                RequestOptions::default(),
-                IpcCommand::Find(FindQuery {
-                    query: "swipe card".into(),
-                    role: Some("button".into()),
-                    limit: 1,
-                    ..Default::default()
-                }),
-            ))
-            .await
-        else {
-            panic!("expected Find");
-        };
-        let card_ref = f["hits"][0]["ref"].as_str().unwrap().parse().unwrap();
-        let _ = state
-            .handle_request(req(
-                device,
-                RequestOptions::default(),
-                IpcCommand::Act {
-                    target: card_ref,
-                    action: ActionOp::Swipe {
-                        dx: -120,
-                        dy: 0,
-                        steps,
-                    },
-                    adaptive_key: None,
+    let IpcResponse::Json { value: f } = state
+        .handle_request(req(
+            device,
+            RequestOptions::default(),
+            IpcCommand::Find(FindQuery {
+                query: "swipe card".into(),
+                role: Some("button".into()),
+                limit: 1,
+                ..Default::default()
+            }),
+        ))
+        .await
+    else {
+        panic!("expected Find");
+    };
+    let card_ref = f["hits"][0]["ref"].as_str().unwrap().parse().unwrap();
+    let _ = state
+        .handle_request(req(
+            device,
+            RequestOptions::default(),
+            IpcCommand::Act {
+                target: card_ref,
+                action: ActionOp::Swipe {
+                    dx: -120,
+                    dy: 0,
+                    steps,
                 },
-            ))
-            .await;
-        let IpcResponse::Text { content: log } = state
-            .handle_request(req(
-                device,
-                RequestOptions::default(),
-                IpcCommand::Eval {
-                    expression: "document.getElementById('log').textContent".into(),
-                },
-            ))
-            .await
-        else {
-            panic!("expected touch event log");
-        };
-        let events: Vec<_> = log.split(',').collect();
-        assert!(events.len() >= 3, "{device}: {log}");
-        assert_eq!(events.first(), Some(&"touchstart:true"));
-        assert_eq!(events.last(), Some(&"touchend:true"));
-        assert!(
-            events[1..events.len() - 1]
-                .iter()
-                .all(|e| *e == "touchmove:true")
-        );
-    }
+                adaptive_key: None,
+            },
+        ))
+        .await;
+    let IpcResponse::Text { content: log } = state
+        .handle_request(req(
+            device,
+            RequestOptions::default(),
+            IpcCommand::Eval {
+                expression: "document.getElementById('log').textContent".into(),
+            },
+        ))
+        .await
+    else {
+        panic!("expected touch event log");
+    };
+    let events: Vec<_> = log.split(',').collect();
+    assert!(events.len() >= 3, "{device}: {log}");
+    assert_eq!(events.first(), Some(&"touchstart:true"));
+    assert_eq!(events.last(), Some(&"touchend:true"));
+    assert!(
+        events[1..events.len() - 1]
+            .iter()
+            .all(|e| *e == "touchmove:true")
+    );
+}
+
+#[tokio::test]
+async fn ipad_pro_landscape_emulation_and_touch_gestures_work_on_chrome() {
+    run_tablet_scenario(
+        "ipad-pro",
+        "window.innerWidth + 'x' + window.innerHeight + '|' + screen.orientation.type + '|' + matchMedia('(orientation: landscape)').matches + '|' + matchMedia('(pointer: coarse)').matches",
+        "1366x1024|landscape-primary|true|true",
+        5,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn galaxy_tab_landscape_emulation_and_touch_gestures_work_on_chrome() {
+    run_tablet_scenario(
+        "galaxy-tab",
+        "window.innerWidth + 'x' + window.innerHeight + '@' + window.devicePixelRatio",
+        "1280x800@2",
+        4,
+        Some("4g".into()),
+    )
+    .await;
 }

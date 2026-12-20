@@ -24,6 +24,8 @@ mod composite_widgets;
 mod connect_and_profiles;
 #[path = "suite/cross_engine.rs"]
 mod cross_engine;
+#[path = "suite/cross_engine_browsers.rs"]
+mod cross_engine_browsers;
 #[path = "suite/ecosystem_and_frameworks.rs"]
 mod ecosystem_and_frameworks;
 #[path = "suite/emulation_profiles.rs"]

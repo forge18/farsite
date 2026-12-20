@@ -4,7 +4,7 @@
 //! - Origin matching helper (`farsite_runtime::url_origin`) for scoped `--http-auth`
 
 
-use crate::common::shared_daemon;
+use crate::common::{shared_daemon, SessionGuard};
 use farsite_daemon::middleware::finalize_vault_fill_response;
 use farsite_net::{NetClient, NetError, PublicAssetCache, is_cacheable_public_asset};
 use farsite_proto::{
@@ -129,8 +129,7 @@ async fn chrome_firefox_webkit_enforce_http_policy_on_file_open_and_tab_new() {
     assert_eq!(farsite_runtime::url_origin("file:///etc/passwd"), "file://");
 }
 
-#[tokio::test]
-async fn password_inputs_are_redacted_in_snapshots_zoom_and_get_while_text_inputs_survive() {
+async fn filled_password_input() -> (SessionGuard, farsite_proto::RegionId, IpcResponse) {
     let mut daemon = shared_daemon("sec_pw_redact").await;
     let base = start_route_server(|_, _| {
         RouteResponse::html(
@@ -145,105 +144,221 @@ async fn password_inputs_are_redacted_in_snapshots_zoom_and_get_while_text_input
 
     let IpcResponse::Map(map) = daemon
         .handle_request(IpcRequest {
-            options: RequestOptions { session: Some("pw".into()), ..Default::default() },
-            command: IpcCommand::Open { url: format!("{base}/"), headed: false },
+            options: RequestOptions {
+                session: Some("pw".into()),
+                ..Default::default()
+            },
+            command: IpcCommand::Open {
+                url: format!("{base}/"),
+                headed: false,
+            },
         })
         .await
-    else { panic!("expected Map"); };
+    else {
+        panic!("expected Map");
+    };
     let r1 = map.regions[0].id;
     let IpcResponse::Zoom(z) = daemon
         .handle_request(IpcRequest {
-            options: RequestOptions { session: Some("pw".into()), ..Default::default() },
+            options: RequestOptions {
+                session: Some("pw".into()),
+                ..Default::default()
+            },
             command: IpcCommand::Zoom { region: r1 },
         })
         .await
-    else { panic!("expected Zoom"); };
-    let user_ref = z.nodes.iter().find(|n| n.name.as_deref() == Some("Username")).unwrap().r#ref;
-    let pw_ref = z.nodes.iter().find(|n| n.name.as_deref() == Some("Password")).unwrap().r#ref;
-
+    else {
+        panic!("expected Zoom");
+    };
+    let user_ref = z
+        .nodes
+        .iter()
+        .find(|n| n.name.as_deref() == Some("Username"))
+        .unwrap()
+        .r#ref;
     let _ = daemon
         .handle_request(IpcRequest {
-            options: RequestOptions { session: Some("pw".into()), ..Default::default() },
+            options: RequestOptions {
+                session: Some("pw".into()),
+                ..Default::default()
+            },
             command: IpcCommand::Act {
                 target: user_ref,
-                action: ActionOp::Type { text: "alice".into(), clear: true },
+                action: ActionOp::Type {
+                    text: "alice".into(),
+                    clear: true,
+                },
                 adaptive_key: None,
             },
         })
         .await;
     let IpcResponse::Zoom(z2) = daemon
         .handle_request(IpcRequest {
-            options: RequestOptions { session: Some("pw".into()), ..Default::default() },
+            options: RequestOptions {
+                session: Some("pw".into()),
+                ..Default::default()
+            },
             command: IpcCommand::Zoom { region: r1 },
         })
         .await
-    else { panic!("expected Zoom2"); };
-    let pw_ref2 = z2.nodes.iter().find(|n| n.name.as_deref() == Some("Password")).unwrap().r#ref;
-    let IpcResponse::Diff { diff, .. } = daemon
+    else {
+        panic!("expected Zoom2");
+    };
+    let pw_ref2 = z2
+        .nodes
+        .iter()
+        .find(|n| n.name.as_deref() == Some("Password"))
+        .unwrap()
+        .r#ref;
+    let diff = daemon
         .handle_request(IpcRequest {
-            options: RequestOptions { session: Some("pw".into()), ..Default::default() },
+            options: RequestOptions {
+                session: Some("pw".into()),
+                ..Default::default()
+            },
             command: IpcCommand::Act {
                 target: pw_ref2,
-                action: ActionOp::Type { text: "SuperSecretVault#99".into(), clear: true },
+                action: ActionOp::Type {
+                    text: "SuperSecretVault#99".into(),
+                    clear: true,
+                },
                 adaptive_key: None,
             },
         })
-        .await
-    else { panic!("expected Diff"); };
-    assert!(!serde_json::to_string(&diff).unwrap().contains("SuperSecretVault#99"));
+        .await;
+    (daemon, r1, diff)
+}
 
-    // Positive: Zoom, GetProp::Value, and GetProp::Attr("value") redact password field; preload.js guards external browsers too.
+#[tokio::test]
+async fn password_diff_and_zoom_redact_password_but_preserve_username() {
+    let (mut daemon, r1, response) = filled_password_input().await;
+    let IpcResponse::Diff { diff, .. } = response else {
+        panic!("expected Diff");
+    };
+    assert!(
+        !serde_json::to_string(&diff)
+            .unwrap()
+            .contains("SuperSecretVault#99")
+    );
+
     let IpcResponse::Zoom(z3) = daemon
         .handle_request(IpcRequest {
-            options: RequestOptions { session: Some("pw".into()), ..Default::default() },
+            options: RequestOptions {
+                session: Some("pw".into()),
+                ..Default::default()
+            },
             command: IpcCommand::Zoom { region: r1 },
         })
         .await
-    else { panic!("expected Zoom3"); };
-    let pw_node = z3.nodes.iter().find(|n| n.name.as_deref() == Some("Password")).unwrap();
-    let user_node = z3.nodes.iter().find(|n| n.name.as_deref() == Some("Username")).unwrap();
+    else {
+        panic!("expected Zoom3");
+    };
+    let pw_node = z3
+        .nodes
+        .iter()
+        .find(|n| n.name.as_deref() == Some("Password"))
+        .unwrap();
+    let user_node = z3
+        .nodes
+        .iter()
+        .find(|n| n.name.as_deref() == Some("Username"))
+        .unwrap();
     assert_eq!(pw_node.value.as_deref(), Some("[REDACTED]"));
     assert_eq!(user_node.value.as_deref(), Some("alice"));
+}
+
+#[tokio::test]
+async fn password_get_properties_are_redacted() {
+    let (mut daemon, r1, _) = filled_password_input().await;
+    let IpcResponse::Zoom(z3) = daemon
+        .handle_request(IpcRequest {
+            options: RequestOptions {
+                session: Some("pw".into()),
+                ..Default::default()
+            },
+            command: IpcCommand::Zoom { region: r1 },
+        })
+        .await
+    else {
+        panic!("expected Zoom3");
+    };
+    let pw_node = z3
+        .nodes
+        .iter()
+        .find(|n| n.name.as_deref() == Some("Password"))
+        .unwrap();
 
     let IpcResponse::Json { value: gv } = daemon
         .handle_request(IpcRequest {
-            options: RequestOptions { session: Some("pw".into()), ..Default::default() },
-            command: IpcCommand::Get { prop: GetProp::Value, target: Some(pw_node.r#ref) },
-        })
-        .await
-    else { panic!("expected Get Value"); };
-    assert_eq!(gv["value"], "[REDACTED]");
-
-    let IpcResponse::Json { value: ga } = daemon
-        .handle_request(IpcRequest {
-            options: RequestOptions { session: Some("pw".into()), ..Default::default() },
+            options: RequestOptions {
+                session: Some("pw".into()),
+                ..Default::default()
+            },
             command: IpcCommand::Get {
-                prop: GetProp::Attr { name: "value".into() },
+                prop: GetProp::Value,
                 target: Some(pw_node.r#ref),
             },
         })
         .await
-    else { panic!("expected Get Attr"); };
+    else {
+        panic!("expected Get Value");
+    };
+    assert_eq!(gv["value"], "[REDACTED]");
+
+    let IpcResponse::Json { value: ga } = daemon
+        .handle_request(IpcRequest {
+            options: RequestOptions {
+                session: Some("pw".into()),
+                ..Default::default()
+            },
+            command: IpcCommand::Get {
+                prop: GetProp::Attr {
+                    name: "value".into(),
+                },
+                target: Some(pw_node.r#ref),
+            },
+        })
+        .await
+    else {
+        panic!("expected Get Attr");
+    };
     assert_eq!(ga["value"], "[REDACTED]");
     assert!(farsite_runtime::PRELOAD_SCRIPT.contains("isPasswordInput"));
+}
 
-    // Positive: finalize_vault_fill_response propagates failed `--expect` Diff diagnostics as Error.
-    let failed_diff = IpcResponse::Diff {
+fn failed_vault_fill_diff(target: SnapshotRef) -> IpcResponse {
+    IpcResponse::Diff {
         diff: SemanticDiff {
-            from_gen: 1, to_gen: 2, url_changed: None, added: vec![], removed: vec![],
-            updated: vec![], dialogs_opened: vec![], errors_appeared: vec![], focused: None,
-            popup_opened: None, expectations: vec![], no_effect: false,
+            from_gen: 1,
+            to_gen: 2,
+            url_changed: None,
+            added: vec![],
+            removed: vec![],
+            updated: vec![],
+            dialogs_opened: vec![],
+            errors_appeared: vec![],
+            focused: None,
+            popup_opened: None,
+            expectations: vec![],
+            no_effect: false,
         },
         diagnostic: Some(ActionDiagnostic {
             code: DiagnosticCode::BlockedByGuardrail,
             message: "--expect failed".into(),
-            target: Some(SnapshotRef::new(1, pw_ref.node_id)),
+            target: Some(target),
             blocking_ref: None,
             suggested_ref: None,
         }),
-    };
+    }
+}
+
+#[test]
+fn vault_fill_expect_failure_propagates_blocked_diagnostic() {
     assert!(matches!(
-        finalize_vault_fill_response(failed_diff, serde_json::json!({"filled": true})),
+        finalize_vault_fill_response(
+            failed_vault_fill_diff(SnapshotRef::new(1, 1)),
+            serde_json::json!({"filled": true})
+        ),
         IpcResponse::Error { diagnostic } if diagnostic.code == DiagnosticCode::BlockedByGuardrail
     ));
 }

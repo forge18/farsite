@@ -219,5 +219,4 @@ async fn scene_clock_step_storage_and_targets_commands_dispatch() {
     let IpcResponse::Json { value } = daemon.handle_request(req(IpcCommand::Targets, opts.clone())).await
         else { panic!("expected Chrome targets"); };
     assert!(value["targets"].as_array().is_some_and(|targets| !targets.is_empty()));
-
 }

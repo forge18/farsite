@@ -2,15 +2,14 @@
 //! CHIPS partitioned cookies, and multi-file upload.
 
 
-use crate::common::{eval_text, shared_daemon, req};
+use crate::common::{eval_text, shared_daemon, req, SessionGuard};
 use farsite_proto::{
     ActionOp, EmulateConfig, InterceptAction, IpcCommand, IpcResponse, NetOp, RequestOptions,
     SnapshotRef, StorageOp, StorageScope,
 };
 use farsite_testkit::{TestSandbox, parse_http_header, start_html_server, start_http_server};
 
-#[tokio::test]
-async fn chrome_dynamic_intercept_abort_fulfill_and_continue_headers() {
+async fn setup_dynamic_intercepts() -> (SessionGuard, RequestOptions) {
     let mut daemon = shared_daemon("p12-intercept-chrome").await;
     let opts = RequestOptions::default();
 
@@ -52,7 +51,9 @@ async fn chrome_dynamic_intercept_abort_fulfill_and_continue_headers() {
             rewrite_post_data: None,
             fallback: false,
             strict_abort_unmatched: false,
-            stage: farsite_proto::InterceptStage::Request, patch_json: None, replace_body: None,
+            stage: farsite_proto::InterceptStage::Request,
+            patch_json: None,
+            replace_body: None,
         },
         NetOp::Intercept {
             url_pattern: "*/api/blocked".into(),
@@ -71,7 +72,9 @@ async fn chrome_dynamic_intercept_abort_fulfill_and_continue_headers() {
             rewrite_post_data: None,
             fallback: false,
             strict_abort_unmatched: false,
-            stage: farsite_proto::InterceptStage::Request, patch_json: None, replace_body: None,
+            stage: farsite_proto::InterceptStage::Request,
+            patch_json: None,
+            replace_body: None,
         },
         NetOp::Intercept {
             url_pattern: "*/api/patch".into(),
@@ -90,17 +93,32 @@ async fn chrome_dynamic_intercept_abort_fulfill_and_continue_headers() {
             rewrite_post_data: None,
             fallback: false,
             strict_abort_unmatched: false,
-            stage: farsite_proto::InterceptStage::Request, patch_json: None, replace_body: None,
+            stage: farsite_proto::InterceptStage::Request,
+            patch_json: None,
+            replace_body: None,
         },
     ] {
-        let _ = daemon.handle_request(req(IpcCommand::Net { op }, opts.clone())).await;
+        let _ = daemon
+            .handle_request(req(IpcCommand::Net { op }, opts.clone()))
+            .await;
     }
 
     let open = daemon
-        .handle_request(req(IpcCommand::Open { url: format!("{base}/"), headed: false }, opts.clone()))
+        .handle_request(req(
+            IpcCommand::Open {
+                url: format!("{base}/"),
+                headed: false,
+            },
+            opts.clone(),
+        ))
         .await;
     assert!(matches!(open, IpcResponse::Map(_)));
+    (daemon, opts)
+}
 
+#[tokio::test]
+async fn chrome_dynamic_intercepts_update_page_for_fulfill_abort_and_continue() {
+    let (mut daemon, opts) = setup_dynamic_intercepts().await;
     let res = eval_text(
         &mut daemon,
         &opts,
@@ -108,6 +126,11 @@ async fn chrome_dynamic_intercept_abort_fulfill_and_continue_headers() {
     )
     .await;
     assert_eq!(res, r#"["intercepted_ok","aborted","yes-42"]"#);
+}
+
+#[tokio::test]
+async fn chrome_dynamic_intercepts_apply_to_followup_fetches() {
+    let (mut daemon, opts) = setup_dynamic_intercepts().await;
     let fetched = eval_text(
         &mut daemon,
         &opts,
@@ -116,18 +139,31 @@ async fn chrome_dynamic_intercept_abort_fulfill_and_continue_headers() {
     assert_eq!(fetched, r#"["intercepted_ok","aborted","yes-42"]"#);
 }
 
-#[tokio::test]
-async fn chrome_contrast_forced_colors_partitioned_cookies_and_multi_upload() {
+async fn open_emulation_upload_page() -> (TestSandbox, SessionGuard, RequestOptions) {
     let sandbox = TestSandbox::new("p12-emulate-upload-chrome");
     let mut daemon = shared_daemon("p12-emulate-upload-chrome").await;
     let opts = RequestOptions::default();
-    let base = start_html_server(r#"<!doctype html><html><body><input id="files" type="file" multiple /></body></html>"#).await;
+    let base = start_html_server(
+        r#"<!doctype html><html><body><input id="files" type="file" multiple /></body></html>"#,
+    )
+    .await;
 
     let open = daemon
-        .handle_request(req(IpcCommand::Open { url: format!("{base}/"), headed: false }, opts.clone()))
+        .handle_request(req(
+            IpcCommand::Open {
+                url: format!("{base}/"),
+                headed: false,
+            },
+            opts.clone(),
+        ))
         .await;
     assert!(matches!(open, IpcResponse::Map(_)));
+    (sandbox, daemon, opts)
+}
 
+#[tokio::test]
+async fn chrome_contrast_and_forced_colors_can_be_emulated() {
+    let (_, mut daemon, opts) = open_emulation_upload_page().await;
     let emu = daemon
         .handle_request(req(
             IpcCommand::Emulate(EmulateConfig {
@@ -148,7 +184,11 @@ async fn chrome_contrast_forced_colors_partitioned_cookies_and_multi_upload() {
         .await,
         "true,true"
     );
+}
 
+#[tokio::test]
+async fn chrome_partitioned_cookies_are_listed() {
+    let (_, mut daemon, opts) = open_emulation_upload_page().await;
     let IpcResponse::Json { value } = daemon
         .handle_request(req(
             IpcCommand::Storage {
@@ -169,18 +209,37 @@ async fn chrome_contrast_forced_colors_partitioned_cookies_and_multi_upload() {
 
     let IpcResponse::Json { value } = daemon
         .handle_request(req(
-            IpcCommand::Storage { scope: StorageScope::Cookies, op: StorageOp::List },
+            IpcCommand::Storage {
+                scope: StorageScope::Cookies,
+                op: StorageOp::List,
+            },
             opts.clone(),
         ))
         .await
     else {
         panic!("expected Json from Cookies::List");
     };
-    assert!(value["cookies"].as_array().unwrap().iter().any(|c| c["partitionKey"]["topLevelSite"] == "https://top.example"), "partitioned cookie: {value}");
+    assert!(
+        value["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["partitionKey"]["topLevelSite"] == "https://top.example"),
+        "partitioned cookie: {value}"
+    );
+}
 
+#[tokio::test]
+async fn chrome_multiple_files_can_be_uploaded() {
+    let (sandbox, mut daemon, opts) = open_emulation_upload_page().await;
     let IpcResponse::Json { value } = daemon
         .handle_request(req(
-            IpcCommand::FindSelector { selector: "#files".into(), xpath: false, limit: 5, pierce_shadow: true, },
+            IpcCommand::FindSelector {
+                selector: "#files".into(),
+                xpath: false,
+                limit: 5,
+                pierce_shadow: true,
+            },
             opts.clone(),
         ))
         .await
@@ -195,13 +254,24 @@ async fn chrome_contrast_forced_colors_partitioned_cookies_and_multi_upload() {
 
     let act = daemon
         .handle_request(req(
-            IpcCommand::Act { target: tref, action: ActionOp::UploadFiles { paths: vec![f1, f2] }, adaptive_key: None, },
+            IpcCommand::Act {
+                target: tref,
+                action: ActionOp::UploadFiles {
+                    paths: vec![f1, f2],
+                },
+                adaptive_key: None,
+            },
             opts.clone(),
         ))
         .await;
     assert!(matches!(act, IpcResponse::Diff { .. }));
     assert_eq!(
-        eval_text(&mut daemon, &opts, "Array.from(document.getElementById('files').files, f => f.name).join(',')").await,
+        eval_text(
+            &mut daemon,
+            &opts,
+            "Array.from(document.getElementById('files').files, f => f.name).join(',')"
+        )
+        .await,
         "a.txt,b.txt"
     );
 }

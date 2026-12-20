@@ -1,5 +1,5 @@
 
-use crate::common::shared_daemon;
+use crate::common::{shared_daemon, SessionGuard};
 use farsite_proto::{
     IpcCommand, IpcRequest, IpcResponse, NetOp, RequestOptions, SwOp, WsOp,
 };
@@ -70,8 +70,7 @@ const WS_SW_HTML: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
-#[tokio::test]
-async fn chrome_ws_and_sse_coalesce_heartbeats_mock_and_wait() {
+async fn ready_ws_session() -> SessionGuard {
     let base = start_enterprise_server().await;
     let mut daemon = shared_daemon("phase10_ws_chrome").await;
     let opts = RequestOptions::default();
@@ -131,7 +130,13 @@ async fn chrome_ws_and_sse_coalesce_heartbeats_mock_and_wait() {
         })
         .await;
 
-    // Default `ws messages` coalesces heartbeats and decodes JSON-RPC payload.
+    daemon
+}
+
+#[tokio::test]
+async fn chrome_ws_messages_coalesce_heartbeats_and_decode_json_rpc() {
+    let mut daemon = ready_ws_session().await;
+    let opts = RequestOptions::default();
     let IpcResponse::Json { value } = daemon
         .handle_request(IpcRequest {
             command: IpcCommand::Ws {
@@ -150,8 +155,12 @@ async fn chrome_ws_and_sse_coalesce_heartbeats_mock_and_wait() {
     assert_eq!(value["heartbeats_coalesced"], 2);
     assert_eq!(value["messages"].as_array().unwrap().len(), 1);
     assert_eq!(value["messages"][0]["decoded"]["method"], "order_ready");
+}
 
-    // `ws wait --match order_ready` resolves immediately with the matched frame.
+#[tokio::test]
+async fn chrome_ws_wait_matches_existing_and_mocked_messages() {
+    let mut daemon = ready_ws_session().await;
+    let opts = RequestOptions::default();
     let IpcResponse::Json { value } = daemon
         .handle_request(IpcRequest {
             command: IpcCommand::Ws {
@@ -169,24 +178,36 @@ async fn chrome_ws_and_sse_coalesce_heartbeats_mock_and_wait() {
     assert_eq!(value["matched"], true);
     assert_eq!(value["message"]["decoded"]["id"], 9);
 
-    // A matching mock delivers a decoded order event to the live connection.
-    let _ = daemon.handle_request(IpcRequest {
-        command: IpcCommand::Ws { op: WsOp::Mock {
-            url_pattern: "wss://stream.test/*".into(),
-            message: r#"{"event":"shipped","order":42}"#.into(),
-        } },
-        options: opts.clone(),
-    }).await;
-    let IpcResponse::Json { value } = daemon.handle_request(IpcRequest {
-        command: IpcCommand::Ws { op: WsOp::Wait { pattern: "shipped".into(), timeout_ms: 2000 } },
-        options: opts,
-    }).await else { panic!("expected mocked order event"); };
+    let _ = daemon
+        .handle_request(IpcRequest {
+            command: IpcCommand::Ws {
+                op: WsOp::Mock {
+                    url_pattern: "wss://stream.test/*".into(),
+                    message: r#"{"event":"shipped","order":42}"#.into(),
+                },
+            },
+            options: opts.clone(),
+        })
+        .await;
+    let IpcResponse::Json { value } = daemon
+        .handle_request(IpcRequest {
+            command: IpcCommand::Ws {
+                op: WsOp::Wait {
+                    pattern: "shipped".into(),
+                    timeout_ms: 2000,
+                },
+            },
+            options: opts,
+        })
+        .await
+    else {
+        panic!("expected mocked order event");
+    };
     assert_eq!(value["matched"], true);
     assert_eq!(value["message"]["decoded"]["order"], 42);
 }
 
-#[tokio::test]
-async fn chrome_enterprise_http_auth_redaction_and_state_preload() {
+async fn open_enterprise_auth_session() -> (TestSandbox, String, SessionGuard, RequestOptions) {
     let sb = TestSandbox::new("phase10_enterprise_chrome");
     let base = start_enterprise_server().await;
     let mut daemon = shared_daemon("phase10_enterprise_chrome").await;
@@ -214,8 +235,12 @@ async fn chrome_enterprise_http_auth_redaction_and_state_preload() {
             options: opts.clone(),
         })
         .await;
+    (sb, base, daemon, opts)
+}
 
-    // Verify preloaded localStorage survived `open --state`.
+#[tokio::test]
+async fn chrome_enterprise_state_preloads_local_storage() {
+    let (_sb, _base, mut daemon, opts) = open_enterprise_auth_session().await;
     let IpcResponse::Text { content } = daemon
         .handle_request(IpcRequest {
             command: IpcCommand::Eval {
@@ -228,8 +253,11 @@ async fn chrome_enterprise_http_auth_redaction_and_state_preload() {
         panic!("expected Eval text");
     };
     assert_eq!(content, "alice");
+}
 
-    // Protected endpoint succeeds with Basic auth, and credentials are redacted in `net curl` & HAR!
+#[tokio::test]
+async fn chrome_enterprise_http_auth_is_redacted_from_curl() {
+    let (_sb, base, mut daemon, opts) = open_enterprise_auth_session().await;
     let IpcResponse::Json { value } = daemon
         .handle_request(IpcRequest {
             command: IpcCommand::Req {
@@ -264,7 +292,6 @@ async fn chrome_enterprise_http_auth_redaction_and_state_preload() {
     };
     assert!(!curl_cmd.contains("topsecretpw"));
     assert!(!curl_cmd.contains("YWxpY2U6dG9wc2VjcmV0cHc="));
-
 }
 
 #[tokio::test]

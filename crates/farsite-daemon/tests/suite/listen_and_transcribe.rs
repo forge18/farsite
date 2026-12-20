@@ -102,71 +102,113 @@ fn wav_wrapper_and_silence_analyzer_work() {
     assert_eq!(wav.len(), 44 + tone.len());
 }
 
-#[tokio::test]
-async fn listen_captures_speech_audio_and_stt_on_chrome() {
+fn session_options(engine: Option<EngineKind>) -> RequestOptions {
+    let mut opts = RequestOptions {
+        session: Some("listen-chrome".into()),
+        ..Default::default()
+    };
+    if let Some(engine) = engine {
+        opts.engine = engine;
+    }
+    opts
+}
+
+async fn open_audio_session(
+    engine: Option<EngineKind>,
+) -> (TestSandbox, crate::common::SessionGuard) {
     let sandbox = TestSandbox::new("listen-chrome");
     let base = start_audio_test_server().await;
-    let url = format!("{base}/");
     let mut state = shared_daemon("listen-chrome").await;
-    let tmp_dir = sandbox.path();
-
-    // 1. Chrome: open + inline `act click --listen` + custom STT command
     let _ = state
         .handle_request(IpcRequest {
-            options: RequestOptions {
-                session: Some("listen-chrome".into()),
-                ..Default::default()
-            },
+            options: session_options(engine),
             command: IpcCommand::Open {
-                url: url.clone(),
+                url: format!("{base}/"),
                 headed: false,
             },
         })
         .await;
+    (sandbox, state)
+}
 
-    let IpcResponse::Json { value: fv } = state
+async fn find_audio_button(
+    state: &mut crate::common::SessionGuard,
+    query: &str,
+    engine: Option<EngineKind>,
+) -> farsite_proto::SnapshotRef {
+    let IpcResponse::Json { value } = state
         .handle_request(IpcRequest {
-            options: RequestOptions {
-                session: Some("listen-chrome".into()),
-                ..Default::default()
-            },
+            options: session_options(engine),
             command: IpcCommand::Find(FindQuery {
-                query: "speak reply".into(),
+                query: query.into(),
                 role: Some("button".into()),
                 region: None,
-                limit: 3, ..FindQuery::default() }),
+                limit: 3,
+                ..FindQuery::default()
+            }),
         })
         .await
     else {
-        panic!("expected find response");
+        panic!("expected audio button find response");
     };
-    let speak_ref = fv["hits"][0]["ref"].as_str().unwrap().parse().unwrap();
+    value["hits"][0]["ref"].as_str().unwrap().parse().unwrap()
+}
 
-    let chrome_wav = tmp_dir.join("chrome-reply.wav");
-    let act_resp = state
+async fn click_and_listen(
+    state: &mut crate::common::SessionGuard,
+    sandbox: &TestSandbox,
+    target: farsite_proto::SnapshotRef,
+    file_name: &str,
+    duration_ms: u64,
+    stt_prefix: &str,
+    engine: Option<EngineKind>,
+) -> (serde_json::Value, std::path::PathBuf) {
+    let wav = sandbox.file(file_name);
+    let mut options = session_options(engine);
+    options.listen = Some(ListenOptions {
+        duration_ms: Some(duration_ms),
+        out: Some(wav.display().to_string()),
+        base64: false,
+        transcribe: true,
+        transcribe_cmd: Some(stt_echo_cmd(sandbox, stt_prefix)),
+    });
+    let response = state
         .handle_request(IpcRequest {
-            options: RequestOptions {
-                session: Some("listen-chrome".into()),
-                listen: Some(ListenOptions {
-                    duration_ms: Some(220),
-                    out: Some(chrome_wav.display().to_string()),
-                    base64: false,
-                    transcribe: true,
-                    transcribe_cmd: Some(stt_echo_cmd(&sandbox, "STT_CUSTOM_OK")),
-                }),
-                ..Default::default()
-            },
+            options,
             command: IpcCommand::Act {
-                target: speak_ref,
-                action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None },
+                target,
+                action: ActionOp::Click {
+                    modifiers: vec![],
+                    force: false,
+                    trial: false,
+                    button: None,
+                    click_count: None,
+                },
                 adaptive_key: None,
             },
         })
         .await;
-    let IpcResponse::Json { value: av } = act_resp else {
-        panic!("expected Json response with listen payload, got: {act_resp:?}");
+    let IpcResponse::Json { value } = response else {
+        panic!("expected Json response with listen payload, got: {response:?}");
     };
-    let listen = &av["listen"];
+    (value, wav)
+}
+
+#[tokio::test]
+async fn inline_listen_captures_speech_audio_and_custom_stt() {
+    let (sandbox, mut state) = open_audio_session(None).await;
+    let speak_ref = find_audio_button(&mut state, "speak reply", None).await;
+    let (value, chrome_wav) = click_and_listen(
+        &mut state,
+        &sandbox,
+        speak_ref,
+        "chrome-reply.wav",
+        220,
+        "STT_CUSTOM_OK",
+        None,
+    )
+    .await;
+    let listen = &value["listen"];
     assert_eq!(listen["engine"], "chrome");
     assert_eq!(listen["has_sound"], true);
     assert_eq!(listen["speech_synthesis"].as_array().unwrap().len(), 2);
@@ -177,32 +219,45 @@ async fn listen_captures_speech_audio_and_stt_on_chrome() {
         "stt_transcript: {stt_str}"
     );
     let transcript = listen["transcript"].as_str().unwrap();
-    assert!(transcript.contains("Order confirmed"), "transcript: {transcript}");
-    assert!(transcript.contains("Arriving tomorrow"), "transcript: {transcript}");
+    assert!(
+        transcript.contains("Order confirmed"),
+        "transcript: {transcript}"
+    );
+    assert!(
+        transcript.contains("Arriving tomorrow"),
+        "transcript: {transcript}"
+    );
     let wav_bytes = std::fs::read(&chrome_wav).unwrap();
     assert_eq!(&wav_bytes[0..4], b"RIFF");
     assert_eq!(&wav_bytes[8..12], b"WAVE");
+}
 
-    // 2. Standalone `farsite listen` captures fresh utterances without repeating old ones
+#[tokio::test]
+async fn standalone_listen_captures_only_fresh_speech() {
+    let (sandbox, mut state) = open_audio_session(None).await;
+    let speak_ref = find_audio_button(&mut state, "speak reply", None).await;
+    let _ = click_and_listen(
+        &mut state,
+        &sandbox,
+        speak_ref,
+        "chrome-reply.wav",
+        220,
+        "STT_CUSTOM_OK",
+        None,
+    )
+    .await;
     let _ = state
         .handle_request(IpcRequest {
-            options: RequestOptions {
-                session: Some("listen-chrome".into()),
-                ..Default::default()
-            },
+            options: session_options(None),
             command: IpcCommand::Eval {
-                expression: "speechSynthesis.speak(new SpeechSynthesisUtterance('Standalone ping'))"
-                    .into(),
+                expression:
+                    "speechSynthesis.speak(new SpeechSynthesisUtterance('Standalone ping'))".into(),
             },
         })
         .await;
-
-    let IpcResponse::Json { value: sv } = state
+    let IpcResponse::Json { value } = state
         .handle_request(IpcRequest {
-            options: RequestOptions {
-                session: Some("listen-chrome".into()),
-                ..Default::default()
-            },
+            options: session_options(None),
             command: IpcCommand::Listen(ListenOptions {
                 duration_ms: Some(80),
                 out: None,
@@ -215,100 +270,64 @@ async fn listen_captures_speech_audio_and_stt_on_chrome() {
     else {
         panic!("expected standalone listen response");
     };
-    assert_eq!(sv["transcript"], "Standalone ping");
+    assert_eq!(value["transcript"], "Standalone ping");
     assert!(
-        sv["wav_data_uri"]
+        value["wav_data_uri"]
             .as_str()
             .unwrap()
             .starts_with("data:audio/wav;base64,")
     );
 }
 
+async fn capture_webaudio_tone() -> (TestSandbox, serde_json::Value, std::path::PathBuf) {
+    let (sandbox, mut state) = open_audio_session(Some(EngineKind::Chrome)).await;
+    let tone_ref =
+        find_audio_button(&mut state, "play webaudio tone", Some(EngineKind::Chrome)).await;
+    let (value, wav) = click_and_listen(
+        &mut state,
+        &sandbox,
+        tone_ref,
+        "chrome-tone.wav",
+        450,
+        "CHROME_VOICE_OK",
+        Some(EngineKind::Chrome),
+    )
+    .await;
+    (sandbox, value, wav)
+}
+
 #[tokio::test]
-async fn listen_captures_webaudio_pcm_speech_and_stt_on_chrome() {
-    let sandbox = TestSandbox::new("listen-chrome");
-    let base = start_audio_test_server().await;
-    let url = format!("{base}/");
-    let mut state = shared_daemon("listen-chrome").await;
-
-    let _ = state
-        .handle_request(IpcRequest {
-            options: RequestOptions {
-                session: Some("listen-chrome".into()),
-                engine: EngineKind::Chrome,
-                ..Default::default()
-            },
-            command: IpcCommand::Open {
-                url: url.clone(),
-                headed: false,
-            },
-        })
-        .await;
-
-    let IpcResponse::Json { value: cfv } = state
-        .handle_request(IpcRequest {
-            options: RequestOptions {
-                session: Some("listen-chrome".into()),
-                engine: EngineKind::Chrome,
-                ..Default::default()
-            },
-            command: IpcCommand::Find(FindQuery {
-                query: "play webaudio tone".into(),
-                role: Some("button".into()),
-                region: None,
-                limit: 3, ..FindQuery::default() }),
-        })
-        .await
-    else {
-        panic!("expected chrome find response");
-    };
-    let tone_ref = cfv["hits"][0]["ref"].as_str().unwrap().parse().unwrap();
-
-    let chrome_wav = sandbox.file("chrome-tone.wav");
-    let chr_act = state
-        .handle_request(IpcRequest {
-            options: RequestOptions {
-                session: Some("listen-chrome".into()),
-                engine: EngineKind::Chrome,
-                listen: Some(ListenOptions {
-                    duration_ms: Some(450),
-                    out: Some(chrome_wav.display().to_string()),
-                    base64: false,
-                    transcribe: true,
-                    transcribe_cmd: Some(stt_echo_cmd(&sandbox, "CHROME_VOICE_OK")),
-                }),
-                ..Default::default()
-            },
-            command: IpcCommand::Act {
-                target: tone_ref,
-                action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None },
-                adaptive_key: None,
-            },
-        })
-        .await;
-    let IpcResponse::Json { value: cav } = chr_act else {
-        panic!("expected chrome listen response, got: {chr_act:?}");
-    };
-    let cl = &cav["listen"];
-    assert_eq!(cl["engine"], "chrome");
-    assert_eq!(cl["has_sound"], true);
+async fn webaudio_listen_reports_pcm_sound_and_stt() {
+    let (_sandbox, value, _) = capture_webaudio_tone().await;
+    let listen = &value["listen"];
+    assert_eq!(listen["engine"], "chrome");
+    assert_eq!(listen["has_sound"], true);
     assert!(
-        cl["pcm_samples"].as_u64().unwrap() > 1000,
-        "expected real WebAudio PCM samples from Chrome, got: {cl}"
+        listen["pcm_samples"].as_u64().unwrap() > 1000,
+        "expected real WebAudio PCM samples from Chrome, got: {listen}"
     );
     assert!(
-        cl["rms_db"].as_f64().unwrap() > -30.0,
-        "expected audible 440Hz tone RMS, got: {cl}"
+        listen["rms_db"].as_f64().unwrap() > -30.0,
+        "expected audible 440Hz tone RMS, got: {listen}"
     );
-    let chr_stt = cl["stt_transcript"].as_str().unwrap();
+    let stt = listen["stt_transcript"].as_str().unwrap();
     assert!(
-        chr_stt.starts_with("CHROME_VOICE_OK:") && chr_stt.contains("chrome-tone.wav"),
-        "chr_stt: {chr_stt}"
+        stt.starts_with("CHROME_VOICE_OK:") && stt.contains("chrome-tone.wav"),
+        "chr_stt: {stt}"
     );
-    assert!(cl["transcript"].as_str().unwrap().contains("Beep ready"));
-    let cwav = std::fs::read(&chrome_wav).unwrap();
-    assert_eq!(&cwav[0..4], b"RIFF");
-    assert_eq!(&cwav[8..12], b"WAVE");
-    assert!(cwav.len() > 2000);
+    assert!(
+        listen["transcript"]
+            .as_str()
+            .unwrap()
+            .contains("Beep ready")
+    );
+}
 
+#[tokio::test]
+async fn webaudio_listen_writes_valid_wav_output() {
+    let (_sandbox, _, wav_path) = capture_webaudio_tone().await;
+    let wav = std::fs::read(&wav_path).unwrap();
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(&wav[8..12], b"WAVE");
+    assert!(wav.len() > 2000);
 }

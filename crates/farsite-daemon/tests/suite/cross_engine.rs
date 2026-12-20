@@ -3,18 +3,14 @@
 //! - Live Chrome `attach`/`detach`, `net body`, cookie CRUD, all `query` slices, and `tab new` script/header inheritance
 
 
-use crate::common::{eval_text, shared_daemon, req};
-use farsite_proto::NetOp;
+use crate::common::{shared_daemon, req, SessionGuard};
 use farsite_proto::{
-    ActionOp, DiagnosticCode, EngineKind, InitScriptOp, IpcCommand, IpcResponse, PageSnapshot,
-    RawNode, RequestOptions, ShotOptions, SnapshotRef, StorageOp, StorageScope, TabOp, WebAuthnOp,
+    ActionOp, DiagnosticCode, EngineKind, IpcCommand, IpcResponse, PageSnapshot, RawNode,
+    RequestOptions, SnapshotRef, StorageOp, StorageScope, WebAuthnOp,
 };
-use farsite_testkit::parse_http_header;
 use farsite_testkit::{TestSandbox, start_http_server};
 
-#[tokio::test]
-async fn chrome_pdf_webauthn_cookie_crud_and_full_query_slices() {
-    let sb = TestSandbox::new("parity-native-closure");
+async fn open_parity_page() -> (SessionGuard, RequestOptions) {
     let mut daemon = shared_daemon("parity-native-closure").await;
     let opts = RequestOptions::default();
     let base = start_http_server(|path, _| match path {
@@ -31,15 +27,28 @@ async fn chrome_pdf_webauthn_cookie_crud_and_full_query_slices() {
     .await;
 
     let open = daemon
-        .handle_request(req(IpcCommand::Open { url: format!("{base}/"), headed: false }, opts.clone()))
+        .handle_request(req(
+            IpcCommand::Open {
+                url: format!("{base}/"),
+                headed: false,
+            },
+            opts.clone(),
+        ))
         .await;
     assert!(matches!(open, IpcResponse::Map(_)));
+    (daemon, opts)
+}
 
-    // 1. Chrome PDF export produces valid %PDF-1.4 bytes.
+#[tokio::test]
+async fn chrome_pdf_export_produces_valid_pdf_bytes() {
+    let sb = TestSandbox::new("parity-native-closure");
+    let (mut daemon, opts) = open_parity_page().await;
     let pdf_path = sb.file("chrome-out.pdf");
     let IpcResponse::Json { value: pdf_meta } = daemon
         .handle_request(req(
-            IpcCommand::Pdf(farsite_proto::PdfOptions::from_path(pdf_path.display().to_string())),
+            IpcCommand::Pdf(farsite_proto::PdfOptions::from_path(
+                pdf_path.display().to_string(),
+            )),
             opts.clone(),
         ))
         .await
@@ -50,12 +59,19 @@ async fn chrome_pdf_webauthn_cookie_crud_and_full_query_slices() {
     let pdf_bytes = std::fs::read(&pdf_path).expect("read Chrome PDF");
     assert!(pdf_bytes.starts_with(b"%PDF-1.4"), "invalid PDF header");
     assert!(pdf_bytes.ends_with(b"%%EOF\n"), "missing PDF EOF marker");
+}
 
-    // 2. Chrome virtual WebAuthn passkeys (enable -> add -> list -> navigator.credentials.get -> clear).
+#[tokio::test]
+async fn chrome_virtual_webauthn_credentials_can_be_added_and_cleared() {
+    let (mut daemon, opts) = open_parity_page().await;
     let IpcResponse::Json { value: en } = daemon
         .handle_request(req(
             IpcCommand::WebAuthn {
-                op: WebAuthnOp::Enable { protocol: "ctap2".into(), transport: "internal".into(), user_verified: true },
+                op: WebAuthnOp::Enable {
+                    protocol: "ctap2".into(),
+                    transport: "internal".into(),
+                    user_verified: true,
+                },
             },
             opts.clone(),
         ))
@@ -63,37 +79,67 @@ async fn chrome_pdf_webauthn_cookie_crud_and_full_query_slices() {
     else {
         panic!("expected WebAuthn enable");
     };
-    assert_eq!((&en["enabled"], &en["engine"]), (&serde_json::json!(true), &serde_json::json!("chrome")));
+    assert_eq!(
+        (&en["enabled"], &en["engine"]),
+        (&serde_json::json!(true), &serde_json::json!("chrome"))
+    );
 
     let _ = daemon
         .handle_request(req(
             IpcCommand::WebAuthn {
-                op: WebAuthnOp::AddCredential { rp_id: "127.0.0.1".into(), user_handle: "alice".into(), private_key_b64: None, sign_count: 2 },
+                op: WebAuthnOp::AddCredential {
+                    rp_id: "127.0.0.1".into(),
+                    user_handle: "alice".into(),
+                    private_key_b64: None,
+                    sign_count: 2,
+                },
             },
             opts.clone(),
         ))
         .await;
     let IpcResponse::Json { value: listed } = daemon
-        .handle_request(req(IpcCommand::WebAuthn { op: WebAuthnOp::List }, opts.clone()))
+        .handle_request(req(
+            IpcCommand::WebAuthn {
+                op: WebAuthnOp::List,
+            },
+            opts.clone(),
+        ))
         .await
     else {
         panic!("expected WebAuthn list");
     };
     assert_eq!(listed["count"], 1);
     let _ = daemon
-        .handle_request(req(IpcCommand::WebAuthn { op: WebAuthnOp::Clear }, opts.clone()))
+        .handle_request(req(
+            IpcCommand::WebAuthn {
+                op: WebAuthnOp::Clear,
+            },
+            opts.clone(),
+        ))
         .await;
+}
 
-    // 3. Cookie Set / Get / Clear + all 10 Query slices.
+#[tokio::test]
+async fn chrome_cookie_crud_and_query_slices_are_available() {
+    let (mut daemon, opts) = open_parity_page().await;
     let _ = daemon
         .handle_request(req(
-            IpcCommand::Storage { scope: StorageScope::Cookies, op: StorageOp::Set { key: "sid".into(), value: "abc".into() } },
+            IpcCommand::Storage {
+                scope: StorageScope::Cookies,
+                op: StorageOp::Set {
+                    key: "sid".into(),
+                    value: "abc".into(),
+                },
+            },
             opts.clone(),
         ))
         .await;
     let IpcResponse::Json { value: got } = daemon
         .handle_request(req(
-            IpcCommand::Storage { scope: StorageScope::Cookies, op: StorageOp::Get { key: "sid".into() } },
+            IpcCommand::Storage {
+                scope: StorageScope::Cookies,
+                op: StorageOp::Get { key: "sid".into() },
+            },
             opts.clone(),
         ))
         .await
@@ -106,8 +152,14 @@ async fn chrome_pdf_webauthn_cookie_crud_and_full_query_slices() {
         .handle_request(req(
             IpcCommand::Query {
                 include: vec![
-                    "map".into(), "net".into(), "console".into(), "storage".into(),
-                    "perf".into(), "api".into(), "frames".into(), "shot".into(),
+                    "map".into(),
+                    "net".into(),
+                    "console".into(),
+                    "storage".into(),
+                    "perf".into(),
+                    "api".into(),
+                    "frames".into(),
+                    "shot".into(),
                 ],
             },
             opts,
@@ -116,191 +168,14 @@ async fn chrome_pdf_webauthn_cookie_crud_and_full_query_slices() {
     else {
         panic!("expected Query Json");
     };
-    for key in ["map", "net", "console", "storage", "perf", "api", "frames", "shot"] {
-        assert!(q.get(key).is_some(), "missing slice '{key}' in Chrome query: {q}");
+    for key in [
+        "map", "net", "console", "storage", "perf", "api", "frames", "shot",
+    ] {
+        assert!(
+            q.get(key).is_some(),
+            "missing slice '{key}' in Chrome query: {q}"
+        );
     }
-}
-
-#[tokio::test]
-async fn chrome_attach_detach_net_body_and_tab_inheritance() {
-    let mut daemon = shared_daemon("parity-chrome-closure").await;
-    let chrome_opts = RequestOptions { engine: EngineKind::Chrome, ..RequestOptions::default() };
-
-    let base = start_http_server(|path, raw| match path {
-        "/api/data" => ("application/json", r#"{"secret_payload":"body-ok-99"}"#.to_string()),
-        "/tab2" => {
-            let hdr = parse_http_header(raw, "x-tab-hdr");
-            (
-                "text/html; charset=utf-8",
-                format!(
-                    r#"<!doctype html><html><body><div id="t2">{hdr}</div>
-                    <script>document.getElementById('t2').textContent += '|' + (window.__inheritedInit || 'no');</script>
-                    </body></html>"#
-                ),
-            )
-        }
-        _ => (
-            "text/html; charset=utf-8",
-            r#"<!doctype html><html><head><title>Chrome Parity</title></head><body>
-            <main><h1>Main</h1></main>
-            <script>fetch('/api/data').then(r => r.text()).then(t => { window.__fetched = t; });</script>
-            </body></html>"#
-                .to_string(),
-        ),
-    })
-    .await;
-
-    let _ = daemon
-        .handle_request(req(
-            IpcCommand::InitScript { op: InitScriptOp::Add { script: "window.__inheritedInit = 'yes';".into() } },
-            chrome_opts.clone(),
-        ))
-        .await;
-    let _ = daemon
-        .handle_request(req(
-            IpcCommand::Net { op: NetOp::HeadersSet { headers: vec![("X-Tab-Hdr".into(), "inherited-7".into())] } },
-            chrome_opts.clone(),
-        ))
-        .await;
-
-    let open = daemon
-        .handle_request(req(IpcCommand::Open { url: format!("{base}/"), headed: false }, chrome_opts.clone()))
-        .await;
-    assert!(matches!(open, IpcResponse::Map(_)));
-
-    // 1. Attach / Detach on Chrome tab 1.
-    let att = daemon.handle_request(req(IpcCommand::Attach { tab: 1 }, RequestOptions::default())).await;
-    let det = daemon.handle_request(req(IpcCommand::Detach { tab: 1 }, RequestOptions::default())).await;
-    assert!(matches!(att, IpcResponse::Text { .. }) && matches!(det, IpcResponse::Text { .. }));
-
-    // 2. Real CDP `net body <id>` fetches `/api/data` response body.
-    let IpcResponse::Json { value: net_list } = daemon
-        .handle_request(req(IpcCommand::Net { op: NetOp::List }, RequestOptions::default()))
-        .await
-    else {
-        panic!("expected Net::List");
-    };
-    let data_id = net_list["requests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["url"].as_str().is_some_and(|u| u.ends_with("/api/data")))
-        .and_then(|r| r["id"].as_u64())
-        .expect("find /api/data request id");
-    let IpcResponse::Text { content: body } = daemon
-        .handle_request(req(IpcCommand::Net { op: NetOp::Body { request_id: data_id } }, RequestOptions::default()))
-        .await
-    else {
-        panic!("expected Net::Body Text");
-    };
-    assert!(body.contains("body-ok-99"), "unexpected body: {body}");
-
-    // 4. `tab new` inherits session init_scripts and extra_headers!
-    let _ = daemon
-        .handle_request(req(IpcCommand::Tab { op: TabOp::New { url: format!("{base}/tab2") } }, RequestOptions::default()))
-        .await;
-    assert_eq!(eval_text(&mut daemon, &RequestOptions::default(), "document.getElementById('t2').textContent").await, "inherited-7|yes");
-
-    // 5. Shared preload `__farsiteGetNetBody` captures fetch bodies (used by Firefox BiDi `net body`)
-    // and `--confirm-writes` blocks destructive clicks on real browser engines.
-    let _ = daemon
-        .handle_request(req(
-            IpcCommand::Open {
-                url: format!("{base}/"),
-                headed: false,
-            },
-            chrome_opts.clone(),
-        ))
-        .await;
-    let preload_body = eval_text(
-        &mut daemon,
-        &RequestOptions::default(),
-        &format!("globalThis.__farsiteGetNetBody('{base}/api/data', 'GET')"),
-    )
-    .await;
-    assert!(preload_body.contains("body-ok-99"), "preload body cache missed: {preload_body}");
-
-}
-
-#[tokio::test]
-async fn chrome_full_page_grant_frame_and_tab_init_script_parity() {
-    let mut daemon = shared_daemon("parity-native-gaps").await;
-    let base = start_http_server(|path, _| match path {
-        "/tab2" => (
-            "text/html; charset=utf-8",
-            "<!doctype html><html><body><p id='v'>ok</p><script>document.getElementById('v').textContent = globalThis.__fromInit || 'miss';</script></body></html>".to_string(),
-        ),
-        _ => (
-            "text/html; charset=utf-8",
-            "<!doctype html><html><body style='margin:0'><div style='height:1800px'>Tall</div></body></html>".to_string(),
-        ),
-    })
-    .await;
-
-    let _ = daemon
-        .handle_request(req(
-            IpcCommand::InitScript { op: InitScriptOp::Add { script: "globalThis.__fromInit = 'hit';".into() } },
-            RequestOptions::default(),
-        ))
-        .await;
-    let grant_opts = RequestOptions {
-        grant_permissions: vec!["notifications".into()],
-        ..RequestOptions::default()
-    };
-    let open = daemon
-        .handle_request(req(IpcCommand::Open { url: format!("{base}/"), headed: false }, grant_opts))
-        .await;
-    assert!(matches!(open, IpcResponse::Map(_)));
-
-    // 1. `--grant` populates `navigator.permissions.query`.
-    let _ = eval_text(
-        &mut daemon,
-        &RequestOptions::default(),
-        "navigator.permissions.query({name:'notifications'}).then(r => { globalThis.__p = r.state; })",
-    )
-    .await;
-    assert_eq!(eval_text(&mut daemon, &RequestOptions::default(), "globalThis.__p").await, "granted");
-
-    // 2. Chrome `Shot { full_page: true }` renders taller than the 720px viewport.
-    let IpcResponse::Json { value: vp_shot } = daemon
-        .handle_request(req(IpcCommand::Shot(ShotOptions::default()), RequestOptions::default()))
-        .await
-    else {
-        panic!("expected viewport shot");
-    };
-    let IpcResponse::Json { value: fp_shot } = daemon
-        .handle_request(req(
-            IpcCommand::Shot(ShotOptions { full_page: true, ..ShotOptions::default() }),
-            RequestOptions::default(),
-        ))
-        .await
-    else {
-        panic!("expected full_page shot");
-    };
-    assert!(
-        fp_shot["height"].as_u64().unwrap_or(0) > vp_shot["height"].as_u64().unwrap_or(0),
-        "full_page height ({fp_shot}) should exceed viewport height ({vp_shot})"
-    );
-
-    // 3. Chrome `--frame > 0` returns explicit Detached diagnostic instead of silently running in frame 0.
-    let frame_opts = RequestOptions { frame: Some(1), ..RequestOptions::default() };
-    let bad_eval = daemon
-        .handle_request(req(IpcCommand::Eval { expression: "1+1".into() }, frame_opts.clone()))
-        .await;
-    assert!(matches!(bad_eval, IpcResponse::Error { diagnostic } if diagnostic.code == DiagnosticCode::Detached));
-    let bad_find = daemon
-        .handle_request(req(
-            IpcCommand::FindSelector { selector: "div".into(), xpath: false, limit: 5, pierce_shadow: true, },
-            frame_opts,
-        ))
-        .await;
-    assert!(matches!(bad_find, IpcResponse::Error { diagnostic } if diagnostic.code == DiagnosticCode::Detached));
-
-    // 4. Chrome `TabOp::New` executes session `init_scripts`.
-    let _ = daemon
-        .handle_request(req(IpcCommand::Tab { op: TabOp::New { url: format!("{base}/tab2") } }, RequestOptions::default()))
-        .await;
-    assert_eq!(eval_text(&mut daemon, &RequestOptions::default(), "globalThis.__fromInit").await, "hit");
 }
 
 #[test]
