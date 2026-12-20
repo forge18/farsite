@@ -75,6 +75,18 @@ pipeline:
         [ -f "target/release/farsite.exe" ] && bin="target/release/farsite.exe"
         cp "$bin" dist/
         cp skills/farsite/SKILL.md dist/
+        target="$(rustc -vV | awk '/^host:/ { print $2 }')"
+        if [ -f "dist/farsite" ]; then
+          tar -czf "dist/farsite-${target}.tar.gz" -C dist farsite SKILL.md
+        fi
+        (
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum farsite* SKILL.md > SHA256SUMS.txt
+          else
+            shasum -a 256 farsite* SKILL.md > SHA256SUMS.txt
+          fi
+        )
 
 background: []
 ports: []
