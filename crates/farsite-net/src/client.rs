@@ -1466,62 +1466,45 @@ mod tests {
         assert_eq!(session_a.history().len(), 3);
     }
 
+    async fn assert_digest_retry(proxy: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (status, challenge, header) = if proxy {
+                ("407 Proxy Authentication Required", "Proxy-Authenticate", "proxy-authorization")
+            } else {
+                ("401 Unauthorized", "WWW-Authenticate", "authorization")
+            };
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    req.push(stream.read_u8().await.unwrap());
+                }
+                let req = String::from_utf8(req).unwrap().to_ascii_lowercase();
+                assert!(req.contains(&format!("{header}: {}", if attempt == 0 { "basic" } else { "digest" })));
+                let resp = if attempt == 0 {
+                    format!("HTTP/1.1 {status}\r\n{challenge}: Digest realm=\"test\", nonce=\"123\", qop=\"auth\", algorithm=SHA-256\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let config = if proxy {
+            NetTransportConfig { proxy: Some(format!("http://example:example@{addr}")), ..Default::default() }
+        } else {
+            NetTransportConfig { http_auth: Some("example:example".into()), ..Default::default() }
+        };
+        let url = if proxy { "http://proxy.test/path".into() } else { format!("http://{addr}/path") };
+        assert_eq!(NetClient::with_config(config).unwrap().get(&url).await.unwrap().status, 200);
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn digest_challenges_retry_origin_and_http_proxy_requests() {
-        for proxy in [false, true] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move {
-                let (status, challenge, header) = if proxy {
-                    (
-                        "407 Proxy Authentication Required",
-                        "Proxy-Authenticate",
-                        "proxy-authorization",
-                    )
-                } else {
-                    ("401 Unauthorized", "WWW-Authenticate", "authorization")
-                };
-                for attempt in 0..2 {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    let mut request = Vec::new();
-                    while !request.ends_with(b"\r\n\r\n") {
-                        request.push(stream.read_u8().await.unwrap());
-                    }
-                    let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
-                    assert!(request.contains(&format!(
-                        "{header}: {}",
-                        if attempt == 0 { "basic" } else { "digest" }
-                    )));
-                    let response = if attempt == 0 {
-                        format!(
-                            "HTTP/1.1 {status}\r\n{challenge}: Digest realm=\"test\", nonce=\"123\", qop=\"auth\", algorithm=SHA-256\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        )
-                    } else {
-                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
-                    };
-                    stream.write_all(response.as_bytes()).await.unwrap();
-                }
-            });
-            let config = if proxy {
-                NetTransportConfig {
-                    proxy: Some(format!("http://example:example@{addr}")),
-                    ..Default::default()
-                }
-            } else {
-                NetTransportConfig {
-                    http_auth: Some("example:example".into()),
-                    ..Default::default()
-                }
-            };
-            let client = NetClient::with_config(config).unwrap();
-            let url = if proxy {
-                "http://proxy.test/path".into()
-            } else {
-                format!("http://{addr}/path")
-            };
-            assert_eq!(client.get(&url).await.unwrap().status, 200);
-            server.await.unwrap();
-        }
+        assert_digest_retry(false).await;
+        assert_digest_retry(true).await;
     }
 
     #[tokio::test]
