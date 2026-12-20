@@ -83,6 +83,7 @@ pub fn create_private_staging_dir(parent: &Path, prefix: &str) -> Result<PathBuf
     for _ in 0..4 {
         let nonce = farsite_core::fs_private::random_bytes::<16>()?;
         let candidate = parent.join(format!("{prefix}-{}", farsite_core::fs_private::hex_encode(&nonce)));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -111,6 +112,7 @@ pub fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     for _ in 0..4 {
         let nonce = farsite_core::fs_private::random_bytes::<16>()?;
         let candidate = base.join(format!("{prefix}-{}", farsite_core::fs_private::hex_encode(&nonce)));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

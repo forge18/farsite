@@ -863,12 +863,43 @@ pub(crate) async fn dispatch_act(
         }
         let rec = record_step_from_graph(&tab.url(), tab.graph(), target, action);
         match tab.act(target, action, settle_timeout, sem_opts).await {
-            Ok(out) => (opener_tab_id, rec, out),
-            Err(d) => return IpcResponse::Error { diagnostic: d },
+            Ok(out) => Ok((opener_tab_id, rec, out)),
+            Err(d) => Err((opener_tab_id, d)),
         }
     };
 
-    let (opener_tab_id, rec, mut out) = outcome;
+    let (opener_tab_id, rec, mut out) = match outcome {
+        Ok(ok) => ok,
+        Err((tab_id, d))
+            if d.code == DiagnosticCode::Detached
+                && session.has_popup_opener(engine, tab_id) =>
+        {
+            // Self-closing OAuth/SSO popup: clean up the closed popup and return focus to its opener.
+            let _ = session.close_tab(engine, Some(tab_id)).await;
+            if let Ok(mut opener_tab) = EngineTab::from_session(session, engine) {
+                let _ = opener_tab.refresh_snapshot_checked(sem_opts).await;
+                let url = opener_tab.url();
+                let generation = opener_tab.generation();
+                let diff = farsite_proto::SemanticDiff {
+                    from_gen: generation,
+                    to_gen: generation,
+                    url_changed: Some(url),
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    updated: Vec::new(),
+                    dialogs_opened: Vec::new(),
+                    errors_appeared: Vec::new(),
+                    focused: None,
+                    popup_opened: None,
+                    expectations: Vec::new(),
+                    no_effect: false,
+                };
+                return IpcResponse::Diff { diff, diagnostic: None };
+            }
+            return IpcResponse::Error { diagnostic: d };
+        }
+        Err((_, d)) => return IpcResponse::Error { diagnostic: d },
+    };
     if let Some(mut step) = rec
         && out.diagnostic.is_none()
         && let Ok(tab) = EngineTab::from_session(session, engine)

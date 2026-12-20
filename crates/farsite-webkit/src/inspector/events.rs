@@ -75,8 +75,10 @@ impl Browser {
             .as_str()
             .or_else(|| params["pageProxyId"].as_str());
         if method == "Playwright.pageProxyDestroyed" {
-            if let Some(id) = page_id {
-                self.pages.lock().unwrap().remove(id);
+            if let Some(id) = page_id
+                && let Some(page) = self.pages.lock().unwrap().remove(id)
+            {
+                page.state.lock().unwrap().error = Some("WebKit page closed".into());
             }
             return;
         }

@@ -65,7 +65,7 @@ async fn dispatch_unified(
             Some(storage::dispatch_storage_state_save(session, engine, path, *encrypt).await)
         }
         IpcCommand::Pdf(_) | IpcCommand::DiffShot { .. } | IpcCommand::Probe(_) | IpcCommand::Media { .. } => {
-            capture::dispatch_capture_cmd(session, engine, req, sem_opts).await
+            Box::pin(capture::dispatch_capture_cmd(session, engine, req, sem_opts)).await
         }
         IpcCommand::Har { .. }
         | IpcCommand::ScanJs { .. }
@@ -78,7 +78,7 @@ async fn dispatch_unified(
         | IpcCommand::WorkerEval { .. }
         | IpcCommand::Extension { .. }
         | IpcCommand::Env { .. }
-        | IpcCommand::Cassette { .. } => net::dispatch_net_cmd(session, engine, req).await,
+        | IpcCommand::Cassette { .. } => Box::pin(net::dispatch_net_cmd(session, engine, req)).await,
         IpcCommand::Map
         | IpcCommand::Zoom { .. }
         | IpcCommand::Find(_)
@@ -102,7 +102,7 @@ async fn dispatch_unified(
         | IpcCommand::Tail { .. }
         | IpcCommand::Scene { .. }
         | IpcCommand::Coverage { .. } => {
-            inspect::dispatch_inspect_cmd(session, engine, req, sem_opts).await
+            Box::pin(inspect::dispatch_inspect_cmd(session, engine, req, sem_opts)).await
         }
         IpcCommand::Window { .. }
         | IpcCommand::Mouse { .. }
@@ -140,9 +140,9 @@ async fn dispatch_unified(
         | IpcCommand::Collect { .. }
         | IpcCommand::ExportRecipe { .. }
         | IpcCommand::Replay { .. } => {
-            interact::dispatch_interact_cmd(
+            Box::pin(interact::dispatch_interact_cmd(
                 session, engine, req, sem_opts, settle_timeout, max_tabs, default_viewport,
-            ).await
+            )).await
         }
         _ => None,
     }

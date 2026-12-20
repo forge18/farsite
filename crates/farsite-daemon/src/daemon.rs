@@ -1018,6 +1018,17 @@ impl DaemonState {
                 format,
                 rps,
             } => {
+                if rps.is_some_and(|rate| !rate.is_finite() || rate <= 0.0) {
+                    return IpcResponse::Error {
+                        diagnostic: ActionDiagnostic {
+                            code: DiagnosticCode::InvalidQuery,
+                            message: "--rps must be a finite number greater than 0".into(),
+                            target: None,
+                            blocking_ref: None,
+                            suggested_ref: None,
+                        },
+                    };
+                }
                 if let Err(d) = apply_session_policy_and_transport(session, &req).await {
                     return IpcResponse::Error { diagnostic: d };
                 }

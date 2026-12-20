@@ -309,6 +309,23 @@ pub fn acquire_profile_lock(dir: &std::path::Path) -> Result<PathBuf, CdpError> 
     farsite_runtime::acquire_profile_lock(dir).map_err(CdpError::Launch)
 }
 
+#[cfg(target_os = "linux")]
+fn should_disable_linux_sandbox() -> bool {
+    if std::env::var("FARSITE_CHROME_NO_SANDBOX").as_deref() == Ok("1") {
+        return true;
+    }
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                let rest = line.strip_prefix("Uid:")?;
+                let effective = rest.split_whitespace().nth(1)?;
+                Some(effective == "0")
+            })
+        })
+        .unwrap_or(false)
+}
+
 impl ChromeProcess {
     pub async fn launch(opts: ChromeLaunchOptions) -> Result<Self, CdpError> {
         let exe = select_chrome_executable(
@@ -400,6 +417,10 @@ impl ChromeProcess {
         }
         if opts.ignore_https_errors {
             cmd.arg("--ignore-certificate-errors");
+        }
+        #[cfg(target_os = "linux")]
+        if should_disable_linux_sandbox() {
+            cmd.arg("--no-sandbox").arg("--disable-dev-shm-usage");
         }
 
         if opts.headed {

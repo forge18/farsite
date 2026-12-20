@@ -362,6 +362,14 @@ impl Session {
         self.popup_openers.insert((engine_key(engine), popup_tab_id), opener_tab_id);
     }
 
+    pub fn has_popup_opener(
+        &self,
+        engine: farsite_proto::EngineKind,
+        popup_tab_id: u64,
+    ) -> bool {
+        self.popup_openers.contains_key(&(engine_key(engine), popup_tab_id))
+    }
+
     pub fn resolve_opener_after_close(
         &mut self,
         engine: farsite_proto::EngineKind,

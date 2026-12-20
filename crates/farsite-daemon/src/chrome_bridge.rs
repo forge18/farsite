@@ -144,6 +144,10 @@ impl ChromeHost {
         self.config.profile_dir.is_some()
     }
 
+    pub fn has_extensions(&self) -> bool {
+        !self.config.extensions.is_empty()
+    }
+
     pub fn current_cdp(&self, session: &Session) -> Option<CdpConnection> {
         session
             .active_chrome_tab
@@ -230,8 +234,10 @@ pub async fn handle_chrome_request(
                 storage.origin = farsite_runtime::url_origin(&url);
             }
             let tab_id = session.alloc_tab_id();
-            let use_default_ctx =
-                session.chrome_external.is_some() || host.lock().await.has_persistent_profile();
+            let use_default_ctx = {
+                let h = host.lock().await;
+                session.chrome_external.is_some() || h.has_persistent_profile() || h.has_extensions()
+            };
             let extra_headers = merged_tab_extra_headers(&session.net, &url);
             let requires_origin = needs_emulation && extra_headers.iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
@@ -520,8 +526,10 @@ pub async fn handle_chrome_request(
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let tab_id = session.alloc_tab_id();
-            let use_default_ctx =
-                session.chrome_external.is_some() || host.lock().await.has_persistent_profile();
+            let use_default_ctx = {
+                let h = host.lock().await;
+                session.chrome_external.is_some() || h.has_persistent_profile() || h.has_extensions()
+            };
             let extra_headers = merged_tab_extra_headers(&session.net, &url);
             match ChromeTab::open_with_options(
                 cdp,
@@ -586,8 +594,10 @@ pub async fn handle_chrome_request(
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let new_id = session.alloc_tab_id();
-            let use_default_ctx =
-                session.chrome_external.is_some() || host.lock().await.has_persistent_profile();
+            let use_default_ctx = {
+                let h = host.lock().await;
+                session.chrome_external.is_some() || h.has_persistent_profile() || h.has_extensions()
+            };
             let extra_headers = merged_tab_extra_headers(&session.net, &cp.url);
             match ChromeTab::fork_from_checkpoint_with_options(
                 cdp,
@@ -641,8 +651,10 @@ pub async fn handle_chrome_request(
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let new_id = session.alloc_tab_id();
-            let use_default_ctx =
-                session.chrome_external.is_some() || host.lock().await.has_persistent_profile();
+            let use_default_ctx = {
+                let h = host.lock().await;
+                session.chrome_external.is_some() || h.has_persistent_profile() || h.has_extensions()
+            };
             let extra_headers = merged_tab_extra_headers(&session.net, &cp.url);
             match ChromeTab::fork_from_checkpoint_with_options(
                 cdp,

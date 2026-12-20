@@ -271,7 +271,10 @@ pub(super) async fn dispatch_inspect_cmd(
                     .await
                 {
                     Ok(v) => (
-                        v["outer_html"].as_str().map(ToString::to_string),
+                        v["html"]
+                            .as_str()
+                            .or_else(|| v["outer_html"].as_str())
+                            .map(ToString::to_string),
                         v.get("styles").cloned(),
                     ),
                     Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }),
