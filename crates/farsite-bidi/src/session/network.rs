@@ -939,6 +939,9 @@ impl FirefoxTab {
                 body_text: e.body,
                 body_base64: e.body_base64,
                 duration_ms: None,
+                started_date_time: None,
+                request_post_data: e.request_body,
+                timings: None,
             })
             .collect();
         farsite_runtime::build_har_json("farsite-bidi", &entries)
