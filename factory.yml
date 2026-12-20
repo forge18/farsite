@@ -1,0 +1,81 @@
+# Factory CI/CD and task configuration for farsite.
+# Ready in advance — project is not registered yet. When ready to enable:
+#   1. Run `dx-factory project init --prefix FAR` (or preferred 3-letter prefix).
+#   2. Add the returned `project_prefix` and `factory_project` UUID below.
+#   3. Merge to `main` and verify with `dx-pipeline validate` and `dx-factory project status`.
+
+wip: {developer: 3, fixer: 1, qa: 1}
+lease_minutes: 120
+
+setup: rustc --version && cargo --version
+
+tiers:
+  "1": >-
+    CARGO_PROFILE_DEV_DEBUG=0 cargo test -p farsite-testkit &&
+    CARGO_PROFILE_DEV_DEBUG=0 cargo clippy --workspace --all-targets -- -D warnings
+  "2": >-
+    CARGO_PROFILE_DEV_DEBUG=0 cargo test -p farsite-testkit &&
+    CARGO_PROFILE_DEV_DEBUG=0 cargo clippy --workspace --all-targets -- -D warnings &&
+    CARGO_PROFILE_DEV_DEBUG=0 cargo test --workspace --lib &&
+    CARGO_PROFILE_DEV_DEBUG=0 cargo test -p farsite-net --tests &&
+    CARGO_PROFILE_DEV_DEBUG=0 cargo test -p farsite-semantic --tests &&
+    CARGO_PROFILE_DEV_DEBUG=0 cargo test -p farsite-paint --tests &&
+    CARGO_PROFILE_DEV_DEBUG=0 cargo test -p farsite-cache --tests &&
+    CARGO_PROFILE_DEV_DEBUG=0 cargo test -p farsite-scan --tests &&
+    CARGO_PROFILE_DEV_DEBUG=0 cargo test -p farsite-cdp --test cdp_mock &&
+    CARGO_PROFILE_DEV_DEBUG=0 cargo test -p farsite-bidi --test bidi_suite -- --skip firefox_live &&
+    CARGO_PROFILE_DEV_DEBUG=0 cargo test -p farsite-webkit --test webkit_suite -- --skip inspector_
+
+pipeline:
+  stages: [security, verify, live, release]
+  jobs:
+    security:
+      stage: security
+      timeout_minutes: 5
+      script: cargo deny --frozen check advisories licenses bans sources
+    hygiene-and-lint:
+      stage: verify
+      timeout_minutes: 15
+      tier: 1
+    unit-and-protocol:
+      stage: verify
+      needs: [hygiene-and-lint]
+      timeout_minutes: 25
+      tier: 2
+    live-browsers:
+      stage: live
+      needs: [unit-and-protocol]
+      when: manual
+      timeout_minutes: 20
+      script:
+        - CARGO_PROFILE_DEV_DEBUG=0 cargo build -p farsite-cli
+        - |
+          bin="target/debug/farsite"
+          [ -f "target/debug/farsite.exe" ] && bin="target/debug/farsite.exe"
+          FARSITE_BIN="$bin" python3 tools/verify_web_features.py
+    release-build:
+      stage: release
+      needs: [security, unit-and-protocol]
+      when: manual
+      timeout_minutes: 25
+      script: |
+        set -e
+        if [ -n "${DX_PIPELINE_PR:-}" ]; then
+          exit 0
+        fi
+        sha="$(git rev-parse HEAD)"
+        remote_main="$(git ls-remote --exit-code origin refs/heads/main)"
+        if [ "$sha" != "$(printf '%s\n' "$remote_main" | cut -f1)" ]; then
+          printf '%s\n' 'Refusing release build: only the current origin/main can be packaged.' >&2
+          exit 1
+        fi
+        cargo build --release --locked -p farsite-cli
+        mkdir -p dist
+        bin="target/release/farsite"
+        [ -f "target/release/farsite.exe" ] && bin="target/release/farsite.exe"
+        cp "$bin" dist/
+        cp skills/farsite/SKILL.md dist/
+
+background: []
+ports: []
+os: {}

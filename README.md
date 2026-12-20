@@ -29,6 +29,6 @@ See [the farsite skill](skills/farsite/SKILL.md) for the command reference and a
 
 ## Build and release safeguards
 
-`deny.toml` configures `cargo deny check advisories licenses bans sources`. The CI and release workflows are in `.github/workflows/ci.yml` and `.github/workflows/release.yml`. Sensitive files are staged and atomically published with owner-only permissions (`0o600` on Unix) and symlink path checks.
+`deny.toml` configures `cargo deny check advisories licenses bans sources`, enforced by the Ubuntu-only [security workflow](.github/workflows/security.yml). Server-side CI/CD jobs are prepared in [factory.yml](factory.yml) for when Factory is enabled. Sensitive files are staged and atomically published with owner-only permissions (`0o600` on Unix) and symlink path checks.
 
 The CLI and daemon negotiate `IPC_PROTOCOL_VERSION = 2` (restarting idle mismatched daemons automatically), enforce a 16 MiB IPC frame limit, validate WebKit archive ZIP member paths and download hosts before extraction, and reap crashed browser processes before relaunch. See [PLAN.md](PLAN.md) for architecture and remaining engine-specific caveats.

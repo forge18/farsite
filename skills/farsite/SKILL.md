@@ -78,7 +78,7 @@ Default execution uses **real Chrome** through CDP. Use `--engine firefox` for W
 
 Managed hosts check `try_wait()` and protocol/driver health before reuse. Exited or unhealthy browser hosts are reaped and dropped so the next `open` launches a replacement. Chrome snapshot refresh retries transient evaluation failures and retains the last completed graph until refresh succeeds.
 
-`deny.toml` is checked by `cargo deny check advisories licenses bans sources`; CI and release builds are defined in `.github/workflows/ci.yml` and `.github/workflows/release.yml`. Sensitive files and profile locks reject symlinked paths and use staged atomic writes (`0o600` on Unix). The CLI and daemon negotiate `IPC_PROTOCOL_VERSION = 2` with a 16 MiB frame cap and automatic restart on idle version mismatch. The WebKit installer validates download hosts and ZIP member paths before extraction.
+`deny.toml` is checked by `cargo deny check advisories licenses bans sources` (automated on GitHub Actions only for security via `.github/workflows/security.yml`); server-side CI/CD is pre-staged in `factory.yml`. Sensitive files and profile locks reject symlinked paths and use staged atomic writes (`0o600` on Unix). The CLI and daemon negotiate `IPC_PROTOCOL_VERSION = 2` with a 16 MiB frame cap and automatic restart on idle version mismatch. The WebKit installer validates download hosts and ZIP member paths before extraction.
 
 ## Batch reference substitution
 
