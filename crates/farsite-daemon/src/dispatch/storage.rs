@@ -14,6 +14,7 @@ pub(super) async fn dispatch_storage_state_save(
     session: &mut Session,
     engine: EngineKind,
     path: &str,
+    encrypt: bool,
 ) -> IpcResponse {
     let eng = engine_label(engine);
     let mut tab = match EngineTab::from_session(session, engine) {
@@ -29,7 +30,12 @@ pub(super) async fn dispatch_storage_state_save(
         if let Some(parent) = norm.parent().filter(|p| !p.as_os_str().is_empty()) {
             crate::crypto::create_owner_only_dir(parent)?;
         }
-        let bytes = serde_json::to_vec_pretty(&state).map_err(std::io::Error::other)?;
+        let bytes = if encrypt {
+            let plain = serde_json::to_string_pretty(&state).map_err(std::io::Error::other)?;
+            crate::vault::encrypt_storage_state(&plain).map_err(std::io::Error::other)?.into_bytes()
+        } else {
+            serde_json::to_vec_pretty(&state).map_err(std::io::Error::other)?
+        };
         crate::crypto::write_owner_only_file(&norm, &bytes, false)
     })();
     match written {
@@ -38,6 +44,7 @@ pub(super) async fn dispatch_storage_state_save(
                 "path": farsite_proto::format_display_path(&norm),
                 "engine": eng,
                 "saved": true,
+                "encrypted": encrypt,
             }),
         },
         Err(e) => IpcResponse::Error {

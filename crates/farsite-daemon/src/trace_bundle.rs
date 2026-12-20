@@ -117,7 +117,9 @@ pub fn save_trace_recording(
         if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
             crate::crypto::create_owner_only_dir(parent)?;
         }
-        let bytes = serde_json::to_vec(&bundle)?;
+        let mut scrubbed = serde_json::to_value(&bundle)?;
+        crate::redact::scrub_json_value(&mut scrubbed, &crate::vault::known_secret_values());
+        let bytes = serde_json::to_vec(&scrubbed)?;
         crate::crypto::write_owner_only_file(out, &bytes, false)?;
         Ok(())
     })();

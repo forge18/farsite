@@ -122,6 +122,7 @@ pub fn sanitize_har_json(har: &mut Value, scrub_pii: bool) {
             }
         }
     }
+    crate::redact::scrub_json_value(har, &crate::vault::known_secret_values());
 }
 
 fn sanitize_har_fields(message: &mut Value, scrub_pii: bool) {

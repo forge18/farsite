@@ -79,6 +79,8 @@ pub fn acquire_profile_lock(dir: &Path) -> Result<PathBuf, String> {
     reject_symlink_ancestors(dir)?;
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("create persistent profile dir: {e}"))?;
+    #[cfg(windows)]
+    restrict_profile_owner_acl(dir).map_err(|e| format!("secure persistent profile dir: {e}"))?;
     let lock_path = dir.join(".farsite-profile.lock");
     reject_symlink_ancestors(&lock_path)?;
     let mut opts = std::fs::OpenOptions::new();
@@ -90,6 +92,11 @@ pub fn acquire_profile_lock(dir: &Path) -> Result<PathBuf, String> {
     }
     match opts.open(&lock_path) {
         Ok(mut f) => {
+            #[cfg(windows)]
+            if let Err(error) = restrict_profile_owner_acl(&lock_path) {
+                let _ = std::fs::remove_file(&lock_path);
+                return Err(format!("secure profile lock: {error}"));
+            }
             use std::io::Write as _;
             let _ = writeln!(f, "{}", std::process::id());
             Ok(lock_path)
@@ -101,6 +108,38 @@ pub fn acquire_profile_lock(dir: &Path) -> Result<PathBuf, String> {
         )),
         Err(e) => Err(format!("lock profile dir: {e}")),
     }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn restrict_profile_owner_acl(path: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    type Bool = i32;
+    type Dword = u32;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text: *const u16, revision: Dword, descriptor: *mut *mut c_void, size: *mut Dword) -> Bool;
+        fn GetSecurityDescriptorDacl(descriptor: *mut c_void, present: *mut Bool, dacl: *mut *mut c_void, defaulted: *mut Bool) -> Bool;
+        fn SetNamedSecurityInfoW(name: *mut u16, object_type: Dword, information: Dword, owner: *mut c_void, group: *mut c_void, dacl: *mut c_void, sacl: *mut c_void) -> Dword;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn LocalFree(memory: *mut c_void) -> *mut c_void; }
+    let sddl = if std::fs::metadata(path)?.is_dir() { "D:P(A;OICI;FA;;;OW)" } else { "D:P(A;;FA;;;OW)" };
+    let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+    let mut descriptor = std::ptr::null_mut();
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) } == 0 { return Err(std::io::Error::last_os_error()); }
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut dacl = std::ptr::null_mut();
+    if unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) } == 0 || present == 0 {
+        unsafe { LocalFree(descriptor); }
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let status = unsafe { SetNamedSecurityInfoW(name.as_mut_ptr(), 1, 0x0000_0004 | 0x8000_0000, std::ptr::null_mut(), std::ptr::null_mut(), dacl, std::ptr::null_mut()) };
+    unsafe { LocalFree(descriptor); }
+    if status == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(status as i32)) }
 }
 
 #[cfg(test)]
