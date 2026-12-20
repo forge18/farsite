@@ -31,8 +31,7 @@ async fn spawn_static_html(html: String) -> (String, u16) {
     (format!("http://127.0.0.1:{port}"), port)
 }
 
-#[tokio::test]
-async fn cdp_captures_closed_shadow_dom_and_cross_origin_oopif_into_unified_snapshot() {
+async fn open_shadow_dom_oopif_tab() -> ChromeTab {
     // Child server served on `localhost` (different origin from `127.0.0.1` -> real Chrome OOPIF!).
     let child_html = r#"<!doctype html><html><body>
         <main>
@@ -78,11 +77,14 @@ async fn cdp_captures_closed_shadow_dom_and_cross_origin_oopif_into_unified_snap
     tab.refresh_snapshot(SemanticOptions::default())
         .await
         .expect("refresh snapshot");
+    tab
+}
 
+#[tokio::test]
+async fn cdp_snapshot_discovers_closed_shadow_dom() {
+    let tab = open_shadow_dom_oopif_tab().await;
     let snap = tab.snapshot();
     assert_eq!(snap.title, "Shadow + OOPIF");
-
-    // 1. Closed Shadow DOM button is visible in PageSnapshot and discoverable via Prune4Web `find_targets`!
     let hits = find_targets(
         snap,
         tab.graph(),
@@ -96,8 +98,13 @@ async fn cdp_captures_closed_shadow_dom_and_cross_origin_oopif_into_unified_snap
         !hits.is_empty(),
         "expected closed Shadow DOM button in snapshot nodes"
     );
+    tab.close().await;
+}
 
-    // 2. Cross-origin OOPIF stitched into the same PageSnapshot (if Chrome spawned OOPIF target).
+#[tokio::test]
+async fn cdp_snapshot_stitches_and_masks_cross_origin_oopif() {
+    let tab = open_shadow_dom_oopif_tab().await;
+    let snap = tab.snapshot();
     if snap.frames.len() >= 2 {
         let oopif_hits = find_targets(
             snap,
@@ -128,6 +135,5 @@ async fn cdp_captures_closed_shadow_dom_and_cross_origin_oopif_into_unified_snap
             .collect();
         assert!(masked_names.iter().any(|n| n == MASKED_PLACEHOLDER));
     }
-
     tab.close().await;
 }

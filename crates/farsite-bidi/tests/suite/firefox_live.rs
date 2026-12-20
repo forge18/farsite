@@ -160,12 +160,15 @@ async fn spawn_full_parity_bidi_server()
     (format!("ws://{addr}/session"), recorded, watcher_done)
 }
 
-#[tokio::test]
-async fn firefox_tab_drives_bidi_actions_intercepts_dialogs_emulation_pdf_and_forks() {
+async fn open_full_parity_tab() -> (
+    BidiConnection,
+    FirefoxTab,
+    Arc<Mutex<Vec<String>>>,
+    Arc<tokio::sync::Notify>,
+) {
     let (ws_url, recorded, watcher_done) = spawn_full_parity_bidi_server().await;
     let bidi = BidiConnection::connect(&ws_url).await.unwrap();
-
-    let mut tab = FirefoxTab::open(
+    let tab = FirefoxTab::open(
         bidi.clone(),
         1,
         "https://app.example.test/form",
@@ -185,7 +188,12 @@ async fn firefox_tab_drives_bidi_actions_intercepts_dialogs_emulation_pdf_and_fo
     )
     .await
     .unwrap();
+    (bidi, tab, recorded, watcher_done)
+}
 
+#[tokio::test]
+async fn firefox_tab_handles_bidi_intercepts_dialogs_and_actions() {
+    let (_, mut tab, recorded, watcher_done) = open_full_parity_tab().await;
     tab.set_dialog_policy(DialogAction::Accept, Some("yes".into()))
         .await;
 
@@ -209,7 +217,18 @@ async fn firefox_tab_drives_bidi_actions_intercepts_dialogs_emulation_pdf_and_fo
         )
         .await
         .unwrap();
+    tab.close().await;
 
+    let calls = recorded.lock().await;
+    assert!(calls.contains(&"network.failRequest".to_string()));
+    assert!(calls.contains(&"network.provideResponse".to_string()));
+    assert!(calls.contains(&"browsingContext.handleUserPrompt".to_string()));
+    assert!(calls.contains(&"input.performActions".to_string()));
+}
+
+#[tokio::test]
+async fn firefox_tab_emulates_captures_prints_and_forks_checkpoint() {
+    let (bidi, mut tab, recorded, _) = open_full_parity_tab().await;
     tab.emulate(&EmulateConfig {
         viewport: Some((800, 600)),
         landscape: Some(true),
@@ -235,10 +254,6 @@ async fn firefox_tab_drives_bidi_actions_intercepts_dialogs_emulation_pdf_and_fo
     tab.close().await;
 
     let calls = recorded.lock().await;
-    assert!(calls.contains(&"network.failRequest".to_string()));
-    assert!(calls.contains(&"network.provideResponse".to_string()));
-    assert!(calls.contains(&"browsingContext.handleUserPrompt".to_string()));
-    assert!(calls.contains(&"input.performActions".to_string()));
     assert!(calls.contains(&"browsingContext.print".to_string()));
     assert!(calls.contains(&"storage.setCookie".to_string()));
 }
