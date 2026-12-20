@@ -1,6 +1,5 @@
 //! Snapshot contracts for causal diffs, fail-closed refs, extraction and token budgets.
-mod common;
-use common::{node, snapshot};
+use crate::common::{node, snapshot};
 use farsite_proto::{DiagnosticCode, ExtractFormat, IpcResponse, NodeState, RegionKind, SnapshotRef};
 use farsite_semantic::{SemanticGraph, SemanticOptions, compute_diff_from_snapshot, extract_region, validate_target_in_snapshot};
 

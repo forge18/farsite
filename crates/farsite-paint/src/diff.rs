@@ -230,26 +230,18 @@ mod tests {
         current.rgba[offset..offset + 4].copy_from_slice(&[255; 4]);
         let changed = SnapshotRef::new(1, 1);
         let other = SnapshotRef::new(1, 2);
-        let nodes = [
-            (
-                changed,
-                Rect {
-                    x: 60.0,
-                    y: 60.0,
-                    width: 2.0,
-                    height: 2.0,
-                },
-            ),
-            (
-                other,
-                Rect {
-                    x: 100.0,
-                    y: 100.0,
-                    width: 2.0,
-                    height: 2.0,
-                },
-            ),
-        ];
+        let changed_rect = Rect {
+            x: 60.0,
+            y: 60.0,
+            width: 2.0,
+            height: 2.0,
+        };
+        let other_rect = Rect {
+            x: 100.0,
+            y: 100.0,
+            ..changed_rect
+        };
+        let nodes = [(changed, changed_rect), (other, other_rect)];
         let transform = RasterTransform {
             dpr: 2.0,
             clip_x: 10.0,

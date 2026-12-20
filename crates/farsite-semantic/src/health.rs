@@ -361,18 +361,12 @@ mod tests {
 
     #[test]
     fn classifies_all_six_statuses() {
-        let ready = snap(
-            "https://app.example/home",
-            "Dashboard",
-            vec![node(2, "button", "button", "Create Project", vec![])],
-        );
+        let button = node(2, "button", "button", "Create Project", vec![]);
+        let ready = snap("https://app.example/home", "Dashboard", vec![button]);
         assert_eq!(classify_page_health(&ready, Some(200)).status, PageHealthStatus::Ready);
 
-        let soft404 = snap(
-            "https://app.example/missing",
-            "404 - Page Not Found",
-            vec![node(2, "h1", "heading", "Page Not Found", vec![])],
-        );
+        let heading = node(2, "h1", "heading", "Page Not Found", vec![]);
+        let soft404 = snap("https://app.example/missing", "404 - Page Not Found", vec![heading]);
         assert_eq!(classify_page_health(&soft404, Some(200)).status, PageHealthStatus::Soft404);
 
         let login = snap(

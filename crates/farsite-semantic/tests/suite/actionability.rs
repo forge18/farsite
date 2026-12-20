@@ -1,7 +1,5 @@
 //! Prevent actions from aliasing nodes across documents or bypassing action-specific checks.
-mod common;
-
-use common::{node, snapshot};
+use crate::common::{node, snapshot};
 use farsite_proto::{ActionOp, DiagnosticCode, NodeState, SnapshotRef};
 use farsite_semantic::{validate_action_target_in_snapshot, validate_target_in_snapshot};
 

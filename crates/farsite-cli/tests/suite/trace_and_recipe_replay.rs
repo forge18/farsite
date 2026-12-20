@@ -1,16 +1,7 @@
-use clap::Parser;
-use farsite_cli::{Cli, SocketTransport, run_with_transport};
+use crate::run_cli;
 use farsite_daemon::{DaemonConfig, DaemonServer};
 use farsite_net::corpus_server::CorpusServer;
 use farsite_testkit::{TestSandbox, corpus_root};
-
-fn run_cli(socket: &std::path::Path, args: &[&str]) -> String {
-    let mut full = vec!["farsite"];
-    full.extend_from_slice(args);
-    let cli = Cli::try_parse_from(full).expect("parse cli args");
-    let transport = SocketTransport::new(socket, false);
-    run_with_transport(&cli, &transport).expect("run cli command")
-}
 
 #[tokio::test]
 async fn records_trace_exports_recipe_replays_fast_and_falls_back_on_drift() {
