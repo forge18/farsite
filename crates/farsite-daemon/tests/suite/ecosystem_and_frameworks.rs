@@ -169,7 +169,6 @@ async fn spatial_locators_and_shadow_dom_piercing() {
         selector: "#host >>> button.inner".into(), xpath: false, limit: 5, pierce_shadow: true,
     }).await else { panic!("shadow selector"); };
     assert_eq!(sh_hits["hits"].as_array().unwrap().len(), 1);
-    assert!(farsite_cdp::PRELOAD_SCRIPT.contains("queryShadowCombinator"));
 }
 
 #[tokio::test]

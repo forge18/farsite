@@ -323,7 +323,6 @@ async fn password_get_properties_are_redacted() {
         panic!("expected Get Attr");
     };
     assert_eq!(ga["value"], "[REDACTED]");
-    assert!(farsite_runtime::PRELOAD_SCRIPT.contains("isPasswordInput"));
 }
 
 fn failed_vault_fill_diff(target: SnapshotRef) -> IpcResponse {

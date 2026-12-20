@@ -169,7 +169,7 @@ impl<'de> Deserialize<'de> for RegionId {
     }
 }
 
-pub use farsite_core::Rect;
+pub use farsite_core::{Rect, sha256_bytes, sha256_hex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
