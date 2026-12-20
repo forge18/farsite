@@ -61,6 +61,10 @@ pub(super) async fn dispatch_storage(
             | StorageOp::SetPartitioned { .. }
             | StorageOp::Delete { .. }
             | StorageOp::Clear
+            | StorageOp::IndexedDb {
+                operation: farsite_proto::IndexedDbOp::Put { .. }
+                    | farsite_proto::IndexedDbOp::DeleteKey { .. }
+            }
     ) && let Some(diagnostic) =
         crate::guardrails::check_command_guardrail(options, "storage mutation")
     {

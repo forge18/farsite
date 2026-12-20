@@ -123,6 +123,16 @@ async fn response_intercept_patch_json_and_route_hits() {
             replace_body: None,
             set_headers: vec![("x-patched".into(), "yes".into())],
             delay_ms: 0,
+            status_override: None,
+            times: None,
+            method: None,
+            body_contains: None,
+            body_file: None,
+            rewrite_url: None,
+            rewrite_method: None,
+            rewrite_post_data: None,
+            fallback: false,
+            strict_abort_unmatched: false,
         },
     }).await;
     let IpcResponse::Json { value: resp } = send(&mut daemon, "net", IpcCommand::Req {

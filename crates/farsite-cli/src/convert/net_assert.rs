@@ -4,7 +4,7 @@ use crate::CliError;
 use crate::batch::{norm_path, parse_timestamp_ms};
 use crate::commands::*;
 use farsite_proto::{
-    AssertOp, ClockOp, IpcCommand, NetOp, StorageOp, WebAuthnOp, WsOp,
+    AssertOp, CacheStorageOp, ClockOp, IndexedDbOp, IpcCommand, NetOp, StorageOp, WebAuthnOp, WsOp,
 };
 
 fn parse_headers(headers: &[String]) -> Result<Vec<(String, String)>, CliError> {
@@ -42,29 +42,122 @@ pub(super) fn convert_net(op: &NetSubcommand) -> Result<IpcCommand, CliError> {
             NetHeadersSubcommand::Clear => NetOp::HeadersClear,
             NetHeadersSubcommand::Set { headers } => NetOp::HeadersSet { headers: parse_headers(headers)? },
         },
-        NetSubcommand::Intercept {
-            url_pattern, action, stage, status, body, patch_json, replace_body, set_headers, delay_ms,
-        } => NetOp::Intercept {
-            url_pattern: url_pattern.clone(),
-            action: (*action).into(),
-            stage: (*stage).into(),
-            status: *status,
-            body: body.clone(),
-            patch_json: patch_json.clone(),
-            replace_body: replace_body.clone(),
-            set_headers: parse_headers(set_headers)?,
-            delay_ms: *delay_ms,
-        },
+        NetSubcommand::Intercept(args) => return convert_route(args),
         NetSubcommand::RouteHits { url_pattern } => NetOp::RouteHits { url_pattern: url_pattern.clone() },
     };
     Ok(IpcCommand::Net { op })
 }
 
-pub(super) fn convert_storage(scope: CliStorageScope, op: &Option<StorageSubcommand>) -> IpcCommand {
+pub(super) fn convert_route(args: &RouteArgs) -> Result<IpcCommand, CliError> {
+    Ok(IpcCommand::Net {
+        op: NetOp::Intercept {
+            url_pattern: args.url_pattern.clone(),
+            action: args.action.into(),
+            stage: args.stage.into(),
+            status: args.status,
+            body: args.body.clone(),
+            patch_json: args.patch_json.clone(),
+            replace_body: args.replace_body.clone(),
+            set_headers: parse_headers(&args.set_headers)?,
+            delay_ms: args.delay_ms,
+            status_override: args.status_override,
+            times: args.times,
+            method: args.method.clone(),
+            body_contains: args.body_contains.clone(),
+            body_file: args.body_file.as_deref().map(norm_path),
+            rewrite_url: args.rewrite_url.clone(),
+            rewrite_method: args.rewrite_method.clone(),
+            rewrite_post_data: args.rewrite_post_data.clone(),
+            fallback: args.fallback,
+            strict_abort_unmatched: args.strict_abort_unmatched,
+        },
+    })
+}
+
+fn json_value(raw: &str) -> serde_json::Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.to_owned()))
+}
+
+pub(super) fn convert_storage(
+    scope: CliStorageScope,
+    op: &Option<StorageSubcommand>,
+) -> Result<IpcCommand, CliError> {
+    let invalid = || {
+        CliError::InvalidArgument(
+            "storage operation does not match scope or is missing arguments".into(),
+        )
+    };
     let op = match op {
         None | Some(StorageSubcommand::List) => StorageOp::List,
-        Some(StorageSubcommand::Get { key }) => StorageOp::Get { key: key.clone() },
-        Some(StorageSubcommand::Set { key, value, partition_key }) => match partition_key {
+        Some(StorageSubcommand::Get {
+            key,
+            store,
+            record_key,
+        }) => match scope {
+            CliStorageScope::IndexedDb => StorageOp::IndexedDb {
+                operation: IndexedDbOp::Get {
+                    database: key.clone(),
+                    store: store.clone().ok_or_else(invalid)?,
+                    key: json_value(record_key.as_deref().ok_or_else(invalid)?),
+                },
+            },
+            _ if store.is_none() && record_key.is_none() => StorageOp::Get { key: key.clone() },
+            _ => return Err(invalid()),
+        },
+        Some(StorageSubcommand::Inspect { name, item }) => match scope {
+            CliStorageScope::IndexedDb => StorageOp::IndexedDb {
+                operation: IndexedDbOp::Inspect {
+                    database: name.clone(),
+                    store: item.clone().ok_or_else(invalid)?,
+                },
+            },
+            CliStorageScope::CacheStorage => StorageOp::CacheStorage {
+                operation: CacheStorageOp::Inspect {
+                    cache: name.clone(),
+                    url: item.clone().unwrap_or_default(),
+                },
+            },
+            _ => return Err(invalid()),
+        },
+        Some(StorageSubcommand::Put {
+            database,
+            store,
+            key_or_value,
+            value,
+            key,
+        }) if matches!(scope, CliStorageScope::IndexedDb) => {
+            let (key, value) = match value {
+                Some(value) if key.is_none() => (Some(key_or_value.as_str()), value),
+                Some(_) => return Err(invalid()),
+                None => (key.as_deref(), key_or_value),
+            };
+            StorageOp::IndexedDb {
+                operation: IndexedDbOp::Put {
+                    database: database.clone(),
+                    store: store.clone(),
+                    key: key.map(json_value),
+                    value: serde_json::from_str(value).map_err(|e| {
+                        CliError::InvalidArgument(format!("invalid IndexedDB value JSON: {e}"))
+                    })?,
+                },
+            }
+        }
+        Some(StorageSubcommand::DeleteKey {
+            database,
+            store,
+            key,
+        }) if matches!(scope, CliStorageScope::IndexedDb) => StorageOp::IndexedDb {
+            operation: IndexedDbOp::DeleteKey {
+                database: database.clone(),
+                store: store.clone(),
+                key: json_value(key),
+            },
+        },
+        Some(StorageSubcommand::Set {
+            key,
+            value,
+            partition_key,
+        }) => match partition_key {
             Some(pk) => StorageOp::SetPartitioned {
                 key: key.clone(), value: value.clone(), partition_key: pk.clone(),
             },
@@ -72,8 +165,12 @@ pub(super) fn convert_storage(scope: CliStorageScope, op: &Option<StorageSubcomm
         },
         Some(StorageSubcommand::Delete { key }) => StorageOp::Delete { key: key.clone() },
         Some(StorageSubcommand::Clear) => StorageOp::Clear,
+        _ => return Err(invalid()),
     };
-    IpcCommand::Storage { scope: scope.into(), op }
+    Ok(IpcCommand::Storage {
+        scope: scope.into(),
+        op,
+    })
 }
 
 pub(super) fn convert_clock(op: &ClockSubcommand) -> Result<IpcCommand, CliError> {
