@@ -735,6 +735,10 @@ impl ChromeTab {
             if !self.browser_context_id.is_empty() {
                 params["browserContextId"] = json!(self.browser_context_id);
             }
+            let origin = crate::transport::http_origin(&self.last_snapshot.url);
+            if !origin.is_empty() {
+                params["origin"] = json!(origin);
+            }
             apply!(None, "Browser.grantPermissions", params);
         }
         if errors.is_empty() {

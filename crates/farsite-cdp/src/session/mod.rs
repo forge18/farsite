@@ -964,15 +964,14 @@ impl ChromeTab {
                     json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
                 )
                 .await?;
-            let _ = tab
-                .cdp
+            tab.cdp
                 .send(
                     Some(&tab.session_id),
                     "Page.addScriptToEvaluateOnNewDocument",
                     json!({ "source": PRELOAD_SCRIPT }),
                 )
-                .await;
-            let _ = ensure_preload_installed(&tab.cdp, &tab.session_id).await;
+                .await?;
+            ensure_preload_installed(&tab.cdp, &tab.session_id).await?;
             Ok(())
         }
         .await;
@@ -980,8 +979,14 @@ impl ChromeTab {
             tab.close().await;
             return Err(err);
         }
-        let _ = tab.settle(Duration::from_millis(1500)).await;
-        let _ = tab.refresh_snapshot(SemanticOptions::default()).await;
+        if let Err(err) = tab.settle(Duration::from_millis(1500)).await {
+            tab.close().await;
+            return Err(CdpError::Protocol { code: -1, message: err.message });
+        }
+        if let Err(err) = tab.refresh_snapshot(SemanticOptions::default()).await {
+            tab.close().await;
+            return Err(err);
+        }
         Ok(tab)
     }
 

@@ -800,10 +800,22 @@ impl FirefoxTab {
             tab.close().await;
             return Err(err);
         }
-        let _ = install_preload_script(&tab.bidi, &tab.context_id).await;
-        let _ = ensure_preload_in_context(&tab.bidi, &tab.context_id).await;
-        let _ = tab.settle(Duration::from_millis(1500)).await;
-        let _ = tab.refresh_snapshot(SemanticOptions::default()).await;
+        if let Err(err) = install_preload_script(&tab.bidi, &tab.context_id).await {
+            tab.close().await;
+            return Err(err);
+        }
+        if let Err(err) = ensure_preload_in_context(&tab.bidi, &tab.context_id).await {
+            tab.close().await;
+            return Err(err);
+        }
+        if let Err(err) = tab.settle(Duration::from_millis(1500)).await {
+            tab.close().await;
+            return Err(BidiError::Protocol { error: "settle timeout".into(), message: err.message });
+        }
+        if let Err(err) = tab.refresh_snapshot(SemanticOptions::default()).await {
+            tab.close().await;
+            return Err(err);
+        }
         Ok(tab)
     }
 
