@@ -2,12 +2,10 @@
 //! dirty-region bounding box clustering, and `@g:e` semantic ref correlation.
 
 use crate::annotate::{RasterTransform, draw_rect_outline};
-use crate::offscreen::{PaintError, RenderedFrame};
+use crate::frame::{PaintError, RenderedFrame};
 use farsite_proto::{DiffShotReport, Rect, SnapshotRef};
 
-/// Compare `baseline` and `current` using perceptual YIQ distance (ignoring subpixel noise
-/// below `threshold`, default `0.1`), cluster changed pixels into `diff_boxes`, map those
-/// boxes back to intersecting `layout_nodes` (`affected_refs`), and render a highlighted diff frame.
+/// Diff 1x frames (identity-transform convenience wrapper).
 pub fn diff_frames(
     baseline: &RenderedFrame,
     current: &RenderedFrame,
@@ -23,6 +21,9 @@ pub fn diff_frames(
     )
 }
 
+/// Compare `baseline` and `current` using perceptual YIQ distance (ignoring subpixel noise
+/// below `threshold`, default `0.1`), cluster changed pixels into `diff_boxes`, map those
+/// boxes back to intersecting `layout_nodes` (`affected_refs`), and render a highlighted diff frame.
 pub fn diff_frames_scaled(
     baseline: &RenderedFrame,
     current: &RenderedFrame,

@@ -1,6 +1,6 @@
 //! Annotated screenshot overlay stamping bounding boxes and `@g<gen>:e<id>` ref badges.
 
-use crate::offscreen::RenderedFrame;
+use crate::frame::RenderedFrame;
 use farsite_proto::{Rect, SnapshotRef};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,13 +51,31 @@ impl RasterTransform {
             height: y1 - y0,
         })
     }
+
+    /// Convert CSS coordinates to enclosing, clipped integer raster bounds.
+    pub(crate) fn pixel_bounds(
+        self,
+        rect: Rect,
+        frame: &RenderedFrame,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let rect = self.pixel_rect(rect, frame)?;
+        let x = rect.x.floor() as u32;
+        let y = rect.y.floor() as u32;
+        Some((
+            x,
+            y,
+            (rect.x + rect.width).ceil() as u32 - x,
+            (rect.y + rect.height).ceil() as u32 - y,
+        ))
+    }
 }
 
-/// Paint solid opaque mask rectangles over sensitive/dynamic regions (Playwright `screenshot({ mask })`).
+/// Mask rectangles in 1x pixel coordinates (identity-transform convenience wrapper).
 pub fn mask_frame_rects(frame: &mut RenderedFrame, rects: &[Rect]) {
     mask_frame_rects_scaled(frame, rects, RasterTransform::IDENTITY);
 }
 
+/// Paint solid opaque mask rectangles over sensitive/dynamic CSS regions.
 pub fn mask_frame_rects_scaled(
     frame: &mut RenderedFrame,
     rects: &[Rect],
@@ -65,29 +83,25 @@ pub fn mask_frame_rects_scaled(
 ) {
     let color = [255, 0, 255, 255];
     for rect in rects {
-        let Some(r) = transform.pixel_rect(*rect, frame) else {
-            continue;
-        };
-        let x0 = (r.x.floor() as i32).clamp(0, frame.width as i32);
-        let y0 = (r.y.floor() as i32).clamp(0, frame.height as i32);
-        let x1 = ((r.x + r.width).ceil() as i32).clamp(0, frame.width as i32);
-        let y1 = ((r.y + r.height).ceil() as i32).clamp(0, frame.height as i32);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let idx = ((y as u32 * frame.width + x as u32) * 4) as usize;
-                if idx + 4 <= frame.rgba.len() {
-                    frame.rgba[idx..idx + 4].copy_from_slice(&color);
-                }
-            }
+        if let Some((x, y, width, height)) = transform.pixel_bounds(*rect, frame) {
+            fill_rect(
+                frame,
+                x as i32,
+                y as i32,
+                width as i32,
+                height as i32,
+                color,
+            );
         }
     }
 }
 
-/// Stamp crisp bounding boxes and `@g<gen>:e<id>` ref badges directly onto a rendered frame.
+/// Annotate a 1x frame (identity-transform convenience wrapper).
 pub fn annotate_frame(frame: &mut RenderedFrame, targets: &[AnnotationTarget]) {
     annotate_frame_scaled(frame, targets, RasterTransform::IDENTITY);
 }
 
+/// Stamp crisp bounding boxes and ref badges using the capture transform.
 pub fn annotate_frame_scaled(
     frame: &mut RenderedFrame,
     targets: &[AnnotationTarget],

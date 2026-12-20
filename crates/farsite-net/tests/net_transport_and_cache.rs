@@ -148,3 +148,26 @@ async fn corpus_server_serves_all_25_pages() {
     assert_eq!(client.get(format!("{}/api/fail-500", server.base_url())).send().await.unwrap().status(), 500);
     assert_eq!(client.get(format!("{}/does-not-exist.html", server.base_url())).send().await.unwrap().status(), 404);
 }
+
+
+#[tokio::test]
+async fn corpus_server_consumes_large_headers_and_complete_bodies() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/corpus");
+    let server = CorpusServer::start(root).await.unwrap();
+    let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let request = format!("POST /api/login HTTP/1.1\r\nHost: local\r\nX-Large: {}\r\nContent-Length: 10\r\n\r\nshort", "a".repeat(8192));
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+
+    let client = reqwest::Client::new();
+    let url = format!("{}/api/login", server.base_url());
+    let response = client.post(&url).body("a".repeat(8192)).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(client.put(&url).send().await.unwrap().status(), 405);
+    let head = client.head(&url).send().await.unwrap();
+    assert_eq!(head.status(), 200);
+    assert!(head.bytes().await.unwrap().is_empty());
+}

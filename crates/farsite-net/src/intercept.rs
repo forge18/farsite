@@ -1,9 +1,13 @@
 //! Unified in-process route interception, hit-counting, and response-mutation engine
 //! shared across Native (`NetClient`), Chrome (`farsite-cdp`), and Firefox (`farsite-bidi`).
 
-use crate::client::{MockRule, apply_json_merge_patch};
+use crate::client::{
+    MockRule, apply_json_merge_patch, merge_headers, merge_request_headers,
+    strip_cross_origin_headers,
+};
 use farsite_proto::{InterceptAction, InterceptStage};
 use std::collections::BTreeMap;
+use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutatedResponse {
@@ -100,19 +104,108 @@ impl RouteInterceptor {
         url: &str,
         body: Option<&[u8]>,
     ) -> Option<MockRule> {
-        self.match_rule(InterceptStage::Request, method, url, None, body)
-            .or_else(|| {
-                if self.strict_unmatched_abort
-                    || self
-                        .rules
-                        .iter()
-                        .any(|r| r.stage == InterceptStage::Request && r.strict_unmatched_abort)
+        let mut chain = self.request_chain(method, url, body);
+        let mut terminal = chain.pop()?;
+        if chain.is_empty() {
+            return Some(terminal);
+        }
+        let mut accumulated = MockRule::new("", 200, "", Vec::new());
+        let mut effective_url = Url::parse(url).ok();
+        for rule in chain.iter().chain(std::iter::once(&terminal)) {
+            if !rule.fallback && rule.action != InterceptAction::Continue {
+                break;
+            }
+            if let Some(rewrite) = &rule.rewrite_url {
+                if let Some(current) = &effective_url
+                    && let Ok(next) = current.join(rewrite)
                 {
-                    Some(MockRule::new("*", 0, "", Vec::new()).with_action(InterceptAction::Abort))
+                    if current.origin() != next.origin() {
+                        strip_cross_origin_headers(&mut accumulated.extra_headers);
+                    }
+                    accumulated.rewrite_url = Some(next.to_string());
+                    effective_url = Some(next);
                 } else {
-                    None
+                    accumulated.rewrite_url = Some(rewrite.clone());
                 }
-            })
+            }
+            if rule.rewrite_method.is_some() {
+                accumulated.rewrite_method.clone_from(&rule.rewrite_method);
+            }
+            if rule.rewrite_post_data.is_some() {
+                accumulated
+                    .rewrite_post_data
+                    .clone_from(&rule.rewrite_post_data);
+                accumulated
+                    .extra_headers
+                    .retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+            }
+            merge_request_headers(&mut accumulated.extra_headers, &rule.extra_headers);
+        }
+        terminal.rewrite_url = accumulated.rewrite_url;
+        terminal.rewrite_method = accumulated.rewrite_method;
+        terminal.rewrite_post_data = accumulated.rewrite_post_data;
+        if terminal.action == InterceptAction::Continue {
+            terminal.extra_headers = accumulated.extra_headers;
+        }
+        terminal.delay_ms = chain.iter().fold(terminal.delay_ms, |delay, rule| {
+            delay.saturating_add(rule.delay_ms)
+        });
+        Some(terminal)
+    }
+
+    /// Return the matched fallback rules and terminal action in execution order.
+    /// Each fallback updates the URL, method and body used to match older rules.
+    pub(crate) fn request_chain(
+        &mut self,
+        method: &str,
+        url: &str,
+        body: Option<&[u8]>,
+    ) -> Vec<MockRule> {
+        let mut method = method.to_string();
+        let mut url = url.to_string();
+        let mut body = body.map(<[u8]>::to_vec);
+        let mut chain = Vec::new();
+        for rule in self.rules.iter_mut().rev() {
+            if rule.stage != InterceptStage::Request
+                || rule.remaining_times == Some(0)
+                || !rule.matches_request_with_body(&method, &url, body.as_deref())
+            {
+                continue;
+            }
+            if let Some(remaining) = &mut rule.remaining_times {
+                *remaining -= 1;
+            }
+            *self.hits.entry(rule.url_pattern.clone()).or_insert(0) += 1;
+            chain.push(rule.clone());
+            if !rule.fallback {
+                return chain;
+            }
+            if let Some(rewrite) = &rule.rewrite_url {
+                url = Url::parse(&url)
+                    .and_then(|base| base.join(rewrite))
+                    .map(|next| next.to_string())
+                    .unwrap_or_else(|_| rewrite.clone());
+            }
+            if let Some(rewrite) = &rule.rewrite_method {
+                method.clone_from(rewrite);
+            }
+            if let Some(rewrite) = &rule.rewrite_post_data {
+                body = Some(rewrite.as_bytes().to_vec());
+            }
+        }
+        if self.strict_unmatched_abort
+            || self
+                .rules
+                .iter()
+                .any(|r| r.stage == InterceptStage::Request && r.strict_unmatched_abort)
+        {
+            chain.push(MockRule::new("*", 0, "", Vec::new()).with_action(InterceptAction::Abort));
+        } else if !chain.is_empty() {
+            chain.push(
+                MockRule::new("*", 200, "", Vec::new()).with_action(InterceptAction::Continue),
+            );
+        }
+        chain
     }
 
     /// Match the newest response-stage rule (checking the final and original URLs).
@@ -162,22 +255,35 @@ impl RouteInterceptor {
         None
     }
 
-    /// Apply a matched response-stage rule deterministically to an upstream HTTP response.
+    /// Compatibility adapter for engines using the original infallible API.
+    /// Use the checked variant to report invalid target or patch JSON.
     pub fn apply_response_mutation(
+        rule: &MockRule,
+        orig_status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> MutatedResponse {
+        match Self::try_apply_response_mutation(rule, orig_status, headers.clone(), body.clone()) {
+            Ok(response) => response,
+            Err(_) => MutatedResponse {
+                status: orig_status,
+                headers,
+                body,
+                body_modified: false,
+            },
+        }
+    }
+
+    /// Apply response rewrites, returning an error for invalid JSON merge patches.
+    pub fn try_apply_response_mutation(
         rule: &MockRule,
         orig_status: u16,
         mut headers: Vec<(String, String)>,
         mut body: Vec<u8>,
-    ) -> MutatedResponse {
+    ) -> Result<MutatedResponse, String> {
         let status = rule.status_override.unwrap_or(orig_status);
-        headers.retain(|(k, _)| {
-            !k.eq_ignore_ascii_case("content-length")
-                && !rule
-                    .extra_headers
-                    .iter()
-                    .any(|(ek, _)| ek.eq_ignore_ascii_case(k))
-        });
-        headers.extend(rule.extra_headers.clone());
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+        merge_headers(&mut headers, &rule.extra_headers);
 
         let mut body_modified = false;
         if let Some(ref rep) = rule.replace_body {
@@ -188,18 +294,17 @@ impl RouteInterceptor {
             body_modified = true;
         }
         if let Some(ref patch) = rule.patch_json {
-            let orig_str = String::from_utf8_lossy(&body);
-            if let Ok(patched) = apply_json_merge_patch(&orig_str, patch) {
-                body = patched.into_bytes();
-                body_modified = true;
-            }
+            let orig_str =
+                std::str::from_utf8(&body).map_err(|e| format!("invalid target JSON: {e}"))?;
+            body = apply_json_merge_patch(orig_str, patch)?.into_bytes();
+            body_modified = true;
         }
-        MutatedResponse {
+        Ok(MutatedResponse {
             status,
             headers,
             body,
             body_modified,
-        }
+        })
     }
 }
 
@@ -303,5 +408,51 @@ mod tests {
         assert!(!out.headers.iter().any(|(k, _)| k == "content-length"));
         assert_eq!(ic.unroute(Some("*/api/user*")), 1);
         assert_eq!(ic.route_hits(Some("*/api/user*"))["*/api/user*"], 0);
+    }
+
+    #[test]
+    fn malformed_merge_patch_returns_a_concrete_error() {
+        let rule = MockRule::new("*", 200, "application/json", vec![])
+            .with_patch_json(Some("invalid json".into()));
+        let error =
+            RouteInterceptor::try_apply_response_mutation(&rule, 200, vec![], b"{}".to_vec())
+                .unwrap_err();
+        assert!(error.contains("invalid patch JSON"));
+    }
+
+    #[test]
+    fn multiple_fallbacks_compose_into_older_continue_rule() {
+        let mut first = MockRule::new("/start", 200, "", vec![]);
+        first.fallback = true;
+        first.rewrite_url = Some("/middle/path".into());
+        first.rewrite_method = Some("POST".into());
+        first.extra_headers = vec![
+            ("X-First".into(), "yes".into()),
+            ("X-Override".into(), "old".into()),
+        ];
+        let mut second = MockRule::new("/middle/path", 200, "", vec![]).with_method("POST");
+        second.fallback = true;
+        second.rewrite_url = Some("target".into());
+        second.rewrite_post_data = Some("changed".into());
+        second.extra_headers = vec![("x-override".into(), "new".into())];
+        let mut terminal =
+            MockRule::new("/middle/target", 200, "", vec![]).with_action(InterceptAction::Continue);
+        terminal.body_contains = Some("changed".into());
+        let mut routes = RouteInterceptor::from_rules(vec![terminal, second, first]);
+        let rule = routes.match_request("GET", "https://x.test/start").unwrap();
+        assert_eq!(
+            rule.rewrite_url.as_deref(),
+            Some("https://x.test/middle/target")
+        );
+        assert_eq!(rule.rewrite_method.as_deref(), Some("POST"));
+        assert_eq!(rule.rewrite_post_data.as_deref(), Some("changed"));
+        assert_eq!(
+            rule.extra_headers,
+            vec![
+                ("X-First".into(), "yes".into()),
+                ("x-override".into(), "new".into())
+            ]
+        );
+        assert_eq!(routes.route_hits(None).values().sum::<usize>(), 3);
     }
 }
