@@ -3,20 +3,20 @@
 use super::{diag, engine_label};
 use crate::api_tools::{evaluate_assertions, interpolate_vars, parse_env_file};
 use crate::downloads::{
-    build_download_record, decode_data_uri, infer_download_filename, resolve_href,
+    DownloadRecord, build_download_record, decode_data_uri, infer_download_filename, resolve_href,
+    sanitize_filename,
 };
 use crate::engine_tab::EngineTab;
 use crate::har::{parse_har_to_mocks, sanitize_har_json};
 use crate::session_state::Session;
 use farsite_net::MockRule;
 use farsite_proto::{
-    DiagnosticCode, DownloadOp, EmulateConfig, EngineKind, EnvOp, IpcCommand, IpcRequest,
+    ActionDiagnostic, DiagnosticCode, DownloadOp, EngineKind, EnvOp, IpcCommand, IpcRequest,
     IpcResponse, NetOp,
 };
 use farsite_scan::{
     scan_page_and_network, synthesize_api_actions, synthesize_api_actions_from_exchanges,
 };
-use farsite_semantic::SemanticOptions;
 use serde_json::{Value, json};
 
 const HTTP_REQUEST_ID_BASE: u64 = 1 << 40;
@@ -31,7 +31,17 @@ pub(super) async fn dispatch_net_cmd(
             let net = session.net.clone();
             let eng = engine_label(engine);
             let mut har = match EngineTab::from_session(session, engine) {
-                Ok(mut tab) => tab.har_json().await,
+                Ok(mut tab) => {
+                    let mut har = tab.har_json().await;
+                    let mut http = crate::engine_tab::http_har_json(&net);
+                    if let (Some(browser_entries), Some(http_entries)) = (
+                        har["log"]["entries"].as_array_mut(),
+                        http["log"]["entries"].as_array_mut(),
+                    ) {
+                        browser_entries.append(http_entries);
+                    }
+                    har
+                }
                 Err(_) => crate::engine_tab::http_har_json(&net),
             };
             sanitize_har_json(&mut har, *scrub_pii);
@@ -67,15 +77,68 @@ pub(super) async fn dispatch_net_cmd(
             routes,
             graphql,
         } => {
-            let inline = match EngineTab::from_session(session, engine) {
-                Ok(mut t) => t.inline_scripts().await,
-                Err(_) => Vec::new(),
+            let (inline, urls) = match EngineTab::from_session(session, engine) {
+                Ok(mut tab) => (tab.inline_scripts().await, tab.script_urls().await),
+                Err(_) => (Vec::new(), Vec::new()),
             };
+            let mut seen = std::collections::HashSet::new();
+            for url in urls {
+                if !seen.insert(url.clone()) || session.net.policy().check("GET", &url).is_err() {
+                    continue;
+                }
+                let mut headers = Vec::new();
+                if let Err(diagnostic) =
+                    inherit_browser_cookies(session, engine, &url, &mut headers).await
+                {
+                    return Some(IpcResponse::Error { diagnostic });
+                }
+                let _ = session.net.fetch("GET", &url, &headers, None).await;
+            }
             let report = scan_page_and_network(&inline, &session.net)
                 .filtered(*endpoints, *routes, *graphql);
             Some(IpcResponse::Json {
                 value: serde_json::to_value(report).unwrap_or_default(),
             })
+        }
+        IpcCommand::Cdp { method, params } | IpcCommand::Bidi { method, params } => {
+            let tab = match EngineTab::from_session(session, engine) {
+                Ok(tab) => tab,
+                Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }),
+            };
+            let result = if matches!(req.command, IpcCommand::Cdp { .. }) {
+                tab.raw_cdp(method, params.clone()).await
+            } else {
+                tab.raw_bidi(method, params.clone()).await
+            };
+            Some(
+                result
+                    .map(|value| IpcResponse::Json { value })
+                    .unwrap_or_else(|diagnostic| IpcResponse::Error { diagnostic }),
+            )
+        }
+        IpcCommand::Workers => {
+            let result = match EngineTab::from_session(session, engine) {
+                Ok(tab) => tab.workers().await,
+                Err(diagnostic) => Err(diagnostic),
+            };
+            Some(
+                result
+                    .map(|workers| IpcResponse::Json {
+                        value: json!({ "workers": workers }),
+                    })
+                    .unwrap_or_else(|diagnostic| IpcResponse::Error { diagnostic }),
+            )
+        }
+        IpcCommand::WorkerEval { worker_id, expr } => {
+            let result = match EngineTab::from_session(session, engine) {
+                Ok(tab) => tab.worker_eval(worker_id, expr).await,
+                Err(diagnostic) => Err(diagnostic),
+            };
+            Some(
+                result
+                    .map(|content| IpcResponse::Text { content })
+                    .unwrap_or_else(|diagnostic| IpcResponse::Error { diagnostic }),
+            )
         }
         IpcCommand::ApiList => {
             let net = session.net.clone();
@@ -140,7 +203,11 @@ pub(super) async fn dispatch_net_cmd(
                     diagnostic: diag(DiagnosticCode::BlockedByGuardrail, reason),
                 });
             }
-            inherit_browser_cookies(session, engine, &action.sample_url).await;
+            if let Err(diagnostic) =
+                inherit_browser_cookies(session, engine, &action.sample_url, &mut hdrs).await
+            {
+                return Some(IpcResponse::Error { diagnostic });
+            }
             Some(
                 match session
                     .net
@@ -221,7 +288,16 @@ pub(super) async fn dispatch_net_cmd(
                     ),
                 });
             }
-            inherit_browser_cookies(session, engine, &resolved_url).await;
+            if let Err(reason) = session.net.policy().check(&upper_method, &resolved_url) {
+                return Some(IpcResponse::Error {
+                    diagnostic: diag(DiagnosticCode::BlockedByGuardrail, reason),
+                });
+            }
+            if let Err(diagnostic) =
+                inherit_browser_cookies(session, engine, &resolved_url, &mut resolved_headers).await
+            {
+                return Some(IpcResponse::Error { diagnostic });
+            }
             Some(
                 match session
                     .net
@@ -407,7 +483,7 @@ pub(super) async fn dispatch_net(
             request_id,
             include_auth,
         } => match EngineTab::from_session(session, engine) {
-            Ok(mut tab) => match tab.curl_for_request(*request_id).await {
+            Ok(mut tab) => match tab.curl_for_request(*request_id, *include_auth).await {
                 Ok(content) => IpcResponse::Text { content },
                 Err(d) => IpcResponse::Error { diagnostic: d },
             },
@@ -429,11 +505,8 @@ pub(super) async fn dispatch_net(
                 "application/json",
                 body.as_bytes().to_vec(),
             );
-            session.net.add_mock(rule.clone());
-            if let Ok(mut tab) = EngineTab::from_session(session, engine)
-                && let Err(d) = tab.add_mock(rule).await
-            {
-                return IpcResponse::Error { diagnostic: d };
+            if let Err(diagnostic) = add_session_mock(session, rule).await {
+                return IpcResponse::Error { diagnostic };
             }
             IpcResponse::Text {
                 content: format!("registered {eng} mock for '{url_pattern}' (status {status})"),
@@ -449,24 +522,50 @@ pub(super) async fn dispatch_net(
             replace_body,
             set_headers,
             delay_ms,
+            status_override,
+            times,
+            method,
+            body_contains,
+            body_file,
+            rewrite_url,
+            rewrite_method,
+            rewrite_post_data,
+            fallback,
+            strict_abort_unmatched,
         } => {
-            let rule = MockRule::new(
-                url_pattern.clone(),
-                *status,
-                "application/json",
-                body.as_bytes().to_vec(),
-            )
-            .with_action(*action)
-            .with_stage(*stage)
-            .with_patch_json(patch_json.clone())
-            .with_replace_body(replace_body.clone())
-            .with_extra_headers(set_headers.clone())
-            .with_delay_ms(*delay_ms);
-            session.net.add_mock(rule.clone());
-            if let Ok(mut tab) = EngineTab::from_session(session, engine)
-                && let Err(d) = tab.add_mock(rule).await
-            {
-                return IpcResponse::Error { diagnostic: d };
+            let bytes = if let Some(path) = body_file {
+                match std::fs::read(farsite_proto::normalize_os_path(path)) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        return IpcResponse::Error {
+                            diagnostic: diag(
+                                DiagnosticCode::Detached,
+                                format!("failed to read route body: {e}"),
+                            ),
+                        };
+                    }
+                }
+            } else {
+                body.as_bytes().to_vec()
+            };
+            let mut rule = MockRule::new(url_pattern.clone(), *status, "application/json", bytes)
+                .with_action(*action)
+                .with_stage(*stage)
+                .with_patch_json(patch_json.clone())
+                .with_replace_body(replace_body.clone())
+                .with_extra_headers(set_headers.clone())
+                .with_delay_ms(*delay_ms);
+            rule.status_override = status_override.or(rule.status_override);
+            rule.times = *times;
+            rule.method = method.clone();
+            rule.body_contains = body_contains.clone();
+            rule.rewrite_url = rewrite_url.clone();
+            rule.rewrite_method = rewrite_method.clone();
+            rule.rewrite_post_data = rewrite_post_data.clone();
+            rule.fallback = *fallback;
+            rule.strict_unmatched_abort = *strict_abort_unmatched;
+            if let Err(diagnostic) = add_session_mock(session, rule).await {
+                return IpcResponse::Error { diagnostic };
             }
             IpcResponse::Json {
                 value: json!({
@@ -516,7 +615,7 @@ pub(super) async fn dispatch_net(
         }
         NetOp::Unroute { url_pattern } => {
             let mut removed = session.net.unroute(url_pattern.as_deref());
-            if let Ok(mut tab) = EngineTab::from_session(session, engine) {
+            for mut tab in EngineTab::all_tabs(session) {
                 removed = removed.max(tab.unroute(url_pattern.as_deref()).await);
             }
             IpcResponse::Json {
@@ -538,10 +637,15 @@ pub(super) async fn dispatch_net(
         NetOp::HeadersSet { headers } => {
             let count = headers.len();
             session.net.set_extra_headers(headers.clone());
-            let merged = session.net.extra_headers();
-            let total = session.net.extra_headers().len();
-            if let Ok(mut tab) = EngineTab::from_session(session, engine) {
-                tab.set_extra_headers(merged).await;
+            let net = session.net.clone();
+            let total = net.extra_headers().len();
+            for mut tab in EngineTab::all_tabs(session) {
+                if let Err(diagnostic) = tab
+                    .set_extra_headers(crate::har::merged_tab_extra_headers(&net, &tab.url()))
+                    .await
+                {
+                    return IpcResponse::Error { diagnostic };
+                }
             }
             IpcResponse::Json {
                 value: json!({
@@ -553,8 +657,14 @@ pub(super) async fn dispatch_net(
         }
         NetOp::HeadersClear => {
             session.net.clear_extra_headers();
-            if let Ok(mut tab) = EngineTab::from_session(session, engine) {
-                tab.set_extra_headers(Vec::new()).await;
+            let net = session.net.clone();
+            for mut tab in EngineTab::all_tabs(session) {
+                if let Err(diagnostic) = tab
+                    .set_extra_headers(crate::har::merged_tab_extra_headers(&net, &tab.url()))
+                    .await
+                {
+                    return IpcResponse::Error { diagnostic };
+                }
             }
             IpcResponse::Json {
                 value: json!({ "cleared": true, "total": 0 }),
@@ -572,26 +682,17 @@ pub(super) async fn dispatch_net(
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
             let loaded = rules.len();
-            for rule in &rules {
-                session.net.add_mock(rule.clone());
+            let mut rules = rules;
+            if *strict && rules.is_empty() {
+                let mut abort = MockRule::new("*", 0, "", Vec::new())
+                    .with_action(farsite_proto::InterceptAction::Abort);
+                abort.fallback = true;
+                rules.push(abort);
             }
-            if *strict {
-                session.net.set_offline(true);
-            }
-            if let Ok(mut tab) = EngineTab::from_session(session, engine) {
-                for rule in rules {
-                    let _ = tab.add_mock(rule).await;
-                }
-                if *strict {
-                    let _ = tab
-                        .emulate(
-                            &EmulateConfig {
-                                offline: Some(true),
-                                ..EmulateConfig::default()
-                            },
-                            SemanticOptions::default(),
-                        )
-                        .await;
+            for mut rule in rules {
+                rule.strict_unmatched_abort = *strict;
+                if let Err(diagnostic) = add_session_mock(session, rule).await {
+                    return IpcResponse::Error { diagnostic };
                 }
             }
             IpcResponse::Json {
@@ -602,11 +703,19 @@ pub(super) async fn dispatch_net(
                     "ignore_params": ignore_params,
                     "scrub_pii": scrub_pii,
                     "strict": strict,
-                    "strict_offline": strict,
+                    "strict_unmatched_abort": strict,
                 }),
             }
         }
     }
+}
+
+async fn add_session_mock(session: &mut Session, rule: MockRule) -> Result<(), ActionDiagnostic> {
+    for mut tab in EngineTab::all_tabs(session) {
+        tab.add_mock(rule.clone()).await?;
+    }
+    session.net.add_mock(rule);
+    Ok(())
 }
 
 pub(super) async fn dispatch_download(
@@ -614,142 +723,230 @@ pub(super) async fn dispatch_download(
     engine: EngineKind,
     op: &DownloadOp,
 ) -> IpcResponse {
-    match op {
-        DownloadOp::List => IpcResponse::Json {
-            value: json!({
-                "session": session.id,
-                "count": session.downloads.len(),
-                "downloads": session.downloads,
-            }),
-        },
-        DownloadOp::Trigger { target, out } => {
-            let (resolved_url, dl_attr) = match EngineTab::from_session(session, engine) {
-                Ok(tab) => match tab.href_for_ref(*target).await {
-                    Ok((Some(href), dl)) => (resolve_href(&tab.url(), &href), dl),
-                    Ok((None, _)) => {
-                        return IpcResponse::Error {
-                            diagnostic: diag(
-                                DiagnosticCode::Detached,
-                                format!("ref {target} has no downloadable href attribute"),
-                            ),
-                        };
-                    }
-                    Err(d) => return IpcResponse::Error { diagnostic: d },
-                },
-                Err(d) => return IpcResponse::Error { diagnostic: d },
-            };
-            let (bytes, mime, cd) = if let Some((m, b)) = decode_data_uri(&resolved_url) {
-                (b, m, None)
-            } else {
-                match session.net.get(&resolved_url).await {
-                    Ok(resp) => {
-                        let mime = resp
-                            .headers
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                            .map(|(_, v)| v.clone())
-                            .unwrap_or_else(|| "application/octet-stream".into());
-                        let cd = resp
-                            .headers
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
-                            .map(|(_, v)| v.clone());
-                        (resp.body, mime, cd)
-                    }
-                    Err(e) => {
-                        let code = if e.to_string().contains("policy") {
-                            DiagnosticCode::BlockedByGuardrail
-                        } else {
-                            DiagnosticCode::Detached
-                        };
-                        return IpcResponse::Error {
-                            diagnostic: diag(code, format!("download failed: {e}")),
-                        };
-                    }
-                }
-            };
-            let filename =
-                infer_download_filename(dl_attr.as_deref(), cd.as_deref(), &resolved_url);
-            let saved_path = if let Some(p) = out {
-                let norm = farsite_proto::normalize_os_path(p);
-                if let Some(parent) = norm.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Err(e) = std::fs::write(&norm, &bytes) {
-                    return IpcResponse::Error {
-                        diagnostic: diag(
-                            DiagnosticCode::Detached,
-                            format!("failed to write download to {}: {e}", norm.display()),
-                        ),
-                    };
-                }
-                Some(farsite_proto::format_display_path(&norm))
-            } else {
-                None
-            };
-            let dl_id = session.alloc_download_id();
-            let record =
-                build_download_record(dl_id, resolved_url, filename, mime, &bytes, saved_path);
-            session.downloads.push(record.clone());
-            IpcResponse::Json {
-                value: serde_json::to_value(record).unwrap_or_default(),
-            }
-        }
+    let first_new = session.downloads.len();
+    let mut captured = Vec::new();
+    for mut tab in EngineTab::all_tabs(session) {
+        captured.extend(tab.drain_downloads().await);
     }
-}
-
-// Only import cookies valid for the requested host. The HTTP cookie jar enforces
-// path, secure transport, and domain rules again when following redirects.
-async fn inherit_browser_cookies(session: &mut Session, engine: EngineKind, url: &str) {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return;
-    };
-    let Some(host) = parsed.host_str() else {
-        return;
-    };
-    let Ok(mut tab) = EngineTab::from_session(session, engine) else {
-        return;
-    };
-    let Ok(cookies) = tab.get_cookies_raw().await else {
-        return;
-    };
-    for cookie in cookies {
-        if cookie.get("partitionKey").is_some() {
-            continue;
-        }
-        let (Some(name), Some(value), Some(domain), Some(path)) = (
-            cookie["name"].as_str(),
-            cookie["value"]
-                .as_str()
-                .or_else(|| cookie["value"]["value"].as_str()),
-            cookie["domain"].as_str(),
-            cookie["path"].as_str(),
-        ) else {
-            continue;
-        };
-        let domain_name = domain.trim_start_matches('.');
-        let is_domain_cookie = domain.starts_with('.');
-        if host != domain_name && (!is_domain_cookie || !host.ends_with(domain)) {
-            continue;
-        }
-        if [name, value, path, domain]
+    for (url, filename, path) in captured {
+        let source = farsite_proto::format_display_path(&path);
+        if session
+            .downloads
             .iter()
-            .any(|part| part.contains([';', '\r', '\n']))
+            .any(|d| d.source_path.as_deref() == Some(&source))
         {
             continue;
         }
-        let mut scoped = format!("{name}={value}; Path={path}");
-        if is_domain_cookie {
-            scoped.push_str(&format!("; Domain={domain}"));
-        }
-        if cookie["secure"] == true {
-            scoped.push_str("; Secure");
-        }
-        if cookie["httpOnly"] == true {
-            scoped.push_str("; HttpOnly");
-        }
-        session.net.import_scoped_cookie(url, &scoped);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return IpcResponse::Error {
+                    diagnostic: diag(
+                        DiagnosticCode::Detached,
+                        format!("failed to read browser download: {e}"),
+                    ),
+                };
+            }
+        };
+        let id = session.alloc_download_id();
+        let filename = sanitize_filename(&filename);
+        let path = match persist_download(&session.id, id, &filename, &bytes, None) {
+            Ok(path) => path,
+            Err(diagnostic) => return IpcResponse::Error { diagnostic },
+        };
+        let mut record = build_download_record(
+            id,
+            url,
+            filename,
+            "application/octet-stream".into(),
+            &bytes,
+            Some(path),
+        );
+        record.source_path = Some(source);
+        session.downloads.push(record);
     }
+    let result = match op {
+        DownloadOp::List => {
+            return IpcResponse::Json {
+                value: json!({ "session": session.id, "count": session.downloads.len(), "downloads": session.downloads }),
+            };
+        }
+        DownloadOp::Trigger { target, out } => {
+            trigger_download(session, engine, *target, out.as_deref(), first_new).await
+        }
+    };
+    result
+        .map(|record| IpcResponse::Json {
+            value: json!(record),
+        })
+        .unwrap_or_else(|diagnostic| IpcResponse::Error { diagnostic })
+}
+
+async fn trigger_download(
+    session: &mut Session,
+    engine: EngineKind,
+    target: farsite_proto::SnapshotRef,
+    out: Option<&str>,
+    first_new: usize,
+) -> Result<DownloadRecord, ActionDiagnostic> {
+    let tab = EngineTab::from_session(session, engine)?;
+    let (href, attr) = tab.href_for_ref(target).await?;
+    let href = href.ok_or_else(|| {
+        diag(
+            DiagnosticCode::Detached,
+            format!("ref {target} has no downloadable href attribute"),
+        )
+    })?;
+    let resolved_url = resolve_href(&tab.url(), &href);
+    if let Some(index) = session.downloads[first_new..]
+        .iter()
+        .position(|record| record.url == resolved_url)
+        .map(|index| index + first_new)
+    {
+        let record = &mut session.downloads[index];
+        if let (Some(out), Some(saved)) = (out, &record.saved_path) {
+            let bytes = std::fs::read(farsite_proto::normalize_os_path(saved)).map_err(|e| {
+                diag(
+                    DiagnosticCode::Detached,
+                    format!("failed to read captured download: {e}"),
+                )
+            })?;
+            record.saved_path = Some(persist_download(
+                &session.id,
+                record.id,
+                &record.filename,
+                &bytes,
+                Some(out),
+            )?);
+        }
+        return Ok(record.clone());
+    }
+    let (mime, bytes, cd) = if let Some((mime, bytes)) = decode_data_uri(&resolved_url) {
+        (mime, bytes, None)
+    } else if resolved_url.starts_with("blob:") {
+        let (mime, bytes) = EngineTab::from_session(session, engine)?
+            .blob_download(&resolved_url)
+            .await?;
+        (mime, bytes, None)
+    } else {
+        session
+            .net
+            .policy()
+            .check("GET", &resolved_url)
+            .map_err(|reason| diag(DiagnosticCode::BlockedByGuardrail, reason))?;
+        let mut headers = Vec::new();
+        inherit_browser_cookies(session, engine, &resolved_url, &mut headers).await?;
+        let resp = session
+            .net
+            .fetch("GET", &resolved_url, &headers, None)
+            .await
+            .map_err(|e| {
+                let code = if matches!(e, farsite_net::NetError::PolicyBlocked(_)) {
+                    DiagnosticCode::BlockedByGuardrail
+                } else {
+                    DiagnosticCode::Detached
+                };
+                diag(code, format!("download failed: {e}"))
+            })?;
+        if !(200..300).contains(&resp.status) {
+            return Err(diag(
+                DiagnosticCode::Detached,
+                format!("download failed: HTTP {}", resp.status),
+            ));
+        }
+        let cd = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-disposition"))
+            .map(|(_, v)| v.clone());
+        (
+            resp.content_type
+                .unwrap_or_else(|| "application/octet-stream".into()),
+            resp.body,
+            cd,
+        )
+    };
+    let filename = infer_download_filename(attr.as_deref(), cd.as_deref(), &resolved_url);
+    let id = session.alloc_download_id();
+    let path = persist_download(&session.id, id, &filename, &bytes, out)?;
+    let record = build_download_record(id, resolved_url, filename, mime, &bytes, Some(path));
+    session.downloads.push(record.clone());
+    Ok(record)
+}
+
+fn persist_download(
+    session_id: &str,
+    id: u64,
+    filename: &str,
+    bytes: &[u8],
+    out: Option<&str>,
+) -> Result<String, ActionDiagnostic> {
+    let path = if let Some(out) = out {
+        farsite_proto::normalize_os_path(out)
+    } else {
+        let session_hash = crate::crypto::sha256_hex(session_id.as_bytes());
+        let nonce =
+            crate::crypto::random_bytes::<16>().map_err(|e| diag(DiagnosticCode::Detached, e))?;
+        let nonce = crate::crypto::sha256_hex(&nonce);
+        let nonce = &nonce[..24];
+        let session_hash = &session_hash[..24];
+        let dir = std::env::temp_dir().join(format!(
+            "farsite-download-{}-{session_hash}-{id}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).map_err(|e| {
+            diag(
+                DiagnosticCode::Detached,
+                format!("failed to create download directory: {e}"),
+            )
+        })?;
+        dir.join(filename)
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            diag(
+                DiagnosticCode::Detached,
+                format!("failed to create download directory: {e}"),
+            )
+        })?;
+    }
+    std::fs::write(&path, bytes).map_err(|e| {
+        diag(
+            DiagnosticCode::Detached,
+            format!("failed to write download: {e}"),
+        )
+    })?;
+    Ok(farsite_proto::format_display_path(&path))
+}
+
+// Send browser cookies only for the exact requested URL. Avoid widening their
+// domain/path scope by importing them into the HTTP client's persistent jar.
+async fn inherit_browser_cookies(
+    session: &mut Session,
+    engine: EngineKind,
+    url: &str,
+    headers: &mut Vec<(String, String)>,
+) -> Result<(), ActionDiagnostic> {
+    if !url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        || headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+    {
+        return Ok(());
+    }
+    let Ok(mut tab) = EngineTab::from_session(session, engine) else {
+        return Ok(());
+    };
+    let cookies = tab.cookies_for_url(url).await?;
+    if !cookies.is_empty() {
+        let value = cookies
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        headers.push(("Cookie".into(), value));
+    }
+    Ok(())
 }
 
 fn http_history(net: &farsite_net::NetClient) -> Vec<Value> {

@@ -14,6 +14,7 @@ pub fn transport_config_from_options(
     if opts.proxy.is_none()
         && opts.proxy_bypass.is_empty()
         && opts.http_auth.is_none()
+        && opts.client_certificates.is_empty()
         && !opts.ignore_https_errors
         && !matches!(req.command, IpcCommand::Open { .. })
     {
@@ -34,6 +35,16 @@ pub fn transport_config_from_options(
     }
     if config.http_auth_origin.is_some() && opts.http_auth.is_some() {
         config.http_auth = opts.http_auth.clone();
+    }
+    for cert in &opts.client_certificates {
+        let mut cert = cert.clone();
+        if let Some(origin) = canonical_http_origin(&cert.origin) {
+            cert.origin = origin;
+        }
+        config
+            .client_certificates
+            .retain(|existing| existing.origin != cert.origin);
+        config.client_certificates.push(cert);
     }
     Some(config)
 }
@@ -76,63 +87,153 @@ pub fn sanitize_har_json(har: &mut Value, scrub_pii: bool) {
     };
     for entry in entries {
         if let Some(req) = entry.get_mut("request") {
-            if let Some(u) = req.get("url").and_then(Value::as_str).map(ToString::to_string) {
-                let mut clean = redact_url_credentials(&u);
-                if scrub_pii {
-                    clean = scrub_sensitive_query_values(&clean);
-                }
-                req["url"] = Value::String(clean);
+            if let Some(u) = req.get("url").and_then(Value::as_str) {
+                let clean = redact_url_credentials(u);
+                req["url"] = Value::String(if scrub_pii {
+                    scrub_sensitive_query_values(&clean)
+                } else {
+                    clean
+                });
             }
-            if let Some(hdrs) = req.get_mut("headers").and_then(Value::as_array_mut) {
-                redact_har_header_array(hdrs);
+            sanitize_har_fields(req, scrub_pii);
+            if scrub_pii && let Some(post) = req.get_mut("postData") {
+                scrub_har_text(post);
+                if let Some(params) = post.get_mut("params").and_then(Value::as_array_mut) {
+                    scrub_named_values(params);
+                }
+            }
+            if scrub_pii
+                && let Some(query) = req.get_mut("queryString").and_then(Value::as_array_mut)
+            {
+                scrub_named_values(query);
             }
         }
         if let Some(resp) = entry.get_mut("response") {
-            if let Some(hdrs) = resp.get_mut("headers").and_then(Value::as_array_mut) {
-                redact_har_header_array(hdrs);
-            }
-            if scrub_pii
-                && let Some(content) = resp.get_mut("content")
-                && let Some(txt) = content.get("text").and_then(Value::as_str).map(ToString::to_string)
-            {
-                content["text"] = Value::String(scrub_pii_text(&txt));
+            sanitize_har_fields(resp, scrub_pii);
+            if scrub_pii && let Some(content) = resp.get_mut("content") {
+                scrub_har_text(content);
             }
         }
     }
 }
 
-fn redact_har_header_array(hdrs: &mut [Value]) {
-    for h in hdrs {
-        let name = h["name"].as_str().unwrap_or("").to_ascii_lowercase();
-        if matches!(
-            name.as_str(),
-            "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key"
-        ) {
-            h["value"] = Value::String("[REDACTED]".to_string());
+fn sanitize_har_fields(message: &mut Value, scrub_pii: bool) {
+    if let Some(headers) = message.get_mut("headers").and_then(Value::as_array_mut) {
+        for header in headers {
+            let name = header["name"].as_str().unwrap_or("").to_ascii_lowercase();
+            if matches!(
+                name.as_str(),
+                "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key"
+            ) {
+                header["value"] = Value::String("[REDACTED]".into());
+            } else if scrub_pii && let Some(value) = header["value"].as_str() {
+                header["value"] = Value::String(scrub_pii_text(value));
+            }
+        }
+    }
+    if let Some(cookies) = message.get_mut("cookies").and_then(Value::as_array_mut) {
+        for cookie in cookies {
+            cookie["value"] = Value::String("[REDACTED]".into());
         }
     }
 }
 
-/// Scrub emails and JWT-like tokens (`eyJ...`) from freeform text/JSON.
+fn scrub_har_text(content: &mut Value) {
+    let Some(text) = content["text"].as_str() else {
+        return;
+    };
+    let scrubbed = if content["encoding"]
+        .as_str()
+        .is_some_and(|e| e.eq_ignore_ascii_case("base64"))
+    {
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text) else {
+            return;
+        };
+        let Ok(decoded) = String::from_utf8(bytes) else {
+            return;
+        };
+        base64::engine::general_purpose::STANDARD.encode(scrub_pii_text(&decoded))
+    } else {
+        scrub_pii_text(text)
+    };
+    content["text"] = Value::String(scrubbed);
+}
+
+fn scrub_named_values(values: &mut [Value]) {
+    for pair in values {
+        if let (Some(name), Some(value)) = (pair["name"].as_str(), pair["value"].as_str()) {
+            pair["value"] = Value::String(if sensitive_query_name(name) {
+                "REDACTED".into()
+            } else {
+                scrub_pii_text(value)
+            });
+        }
+    }
+}
+
+/// Scrub emails, phone numbers, bearer credentials and JWT-like tokens from text.
 pub fn scrub_pii_text(input: &str) -> String {
+    fn word_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@')
+    }
     let mut out = String::with_capacity(input.len());
-    for token in input.split_inclusive(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']')) {
-        let sep_len = token
-            .chars()
-            .last()
-            .filter(|c| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']'))
-            .map(char::len_utf8)
-            .unwrap_or(0);
-        let word = &token[..token.len() - sep_len];
-        let sep = &token[token.len() - sep_len..];
-        if looks_like_email(word) {
-            out.push_str("[REDACTED_EMAIL]");
-        } else if looks_like_jwt(word) {
-            out.push_str("[REDACTED_JWT]");
-        } else {
-            out.push_str(word);
+    let mut rest = input;
+    let mut bearer = false;
+    while let Some(c) = rest.chars().next() {
+        if bearer && c.is_whitespace() {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
         }
-        out.push_str(sep);
+        if bearer && (word_char(c) || matches!(c, '/' | '=' | '~')) {
+            let end = rest
+                .find(|c: char| !word_char(c) && !matches!(c, '/' | '=' | '~'))
+                .unwrap_or(rest.len());
+            out.push_str("[REDACTED_BEARER]");
+            rest = &rest[end..];
+            bearer = false;
+            continue;
+        }
+        bearer = false;
+        if c.is_ascii_digit() || matches!(c, '+' | '(') {
+            let end = rest
+                .find(|ch: char| {
+                    !ch.is_ascii_digit() && !matches!(ch, '+' | '(' | ')' | '-' | '.' | ' ')
+                })
+                .unwrap_or(rest.len());
+            let candidate = rest[..end].trim_end_matches([' ', '.', '-']);
+            let digits = candidate.bytes().filter(u8::is_ascii_digit).count();
+            if (7..=15).contains(&digits)
+                && (candidate.contains(['+', '(', ')', '-', '.', ' ']) || digits >= 10)
+                && rest[candidate.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|ch| !word_char(ch) || ch == ' ')
+            {
+                out.push_str("[REDACTED_PHONE]");
+                rest = &rest[candidate.len()..];
+                continue;
+            }
+        }
+        if word_char(c) {
+            let end = rest.find(|c: char| !word_char(c)).unwrap_or(rest.len());
+            let word = &rest[..end];
+            let trimmed = word.trim_end_matches('.');
+            if looks_like_email(trimmed) {
+                out.push_str("[REDACTED_EMAIL]");
+                out.push_str(&word[trimmed.len()..]);
+            } else if looks_like_jwt(trimmed) {
+                out.push_str("[REDACTED_JWT]");
+                out.push_str(&word[trimmed.len()..]);
+            } else {
+                out.push_str(word);
+                bearer = word.eq_ignore_ascii_case("bearer");
+            }
+            rest = &rest[end..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
     }
     out
 }
@@ -163,35 +264,51 @@ fn looks_like_jwt(word: &str) -> bool {
     }
 }
 
+fn sensitive_query_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "token"
+            | "access_token"
+            | "api_key"
+            | "apikey"
+            | "secret"
+            | "password"
+            | "auth"
+            | "key"
+            | "email"
+            | "phone"
+            | "authorization"
+            | "refresh_token"
+    )
+}
+
 fn scrub_sensitive_query_values(raw_url: &str) -> String {
-    let Some((base, query)) = raw_url.split_once('?') else {
-        return raw_url.to_string();
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return scrub_pii_text(raw_url);
     };
-    let (q_part, frag) = match query.split_once('#') {
-        Some((q, f)) => (q, Some(f)),
-        None => (query, None),
+    let Some(query) = parsed.query() else {
+        return raw_url.to_owned();
     };
-    let pairs: Vec<String> = q_part
-        .split('&')
-        .map(|pair| {
-            let Some((k, _v)) = pair.split_once('=') else {
-                return pair.to_string();
-            };
-            let low = k.to_ascii_lowercase();
-            if matches!(
-                low.as_str(),
-                "token" | "access_token" | "api_key" | "apikey" | "secret" | "password" | "auth" | "key"
-            ) {
-                format!("{k}=REDACTED")
-            } else {
-                pair.to_string()
-            }
-        })
-        .collect();
-    match frag {
-        Some(f) => format!("{base}?{}#{f}", pairs.join("&")),
-        None => format!("{base}?{}", pairs.join("&")),
-    }
+    let pairs = query.split('&').map(|pair| {
+        let Some((raw_key, _)) = pair.split_once('=') else {
+            return pair.to_owned();
+        };
+        let Some((key, value)) = url::form_urlencoded::parse(pair.as_bytes()).next() else {
+            return pair.to_owned();
+        };
+        if sensitive_query_name(&key) {
+            return format!("{raw_key}=REDACTED");
+        }
+        let clean = scrub_pii_text(&value);
+        if clean == value {
+            return pair.to_owned();
+        }
+        let encoded: String = url::form_urlencoded::byte_serialize(clean.as_bytes()).collect();
+        format!("{raw_key}={encoded}")
+    }).collect::<Vec<_>>();
+    let mut parsed = parsed;
+    parsed.set_query(Some(&pairs.join("&")));
+    parsed.into()
 }
 
 /// Parse a HAR 1.2 file into parameter-resilient [`MockRule`]s (optional PII scrubbing).
@@ -306,5 +423,19 @@ mod tests {
             .unwrap();
         assert!(!body.contains("alice@example.com"));
         assert!(!body.contains("eyJhbGci"));
+    }
+    #[test]
+    fn scrub_encoded_query_names_and_freeform_pii() {
+        let url = scrub_sensitive_query_values(
+            "https://app.test/?%74oken=hidden&contact=alice%40example.com",
+        );
+        assert!(!url.contains("hidden"));
+        assert!(!url.contains("alice"));
+        let text = scrub_pii_text(
+            "email=alice@example.com, call +1 (312) 555-0123 or use Bearer abcDEF_123=",
+        );
+        for secret in ["alice@example.com", "555-0123", "abcDEF_123"] {
+            assert!(!text.contains(secret));
+        }
     }
 }

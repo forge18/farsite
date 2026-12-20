@@ -52,9 +52,39 @@ impl Cli {
             Commands::Open { state, .. } => state.as_deref(),
             _ => None,
         };
+        let client_certificates = if let Some(cert) = &self.client_cert {
+            let (origin, cert_path) = if let Some((origin, path)) = cert
+                .split_once('=')
+                .filter(|(origin, _)| origin.starts_with("https://"))
+            {
+                (origin.to_owned(), path.to_owned())
+            } else {
+                let url = match &self.command {
+                    Commands::Open { url, .. } | Commands::Req { url, .. } => url,
+                    _ => {
+                        return Err(CliError::InvalidArgument(
+                            "--client-cert requires HTTPS_ORIGIN=PATH for this command".into(),
+                        ));
+                    }
+                };
+                (url.clone(), cert.clone())
+            };
+            vec![farsite_proto::ClientCertificate {
+                origin,
+                cert_path: Some(norm_path(&cert_path)),
+                key_path: self.client_key.as_deref().map(norm_path),
+                ..Default::default()
+            }]
+        } else {
+            Vec::new()
+        };
         let options = RequestOptions {
             session: self.session.clone(),
-            engine: self.engine.into(),
+            engine: match self.command {
+                Commands::Cdp { .. } => farsite_proto::EngineKind::Chrome,
+                Commands::Bidi { .. } => farsite_proto::EngineKind::Firefox,
+                _ => self.engine.into(),
+            },
             profile: self.profile.map(Into::into),
             device: self.device.clone(),
             landscape: self.landscape,
@@ -70,6 +100,7 @@ impl Cli {
             proxy: self.proxy.clone(),
             proxy_bypass: self.proxy_bypass.clone(),
             http_auth: self.http_auth.clone(),
+            client_certificates,
             ignore_https_errors: self.ignore_https_errors,
             state_path: open_state
                 .or(self.state_path.as_deref())
@@ -249,19 +280,33 @@ impl Cli {
             Commands::Press { key } => IpcCommand::Press { key: key.clone() },
             Commands::Keydown { key } => IpcCommand::KeyDown { key: key.clone() },
             Commands::Keyup { key } => IpcCommand::KeyUp { key: key.clone() },
-            Commands::Wait(w) => IpcCommand::Wait(WaitSpec {
-                target: w.target,
-                state: w.state.map(Into::into),
-                url: w.url.clone(),
-                text: w.text.clone(),
-                fn_expr: w.fn_expr.clone(),
-                network_idle: w.network_idle,
-                request_url: w.request_url.clone(),
-                response_url: w.response_url.clone(),
-                response_status: w.response_status,
-                any: w.any,
-                timeout_ms: w.timeout,
-            }),
+            Commands::Wait(w) => {
+                if w.target.is_none()
+                    && w.url.is_none()
+                    && w.text.is_none()
+                    && w.fn_expr.is_none()
+                    && !w.network_idle
+                    && w.request_url.is_none()
+                    && w.response_url.is_none()
+                {
+                    return Err(CliError::InvalidArgument(
+                        "wait requires at least one condition".into(),
+                    ));
+                }
+                IpcCommand::Wait(WaitSpec {
+                    target: w.target,
+                    state: w.state.map(Into::into),
+                    url: w.url.clone(),
+                    text: w.text.clone(),
+                    fn_expr: w.fn_expr.clone(),
+                    network_idle: w.network_idle,
+                    request_url: w.request_url.clone(),
+                    response_url: w.response_url.clone(),
+                    response_status: w.response_status,
+                    any: w.any,
+                    timeout_ms: w.timeout,
+                })
+            }
             Commands::Download { op } => IpcCommand::Download {
                 op: match op {
                     DownloadSubcommand::List => DownloadOp::List,
@@ -329,6 +374,7 @@ impl Cli {
                 limit: *limit,
             },
             Commands::Net(n) => net_assert::convert_net(&n.op)?,
+            Commands::Route(args) => net_assert::convert_route(args)?,
             Commands::ScanJs {
                 endpoints,
                 routes,
@@ -401,7 +447,29 @@ impl Cli {
             Commands::Eval { expression } => IpcCommand::Eval {
                 expression: expression.clone(),
             },
-            Commands::Storage { scope, op } => net_assert::convert_storage(*scope, op),
+            Commands::Cdp { method, params } | Commands::Bidi { method, params } => {
+                let params =
+                    serde_json::from_str(params.as_deref().unwrap_or("{}")).map_err(|e| {
+                        CliError::InvalidArgument(format!("invalid protocol params JSON: {e}"))
+                    })?;
+                if matches!(self.command, Commands::Cdp { .. }) {
+                    IpcCommand::Cdp {
+                        method: method.clone(),
+                        params,
+                    }
+                } else {
+                    IpcCommand::Bidi {
+                        method: method.clone(),
+                        params,
+                    }
+                }
+            }
+            Commands::Workers => IpcCommand::Workers,
+            Commands::WorkerEval { worker_id, expr } => IpcCommand::WorkerEval {
+                worker_id: worker_id.clone(),
+                expr: expr.clone(),
+            },
+            Commands::Storage { scope, op } => net_assert::convert_storage(*scope, op)?,
             Commands::StorageState { op } => match op {
                 StorageStateSubcommand::Save { path } => {
                     IpcCommand::StorageStateSave {

@@ -1,7 +1,7 @@
 //! Network, storage, virtual clock, WebSocket/SW, WCAG/WebAuthn, assert, and trace subcommands.
 
 use super::{CliInterceptAction, CliInterceptStage};
-use clap::{Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use farsite_proto::{RegionId, SnapshotRef, StorageScope, WcagLevel};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -30,7 +30,28 @@ impl From<CliStorageScope> for StorageScope {
 #[derive(Debug, Subcommand)]
 pub enum StorageSubcommand {
     List,
-    Get { key: String },
+    Get {
+        key: String,
+        store: Option<String>,
+        record_key: Option<String>,
+    },
+    Inspect {
+        name: String,
+        item: Option<String>,
+    },
+    Put {
+        database: String,
+        store: String,
+        key_or_value: String,
+        value: Option<String>,
+        #[arg(long)]
+        key: Option<String>,
+    },
+    DeleteKey {
+        database: String,
+        store: String,
+        key: String,
+    },
     Set {
         key: String,
         value: String,
@@ -272,32 +293,57 @@ pub enum NetSubcommand {
         op: NetHeadersSubcommand,
     },
     /// Dynamic network interception: request-stage (`abort`/`fulfill`/`continue`) or response-stage (`--stage response --patch-json/--replace-body`)
-    Intercept {
-        url_pattern: String,
-        #[arg(long, value_enum, default_value_t = CliInterceptAction::Fulfill)]
-        action: CliInterceptAction,
-        #[arg(long, value_enum, default_value_t = CliInterceptStage::Request)]
-        stage: CliInterceptStage,
-        #[arg(long, default_value_t = 200)]
-        status: u16,
-        #[arg(long, default_value = "")]
-        body: String,
-        /// RFC 7396 JSON Merge Patch applied to upstream response body when `--stage response`
-        #[arg(long = "patch-json")]
-        patch_json: Option<String>,
-        /// Replace upstream response body string when `--stage response`
-        #[arg(long = "replace-body")]
-        replace_body: Option<String>,
-        #[arg(long = "set-header")]
-        set_headers: Vec<String>,
-        #[arg(long = "delay-ms", default_value_t = 0)]
-        delay_ms: u64,
-    },
+    #[command(alias = "route")]
+    Intercept(RouteArgs),
     /// Show hit counts for intercepted/mocked route patterns
     #[command(name = "route-hits")]
     RouteHits {
         url_pattern: Option<String>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct RouteArgs {
+    pub url_pattern: String,
+    #[arg(long, value_enum, default_value_t = CliInterceptAction::Fulfill)]
+    pub action: CliInterceptAction,
+    #[arg(long, value_enum, default_value_t = CliInterceptStage::Request)]
+    pub stage: CliInterceptStage,
+    #[arg(long, default_value_t = 200)]
+    pub status: u16,
+    #[arg(long, default_value = "")]
+    pub body: String,
+    /// RFC 7396 JSON Merge Patch applied to upstream response body when `--stage response`
+    #[arg(long = "patch-json")]
+    pub patch_json: Option<String>,
+    /// Replace upstream response body string when `--stage response`
+    #[arg(long = "replace-body")]
+    pub replace_body: Option<String>,
+    #[arg(long = "set-header")]
+    pub set_headers: Vec<String>,
+    #[arg(long = "delay-ms", default_value_t = 0)]
+    pub delay_ms: u64,
+
+    #[arg(long)]
+    pub status_override: Option<u16>,
+    #[arg(long)]
+    pub times: Option<usize>,
+    #[arg(long)]
+    pub method: Option<String>,
+    #[arg(long)]
+    pub body_contains: Option<String>,
+    #[arg(long)]
+    pub body_file: Option<String>,
+    #[arg(long)]
+    pub rewrite_url: Option<String>,
+    #[arg(long)]
+    pub rewrite_method: Option<String>,
+    #[arg(long)]
+    pub rewrite_post_data: Option<String>,
+    #[arg(long)]
+    pub fallback: bool,
+    #[arg(long)]
+    pub strict_abort_unmatched: bool,
 }
 
 #[derive(Debug, Subcommand)]

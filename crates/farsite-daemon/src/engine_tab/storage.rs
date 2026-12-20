@@ -2,8 +2,8 @@
 
 use super::{EngineTab, diag};
 use farsite_proto::{
-    ActionDiagnostic, DiagnosticCode, DialogAction, EmulateConfig, IpcResponse, StorageOp,
-    StorageScope,
+    ActionDiagnostic, CacheStorageOp, DiagnosticCode, DialogAction, EmulateConfig, IndexedDbOp,
+    IpcResponse, StorageOp, StorageScope,
 };
 use farsite_semantic::SemanticOptions;
 use serde_json::{Value, json};
@@ -15,6 +15,21 @@ impl<'a> EngineTab<'a> {
         scope: StorageScope,
         op: &StorageOp,
     ) -> Result<IpcResponse, ActionDiagnostic> {
+        match (scope, op) {
+            (StorageScope::IndexedDb, StorageOp::IndexedDb { operation }) => {
+                return self.indexed_db_op(operation).await;
+            }
+            (StorageScope::CacheStorage, StorageOp::CacheStorage { operation }) => {
+                return self.cache_storage_op(operation).await;
+            }
+            (_, StorageOp::IndexedDb { .. } | StorageOp::CacheStorage { .. }) => {
+                return Err(diag(
+                    DiagnosticCode::Detached,
+                    "storage operation does not match scope",
+                ));
+            }
+            _ => {}
+        }
         let eng = self.engine_name();
         match (self, scope) {
             (this, StorageScope::Cookies) => match op {
@@ -61,7 +76,7 @@ impl<'a> EngineTab<'a> {
                 } => {
                     match this {
                         Self::Chrome(t) => t
-                            .set_partitioned_cookie(key, value, partition_key)
+                            .set_partitioned_cookie(key, value, partition_key, true)
                             .await
                             .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?,
                         Self::Firefox(t) => t
@@ -101,6 +116,7 @@ impl<'a> EngineTab<'a> {
                         value: json!({ "key": key, "deleted": true, "engine": eng }),
                     })
                 }
+                StorageOp::IndexedDb { .. } | StorageOp::CacheStorage { .. } => unreachable!(),
                 StorageOp::Clear => {
                     match this {
                         Self::Chrome(t) => t
@@ -148,6 +164,7 @@ impl<'a> EngineTab<'a> {
                     StorageOp::Clear => {
                         format!("({obj}.clear(), JSON.stringify({{ cleared: true }}))")
                     }
+                    StorageOp::IndexedDb { .. } | StorageOp::CacheStorage { .. } => unreachable!(),
                 };
                 let raw = this
                     .eval_js(&expr, None, Duration::from_millis(500))
@@ -170,7 +187,7 @@ impl<'a> EngineTab<'a> {
                         let k = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
                         format!("(async () => {{ \
                             if (!globalThis.indexedDB) return JSON.stringify({{ deleted: false }}); \
-                            await new Promise((res) => {{ const r = indexedDB.deleteDatabase({k}); r.onsuccess = r.onerror = r.onblocked = () => res(); }}); \
+                            await new Promise((res, rej) => {{ const r = indexedDB.deleteDatabase({k}); r.onsuccess = () => res(); r.onerror = () => rej(r.error); r.onblocked = () => rej(new Error(\"IndexedDB delete blocked\")); }}); \
                             return JSON.stringify({{ database: {k}, deleted: true }}); \
                         }})()")
                     }
@@ -180,7 +197,7 @@ impl<'a> EngineTab<'a> {
                         let cleared = 0; \
                         for (const d of dbs) { \
                             if (!d.name) continue; \
-                            await new Promise((res) => { const r = indexedDB.deleteDatabase(d.name); r.onsuccess = r.onerror = r.onblocked = () => res(); }); \
+                            await new Promise((res, rej) => { const r = indexedDB.deleteDatabase(d.name); r.onsuccess = () => res(); r.onerror = () => rej(r.error); r.onblocked = () => rej(new Error(\"IndexedDB delete blocked\")); }); \
                             cleared++; \
                         } \
                         return JSON.stringify({ cleared }); \
@@ -191,7 +208,8 @@ impl<'a> EngineTab<'a> {
                     .eval_js(&expr, None, Duration::from_millis(2000))
                     .await?;
                 Ok(IpcResponse::Json {
-                    value: serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "raw": raw })),
+                    value: serde_json::from_str(&raw)
+                        .map_err(|_| diag(DiagnosticCode::Detached, raw))?,
                 })
             }
             (this, StorageScope::CacheStorage) => {
@@ -227,10 +245,105 @@ impl<'a> EngineTab<'a> {
                     .eval_js(&expr, None, Duration::from_millis(2000))
                     .await?;
                 Ok(IpcResponse::Json {
-                    value: serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "raw": raw })),
+                    value: serde_json::from_str(&raw)
+                        .map_err(|_| diag(DiagnosticCode::Detached, raw))?,
                 })
             }
         }
+    }
+
+    async fn storage_eval(&mut self, expression: &str) -> Result<IpcResponse, ActionDiagnostic> {
+        let raw = self
+            .eval_js(expression, None, Duration::from_secs(5))
+            .await?;
+        let result: Value =
+            serde_json::from_str(&raw).map_err(|_| diag(DiagnosticCode::Detached, raw))?;
+        if let Some(error) = result["error"].as_str() {
+            return Err(diag(DiagnosticCode::Detached, error));
+        }
+        Ok(IpcResponse::Json { value: result })
+    }
+
+    async fn indexed_db_op(
+        &mut self,
+        operation: &IndexedDbOp,
+    ) -> Result<IpcResponse, ActionDiagnostic> {
+        let op = serde_json::to_string(operation).expect("serializable indexeddb operation");
+        let expression = format!(
+            r#"(async () => {{
+            try {{
+                const op = {op};
+                const db = await new Promise((resolve, reject) => {{
+                    const r = indexedDB.open(op.database);
+                    let blocked = false;
+                    r.onblocked = () => {{ blocked = true; reject(new Error('IndexedDB open blocked')); }};
+                    r.onerror = () => reject(r.error);
+                    r.onupgradeneeded = () => {{ r.transaction.abort(); reject(new Error('Database not found: ' + op.database)); }};
+                    r.onsuccess = () => {{ if (blocked) r.result.close(); else resolve(r.result); }};
+                }});
+                try {{
+                    const write = op.op === 'put' || op.op === 'delete_key';
+                    const result = await new Promise((resolve, reject) => {{
+                        const tx = db.transaction(op.store, write ? 'readwrite' : 'readonly');
+                        const store = tx.objectStore(op.store);
+                        let value;
+                        tx.oncomplete = () => resolve(value);
+                        tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed'));
+                        tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+                        if (op.op === 'inspect') {{
+                            const records = [];
+                            value = {{key_path: store.keyPath, auto_increment: store.autoIncrement, records}};
+                            const cursor = store.openCursor();
+                            cursor.onsuccess = () => {{
+                                const c = cursor.result;
+                                if (c) {{ records.push({{key: c.key, value: c.value}}); c.continue(); }}
+                            }};
+                        }} else {{
+                            const r = op.op === 'get' ? store.get(op.key)
+                                : op.op === 'put' ? (op.key == null ? store.put(op.value) : store.put(op.value, op.key))
+                                : store.delete(op.key);
+                            r.onsuccess = () => {{
+                                value = op.op === 'get' ? {{key: op.key, found: r.result !== undefined, value: r.result ?? null}}
+                                    : op.op === 'put' ? {{key: r.result, put: true}}
+                                    : {{key: op.key, deleted: true}};
+                            }};
+                        }}
+                    }});
+                    return JSON.stringify({{database: op.database, store: op.store, ...result}});
+                }} finally {{ db.close(); }}
+            }} catch (e) {{ return JSON.stringify({{error: String(e)}}); }}
+        }})()"#
+        );
+        self.storage_eval(&expression).await
+    }
+
+    async fn cache_storage_op(
+        &mut self,
+        operation: &CacheStorageOp,
+    ) -> Result<IpcResponse, ActionDiagnostic> {
+        let CacheStorageOp::Inspect { cache, url } = operation;
+        let cache = json!(cache);
+        let url = json!(url);
+        let expression = format!(
+            r#"(async () => {{
+            try {{
+                const name = {cache}, url = {url};
+                if (!(await caches.has(name))) throw new Error('Cache not found: ' + name);
+                const cache = await caches.open(name);
+                const requests = url ? [new Request(url)] : await cache.keys();
+                const entries = [];
+                for (const request of requests) {{
+                    const response = await cache.match(request);
+                    if (!response) continue;
+                    entries.push({{url: request.url, status: response.status,
+                        headers: Object.fromEntries(response.headers),
+                        preview: (await response.text()).slice(0, 400)}});
+                }}
+                return JSON.stringify({{cache: name, count: entries.length, entries}});
+            }} catch (e) {{ return JSON.stringify({{error: String(e)}}); }}
+        }})()"#
+        );
+        self.storage_eval(&expression).await
     }
 
     pub(crate) async fn get_cookies_raw(&mut self) -> Result<Vec<Value>, ActionDiagnostic> {

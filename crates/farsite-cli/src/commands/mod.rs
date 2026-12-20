@@ -143,6 +143,14 @@ pub struct Cli {
     #[arg(long = "http-auth", global = true)]
     pub http_auth: Option<String>,
 
+    /// PEM client certificate path, optionally HTTPS_ORIGIN=PATH
+    #[arg(long, global = true)]
+    pub client_cert: Option<String>,
+
+    /// PEM client private key path
+    #[arg(long, global = true, requires = "client_cert")]
+    pub client_key: Option<String>,
+
     /// Ignore self-signed or invalid TLS certificates (staging/dev environments)
     #[arg(long = "ignore-https-errors", global = true)]
     pub ignore_https_errors: bool,
@@ -410,6 +418,8 @@ pub enum Commands {
     },
     /// Inspect or mock network traffic
     Net(Box<NetArgs>),
+    /// Register a network interception route
+    Route(Box<RouteArgs>),
     /// Scan loaded page scripts and bundles via oxc_parser for endpoints, routes, and GraphQL ops
     ScanJs {
         #[arg(long)]
@@ -452,6 +462,20 @@ pub enum Commands {
     },
     /// Console REPL: evaluate JS in the active tab's runtime
     Eval { expression: String },
+    /// Send a raw Chrome DevTools Protocol command
+    Cdp {
+        method: String,
+        params: Option<String>,
+    },
+    /// Send a raw WebDriver BiDi command
+    Bidi {
+        method: String,
+        params: Option<String>,
+    },
+    /// List browser workers
+    Workers,
+    /// Evaluate JavaScript in a worker
+    WorkerEval { worker_id: String, expr: String },
     /// Application panel: inspect, set, or clear cookies and Web Storage
     Storage {
         #[arg(value_enum)]

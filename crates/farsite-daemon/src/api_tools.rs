@@ -244,8 +244,30 @@ fn json_scalar_str(v: &serde_json::Value) -> String {
 /// Convert a captured network exchange into a shell-escaped `curl` command.
 /// Redacts auth/cookie/CSRF headers by default unless `include_auth` is true.
 pub fn format_exchange_as_curl(ex: &CapturedExchange, include_auth: bool) -> String {
-    let mut parts = vec![format!("curl -X {} {}", ex.method, shell_quote(&ex.url))];
-    for (k, v) in &ex.request_headers {
+    format_request_as_curl(
+        &ex.method,
+        &ex.url,
+        &ex.request_headers,
+        ex.request_body.as_deref(),
+        include_auth,
+    )
+}
+
+pub(crate) fn format_request_as_curl(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    include_auth: bool,
+) -> String {
+    let url = farsite_net::redact_url_credentials(url);
+    let method = if method.chars().all(|c| c.is_ascii_alphabetic()) {
+        method.to_owned()
+    } else {
+        shell_quote(method)
+    };
+    let mut parts = vec![format!("curl -X {} {}", method, shell_quote(&url))];
+    for (k, v) in headers {
         let low = k.to_ascii_lowercase();
         let is_sensitive = matches!(
             low.as_str(),
@@ -264,10 +286,36 @@ pub fn format_exchange_as_curl(ex: &CapturedExchange, include_auth: bool) -> Str
         };
         parts.push(format!("-H {}", shell_quote(&format!("{k}: {value}"))));
     }
+    if let Some(body) = body {
+        parts.push(format!("--data-raw {}", shell_quote(body)));
+    }
     parts.join(" \\\n  ")
 }
 
 fn shell_quote(s: &str) -> String {
     let escaped = s.replace('\'', "'\\''");
     format!("'{escaped}'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Prevent credentials from leaking in the default command export.
+    #[test]
+    fn curl_exports_request_body_and_redacts_credentials() {
+        let headers = vec![
+            ("Authorization".into(), "Bearer private".into()),
+            ("Cookie".into(), "sid=private".into()),
+            ("Accept".into(), "application/json".into()),
+        ];
+        let safe =
+            format_request_as_curl("POST", "https://app.test/api", &headers, Some("a=1"), false);
+        assert!(safe.contains("--data-raw 'a=1'"));
+        assert!(safe.contains("-H 'Accept: application/json'"));
+        assert!(!safe.contains("private"));
+        let auth = format_request_as_curl("POST", "https://app.test/api", &headers, None, true);
+        assert!(auth.contains("Bearer private"));
+        assert!(auth.contains("sid=private"));
+    }
 }

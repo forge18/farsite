@@ -17,6 +17,8 @@ pub struct DownloadRecord {
     pub saved_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<Value>,
+    #[serde(skip)]
+    pub(crate) source_path: Option<String>,
 }
 
 /// Build a content-aware [`DownloadRecord`] with pure-Rust SHA-256 + bounded preview.
@@ -39,6 +41,7 @@ pub fn build_download_record(
         sha256,
         saved_path,
         preview,
+        source_path: None,
     }
 }
 
@@ -53,18 +56,29 @@ pub fn infer_download_filename(
     {
         return sanitize_filename(attr.trim());
     }
-    if let Some(cd) = content_disposition
-        && let Some(pos) = cd.to_ascii_lowercase().find("filename=")
-    {
-        let raw = cd[pos + "filename=".len()..]
+    if let Some(cd) = content_disposition {
+        let params = cd
             .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'');
-        if !raw.is_empty() {
-            return sanitize_filename(raw);
+            .skip(1)
+            .filter_map(|part| part.trim().split_once('='));
+        let mut plain = None;
+        for (name, value) in params {
+            let value = value.trim().trim_matches('"');
+            if name.trim().eq_ignore_ascii_case("filename*")
+                && let Some((charset, rest)) = value.split_once('\'')
+                && charset.eq_ignore_ascii_case("utf-8")
+                && let Some((_, encoded)) = rest.split_once('\'')
+                && let Ok(decoded) = String::from_utf8(percent_decode(encoded))
+                && !decoded.is_empty()
+            {
+                return sanitize_filename(&decoded);
+            }
+            if name.trim().eq_ignore_ascii_case("filename") && !value.is_empty() {
+                plain = Some(value);
+            }
+        }
+        if let Some(name) = plain {
+            return sanitize_filename(name);
         }
     }
     let path_part = url.split(['?', '#']).next().unwrap_or(url);
@@ -76,22 +90,22 @@ pub fn infer_download_filename(
     }
 }
 
-fn sanitize_filename(raw: &str) -> String {
-    let base = Path::new(raw)
+pub(crate) fn sanitize_filename(raw: &str) -> String {
+    let base = Path::new(raw.rsplit(['/', '\\']).next().unwrap_or(raw))
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("download.bin");
     let clean: String = base
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') {
                 c
             } else {
                 '_'
             }
         })
         .collect();
-    if clean.is_empty() {
+    if clean.is_empty() || clean == "." || clean == ".." {
         "download.bin".to_string()
     } else {
         clean
@@ -127,21 +141,11 @@ fn build_content_preview(filename: &str, mime: &str, bytes: &[u8]) -> Option<Val
     if (low_mime.contains("csv") || low_name.ends_with(".csv"))
         && let Ok(text) = std::str::from_utf8(bytes)
     {
-        let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-        let header: Vec<String> = lines
-            .next()
-            .map(|l| l.split(',').map(|c| c.trim().to_string()).collect())
-            .unwrap_or_default();
-        let sample_rows: Vec<Vec<String>> = lines
-            .by_ref()
-            .take(5)
-            .map(|l| l.split(',').map(|c| c.trim().to_string()).collect())
-            .collect();
-        let remaining = lines.count();
+        let (header, sample_rows, row_count) = csv_preview(text);
         return Some(json!({
             "kind": "csv",
             "headers": header,
-            "row_count": sample_rows.len() + remaining,
+            "row_count": row_count,
             "sample_rows": sample_rows,
         }));
     }
@@ -170,6 +174,66 @@ fn build_content_preview(filename: &str, mime: &str, bytes: &[u8]) -> Option<Val
     }))
 }
 
+fn csv_preview(text: &str) -> (Vec<String>, Vec<Vec<String>>, usize) {
+    let mut rows = Vec::new();
+    let mut count: usize = 0;
+    let mut record = |row: Vec<String>| {
+        if rows.len() < 6 {
+            rows.push(row);
+        }
+        count += 1;
+    };
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                field.push('"');
+            }
+            '"' if quoted || field.is_empty() => quoted = !quoted,
+            ',' if !quoted => row.push(std::mem::take(&mut field)),
+            '\r' if !quoted && chars.peek() == Some(&'\n') => {}
+            '\n' if !quoted => {
+                row.push(std::mem::take(&mut field));
+                record(std::mem::take(&mut row));
+            }
+            _ => field.push(c),
+        }
+    }
+    if !row.is_empty() || !field.is_empty() || text.ends_with('"') {
+        row.push(field);
+        record(row);
+    }
+    let mut rows = rows.into_iter();
+    (
+        rows.next().unwrap_or_default(),
+        rows.collect(),
+        count.saturating_sub(1),
+    )
+}
+
+fn percent_decode(input: &str) -> Vec<u8> {
+    let mut output = Vec::with_capacity(input.len());
+    let mut bytes = input.as_bytes().iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let mut lookahead = bytes.clone();
+            if let (Some(a), Some(b)) = (lookahead.next(), lookahead.next())
+                && let (Some(a), Some(b)) = ((a as char).to_digit(16), (b as char).to_digit(16))
+            {
+                output.push((a * 16 + b) as u8);
+                bytes = lookahead;
+                continue;
+            }
+        }
+        output.push(byte);
+    }
+    output
+}
+
 fn truncate_str(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -181,30 +245,17 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 
 /// Resolve a possibly-relative href against a base page URL.
 pub fn resolve_href(base_url: &str, href: &str) -> String {
-    if href.starts_with("http://") || href.starts_with("https://") || href.starts_with("data:") {
+    if href.starts_with("http://")
+        || href.starts_with("https://")
+        || href.starts_with("data:")
+        || href.starts_with("blob:")
+    {
         return href.to_string();
     }
-    if let Some(scheme_end) = base_url.find("://") {
-        let after_scheme = &base_url[scheme_end + 3..];
-        let origin_end = after_scheme
-            .find('/')
-            .map(|p| scheme_end + 3 + p)
-            .unwrap_or(base_url.len());
-        let origin = &base_url[..origin_end];
-        if href.starts_with('/') {
-            return format!("{origin}{href}");
-        }
-        let base_no_q = base_url.split(['?', '#']).next().unwrap_or(base_url);
-        let dir = match base_no_q.rfind('/') {
-            Some(pos) if pos >= origin_end => &base_no_q[..=pos],
-            _ => origin,
-        };
-        if dir.ends_with('/') {
-            return format!("{dir}{href}");
-        }
-        return format!("{dir}/{href}");
-    }
-    href.to_string()
+    url::Url::parse(base_url)
+        .and_then(|base| base.join(href))
+        .map(|resolved| resolved.to_string())
+        .unwrap_or_else(|_| href.to_string())
 }
 
 /// Parse a `data:` URI into `(mime, bytes)` when downloading an inline client-generated file.
@@ -226,7 +277,7 @@ pub fn decode_data_uri(uri: &str) -> Option<(String, Vec<u8>)> {
             .decode(payload)
             .ok()?
     } else {
-        payload.as_bytes().to_vec()
+        percent_decode(payload)
     };
     Some((mime, bytes))
 }
@@ -253,5 +304,25 @@ mod tests {
         assert_eq!(p["kind"], "csv");
         assert_eq!(p["headers"], json!(["id", "name"]));
         assert_eq!(p["row_count"], 2);
+    }
+    #[test]
+    fn extended_filename_and_inline_data_are_percent_decoded() {
+        let cd = "attachment; filename=fallback.csv; filename*=UTF-8''r%C3%A9sum%C3%A9%20data.csv";
+        assert_eq!(
+            infer_download_filename(None, Some(cd), "https://app.test/file"),
+            "résumé_data.csv"
+        );
+        let (mime, bytes) = decode_data_uri("data:text/csv,a%2Cb%0A1%2C2+3").unwrap();
+        assert_eq!(mime, "text/csv");
+        assert_eq!(bytes, b"a,b\n1,2+3");
+    }
+
+    #[test]
+    fn csv_preview_preserves_quoted_commas_quotes_and_newlines() {
+        let (header, rows, count) =
+            csv_preview("name,note\r\n\"Smith, Jane\",\"line 1\nline \"\"2\"\"\"\r\n");
+        assert_eq!(header, ["name", "note"]);
+        assert_eq!(rows, vec![vec!["Smith, Jane", "line 1\nline \"2\""]]);
+        assert_eq!(count, 1);
     }
 }

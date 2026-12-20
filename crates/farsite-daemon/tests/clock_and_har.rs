@@ -250,7 +250,7 @@ async fn chrome_har_export_scrubs_pii_and_replays_ignoring_volatile_params() {
         panic!("expected Json from net replay-har");
     };
     assert_eq!(value["rules_loaded"], 1);
-    assert_eq!(value["strict_offline"], true);
+    assert_eq!(value["strict_unmatched_abort"], true);
 
     let IpcResponse::Json { value } = daemon
         .handle_request(IpcRequest {

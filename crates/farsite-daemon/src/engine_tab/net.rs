@@ -1,13 +1,16 @@
 //! Unified cross-engine networking, route interception, diagnostics, HAR 1.2, and security inputs.
 
 use super::{EngineTab, diag};
-use crate::api_tools::format_exchange_as_curl;
+use crate::api_tools::{format_exchange_as_curl, format_request_as_curl};
 use crate::page_audit::{SecurityCookie, SecurityExchange};
+use crate::session_state::Session;
+use base64::Engine as _;
 use farsite_net::{MockRule, NetClient};
 use farsite_proto::{ActionDiagnostic, DiagnosticCode, SnapshotRef};
 use farsite_scan::CapturedApiExchange;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 impl<'a> EngineTab<'a> {
     pub async fn security_inputs(&mut self) -> (Vec<SecurityExchange>, Vec<SecurityCookie>) {
@@ -179,21 +182,51 @@ impl<'a> EngineTab<'a> {
                 .network_history()
                 .await
                 .into_iter()
-                .map(|e| (e.url, e.status))
+                .map(|e| (e.url, if e.failed && e.status < 400 { 0 } else { e.status }))
                 .collect(),
             Self::Firefox(t) => t
                 .network_history()
                 .await
                 .into_iter()
-                .map(|e| (e.url, e.status))
+                .map(|e| (e.url, if e.failed && e.status < 400 { 0 } else { e.status }))
                 .collect(),
             Self::WebKit(t) => t
                 .network_history()
                 .await
                 .into_iter()
-                .map(|e| (e.url, e.status))
+                .map(|e| (e.url, if e.failed && e.status < 400 { 0 } else { e.status }))
                 .collect(),
         }
+    }
+
+    pub async fn network_events_after(&mut self, cursor: u64) -> (u64, Vec<(String, u16)>) {
+        let events: Vec<_> = match self {
+            Self::Chrome(t) => t
+                .network_history()
+                .await
+                .into_iter()
+                .map(|e| (e.id, e.url, e.status))
+                .collect(),
+            Self::Firefox(t) => t
+                .network_history()
+                .await
+                .into_iter()
+                .map(|e| (e.id, e.url, e.status))
+                .collect(),
+            Self::WebKit(t) => t
+                .network_history()
+                .await
+                .into_iter()
+                .map(|e| (e.id, e.url, e.status))
+                .collect(),
+        };
+        let latest = events.iter().map(|(id, _, _)| *id).max().unwrap_or(cursor);
+        let fresh = events
+            .into_iter()
+            .filter(|(id, _, _)| *id > cursor)
+            .map(|(_, url, status)| (url, status))
+            .collect();
+        (latest, fresh)
     }
 
     pub async fn last_failed_request(&mut self) -> Option<String> {
@@ -203,21 +236,21 @@ impl<'a> EngineTab<'a> {
                 .await
                 .into_iter()
                 .rev()
-                .find(|e| e.failed || e.status >= 400)
+                .find(|e| e.failed || e.status == 0 || e.status >= 400)
                 .map(|e| format!("{} {} -> {}", e.method, e.url, e.status)),
             Self::Firefox(t) => t
                 .network_history()
                 .await
                 .into_iter()
                 .rev()
-                .find(|e| e.failed || e.status >= 400)
+                .find(|e| e.failed || e.status == 0 || e.status >= 400)
                 .map(|e| format!("{} {} -> {}", e.method, e.url, e.status)),
             Self::WebKit(t) => t
                 .network_history()
                 .await
                 .into_iter()
                 .rev()
-                .find(|e| e.failed || e.status >= 400)
+                .find(|e| e.failed || e.status == 0 || e.status >= 400)
                 .map(|e| format!("{} {} -> {}", e.method, e.url, e.status)),
         }
     }
@@ -228,7 +261,7 @@ impl<'a> EngineTab<'a> {
                 .network_history()
                 .await
                 .into_iter()
-                .filter(|e| !only_failed || e.failed || e.status >= 400)
+                .filter(|e| !only_failed || e.failed || e.status == 0 || e.status >= 400)
                 .filter_map(|mut e| {
                     e.request_headers = farsite_net::redact_headers(&e.request_headers);
                     e.response_headers = farsite_net::redact_headers(&e.response_headers);
@@ -239,7 +272,7 @@ impl<'a> EngineTab<'a> {
                 .network_history()
                 .await
                 .into_iter()
-                .filter(|e| !only_failed || e.failed || e.status >= 400)
+                .filter(|e| !only_failed || e.failed || e.status == 0 || e.status >= 400)
                 .filter_map(|mut e| {
                     e.request_headers = farsite_net::redact_headers(&e.request_headers);
                     e.response_headers = farsite_net::redact_headers(&e.response_headers);
@@ -250,7 +283,7 @@ impl<'a> EngineTab<'a> {
                 .network_history()
                 .await
                 .into_iter()
-                .filter(|e| !only_failed || e.failed || e.status >= 400)
+                .filter(|e| !only_failed || e.failed || e.status == 0 || e.status >= 400)
                 .filter_map(|mut e| {
                     e.request_headers = farsite_net::redact_headers(&e.request_headers);
                     e.response_headers = farsite_net::redact_headers(&e.response_headers);
@@ -331,24 +364,24 @@ impl<'a> EngineTab<'a> {
         }
     }
 
-    pub async fn curl_for_request(&mut self, request_id: u64) -> Result<String, ActionDiagnostic> {
-        match self {
+    pub async fn curl_for_request(
+        &mut self,
+        request_id: u64,
+        include_auth: bool,
+    ) -> Result<String, ActionDiagnostic> {
+        let command = match self {
             Self::Chrome(t) => t
                 .network_history()
                 .await
                 .into_iter()
                 .find(|e| e.id == request_id)
-                .map(|ex| {
-                    format!(
-                        "curl -X {} '{}'",
-                        ex.method,
-                        farsite_net::redact_url_credentials(&ex.url)
-                    )
-                })
-                .ok_or_else(|| {
-                    diag(
-                        DiagnosticCode::Detached,
-                        format!("request id {request_id} not found"),
+                .map(|e| {
+                    format_request_as_curl(
+                        &e.method,
+                        &e.url,
+                        &e.request_headers,
+                        e.request_body.as_deref(),
+                        include_auth,
                     )
                 }),
             Self::Firefox(t) => t
@@ -356,17 +389,13 @@ impl<'a> EngineTab<'a> {
                 .await
                 .into_iter()
                 .find(|e| e.id == request_id)
-                .map(|ex| {
-                    format!(
-                        "curl -X {} '{}'",
-                        ex.method,
-                        farsite_net::redact_url_credentials(&ex.url)
-                    )
-                })
-                .ok_or_else(|| {
-                    diag(
-                        DiagnosticCode::Detached,
-                        format!("request id {request_id} not found"),
+                .map(|e| {
+                    format_request_as_curl(
+                        &e.method,
+                        &e.url,
+                        &e.request_headers,
+                        e.request_body.as_deref(),
+                        include_auth,
                     )
                 }),
             Self::WebKit(t) => t
@@ -374,20 +403,210 @@ impl<'a> EngineTab<'a> {
                 .await
                 .into_iter()
                 .find(|e| e.id == request_id)
-                .map(|ex| {
-                    format!(
-                        "curl -X {} '{}'",
-                        ex.method,
-                        farsite_net::redact_url_credentials(&ex.url)
-                    )
-                })
-                .ok_or_else(|| {
-                    diag(
-                        DiagnosticCode::Detached,
-                        format!("request id {request_id} not found"),
+                .map(|e| {
+                    format_request_as_curl(
+                        &e.method,
+                        &e.url,
+                        &e.request_headers,
+                        e.request_body.as_deref(),
+                        include_auth,
                     )
                 }),
+        };
+        command.ok_or_else(|| {
+            diag(
+                DiagnosticCode::Detached,
+                format!("request id {request_id} not found"),
+            )
+        })
+    }
+
+    pub(crate) fn all_tabs(session: &'a mut Session) -> impl Iterator<Item = EngineTab<'a>> {
+        session
+            .chrome_tabs
+            .values_mut()
+            .map(EngineTab::Chrome)
+            .chain(session.firefox_tabs.values_mut().map(EngineTab::Firefox))
+            .chain(session.webkit_tabs.values_mut().map(EngineTab::WebKit))
+    }
+
+    pub async fn cookies_for_url(
+        &mut self,
+        url: &str,
+    ) -> Result<Vec<(String, String)>, ActionDiagnostic> {
+        match self {
+            Self::Chrome(t) => t
+                .cookies_for_url(url)
+                .await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::Firefox(t) => t
+                .cookies_for_url(url)
+                .await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::WebKit(t) => {
+                let parsed = url::Url::parse(url)
+                    .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
+                let cookies = t
+                    .get_cookies()
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
+                Ok(cookies
+                    .into_iter()
+                    .filter_map(|cookie| {
+                        let host = parsed.host_str()?;
+                        let domain = cookie["domain"].as_str()?;
+                        let path = cookie["path"].as_str().unwrap_or("/");
+                        if !(host == domain.trim_start_matches('.')
+                            || domain.starts_with('.') && host.ends_with(domain))
+                            || !(parsed.path() == path
+                                || parsed.path().strip_prefix(path).is_some_and(|suffix| {
+                                    path.ends_with('/') || suffix.starts_with('/')
+                                }))
+                            || (cookie["secure"] == true && parsed.scheme() != "https")
+                        {
+                            return None;
+                        }
+                        Some((
+                            cookie["name"].as_str()?.to_owned(),
+                            cookie["value"].as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect())
+            }
         }
+    }
+
+    pub async fn script_urls(&mut self) -> Vec<String> {
+        self.eval_js(
+            "JSON.stringify(Array.from(document.scripts).filter(s => s.src).map(s => s.src))",
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+    }
+
+    pub async fn raw_cdp(&self, method: &str, params: Value) -> Result<Value, ActionDiagnostic> {
+        match self {
+            Self::Chrome(t) => t
+                .raw_cdp(method, params)
+                .await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            _ => Err(diag(
+                DiagnosticCode::Detached,
+                "raw CDP requires a Chrome tab",
+            )),
+        }
+    }
+
+    pub async fn raw_bidi(&self, method: &str, params: Value) -> Result<Value, ActionDiagnostic> {
+        match self {
+            Self::Firefox(t) => t
+                .raw_bidi(method, params)
+                .await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            _ => Err(diag(
+                DiagnosticCode::Detached,
+                "raw BiDi requires a Firefox tab",
+            )),
+        }
+    }
+
+    pub async fn workers(&self) -> Result<Value, ActionDiagnostic> {
+        match self {
+            Self::Chrome(t) => Ok(json!(t.list_workers().await)),
+            Self::Firefox(t) => Ok(json!(t.list_workers().await)),
+            Self::WebKit(_) => Err(diag(
+                DiagnosticCode::Detached,
+                "worker inspection is unsupported on WebKit",
+            )),
+        }
+    }
+
+    pub async fn worker_eval(&self, id: &str, expr: &str) -> Result<String, ActionDiagnostic> {
+        match self {
+            Self::Chrome(t) => t
+                .eval_in_worker(id, expr)
+                .await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::Firefox(t) => t
+                .eval_in_worker(id, expr)
+                .await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::WebKit(_) => Err(diag(
+                DiagnosticCode::Detached,
+                "worker evaluation is unsupported on WebKit",
+            )),
+        }
+    }
+
+    pub async fn drain_downloads(&mut self) -> Vec<(String, String, std::path::PathBuf)> {
+        match self {
+            Self::Chrome(t) => t
+                .drain_downloads()
+                .await
+                .into_iter()
+                .map(|d| (d.url, d.suggested_filename, d.path))
+                .collect(),
+            Self::Firefox(t) => t
+                .drain_downloads()
+                .await
+                .into_iter()
+                .filter_map(|d| {
+                    if d["status"] != "complete" {
+                        return None;
+                    }
+                    let path = farsite_proto::normalize_os_path(d["filepath"].as_str()?);
+                    let name = d["suggestedFilename"]
+                        .as_str()
+                        .or_else(|| path.file_name()?.to_str())?;
+                    Some((
+                        d["url"].as_str().unwrap_or_default().to_owned(),
+                        name.to_owned(),
+                        path,
+                    ))
+                })
+                .collect(),
+            Self::WebKit(_) => Vec::new(),
+        }
+    }
+
+    pub async fn blob_download(
+        &mut self,
+        url: &str,
+    ) -> Result<(String, Vec<u8>), ActionDiagnostic> {
+        let url = json!(url);
+        let expression = format!(
+            r#"(async () => {{
+            const url = {url};
+            const blob = globalThis.__farsiteBlobs?.[url] || await (await fetch(url)).blob();
+            const reader = new FileReader();
+            const data = await new Promise((resolve, reject) => {{
+                reader.onload = () => resolve(reader.result);
+                reader.onerror = () => reject(reader.error);
+                reader.readAsDataURL(blob);
+            }});
+            return JSON.stringify({{mime: blob.type, data: data.split(',')[1]}});
+        }})()"#
+        );
+        let raw = self
+            .eval_js(&expression, None, Duration::from_secs(5))
+            .await?;
+        let result: Value = serde_json::from_str(&raw)
+            .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
+        let bytes =
+            base64::engine::general_purpose::STANDARD
+                .decode(result["data"].as_str().ok_or_else(|| {
+                    diag(DiagnosticCode::Detached, "blob download returned no data")
+                })?)
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
+        let mime = result["mime"]
+            .as_str()
+            .filter(|m| !m.is_empty())
+            .unwrap_or("application/octet-stream");
+        Ok((mime.to_owned(), bytes))
     }
 
     pub async fn add_mock(&mut self, rule: MockRule) -> Result<(), ActionDiagnostic> {
@@ -423,17 +642,23 @@ impl<'a> EngineTab<'a> {
         }
     }
 
-    pub async fn set_extra_headers(&mut self, headers: Vec<(String, String)>) {
+    pub async fn set_extra_headers(
+        &mut self,
+        headers: Vec<(String, String)>,
+    ) -> Result<(), ActionDiagnostic> {
         match self {
-            Self::Chrome(t) => {
-                let _ = t.set_extra_headers(&headers).await;
-            }
-            Self::Firefox(t) => {
-                let _ = t.set_extra_headers(&headers).await;
-            }
-            Self::WebKit(t) => {
-                let _ = t.set_extra_headers(headers).await;
-            }
+            Self::Chrome(t) => t
+                .set_extra_headers(&headers)
+                .await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::Firefox(t) => t
+                .set_extra_headers(&headers)
+                .await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::WebKit(t) => t
+                .set_extra_headers(headers)
+                .await
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
         }
     }
 
@@ -476,7 +701,7 @@ impl<'a> EngineTab<'a> {
 /// Return HTTP `NetClient` request history formatted for `net list` / `net failed`.
 pub(crate) fn http_network_history_json(net: &NetClient, only_failed: bool) -> Vec<Value> {
     net.filter_map_history(|e| {
-        if only_failed && !e.failed && e.status < 400 {
+        if only_failed && !e.failed && e.status != 0 && e.status < 400 {
             return None;
         }
         Some(json!({
@@ -558,7 +783,12 @@ pub(crate) fn http_har_json(net: &NetClient) -> Value {
             mime_type: e.content_type.clone(),
             request_headers: e.request_headers.clone(),
             response_headers: e.headers.clone(),
-            body_text: (e.body.len() <= 512 * 1024).then(|| e.body_text()),
+            body_text: std::str::from_utf8(&e.body)
+                .ok()
+                .filter(|_| e.body.len() <= 512 * 1024)
+                .map(str::to_owned),
+            body_base64: (e.body.len() <= 512 * 1024 && std::str::from_utf8(&e.body).is_err())
+                .then(|| base64::engine::general_purpose::STANDARD.encode(&e.body)),
             duration_ms: Some(e.duration_ms),
         })
         .collect();
@@ -566,6 +796,9 @@ pub(crate) fn http_har_json(net: &NetClient) -> Value {
     if let Some(arr) = har["log"]["entries"].as_array_mut() {
         for (item, raw) in arr.iter_mut().zip(history.iter()) {
             item["response"]["content"]["size"] = json!(raw.body.len());
+            if let Some(body) = &raw.request_body {
+                item["request"]["postData"] = json!({ "text": body });
+            }
         }
     }
     har

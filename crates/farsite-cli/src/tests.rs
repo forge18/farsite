@@ -410,3 +410,110 @@ fn reject_invalid_scroll_direction_and_scope_find() {
     let request = parse_req(&["--frame", "7", "find", "checkout"]);
     assert!(matches!(request.command, IpcCommand::Find(FindQuery { frame_id: Some(7), .. })));
 }
+
+// Ensure raw protocol methods and typed storage operations reach IPC unchanged.
+#[test]
+fn phase3_raw_protocol_commands() {
+    let cdp = parse_req(&["cdp", "Network.enable", "{}"]);
+    assert_eq!(
+        cdp.command,
+        IpcCommand::Cdp {
+            method: "Network.enable".into(),
+            params: serde_json::json!({})
+        }
+    );
+    let bidi = parse_req(&["bidi", "script.getRealms"]);
+    assert_eq!(bidi.options.engine, EngineKind::Firefox);
+    assert_eq!(
+        bidi.command,
+        IpcCommand::Bidi {
+            method: "script.getRealms".into(),
+            params: serde_json::json!({})
+        }
+    );
+    assert_eq!(parse_req(&["workers"]).command, IpcCommand::Workers);
+    assert!(matches!(
+        parse_req(&["worker-eval", "realm-1", "self.name"]).command,
+        IpcCommand::WorkerEval { .. }
+    ));
+}
+
+#[test]
+fn phase3_storage_commands() {
+    assert!(
+        matches!(parse_req(&["storage", "indexeddb", "get", "db", "store", "42"]).command,
+        IpcCommand::Storage { op: StorageOp::IndexedDb { operation: IndexedDbOp::Get { key, .. } }, .. }
+        if key == serde_json::json!(42))
+    );
+    assert!(matches!(
+        parse_req(&["storage", "cache", "inspect", "cache-v1"]).command,
+        IpcCommand::Storage {
+            op: StorageOp::CacheStorage {
+                operation: CacheStorageOp::Inspect { .. }
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn phase3_route_options() {
+    let route = parse_req(&[
+        "route",
+        "*/api/*",
+        "--times",
+        "2",
+        "--method",
+        "POST",
+        "--body-contains",
+        "needle",
+        "--body-file",
+        "body.json",
+        "--rewrite-url",
+        "/other",
+        "--rewrite-method",
+        "PUT",
+        "--rewrite-post-data",
+        "data",
+        "--fallback",
+    ]);
+    assert!(matches!(
+        route.command,
+        IpcCommand::Net {
+            op: NetOp::Intercept {
+                times: Some(2),
+                method: Some(_),
+                body_contains: Some(_),
+                body_file: Some(_),
+                rewrite_url: Some(_),
+                rewrite_method: Some(_),
+                rewrite_post_data: Some(_),
+                fallback: true,
+                ..
+            }
+        }
+    ));
+}
+
+#[test]
+fn phase3_client_identity() {
+    let req = parse_req(&[
+        "req",
+        "GET",
+        "https://app.test/api",
+        "--client-cert",
+        "client.pem",
+        "--client-key",
+        "key.pem",
+    ]);
+    let identity = &req.options.client_certificates[0];
+    assert!(identity.origin.starts_with("https://app.test"));
+    assert!(
+        identity
+            .cert_path
+            .as_deref()
+            .unwrap()
+            .ends_with("client.pem")
+    );
+    assert!(identity.key_path.as_deref().unwrap().ends_with("key.pem"));
+}
