@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Cross-OS multi-engine, multi-website real-world CLI test battery for farsite.
-Auto-detects installed engines (`native`, `chrome`, `firefox`, `webkit`) via
+Auto-detects installed engines (`chrome`, `firefox`, `webkit`) via
 `farsite --json install --list` and exercises headless + `--headed` flows
 against 12+ live public websites.
 """
@@ -61,9 +61,7 @@ def check(engine, mode, group, name, fn):
         print(f"[FAIL] {ms:5d}ms  {engine:7s} {mode:8s} {group:10s} | {name:42s} | {str(e)[:150]}", flush=True)
 
 def eng_args(engine, sess, extra=None):
-    a = ["--session", sess]
-    if engine != "native":
-        a = ["--engine", engine] + a
+    a = ["--engine", engine, "--session", sess]
     if extra:
         a = a + list(extra)
     return a
@@ -83,13 +81,12 @@ def detect_engines():
     if only:
         wanted = {x.strip().lower() for x in only.split(",") if x.strip()}
         installed = [e for e in installed if e in wanted]
-    ordered = [e for e in ["native", "chrome", "firefox", "webkit"] if e in installed]
+    ordered = [e for e in ["chrome", "firefox", "webkit"] if e in installed]
     print(f"Detected engines on {platform.system()} ({platform.machine()}): {ordered}", flush=True)
     return ordered
 
 try:
     ENGINES = detect_engines()
-    BROWSER_ENGINES = [e for e in ENGINES if e != "native"]
     CDP_BIDI_ENGINES = [e for e in ENGINES if e in ("chrome", "firefox")]
 
     # =========================================================================
@@ -104,8 +101,7 @@ try:
                 try:
                     m1 = must_json(eng_args(e, s) + ["open", "https://example.com"])
                     assert "Example Domain" in m1.get("title", ""), m1
-                    if e != "native":
-                        assert sum(r.get("interactive_count", 0) for r in m1["regions"]) >= 1, m1
+                    assert sum(r.get("interactive_count", 0) for r in m1["regions"]) >= 1, m1
                     m2 = must_json(eng_args(e, s) + ["open", "https://books.toscrape.com/"])
                     assert "Books to Scrape" in m2.get("title", ""), m2
                     assert sum(r.get("interactive_count", 0) for r in m2["regions"]) >= 5, m2
@@ -117,16 +113,15 @@ try:
                     assert "All products" in md or "Books" in md, md[:140]
                     lks = must_json(eng_args(e, s) + ["links"])["value"]
                     assert lks["count"] >= 10, lks
-                    if e != "native":
-                        must_ok(eng_args(e, s) + ["act", h[0]["ref"], "click"])
-                        u_prod = must_json(eng_args(e, s) + ["map"])["url"]
-                        assert u_prod != m2["url"], (u_prod, m2["url"])
-                        must_ok(eng_args(e, s) + ["back"])
-                        u_back = must_json(eng_args(e, s) + ["map"])["url"]
-                        assert "books.toscrape.com" in u_back and u_back != u_prod, u_back
-                        must_ok(eng_args(e, s) + ["forward"])
-                        u_fwd = must_json(eng_args(e, s) + ["map"])["url"]
-                        assert u_fwd == u_prod, (u_fwd, u_prod)
+                    must_ok(eng_args(e, s) + ["act", h[0]["ref"], "click"])
+                    u_prod = must_json(eng_args(e, s) + ["map"])["url"]
+                    assert u_prod != m2["url"], (u_prod, m2["url"])
+                    must_ok(eng_args(e, s) + ["back"])
+                    u_back = must_json(eng_args(e, s) + ["map"])["url"]
+                    assert "books.toscrape.com" in u_back and u_back != u_prod, u_back
+                    must_ok(eng_args(e, s) + ["forward"])
+                    u_fwd = must_json(eng_args(e, s) + ["map"])["url"]
+                    assert u_fwd == u_prod, (u_fwd, u_prod)
                     return f"example.com + books.toscrape links={lks['count']} nav ok"
                 finally:
                     close_session_safe(e, s)
@@ -156,11 +151,6 @@ try:
                     must_ok(eng_args(e, s) + ["--expect", "text~Logout", "act", sub, "click"])
                     must_ok(eng_args(e, s) + ["assert", "text", "Logout"])
                     must_ok(eng_args(e, s) + ["assert", "--not", "text", "THIS_NEVER_EXISTS"])
-                    if e == "native":
-                        must_ok(eng_args(e, s) + ["back"])
-                        assert "/login" in must_json(eng_args(e, s) + ["map"])["url"]
-                        must_ok(eng_args(e, s) + ["forward"])
-                        must_ok(eng_args(e, s) + ["assert", "text", "Logout"])
                     return "login_wall + fill + pw-redacted + --expect/stale rc=1 + Logout"
                 finally:
                     close_session_safe(e, s)
@@ -265,7 +255,7 @@ try:
                     q_404 = must_json(eng_args(e, s) + ["query", "--include", "health"])["value"]["health"]["status"]
                     must_ok(eng_args(e, s) + ["open", "https://httpbin.org/status/429"])
                     q_429 = must_json(eng_args(e, s) + ["query", "--include", "health"])["value"]["health"]["status"]
-                    if e in ("native", "chrome", "firefox"):
+                    if e in ("chrome", "firefox"):
                         assert q_404 == "soft404", f"expected soft404 on {e}, got {q_404}"
                         assert q_429 == "rate_limited", f"expected rate_limited on {e}, got {q_429}"
                     return f"rust=ready 404={q_404} 429={q_429}"
@@ -343,7 +333,7 @@ try:
     # =========================================================================
     # 2. JS-RICH / FULL-BROWSER MATRIX (Chrome, Firefox, WebKit)
     # =========================================================================
-    for eng in BROWSER_ENGINES:
+    for eng in ENGINES:
         mode = "headed" if eng == "webkit" else "headless"
 
         def make_dialogs(e):
@@ -472,7 +462,7 @@ try:
     # =========================================================================
     # 3. HEADED (--headed) MULTI-ENGINE SUITE
     # =========================================================================
-    for eng in BROWSER_ENGINES:
+    for eng in ENGINES:
         def make_headed_window(e):
             def _fn():
                 s = f"hd-win-{e}"
@@ -527,57 +517,7 @@ try:
         check(eng, "headed", "Headed", "--device pixel-8 + shot on books.toscrape", make_headed_mobile_upload(eng))
 
     # =========================================================================
-    # 4. NATIVE DEEP SUITE
-    # =========================================================================
-    if "native" in ENGINES:
-        def t_native_http_auth_and_net():
-            try:
-                must_ok(["--session", "n-auth", "--http-auth", "user:s3cr3tpass", "open", "https://httpbin.org/basic-auth/user/s3cr3tpass"])
-                txt = must_ok(["--session", "n-auth", "read", "--format", "text"])
-                assert "authenticated" in txt and "true" in txt, txt[:200]
-                nl = must_ok(["--session", "n-auth", "net", "list"])
-                ni = must_ok(["--session", "n-auth", "net", "inspect", "1"])
-                assert "dXNlcjpzM2NyM3RwYXNz" not in nl and "dXNlcjpzM2NyM3RwYXNz" not in ni, "Basic auth token leaked!"
-                assert "[REDACTED]" in ni, f"Expected Authorization [REDACTED] in inspect: {ni[:200]}"
-                must_ok(["--session", "n-net", "net", "headers", "set", "X-Farsite-Header: native-ok"])
-                must_ok(["--session", "n-net", "open", "https://httpbin.org/headers"])
-                htxt = must_ok(["--session", "n-net", "read", "--format", "text"])
-                assert "native-ok" in htxt, htxt[:200]
-                must_ok(["--session", "n-net", "net", "intercept", "*/json*", "--stage", "response", "--action", "continue", "--patch-json", '{"patched":true}'])
-                r = must_json(["--session", "n-net", "req", "GET", "https://httpbin.org/json"])["value"]
-                parsed = json.loads(r["body"])
-                assert parsed.get("patched") is True and "slideshow" in parsed, parsed
-                return "native --http-auth + redaction + headers + live response patch-json"
-            finally:
-                close_session_safe("native", "n-auth")
-                close_session_safe("native", "n-net")
-        check("native", "headless", "NetAuth", "http-auth + headers + live response patch-json", t_native_http_auth_and_net)
-
-        def t_native_crawl_batch_trace_recipe():
-            try:
-                must_ok(["--session", "n-tr", "trace", "start"])
-                must_ok(["--session", "n-tr", "open", "https://quotes.toscrape.com/"])
-                lnk = must_json(["--session", "n-tr", "find", "--css", ".quote a", "--limit", "3"])["value"]["hits"][0]["ref"]
-                must_ok(["--session", "n-tr", "act", lnk, "focus"])
-                cr = must_json(["--session", "n-tr", "crawl", "https://quotes.toscrape.com/", "--max-depth", "1", "--max-pages", "3"])["value"]
-                assert len(cr.get("pages", [])) >= 2, cr
-                tr_p = WORKDIR / "native-trace.json"
-                must_ok(["--session", "n-tr", "trace", "stop", str(tr_p)])
-                assert tr_p.exists() and tr_p.stat().st_size > 20
-                rec_p = WORKDIR / "native-recipe.json"
-                must_ok(["--session", "n-tr", "export", "--recipe", str(rec_p)])
-                assert rec_p.exists()
-                bf = WORKDIR / "batch.txt"
-                bf.write_text('open https://example.com\nassert text "Example Domain"\n')
-                must_ok(["--session", "n-bat", "batch", "--file", str(bf)])
-                return f"crawl={len(cr['pages'])} pages + trace + export recipe + batch ok"
-            finally:
-                close_session_safe("native", "n-tr")
-                close_session_safe("native", "n-bat")
-        check("native", "headless", "Workflow", "crawl + trace + recipe + batch", t_native_crawl_batch_trace_recipe)
-
-    # =========================================================================
-    # 5. DIVERSE LARGE PUBLIC SITES ACROSS ALL ENGINES
+    # 4. DIVERSE LARGE PUBLIC SITES ACROSS ALL ENGINES
     # =========================================================================
     for label, url, expected_text in [
         ("wikipedia WebAssembly", "https://en.wikipedia.org/wiki/WebAssembly", "WebAssembly"),
@@ -602,7 +542,7 @@ try:
             check(eng, mode, "RealSites", label, make_big_site(eng, url, expected_text))
 
     # =========================================================================
-    # 6. CHROME & FIREFOX EXTRA
+    # 5. CHROME & FIREFOX EXTRA
     # =========================================================================
     for eng in CDP_BIDI_ENGINES:
         def make_extra_browser(e):
@@ -667,8 +607,10 @@ try:
     must_ok(["session", "close-all"])
     must_ok(["daemon", "stop"])
 finally:
-    subprocess.run([FARSITE, "--socket", str(SOCK), "daemon", "stop"], env=ENV, capture_output=True)
-    shutil.rmtree(WORKDIR, ignore_errors=True)
+    try:
+        cli(["daemon", "stop"], timeout=15)
+    finally:
+        shutil.rmtree(WORKDIR, ignore_errors=True)
 
 print("\n=== MULTI-ENGINE REAL-WEBSITE SCORECARD ===")
 by_em = {}

@@ -5,7 +5,7 @@
 3. Deterministic `requestAnimationFrame` stepping via `farsite clock step`
 4. Modern inputs: React-style native prototype value setter, `contenteditable` `beforeinput`/`input`, and inner scrollable container `scroll --ref`
 5. `storage indexeddb` and `storage cache` (`list`, `delete`, `clear`)
-6. Native `<a href>` link click navigation + `back`/`forward` on a real public site
+6. Chrome `<a href>` link click navigation + `back`/`forward` on a real public site
 """
 from __future__ import annotations
 
@@ -246,30 +246,33 @@ def main() -> int:
             raise RuntimeError("Chromium binary not found for CDP attach-target test")
         port = free_port()
         udir = tempfile.mkdtemp(prefix="farsite-cdp-attach-")
-        proc = subprocess.Popen(
-            [
-                chrome,
-                "--headless=new",
-                "--no-sandbox",
-                "--disable-gpu",
-                f"--remote-debugging-port={port}",
-                f"--user-data-dir={udir}",
-                f"{base}/d3-svg",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
         sess = f"wg-cdp-{os.getpid()}"
+        proc = None
         try:
+            proc = subprocess.Popen(
+                [
+                    chrome,
+                    "--headless=new",
+                    "--no-sandbox",
+                    "--disable-gpu",
+                    f"--remote-debugging-port={port}",
+                    f"--user-data-dir={udir}",
+                    f"{base}/d3-svg",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             endpoint = f"http://127.0.0.1:{port}"
-            deadline = time.time() + 10
-            while time.time() < deadline:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
                 try:
-                    with urllib.request.urlopen(f"{endpoint}/json/list", timeout=1) as r:
+                    with urllib.request.urlopen(f"{endpoint}/json/list", timeout=0.5) as r:
                         if r.status == 200:
                             break
-                except Exception:
-                    time.sleep(0.2)
+                except OSError:
+                    continue
+            else:
+                raise TimeoutError(f"Chrome CDP endpoint not ready: {endpoint}")
             t = run_json(["--session", sess, "--engine", "chrome", "--connect", endpoint, "targets"])
             assert t["count"] >= 1, f"expected >=1 target, got {t}"
             attached = run_json(["--session", sess, "--engine", "chrome", "--connect", endpoint, "attach-target", "--url-match", "d3-svg"])
@@ -281,13 +284,19 @@ def main() -> int:
             assert proc.poll() is None, "detach killed external Chrome process!"
             return f"targets={t['count']} attached={attached['url']} d3_nodes={sc['count']} alive_after_detach=True"
         finally:
-            run_cli(["--session", sess, "session", "close"])
-            proc.terminate()
             try:
-                proc.wait(timeout=5)
-            except Exception:
-                proc.kill()
-            shutil.rmtree(udir, ignore_errors=True)
+                if proc is not None:
+                    try:
+                        run_cli(["--session", sess, "session", "close"])
+                    finally:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+            finally:
+                shutil.rmtree(udir, ignore_errors=True)
 
     check("cdp_targets_and_attach_existing_window", test_cdp_attach_target)
 
@@ -380,26 +389,26 @@ def main() -> int:
         finally:
             run_cli(["--session", sess, "session", "close"])
 
-    # 6. Native `<a href>` real-website click navigation + back/forward
-    def test_native_real_link_nav():
-        sess = f"wg-native-{os.getpid()}"
+    # 6. Chrome `<a href>` real-website click navigation + back/forward
+    def test_chrome_real_link_nav():
+        sess = f"wg-chrome-nav-{os.getpid()}"
         try:
-            m0 = run_json(["--session", sess, "--engine", "native", "open", "https://books.toscrape.com/"])
+            m0 = run_json(["--session", sess, "open", "https://books.toscrape.com/"])
             assert "Books to Scrape" in m0.get("title", ""), m0
-            f = run_json(["--session", sess, "--engine", "native", "find", "Travel", "--role", "link"])
+            f = run_json(["--session", sess, "find", "Travel", "--role", "link"])
             href_ref = f["hits"][0]["ref"]
-            run_json(["--session", sess, "--engine", "native", "act", href_ref, "click"])
-            m1 = run_json(["--session", sess, "--engine", "native", "map"])
+            run_json(["--session", sess, "act", href_ref, "click"])
+            m1 = run_json(["--session", sess, "map"])
             assert "travel" in m1.get("url", "").lower(), m1
-            mb = run_json(["--session", sess, "--engine", "native", "back"])
+            mb = run_json(["--session", sess, "back"])
             assert mb.get("url", "").rstrip("/") == "https://books.toscrape.com", mb
-            mf = run_json(["--session", sess, "--engine", "native", "forward"])
+            mf = run_json(["--session", sess, "forward"])
             assert "travel" in mf.get("url", "").lower(), mf
             return f"navigated={m1['url']} back+forward=ok"
         finally:
             run_cli(["--session", sess, "session", "close"])
 
-    check("native_real_website_link_click_and_history", test_native_real_link_nav)
+    check("chrome_real_website_link_click_and_history", test_chrome_real_link_nav)
 
     # 7. Headed Chrome smoke check for new `scene` + `scroll --ref` (when DISPLAY or macOS)
     if platform.system() == "Darwin" or os.environ.get("DISPLAY"):
