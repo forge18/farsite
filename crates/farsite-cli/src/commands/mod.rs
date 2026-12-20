@@ -64,8 +64,14 @@ pub struct Cli {
     pub clear_overlays: bool,
 
     /// Mask untrusted/UGC text & strip hidden prompt-injection elements (UCM)
-    #[arg(long, global = true)]
-    pub mask_untrusted: bool,
+    #[arg(
+        long = "mask-untrusted",
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    pub mask_untrusted: Option<bool>,
 
     /// Allowlist HTTP origin or wildcard host (repeatable; ceLLMate capability policy)
     #[arg(long = "allow-origin", global = true)]
@@ -156,8 +162,14 @@ pub struct Cli {
     pub client_key: Option<String>,
 
     /// Ignore self-signed or invalid TLS certificates (staging/dev environments)
-    #[arg(long = "ignore-https-errors", global = true)]
-    pub ignore_https_errors: bool,
+    #[arg(
+        long = "ignore-https-errors",
+        global = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
+    pub ignore_https_errors: Option<bool>,
 
     /// Preload cookies & storage from a saved storage-state JSON file on `open`
     #[arg(long = "storage-state", global = true)]

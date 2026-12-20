@@ -8,7 +8,10 @@ use std::io::Write;
 
 fn main() {
     let mut cli = Cli::parse();
-    farsite_cli::config::apply_project_config(&mut cli);
+    if let Err(err) = farsite_cli::config::apply_project_config(&mut cli) {
+        eprintln!("error: {err}");
+        std::process::exit(2);
+    }
     let socket = cli
         .socket
         .as_deref()
