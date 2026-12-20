@@ -37,10 +37,11 @@ pub struct WireRequest {
 
 impl From<IpcRequest> for WireRequest {
     fn from(request: IpcRequest) -> Self {
+        let timeout_ms = request.options.timeout_ms;
         Self {
             request,
             caller_cwd: None,
-            timeout_ms: None,
+            timeout_ms,
         }
     }
 }
