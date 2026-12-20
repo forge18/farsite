@@ -23,7 +23,9 @@ use farsite_proto::{
 use farsite_semantic::SemanticOptions;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex as SyncMutex, RwLock};
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -58,29 +60,84 @@ impl Default for DaemonConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) struct LaunchConfig {
+    pub headed: bool,
+    pub proxy: Option<String>,
+    pub proxy_bypass: Vec<String>,
+    pub profile_dir: Option<PathBuf>,
+    pub connect: Option<String>,
+    pub extensions: Vec<String>,
+    pub fake_audio: Option<String>,
+    pub ignore_https_errors: bool,
+}
+
+impl LaunchConfig {
+    fn from_request(req: &IpcRequest) -> Self {
+        let options = &req.options;
+        Self {
+            headed: matches!(req.command, IpcCommand::Open { headed: true, .. }),
+            proxy: options.proxy.clone(),
+            proxy_bypass: options.proxy_bypass.clone(),
+            profile_dir: options
+                .profile_dir
+                .as_deref()
+                .map(farsite_proto::normalize_os_path),
+            connect: options.connect.clone(),
+            extensions: options.extensions.clone(),
+            fake_audio: options.fake_audio.clone(),
+            ignore_https_errors: options.ignore_https_errors,
+        }
+    }
+}
+
+type HostRegistry<H> = RwLock<HashMap<LaunchConfig, Arc<Mutex<H>>>>;
+type SessionSlot = Arc<Mutex<Session>>;
+
+#[derive(Default)]
+struct SessionRegistry {
+    sessions: HashMap<String, SessionSlot>,
+    summaries: HashMap<String, serde_json::Value>,
+}
+
+impl SessionRegistry {
+    fn update_summary(&mut self, session: &Session) {
+        self.summaries.insert(
+            session.id.clone(),
+            serde_json::json!({
+                "session": session.id,
+                "chrome_tabs": session.chrome_tabs.len(),
+                "firefox_tabs": session.firefox_tabs.len(),
+                "webkit_tabs": session.webkit_tabs.len(),
+                "active_frame": session.active_frame,
+            }),
+        );
+    }
+}
+
 pub struct DaemonState {
     config: DaemonConfig,
-    sessions: HashMap<String, Session>,
-    chrome_host: ChromeHost,
-    firefox_host: FirefoxHost,
-    webkit_host: WebKitHost,
+    sessions: RwLock<SessionRegistry>,
+    chrome_hosts: HostRegistry<ChromeHost>,
+    firefox_hosts: HostRegistry<FirefoxHost>,
+    webkit_host: Arc<Mutex<WebKitHost>>,
     started_at: Instant,
-    last_activity: Instant,
+    last_activity: SyncMutex<Instant>,
+    vault_lock: SyncMutex<()>,
 }
 
 impl DaemonState {
     pub fn new(config: DaemonConfig) -> Self {
         let now = Instant::now();
-        let mut chrome_host = ChromeHost::default();
-        chrome_host.disk_cache_dir = config.chrome_disk_cache_dir.clone();
         Self {
             config,
-            sessions: HashMap::new(),
-            chrome_host,
-            firefox_host: FirefoxHost::default(),
-            webkit_host: WebKitHost::default(),
+            sessions: RwLock::new(SessionRegistry::default()),
+            chrome_hosts: RwLock::new(HashMap::new()),
+            firefox_hosts: RwLock::new(HashMap::new()),
+            webkit_host: Arc::new(Mutex::new(WebKitHost::default())),
             started_at: now,
-            last_activity: now,
+            last_activity: SyncMutex::new(now),
+            vault_lock: SyncMutex::new(()),
         }
     }
 
@@ -89,151 +146,277 @@ impl DaemonState {
     }
 
     pub fn session_count(&self) -> usize {
-        self.sessions.len()
+        self.sessions.read().unwrap().sessions.len()
     }
 
     pub fn has_session(&self, id: &str) -> bool {
-        self.sessions.contains_key(id)
+        self.sessions.read().unwrap().sessions.contains_key(id)
+    }
+
+    fn session_slots(&self) -> Vec<(String, SessionSlot)> {
+        self.sessions
+            .read()
+            .unwrap()
+            .sessions
+            .iter()
+            .map(|(id, slot)| (id.clone(), slot.clone()))
+            .collect()
     }
 
     pub fn child_pids(&self) -> Vec<u32> {
-        let mut pids = Vec::new();
-        if let Some(p) = self.chrome_host.pid() {
-            pids.push(p);
-        }
-        if let Some(p) = self.firefox_host.pid() {
-            pids.push(p);
-        }
-        pids
+        self.chrome_hosts
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(|host| host.try_lock().ok()?.pid())
+            .chain(
+                self.firefox_hosts
+                    .read()
+                    .unwrap()
+                    .values()
+                    .filter_map(|host| host.try_lock().ok()?.pid()),
+            )
+            .collect()
     }
 
     pub fn child_temp_dirs(&self) -> Vec<String> {
+        self.chrome_hosts
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(|host| host.try_lock().ok()?.user_data_dir())
+            .chain(
+                self.firefox_hosts
+                    .read()
+                    .unwrap()
+                    .values()
+                    .filter_map(|host| host.try_lock().ok()?.profile_dir()),
+            )
+            .collect()
+    }
+
+    pub(crate) fn try_child_resources(&self) -> Option<(Vec<u32>, Vec<String>)> {
+        let chrome = self.chrome_hosts.read().unwrap();
+        let firefox = self.firefox_hosts.read().unwrap();
+        let mut pids = Vec::new();
         let mut dirs = Vec::new();
-        if let Some(d) = self.chrome_host.user_data_dir() {
-            dirs.push(d);
+        for host in chrome.values() {
+            let host = host.try_lock().ok()?;
+            pids.extend(host.pid());
+            dirs.extend(host.user_data_dir());
         }
-        if let Some(d) = self.firefox_host.profile_dir() {
-            dirs.push(d);
+        for host in firefox.values() {
+            let host = host.try_lock().ok()?;
+            pids.extend(host.pid());
+            dirs.extend(host.profile_dir());
         }
-        dirs
+        pids.sort_unstable();
+        dirs.sort_unstable();
+        Some((pids, dirs))
     }
 
     pub fn is_idle_expired(&self) -> bool {
-        let Some(timeout) = self.config.daemon_idle_timeout else {
-            return false;
-        };
-        self.sessions.is_empty() && self.last_activity.elapsed() >= timeout
+        self.config.daemon_idle_timeout.is_some_and(|timeout| {
+            self.session_count() == 0 && self.last_activity.lock().unwrap().elapsed() >= timeout
+        })
     }
 
-    /// Reap all sessions whose idle time exceeds `config.session_ttl`.
-    pub async fn reap_expired_at(&mut self, now: Instant) -> usize {
-        let ttl = self.config.session_ttl;
-        let expired: Vec<_> = self
-            .sessions
-            .iter()
-            .filter(|(_, session)| now.saturating_duration_since(session.last_active) >= ttl)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &expired {
-            self.close_session(id).await;
+    fn get_session(&self, id: &str, create: bool) -> Result<Option<SessionSlot>, ActionDiagnostic> {
+        let mut registry = self.sessions.write().unwrap();
+        if let Some(slot) = registry.sessions.get(id) {
+            return Ok(Some(slot.clone()));
         }
-        expired.len()
+        if !create {
+            return Ok(None);
+        }
+        if registry.sessions.len() >= self.config.max_sessions {
+            return Err(diag_err(
+                DiagnosticCode::BlockedByGuardrail,
+                format!("max_sessions limit ({}) reached", self.config.max_sessions),
+            ));
+        }
+        let session =
+            Session::new(id.to_owned()).map_err(|msg| diag_err(DiagnosticCode::Detached, msg))?;
+        registry.update_summary(&session);
+        let slot = Arc::new(Mutex::new(session));
+        registry.sessions.insert(id.to_owned(), slot.clone());
+        Ok(Some(slot))
     }
 
-    /// Cleanly dispose expired sessions and shut down idle browser processes.
-    pub async fn reap_expired_and_idle(&mut self) -> (usize, bool) {
-        let reaped = self.reap_expired_at(Instant::now()).await;
-        let chrome_tabs: usize = self.sessions.values().map(|s| s.chrome_tabs.len()).sum();
-        let chrome_closed = if chrome_tabs == 0 && self.chrome_host.is_running() {
-            self.chrome_host.shutdown().await
-        } else {
-            false
-        };
-        let firefox_tabs: usize = self.sessions.values().map(|s| s.firefox_tabs.len()).sum();
-        let firefox_closed = if firefox_tabs == 0 && self.firefox_host.is_running() {
-            self.firefox_host.shutdown().await
-        } else {
-            false
-        };
-        let webkit_tabs: usize = self.sessions.values().map(|s| s.webkit_tabs.len()).sum();
-        let webkit_closed = if webkit_tabs == 0 && self.webkit_host.is_running() {
-            self.webkit_host.shutdown();
+    fn is_current_session(&self, id: &str, slot: &SessionSlot) -> bool {
+        self.sessions
+            .read()
+            .unwrap()
+            .sessions
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+    }
+
+    fn remove_session(&self, id: &str, slot: &SessionSlot) -> bool {
+        let mut registry = self.sessions.write().unwrap();
+        if registry
+            .sessions
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
+            registry.sessions.remove(id);
+            registry.summaries.remove(id);
             true
         } else {
             false
-        };
-        (reaped, chrome_closed || firefox_closed || webkit_closed)
+        }
     }
 
-    /// Explicitly close a single session and release its browser resources immediately.
-    pub async fn close_session(&mut self, session_id: &str) -> bool {
-        let Some(sess) = self.sessions.remove(session_id) else {
-            return false;
-        };
-        for (id, tab) in sess.chrome_tabs {
-            if !sess.borrowed_chrome_tabs.contains(&id) {
-                tab.close().await;
+    /// Reap expired sessions without waiting on a session running a request.
+    pub async fn reap_expired_at(&self, now: Instant) -> usize {
+        let reaped = self.reap_expired_sessions(now).await;
+        self.reap_unused_hosts().await;
+        reaped
+    }
+
+    async fn reap_expired_sessions(&self, now: Instant) -> usize {
+        let mut reaped = 0;
+        for (id, slot) in self.session_slots() {
+            let Ok(mut session) = slot.try_lock() else {
+                continue;
+            };
+            if now.saturating_duration_since(session.last_active) >= self.config.session_ttl
+                && self.remove_session(&id, &slot)
+            {
+                close_tabs(&mut session).await;
+                reaped += 1;
             }
         }
-        for (_, tab) in sess.firefox_tabs {
-            tab.close().await;
-        }
-        for (_, tab) in sess.webkit_tabs {
-            tab.close().await;
-        }
-        let chrome_tabs: usize = self.sessions.values().map(|s| s.chrome_tabs.len()).sum();
-        if chrome_tabs == 0 && self.chrome_host.is_running() {
-            let _ = self.chrome_host.shutdown().await;
-        }
-        let firefox_tabs: usize = self.sessions.values().map(|s| s.firefox_tabs.len()).sum();
-        if firefox_tabs == 0 && self.firefox_host.is_running() {
-            let _ = self.firefox_host.shutdown().await;
-        }
-        let webkit_tabs: usize = self.sessions.values().map(|s| s.webkit_tabs.len()).sum();
-        if webkit_tabs == 0 && self.webkit_host.is_running() {
-            self.webkit_host.shutdown();
-        }
-        true
+        reaped
     }
 
-    /// Clean full teardown of every session and spawned browser child process.
-    pub async fn shutdown(&mut self) {
-        let sessions: Vec<Session> = self.sessions.drain().map(|(_, s)| s).collect();
-        for sess in sessions {
-            for (id, tab) in sess.chrome_tabs {
-                if !sess.borrowed_chrome_tabs.contains(&id) {
-                    tab.close().await;
+    pub async fn reap_expired_and_idle(&self) -> (usize, bool) {
+        let reaped = self.reap_expired_sessions(Instant::now()).await;
+        for (_, slot) in self.session_slots() {
+            if let Ok(mut session) = slot.try_lock() {
+                session.prune_dead_tabs().await;
+                let mut registry = self.sessions.write().unwrap();
+                if registry
+                    .sessions
+                    .get(&session.id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &slot))
+                {
+                    registry.update_summary(&session);
                 }
             }
-            for (_, tab) in sess.firefox_tabs {
-                tab.close().await;
-            }
-            for (_, tab) in sess.webkit_tabs {
-                tab.close().await;
-            }
         }
-        let _ = self.chrome_host.shutdown().await;
-        let _ = self.firefox_host.shutdown().await;
-        self.webkit_host.shutdown();
+        (reaped, self.reap_unused_hosts().await)
+    }
+
+    async fn reap_unused_hosts(&self) -> bool {
+        let mut closed = false;
+        for mut host in idle_hosts(&self.chrome_hosts) {
+            closed |= host.shutdown().await;
+        }
+        self.chrome_hosts.write().unwrap().retain(|_, host| {
+            Arc::strong_count(host) > 1 || host.try_lock().is_ok_and(|h| h.is_running())
+        });
+        for mut host in idle_hosts(&self.firefox_hosts) {
+            closed |= host.shutdown().await;
+        }
+        self.firefox_hosts.write().unwrap().retain(|_, host| {
+            Arc::strong_count(host) > 1 || host.try_lock().is_ok_and(|h| h.is_running())
+        });
+        if Arc::strong_count(&self.webkit_host) == 1
+            && let Ok(mut host) = self.webkit_host.try_lock()
+            && host.is_running()
+        {
+            host.shutdown();
+            closed = true;
+        }
+        closed
+    }
+
+    async fn end_session(&self, id: &str, detach: bool) -> (bool, bool) {
+        let Some(slot) = self.get_session(id, false).ok().flatten() else {
+            return (false, false);
+        };
+        let mut session = slot.lock().await;
+        if !self.remove_session(id, &slot) {
+            return (false, false);
+        }
+        let external = session.chrome_external.is_some()
+            || session.firefox_external.is_some()
+            || session.webkit_external.is_some()
+            || session.chrome_hosts.values().any(|host| {
+                host.try_lock()
+                    .is_ok_and(|host| host.config.connect.is_some())
+            })
+            || session.firefox_hosts.values().any(|host| {
+                host.try_lock()
+                    .is_ok_and(|host| host.config.connect.is_some())
+            });
+        if detach {
+            session.chrome_tabs.clear();
+            session.firefox_tabs.clear();
+            session.webkit_tabs.clear();
+            session.release_unused_hosts();
+            session.chrome_external = None;
+            session.firefox_external = None;
+        } else {
+            close_tabs(&mut session).await;
+            self.reap_unused_hosts().await;
+        }
+        (true, external)
+    }
+
+    pub async fn close_session(&self, session_id: &str) -> bool {
+        self.end_session(session_id, false).await.0
+    }
+
+    pub async fn shutdown(&self) {
+        for (id, _) in self.session_slots() {
+            self.close_session(&id).await;
+        }
+        self.reap_unused_hosts().await;
+    }
+
+    fn session_list(&self) -> Vec<serde_json::Value> {
+        self.sessions
+            .read()
+            .unwrap()
+            .summaries
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn status_json(&self) -> serde_json::Value {
-        let chrome_tabs: usize = self.sessions.values().map(|s| s.chrome_tabs.len()).sum();
-        let firefox_tabs: usize = self.sessions.values().map(|s| s.firefox_tabs.len()).sum();
-        let webkit_tabs: usize = self.sessions.values().map(|s| s.webkit_tabs.len()).sum();
-        let session_ids: Vec<&String> = self.sessions.keys().collect();
+        let sessions = self.session_list();
+        let count_tabs = |key: &str| sessions.iter().filter_map(|s| s[key].as_u64()).sum::<u64>();
+        let chrome_pids: Vec<_> = self
+            .chrome_hosts
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(|h| h.try_lock().ok()?.pid())
+            .collect();
+        let firefox_pids: Vec<_> = self
+            .firefox_hosts
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(|h| h.try_lock().ok()?.pid())
+            .collect();
         serde_json::json!({
             "daemon_pid": std::process::id(),
             "uptime_secs": self.started_at.elapsed().as_secs(),
             "rss_bytes": current_process_rss_bytes(),
-            "active_sessions": self.sessions.len(),
-            "sessions": session_ids,
-            "chrome_tabs": chrome_tabs,
-            "firefox_tabs": firefox_tabs,
-            "webkit_tabs": webkit_tabs,
-            "chrome_pid": self.chrome_host.pid(),
-            "firefox_pid": self.firefox_host.pid(),
-            "webkit_running": self.webkit_host.is_running(),
+            "active_sessions": sessions.len(),
+            "sessions": sessions.iter().map(|s| &s["session"]).collect::<Vec<_>>(),
+            "chrome_tabs": count_tabs("chrome_tabs"),
+            "firefox_tabs": count_tabs("firefox_tabs"),
+            "webkit_tabs": count_tabs("webkit_tabs"),
+            "chrome_pid": chrome_pids.first(),
+            "firefox_pid": firefox_pids.first(),
+            "chrome_pids": chrome_pids,
+            "firefox_pids": firefox_pids,
+            "webkit_running": self.webkit_host.try_lock().is_ok_and(|h| h.is_running()),
             "max_sessions": self.config.max_sessions,
             "max_tabs_per_session": self.config.max_tabs_per_session,
             "session_ttl_secs": self.config.session_ttl.as_secs(),
@@ -241,137 +424,285 @@ impl DaemonState {
         })
     }
 
-    fn get_or_create_session(
-        &mut self,
-        session_id: &str,
-    ) -> Result<&mut Session, ActionDiagnostic> {
-        if !self.sessions.contains_key(session_id) {
-            if self.sessions.len() >= self.config.max_sessions {
-                return Err(diag_err(
-                    DiagnosticCode::BlockedByGuardrail,
-                    format!("max_sessions limit ({}) reached", self.config.max_sessions),
-                ));
-            }
-            let session = Session::new(session_id.to_string())
-                .map_err(|msg| diag_err(DiagnosticCode::Detached, msg))?;
-            self.sessions.insert(session_id.to_string(), session);
-        }
-
-        let session = self.sessions.get_mut(session_id).expect("session exists");
-        session.last_active = Instant::now();
-        Ok(session)
-    }
-
-    async fn handle_trace_command(&mut self, session_id: &str, op: &TraceOp) -> IpcResponse {
-        if let Some(resp) = inspect_trace_op(op) {
-            return resp;
-        }
-        match op {
-            TraceOp::Start => match self.get_or_create_session(session_id) {
-                Ok(s) => {
-                    s.trace_recording = Some(TraceRecorder::default());
-                    IpcResponse::Json {
-                        value: serde_json::json!({
-                            "tracing": true,
-                            "session": session_id,
-                        }),
-                    }
-                }
-                Err(d) => IpcResponse::Error { diagnostic: d },
-            },
-            TraceOp::Stop { out } => {
-                let Some(s) = self.sessions.get_mut(session_id) else {
-                    return IpcResponse::Error {
-                        diagnostic: diag_err(
-                            DiagnosticCode::Detached,
-                            format!("session '{session_id}' has no active trace recording"),
-                        ),
-                    };
-                };
-                stop_trace_session(s, session_id, out).await
-            }
-            TraceOp::Inspect { .. } => unreachable!(),
-        }
-    }
-
     pub async fn handle_request(&mut self, req: IpcRequest) -> IpcResponse {
+        self.dispatch_request(req).await
+    }
+
+    pub(crate) async fn dispatch_request(&self, req: IpcRequest) -> IpcResponse {
+        *self.last_activity.lock().unwrap() = Instant::now();
         let session_id = req
             .options
             .session
             .clone()
-            .unwrap_or_else(|| "default".to_string());
-
-        let preferred_engine = req.options.engine;
-
-        if let IpcCommand::Listen(ref opts) = req.command {
-            self.last_activity = Instant::now();
-            if let Some(session) = self.sessions.get_mut(&session_id) {
-                start_active_listen(session, preferred_engine, true).await;
-                return match collect_active_listen(session, preferred_engine, opts).await {
-                    Ok(value) => IpcResponse::Json { value },
-                    Err(e) => IpcResponse::Error {
-                        diagnostic: diag_err(DiagnosticCode::Detached, e),
-                    },
-                };
-            }
-            return IpcResponse::Error {
-                diagnostic: diag_err(DiagnosticCode::Detached, "no active session to listen to"),
-            };
+            .unwrap_or_else(|| "default".to_owned());
+        if let Some(response) = self.handle_global_request(&req, &session_id).await {
+            return response;
         }
 
-        if let IpcCommand::Trace { ref op } = req.command {
-            self.last_activity = Instant::now();
-            return self.handle_trace_command(&session_id, op).await;
+        // A batch containing registry-wide commands cannot hold a session lock while
+        // closing that very session. Ordinary session-local batches keep one lock.
+        if let IpcCommand::Batch { commands } = &req.command
+            && commands.iter().any(batch_has_global_command)
+        {
+            return Box::pin(self.run_batch(None, req.options, commands.clone())).await;
         }
-
-        if let IpcCommand::Batch { commands } = req.command {
-            self.last_activity = Instant::now();
-            let base_opts = req.options.clone();
-            let mut results = Vec::with_capacity(commands.len());
-            let mut failed_at_step: Option<usize> = None;
-            let mut error_detail: Option<serde_json::Value> = None;
-            for (idx, cmd) in commands.into_iter().enumerate() {
-                let sub_req = IpcRequest {
-                    command: cmd,
-                    options: base_opts.clone(),
-                };
-                let resp = Box::pin(self.handle_request(sub_req)).await;
-                let is_err = match &resp {
-                    IpcResponse::Error { .. } => true,
-                    IpcResponse::Diff { diff, diagnostic } => {
-                        diagnostic.is_some() || diff.expectations.iter().any(|e| !e.passed)
-                    }
-                    IpcResponse::Json { value } => {
-                        let result = value.get("result").unwrap_or(value);
-                        result["ok"] == false
-                            || result["replayed"] == false
-                            || result["expectations"].as_array().is_some_and(|items| {
-                                items.iter().any(|item| item["passed"] == false)
-                            })
-                    }
-                    _ => false,
-                };
-                let val = serde_json::to_value(&resp).unwrap_or_default();
-                results.push(serde_json::json!({
-                    "step": idx,
-                    "ok": !is_err,
-                    "response": val,
-                }));
-                if is_err {
-                    failed_at_step = Some(idx);
-                    error_detail = Some(val);
-                    break;
+        let create = !matches!(
+            req.command,
+            IpcCommand::Listen(_)
+                | IpcCommand::Trace {
+                    op: TraceOp::Stop { .. }
                 }
-            }
-            return IpcResponse::Json {
-                value: serde_json::json!({
-                    "ok": failed_at_step.is_none(),
-                    "completed_steps": results.len(),
-                    "failed_at_step": failed_at_step,
-                    "error": error_detail,
-                    "results": results,
-                }),
+                | IpcCommand::Vault { .. }
+        );
+        loop {
+            let slot = match self.get_session(&session_id, create) {
+                Ok(Some(slot)) => slot,
+                Ok(None) => {
+                    if let IpcCommand::Vault { ref op } = req.command {
+                        let _guard = self.vault_lock.lock().unwrap();
+                        if let VaultDispatchAction::Immediate(resp) =
+                            prepare_vault_action(None, &req, op)
+                        {
+                            return *resp;
+                        }
+                    }
+                    return IpcResponse::Error {
+                        diagnostic: diag_err(
+                            DiagnosticCode::Detached,
+                            format!("no active session '{session_id}'"),
+                        ),
+                    };
+                }
+                Err(d) => return IpcResponse::Error { diagnostic: d },
             };
+            let guard = slot.lock().await;
+            if !self.is_current_session(&session_id, &slot) {
+                continue;
+            }
+            let mut session = ActiveSession {
+                session: guard,
+                registry: &self.sessions,
+            };
+            session.last_active = Instant::now();
+            session.prune_dead_tabs().await;
+            let response = self.handle_session_request(&mut session, req).await;
+            *self.last_activity.lock().unwrap() = Instant::now();
+            return response;
+        }
+    }
+
+    async fn handle_global_request(
+        &self,
+        req: &IpcRequest,
+        session_id: &str,
+    ) -> Option<IpcResponse> {
+        match &req.command {
+            IpcCommand::DaemonStatus => {
+                self.reap_expired_and_idle().await;
+                return Some(IpcResponse::Json {
+                    value: self.status_json(),
+                });
+            }
+            IpcCommand::DaemonStop => {
+                self.shutdown().await;
+                return Some(IpcResponse::Text {
+                    content: "farsite daemon stopped cleanly".into(),
+                });
+            }
+            IpcCommand::SessionList => {
+                let sessions = self.session_list();
+                return Some(IpcResponse::Json {
+                    value: serde_json::json!({"count": sessions.len(), "sessions": sessions}),
+                });
+            }
+            IpcCommand::SessionClose { name } => {
+                let target = name.as_deref().unwrap_or(session_id);
+                let closed = self.close_session(target).await;
+                let status = self.status_json();
+                return Some(IpcResponse::Json {
+                    value: serde_json::json!({
+                        "session": target,
+                        "closed": closed,
+                        "active_sessions": self.session_count(),
+                        "chrome_running": status["chrome_pid"].is_number(),
+                        "firefox_running": status["firefox_pid"].is_number(),
+                    }),
+                });
+            }
+            IpcCommand::SessionCloseAll => {
+                let mut closed = 0;
+                for (id, _) in self.session_slots() {
+                    closed += usize::from(self.close_session(&id).await);
+                }
+                return Some(IpcResponse::Json {
+                    value: serde_json::json!({"closed": closed, "active_sessions": self.session_count()}),
+                });
+            }
+            IpcCommand::SessionDetach { name } => {
+                let target = name.as_deref().unwrap_or(session_id);
+                let (removed, external) = self.end_session(target, true).await;
+                return Some(IpcResponse::Json {
+                    value: serde_json::json!({
+                        "session": target,
+                        "detached": removed,
+                        "external_browser_kept_alive": external,
+                        "active_sessions": self.session_count(),
+                    }),
+                });
+            }
+            IpcCommand::Trace { op } => return inspect_trace_op(op),
+            IpcCommand::InstallList => {
+                let chrome_sys = farsite_cdp::find_chrome_binary();
+                let chrome_cached = farsite_cdp::find_installed_chrome();
+                let ff_sys = farsite_bidi::find_firefox_binary();
+                let ff_cached = farsite_bidi::find_installed_firefox();
+                let wk_bin = farsite_webkit::find_webkit_binary(false);
+                let wk_driver = farsite_webkit::find_webkit_driver();
+                return Some(IpcResponse::Json {
+                    value: serde_json::json!({
+                        "browsers": [
+                            {
+                                "engine": "chrome",
+                                "installed": chrome_sys.is_some() || chrome_cached.is_some(),
+                                "source": if chrome_cached.is_some() { "farsite_cache" } else if chrome_sys.is_some() { "system" } else { "missing" },
+                                "path": chrome_cached.as_ref().or(chrome_sys.as_ref()).map(|p| p.display().to_string()),
+                            },
+                            {
+                                "engine": "firefox",
+                                "installed": ff_sys.is_some() || ff_cached.is_some(),
+                                "source": if ff_cached.is_some() { "farsite_cache" } else if ff_sys.is_some() { "system" } else { "missing" },
+                                "path": ff_cached.as_ref().or(ff_sys.as_ref()).map(|p| p.display().to_string()),
+                            },
+                            {
+                                "engine": "webkit",
+                                "installed": wk_bin.is_some() || wk_driver.is_some(),
+                                "source": if wk_bin.is_some() { "inspector_pipe" } else if wk_driver.is_some() { "system_webdriver" } else { "missing" },
+                                "path": wk_bin.as_ref().or(wk_driver.as_ref()).map(|p| p.display().to_string()),
+                            }
+                        ]
+                    }),
+                });
+            }
+            IpcCommand::Install { browser } => {
+                return Some(match browser {
+                    EngineKind::Chrome => match farsite_cdp::ensure_chrome(false).await {
+                        Ok(info) => IpcResponse::Json {
+                            value: serde_json::to_value(info).unwrap_or_default(),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                        },
+                    },
+                    EngineKind::Firefox => match farsite_bidi::ensure_firefox(false).await {
+                        Ok(info) => IpcResponse::Json {
+                            value: serde_json::to_value(info).unwrap_or_default(),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                        },
+                    },
+                    EngineKind::Webkit => match farsite_webkit::install_webkit_binary().await {
+                        Ok(path) => IpcResponse::Json {
+                            value: serde_json::json!({
+                                "browser": "webkit",
+                                "status": "installed",
+                                "path": path.display().to_string(),
+                            }),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                        },
+                    },
+                });
+            }
+            _ => {}
+        }
+        None
+    }
+
+    async fn run_batch(
+        &self,
+        mut session: Option<&mut Session>,
+        base_opts: farsite_proto::RequestOptions,
+        commands: Vec<IpcCommand>,
+    ) -> IpcResponse {
+        let mut results = Vec::with_capacity(commands.len());
+        let mut failed_at_step: Option<usize> = None;
+        let mut error_detail: Option<serde_json::Value> = None;
+        for (idx, cmd) in commands.into_iter().enumerate() {
+            let sub_req = IpcRequest {
+                command: cmd,
+                options: base_opts.clone(),
+            };
+            let resp = if let Some(session) = session.as_deref_mut() {
+                Box::pin(self.handle_session_request(session, sub_req)).await
+            } else {
+                Box::pin(self.dispatch_request(sub_req)).await
+            };
+            let is_err = match &resp {
+                IpcResponse::Error { .. } => true,
+                IpcResponse::Diff { diff, diagnostic } => {
+                    diagnostic.is_some() || diff.expectations.iter().any(|e| !e.passed)
+                }
+                IpcResponse::Json { value } => {
+                    let result = value.get("result").unwrap_or(value);
+                    result["ok"] == false
+                        || result["replayed"] == false
+                        || result["expectations"]
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|item| item["passed"] == false))
+                }
+                _ => false,
+            };
+            let val = serde_json::to_value(&resp).unwrap_or_default();
+            results.push(serde_json::json!({
+                "step": idx,
+                "ok": !is_err,
+                "response": val,
+            }));
+            if is_err {
+                failed_at_step = Some(idx);
+                error_detail = Some(val);
+                break;
+            }
+        }
+        IpcResponse::Json {
+            value: serde_json::json!({
+                "ok": failed_at_step.is_none(),
+                "completed_steps": results.len(),
+                "failed_at_step": failed_at_step,
+                "error": error_detail,
+                "results": results,
+            }),
+        }
+    }
+
+    async fn handle_session_request(&self, session: &mut Session, req: IpcRequest) -> IpcResponse {
+        let session_id = session.id.clone();
+        let preferred_engine = req.options.engine;
+        if let IpcCommand::Listen(ref opts) = req.command {
+            start_active_listen(session, preferred_engine, true).await;
+            return match collect_active_listen(session, preferred_engine, opts).await {
+                Ok(value) => IpcResponse::Json { value },
+                Err(e) => IpcResponse::Error {
+                    diagnostic: diag_err(DiagnosticCode::Detached, e),
+                },
+            };
+        }
+        if let IpcCommand::Trace { ref op } = req.command {
+            return match op {
+                TraceOp::Start => {
+                    session.trace_recording = Some(TraceRecorder::default());
+                    IpcResponse::Json {
+                        value: serde_json::json!({"tracing": true, "session": session_id}),
+                    }
+                }
+                TraceOp::Stop { out } => stop_trace_session(session, &session_id, out).await,
+                TraceOp::Inspect { .. } => inspect_trace_op(op).expect("trace inspection response"),
+            };
+        }
+        if let IpcCommand::Batch { commands } = req.command {
+            return Box::pin(self.run_batch(Some(session), req.options, commands)).await;
         }
 
         let trace_cmd_label = format!("{:?}", req.command)
@@ -408,21 +739,18 @@ impl DaemonState {
         let pre_frame = if let Some(ref cap) = capture_opts
             && cap.filmstrip
             && matches!(cap.start, FilmstripStart::Before)
-            && let Some(session) = self.sessions.get_mut(&session_id)
         {
             capture_active_frame(session, preferred_engine).await
         } else {
             None
         };
 
-        if listen_opts.is_some()
-            && let Some(session) = self.sessions.get_mut(&session_id)
-        {
+        if listen_opts.is_some() {
             start_active_listen(session, preferred_engine, false).await;
         }
 
-        let mut resp = Box::pin(self.handle_request_inner(req)).await;
-        if let Some(session) = self.sessions.get_mut(&session_id) {
+        let mut resp = Box::pin(self.handle_request_inner(session, req)).await;
+        {
             record_trace_step(
                 session,
                 preferred_engine,
@@ -435,10 +763,7 @@ impl DaemonState {
             return resp;
         }
         if let Some(ref lo) = listen_opts {
-            let listen_res = match self.sessions.get_mut(&session_id) {
-                Some(session) => collect_active_listen(session, preferred_engine, lo).await,
-                None => Err("no active session to listen to".to_string()),
-            };
+            let listen_res = collect_active_listen(session, preferred_engine, lo).await;
             match listen_res {
                 Ok(listen_json) => {
                     resp = attach_listen_to_response(resp, listen_json);
@@ -454,12 +779,7 @@ impl DaemonState {
             }
         }
         if let Some(ref cap) = capture_opts {
-            let cap_res = match self.sessions.get_mut(&session_id) {
-                Some(session) => {
-                    run_inline_capture(session, preferred_engine, pre_frame, cap).await
-                }
-                None => Err("no active session for inline capture".to_string()),
-            };
+            let cap_res = run_inline_capture(session, preferred_engine, pre_frame, cap).await;
             match cap_res {
                 Ok(capture_json) => attach_capture_to_response(resp, capture_json),
                 Err(e) => IpcResponse::Error {
@@ -474,88 +794,24 @@ impl DaemonState {
         }
     }
 
-    async fn handle_request_inner(&mut self, req: IpcRequest) -> IpcResponse {
-        self.last_activity = Instant::now();
-        self.reap_expired_at(self.last_activity).await;
-        let session_id = req
-            .options
-            .session
-            .clone()
-            .unwrap_or_else(|| "default".to_string());
+    async fn handle_request_inner(&self, session: &mut Session, req: IpcRequest) -> IpcResponse {
         let (vp_w, vp_h) = self.config.default_viewport;
         let max_tabs = self.config.max_tabs_per_session;
         let settle_timeout = self.config.settle_timeout;
 
         match &req.command {
-            IpcCommand::DaemonStatus => {
-                let _ = self.reap_expired_and_idle().await;
-                return IpcResponse::Json {
-                    value: self.status_json(),
-                };
-            }
-            IpcCommand::DaemonStop => {
-                self.shutdown().await;
-                return IpcResponse::Text {
-                    content: "farsite daemon stopped cleanly".into(),
-                };
-            }
-            IpcCommand::SessionList => {
-                let sessions: Vec<serde_json::Value> = self
-                    .sessions
-                    .iter()
-                    .map(|(id, s)| {
-                        serde_json::json!({
-                            "session": id,
-                            "chrome_tabs": s.chrome_tabs.len(),
-                            "firefox_tabs": s.firefox_tabs.len(),
-                            "webkit_tabs": s.webkit_tabs.len(),
-                            "active_frame": s.active_frame,
-                        })
-                    })
-                    .collect();
-                return IpcResponse::Json {
-                    value: serde_json::json!({
-                        "count": sessions.len(),
-                        "sessions": sessions,
-                    }),
-                };
-            }
-            IpcCommand::SessionClose { name } => {
-                let target = name.clone().unwrap_or(session_id);
-                let closed = self.close_session(&target).await;
-                return IpcResponse::Json {
-                    value: serde_json::json!({
-                        "session": target,
-                        "closed": closed,
-                        "active_sessions": self.sessions.len(),
-                        "chrome_running": self.chrome_host.is_running(),
-                        "firefox_running": self.firefox_host.is_running(),
-                    }),
-                };
-            }
-            IpcCommand::SessionCloseAll => {
-                let ids: Vec<String> = self.sessions.keys().cloned().collect();
-                let mut closed = 0usize;
-                for id in ids {
-                    if self.close_session(&id).await {
-                        closed += 1;
-                    }
-                }
-                return IpcResponse::Json {
-                    value: serde_json::json!({
-                        "closed": closed,
-                        "active_sessions": self.sessions.len(),
-                    }),
-                };
-            }
             IpcCommand::Vault { op } => {
-                match prepare_vault_action(self.sessions.get_mut(&session_id), &req, op) {
+                let action = {
+                    let _guard = self.vault_lock.lock().unwrap();
+                    prepare_vault_action(Some(session), &req, op)
+                };
+                match action {
                     VaultDispatchAction::Immediate(resp) => return *resp,
                     VaultDispatchAction::ExecuteFill {
                         fill_req,
                         success_payload,
                     } => {
-                        let inner = Box::pin(self.handle_request(*fill_req)).await;
+                        let inner = Box::pin(self.handle_session_request(session, *fill_req)).await;
                         return finalize_vault_fill_response(inner, success_payload);
                     }
                 }
@@ -568,17 +824,11 @@ impl DaemonState {
                 respect_robots,
                 format,
             } => {
-                let net = match self.get_or_create_session(&session_id) {
-                    Ok(s) => {
-                        if let Err(d) = apply_session_policy_and_transport(s, &req).await {
-                            return IpcResponse::Error { diagnostic: d };
-                        }
-                        s.net.clone()
-                    }
-                    Err(d) => return IpcResponse::Error { diagnostic: d },
-                };
+                if let Err(d) = apply_session_policy_and_transport(session, &req).await {
+                    return IpcResponse::Error { diagnostic: d };
+                }
                 let value = run_polite_crawl(
-                    &net,
+                    &session.net.clone(),
                     url,
                     *max_pages,
                     *max_depth,
@@ -589,123 +839,42 @@ impl DaemonState {
                 .await;
                 return IpcResponse::Json { value };
             }
-            IpcCommand::SessionDetach { name } => {
-                let target = name.clone().unwrap_or(session_id);
-                let detached = self.sessions.remove(&target);
-                let detached_external = detached.as_ref().is_some_and(|s| {
-                    s.chrome_external.is_some()
-                        || s.firefox_external.is_some()
-                        || s.webkit_external.is_some()
-                });
-                let removed = detached.is_some();
-                // Detach drops the session's handles while leaving its browser targets alive.
-                drop(detached);
-                return IpcResponse::Json {
-                    value: serde_json::json!({
-                        "session": target,
-                        "detached": removed,
-                        "external_browser_kept_alive": detached_external,
-                        "active_sessions": self.sessions.len(),
-                    }),
-                };
-            }
-            IpcCommand::InstallList => {
-                let chrome_sys = farsite_cdp::find_chrome_binary();
-                let chrome_cached = farsite_cdp::find_installed_chrome();
-                let ff_sys = farsite_bidi::find_firefox_binary();
-                let ff_cached = farsite_bidi::find_installed_firefox();
-                let wk_bin = farsite_webkit::find_webkit_binary(false);
-                let wk_driver = farsite_webkit::find_webkit_driver();
-                return IpcResponse::Json {
-                    value: serde_json::json!({
-                        "browsers": [
-                            {
-                                "engine": "chrome",
-                                "installed": chrome_sys.is_some() || chrome_cached.is_some(),
-                                "source": if chrome_cached.is_some() { "farsite_cache" } else if chrome_sys.is_some() { "system" } else { "missing" },
-                                "path": chrome_cached.as_ref().or(chrome_sys.as_ref()).map(|p| p.display().to_string()),
-                            },
-                            {
-                                "engine": "firefox",
-                                "installed": ff_sys.is_some() || ff_cached.is_some(),
-                                "source": if ff_cached.is_some() { "farsite_cache" } else if ff_sys.is_some() { "system" } else { "missing" },
-                                "path": ff_cached.as_ref().or(ff_sys.as_ref()).map(|p| p.display().to_string()),
-                            },
-                            {
-                                "engine": "webkit",
-                                "installed": wk_bin.is_some() || wk_driver.is_some(),
-                                "source": if wk_bin.is_some() { "inspector_pipe" } else if wk_driver.is_some() { "system_webdriver" } else { "missing" },
-                                "path": wk_bin.as_ref().or(wk_driver.as_ref()).map(|p| p.display().to_string()),
-                            }
-                        ]
-                    }),
-                };
-            }
-            IpcCommand::Install { browser } => {
-                return match browser {
-                    EngineKind::Chrome => match farsite_cdp::ensure_chrome(false).await {
-                        Ok(info) => IpcResponse::Json {
-                            value: serde_json::to_value(info).unwrap_or_default(),
-                        },
-                        Err(e) => IpcResponse::Error {
-                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
-                        },
-                    },
-                    EngineKind::Firefox => match farsite_bidi::ensure_firefox(false).await {
-                        Ok(info) => IpcResponse::Json {
-                            value: serde_json::to_value(info).unwrap_or_default(),
-                        },
-                        Err(e) => IpcResponse::Error {
-                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
-                        },
-                    },
-                    EngineKind::Webkit => match farsite_webkit::install_webkit_binary().await {
-                        Ok(path) => IpcResponse::Json {
-                            value: serde_json::json!({
-                                "browser": "webkit",
-                                "status": "installed",
-                                "path": path.display().to_string(),
-                            }),
-                        },
-                        Err(e) => IpcResponse::Error {
-                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
-                        },
-                    },
-                };
-            }
             _ => {}
         }
-
-        // Inherit stateful `frame switch <id>` when no per-command `--frame` override is set.
         let mut req = req;
-        if req.options.frame.is_none()
-            && let Some(s) = self.sessions.get(&session_id)
-        {
-            req.options.frame = s.active_frame;
+        if req.options.frame.is_none() {
+            req.options.frame = session.active_frame;
         }
-
-        // Resolve active engine once across all three adapters, then run the single unified
-        // cross-engine dispatcher before falling back to engine-specific host/lifecycle handlers.
         let resolved_engine = req.options.engine;
-        let use_webkit = resolved_engine == EngineKind::Webkit;
-        let use_firefox = resolved_engine == EngineKind::Firefox;
 
-        // Apply per-request ceLLMate HTTP policy & enterprise transport config ONCE before
-        // unified dispatch and engine bridges so every engine enforces policy identically.
-        let session = match self.get_or_create_session(&session_id) {
-            Ok(s) => s,
-            Err(d) => return IpcResponse::Error { diagnostic: d },
-        };
         if let Err(d) = apply_session_policy_and_transport(session, &req).await {
             return IpcResponse::Error { diagnostic: d };
         }
 
         if matches!(req.command, IpcCommand::Open { .. }) {
-            let current = self
-                .sessions
-                .get(&session_id)
-                .map_or(0, Session::estimated_mem_bytes);
-            if current.saturating_add(24 * 1024 * 1024) > self.config.max_session_mem_bytes {
+            if let Some(path) = &req.options.state_path {
+                let path = farsite_proto::normalize_os_path(path);
+                if let Err(err) = std::fs::read_to_string(&path).and_then(|raw| {
+                    serde_json::from_str::<farsite_runtime::BrowserStorageState>(&raw)
+                        .map(|_| ())
+                        .map_err(std::io::Error::other)
+                }) {
+                    return IpcResponse::Error {
+                        diagnostic: diag_err(
+                            DiagnosticCode::Detached,
+                            format!(
+                                "cannot load storage state '{}': {err}",
+                                farsite_proto::format_display_path(&path)
+                            ),
+                        ),
+                    };
+                }
+            }
+            if session
+                .estimated_mem_bytes()
+                .saturating_add(24 * 1024 * 1024)
+                > self.config.max_session_mem_bytes
+            {
                 return IpcResponse::Error {
                     diagnostic: diag_err(
                         DiagnosticCode::BlockedByGuardrail,
@@ -716,43 +885,47 @@ impl DaemonState {
         }
 
         if matches!(req.command, IpcCommand::SetContent { .. }) {
-            let has_tab =
-                self.sessions
-                    .get(&session_id)
-                    .is_some_and(|session| match resolved_engine {
-                        EngineKind::Chrome => session.active_chrome_tab.is_some(),
-                        EngineKind::Firefox => session.active_firefox_tab.is_some(),
-                        EngineKind::Webkit => session.active_webkit_tab.is_some(),
-                    });
+            let has_tab = match resolved_engine {
+                EngineKind::Chrome => session.active_chrome_tab.is_some(),
+                EngineKind::Firefox => session.active_firefox_tab.is_some(),
+                EngineKind::Webkit => session.active_webkit_tab.is_some(),
+            };
             if !has_tab {
-                let opened = Box::pin(self.handle_request_inner(IpcRequest {
-                    command: IpcCommand::Open {
-                        url: "about:blank".into(),
-                        headed: false,
+                let opened = Box::pin(self.handle_request_inner(
+                    session,
+                    IpcRequest {
+                        command: IpcCommand::Open {
+                            url: "about:blank".into(),
+                            headed: false,
+                        },
+                        options: req.options.clone(),
                     },
-                    options: req.options.clone(),
-                }))
+                ))
                 .await;
                 if matches!(opened, IpcResponse::Error { .. }) {
                     return opened;
                 }
             }
         }
-
         // Live inspection must preserve the masking selected when the active tab was opened.
         let retain_mask = matches!(
             req.command,
-            IpcCommand::Map | IpcCommand::Zoom { .. } | IpcCommand::Find(_)
-                | IpcCommand::FindSelector { .. } | IpcCommand::Get { .. }
+            IpcCommand::Map
+                | IpcCommand::Zoom { .. }
+                | IpcCommand::Find(_)
+                | IpcCommand::FindSelector { .. }
+                | IpcCommand::Get { .. }
                 | IpcCommand::Query { .. }
         );
-        let session = self.sessions.get_mut(&session_id).expect("session exists");
         let active_id = match resolved_engine {
             EngineKind::Chrome => session.active_chrome_tab,
             EngineKind::Firefox => session.active_firefox_tab,
             EngineKind::Webkit => session.active_webkit_tab,
         };
-        if retain_mask && req.options.mask_untrusted && let Some(id) = active_id {
+        if retain_mask
+            && req.options.mask_untrusted
+            && let Some(id) = active_id
+        {
             session.masked_tabs.insert(id);
         }
         let unified_sem_opts = SemanticOptions {
@@ -761,66 +934,291 @@ impl DaemonState {
             scope_active_modal: false,
             collapse_repeating: false,
         };
-        if let Ok(session) = self.get_or_create_session(&session_id)
-            && let Some(resp) = Box::pin(crate::dispatch::try_dispatch_unified(
-                session,
-                resolved_engine,
-                &req,
-                unified_sem_opts,
-                settle_timeout,
-                max_tabs,
-                (vp_w, vp_h),
-            ))
-            .await
+        if let Some(resp) = Box::pin(crate::dispatch::try_dispatch_unified(
+            session,
+            resolved_engine,
+            &req,
+            unified_sem_opts,
+            settle_timeout,
+            max_tabs,
+            (vp_w, vp_h),
+        ))
+        .await
         {
             return resp;
         }
 
-        if use_webkit {
-            if let Err(d) = self.get_or_create_session(&session_id) {
-                return IpcResponse::Error { diagnostic: d };
+        let mut config = LaunchConfig::from_request(&req);
+        if config.connect.is_none() && matches!(req.command, IpcCommand::Open { .. }) {
+            config.connect = match resolved_engine {
+                EngineKind::Chrome => session
+                    .chrome_external
+                    .as_ref()
+                    .map(|(endpoint, _)| endpoint.clone()),
+                EngineKind::Firefox => session
+                    .firefox_external
+                    .as_ref()
+                    .map(|(endpoint, _)| endpoint.clone()),
+                EngineKind::Webkit => None,
+            };
+        }
+        let explicit_launch =
+            config != LaunchConfig::default() || matches!(req.command, IpcCommand::Open { .. });
+        match resolved_engine {
+            EngineKind::Webkit => {
+                let host = self.webkit_host.clone();
+                let response = handle_webkit_request(
+                    &mut *host.lock().await,
+                    session,
+                    req,
+                    (vp_w, vp_h),
+                    settle_timeout,
+                    max_tabs,
+                )
+                .await;
+                if !session.webkit_tabs.is_empty() {
+                    session.webkit_host = Some(host);
+                }
+                response
             }
-            let session = self.sessions.get_mut(&session_id).expect("session exists");
-            return Box::pin(handle_webkit_request(
-                &mut self.webkit_host,
-                session,
-                req,
-                (vp_w, vp_h),
-                settle_timeout,
-                max_tabs,
-            ))
-            .await;
-        }
-
-        if use_firefox {
-            if let Err(d) = self.get_or_create_session(&session_id) {
-                return IpcResponse::Error { diagnostic: d };
+            EngineKind::Firefox => {
+                let active_host = session
+                    .active_firefox_tab
+                    .and_then(|id| session.firefox_tabs.get(&id))
+                    .and_then(|tab| session.firefox_hosts.get(tab.bidi_connection().ws_url()))
+                    .cloned();
+                let host = if let Some(host) = active_host.filter(|_| !explicit_launch) {
+                    host
+                } else {
+                    self.firefox_hosts
+                        .write()
+                        .unwrap()
+                        .entry(config.clone())
+                        .or_insert_with(|| Arc::new(Mutex::new(FirefoxHost::new(config))))
+                        .clone()
+                };
+                let response = handle_firefox_request(
+                    &host,
+                    session,
+                    req,
+                    (vp_w, vp_h),
+                    settle_timeout,
+                    max_tabs,
+                )
+                .await;
+                for tab in session.firefox_tabs.values() {
+                    session
+                        .firefox_hosts
+                        .entry(tab.bidi_connection().ws_url().to_owned())
+                        .or_insert_with(|| host.clone());
+                }
+                response
             }
-            let session = self.sessions.get_mut(&session_id).expect("session exists");
-            return Box::pin(handle_firefox_request(
-                &mut self.firefox_host,
-                session,
-                req,
-                (vp_w, vp_h),
-                settle_timeout,
-                max_tabs,
-            ))
-            .await;
+            EngineKind::Chrome => {
+                let active_host = session
+                    .active_chrome_tab
+                    .and_then(|id| session.chrome_tabs.get(&id))
+                    .and_then(|tab| session.chrome_hosts.get(tab.cdp_connection().ws_url()))
+                    .cloned();
+                let host = if let Some(host) = active_host.filter(|_| !explicit_launch) {
+                    host
+                } else {
+                    self.chrome_hosts
+                        .write()
+                        .unwrap()
+                        .entry(config.clone())
+                        .or_insert_with(|| {
+                            Arc::new(Mutex::new(ChromeHost::new(
+                                config,
+                                self.config.chrome_disk_cache_dir.clone(),
+                            )))
+                        })
+                        .clone()
+                };
+                let response = handle_chrome_request(
+                    &host,
+                    session,
+                    req,
+                    (vp_w, vp_h),
+                    settle_timeout,
+                    max_tabs,
+                )
+                .await;
+                for tab in session.chrome_tabs.values() {
+                    session
+                        .chrome_hosts
+                        .entry(tab.cdp_connection().ws_url().to_owned())
+                        .or_insert_with(|| host.clone());
+                }
+                response
+            }
         }
+    }
+}
 
-        if let Err(d) = self.get_or_create_session(&session_id) {
-            return IpcResponse::Error { diagnostic: d };
+fn batch_has_global_command(command: &IpcCommand) -> bool {
+    match command {
+        IpcCommand::Batch { commands } => commands.iter().any(batch_has_global_command),
+        IpcCommand::DaemonStatus
+        | IpcCommand::DaemonStop
+        | IpcCommand::SessionList
+        | IpcCommand::SessionClose { .. }
+        | IpcCommand::SessionCloseAll
+        | IpcCommand::SessionDetach { .. }
+        | IpcCommand::Install { .. }
+        | IpcCommand::InstallList => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn resolve_request_paths(req: &mut IpcRequest, caller_cwd: &str) {
+    let cwd = farsite_proto::normalize_os_path(caller_cwd);
+    if !cwd.is_absolute() {
+        return;
+    }
+    let resolve = |value: &mut String| {
+        let mut path = farsite_proto::normalize_os_path(value);
+        if !path.is_absolute() {
+            path = farsite_proto::normalize_os_path(&farsite_proto::format_display_path(
+                &cwd.join(path),
+            ));
         }
-        let session = self.sessions.get_mut(&session_id).expect("session exists");
-        Box::pin(handle_chrome_request(
-            &mut self.chrome_host,
-            session,
-            req,
-            (vp_w, vp_h),
-            settle_timeout,
-            max_tabs,
-        ))
-        .await
+        *value = farsite_proto::format_display_path(&path);
+    };
+    let optional = |path: &mut Option<String>| {
+        if let Some(path) = path {
+            resolve(path);
+        }
+    };
+    optional(&mut req.options.profile_dir);
+    optional(&mut req.options.state_path);
+    optional(&mut req.options.fake_audio);
+    req.options.extensions.iter_mut().for_each(resolve);
+    for cert in &mut req.options.client_certificates {
+        optional(&mut cert.cert_path);
+        optional(&mut cert.key_path);
+        optional(&mut cert.pfx_path);
+    }
+    if let Some(capture) = &mut req.options.capture {
+        optional(&mut capture.out);
+    }
+    if let Some(listen) = &mut req.options.listen {
+        optional(&mut listen.out);
+    }
+    resolve_command_paths(&mut req.command, &resolve);
+}
+
+fn resolve_command_paths(command: &mut IpcCommand, resolve: &impl Fn(&mut String)) {
+    use farsite_proto::{ActionOp, AssertOp, DownloadOp, EnvOp, FileChooserOp, NetOp, ProbeOp};
+    let optional = |path: &mut Option<String>| {
+        if let Some(path) = path {
+            resolve(path);
+        }
+    };
+    match command {
+        IpcCommand::Batch { commands } => {
+            for cmd in commands {
+                resolve_command_paths(cmd, resolve);
+            }
+        }
+        IpcCommand::Shot(opts) => optional(&mut opts.out),
+        IpcCommand::Listen(opts) => optional(&mut opts.out),
+        IpcCommand::Pdf(opts) => resolve(&mut opts.path),
+        IpcCommand::DiffShot { baseline, out, .. } => {
+            resolve(baseline);
+            optional(out);
+        }
+        IpcCommand::StorageStateSave { path }
+        | IpcCommand::StorageStateLoad { path }
+        | IpcCommand::Har { path, .. }
+        | IpcCommand::ExportRecipe { path }
+        | IpcCommand::Replay { path }
+        | IpcCommand::Env {
+            op: EnvOp::Load { path },
+        }
+        | IpcCommand::Net {
+            op: NetOp::ReplayHar { path, .. },
+        }
+        | IpcCommand::Trace {
+            op: TraceOp::Inspect { path, .. },
+        }
+        | IpcCommand::Trace {
+            op: TraceOp::Stop { out: path },
+        }
+        | IpcCommand::Act {
+            action: ActionOp::Upload { path },
+            ..
+        }
+        | IpcCommand::Assert {
+            op: AssertOp::Snapshot { baseline: path, .. },
+        } => resolve(path),
+        IpcCommand::Act {
+            action: ActionOp::UploadFiles { paths },
+            ..
+        }
+        | IpcCommand::FileChooser {
+            op: FileChooserOp::Set { paths },
+        } => paths.iter_mut().for_each(resolve),
+        IpcCommand::Download {
+            op: DownloadOp::Trigger { out, .. },
+        }
+        | IpcCommand::Probe(ProbeOp::Refs { out, .. })
+        | IpcCommand::Speech { wav_out: out, .. }
+        | IpcCommand::AddStyleTag { path: out, .. }
+        | IpcCommand::AddScriptTag { path: out, .. }
+        | IpcCommand::Net {
+            op: NetOp::Intercept { body_file: out, .. },
+        } => optional(out),
+        _ => {}
+    }
+}
+
+fn idle_hosts<H>(hosts: &HostRegistry<H>) -> Vec<OwnedMutexGuard<H>> {
+    hosts
+        .write()
+        .unwrap()
+        .values()
+        .filter(|host| Arc::strong_count(host) == 1)
+        .filter_map(|host| host.clone().try_lock_owned().ok())
+        .collect()
+}
+
+async fn close_tabs(session: &mut Session) {
+    for (id, tab) in std::mem::take(&mut session.chrome_tabs) {
+        if !session.borrowed_chrome_tabs.contains(&id) {
+            tab.close().await;
+        }
+    }
+    for (_, tab) in std::mem::take(&mut session.firefox_tabs) {
+        tab.close().await;
+    }
+    for (_, tab) in std::mem::take(&mut session.webkit_tabs) {
+        tab.close().await;
+    }
+    session.release_unused_hosts();
+}
+
+struct ActiveSession<'a> {
+    session: tokio::sync::MutexGuard<'a, Session>,
+    registry: &'a RwLock<SessionRegistry>,
+}
+
+impl std::ops::Deref for ActiveSession<'_> {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        &self.session
+    }
+}
+impl std::ops::DerefMut for ActiveSession<'_> {
+    fn deref_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+}
+impl Drop for ActiveSession<'_> {
+    fn drop(&mut self) {
+        self.session.last_active = Instant::now();
+        self.session.release_unused_hosts();
+        self.registry.write().unwrap().update_summary(&self.session);
     }
 }
 

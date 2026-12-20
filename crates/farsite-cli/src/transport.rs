@@ -1,6 +1,7 @@
 //! Synchronous local-socket transport for `farsite` CLI with daemon auto-start.
 
 use crate::{CliError, DaemonTransport};
+use farsite_daemon::ipc::{WireRequest, open_socket_lock};
 use farsite_proto::{IpcRequest, IpcResponse};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -34,6 +35,14 @@ impl SocketTransport {
                 "daemon not listening at {}",
                 self.socket_path.display()
             )));
+        }
+
+        let lock = open_socket_lock(&self.socket_path, ".lock")
+            .map_err(|e| CliError::Transport(format!("open daemon startup lock: {e}")))?;
+        lock.lock()
+            .map_err(|e| CliError::Transport(format!("lock daemon startup: {e}")))?;
+        if self.can_connect() {
+            return Ok(());
         }
 
         let exe = std::env::current_exe()
@@ -75,10 +84,11 @@ impl DaemonTransport for SocketTransport {
     #[cfg(unix)]
     fn send(&self, request: &IpcRequest) -> Result<IpcResponse, CliError> {
         self.ensure_daemon_running()?;
-        let mut stream = std::os::unix::net::UnixStream::connect(&self.socket_path)
-            .map_err(|e| CliError::Transport(format!("connect {}: {e}", self.socket_path.display())))?;
-        let line = serde_json::to_string(request)
-            .map_err(|e| CliError::Transport(format!("serialize request: {e}")))?;
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(&self.socket_path).map_err(|e| {
+                CliError::Transport(format!("connect {}: {e}", self.socket_path.display()))
+            })?;
+        let line = encode_request(request)?;
         stream
             .write_all(format!("{line}\n").as_bytes())
             .map_err(|e| CliError::Transport(format!("write request: {e}")))?;
@@ -112,8 +122,7 @@ impl DaemonTransport for SocketTransport {
                 .write_all(format!("AUTH {tok}\n").as_bytes())
                 .map_err(|e| CliError::Transport(format!("write auth token: {e}")))?;
         }
-        let line = serde_json::to_string(request)
-            .map_err(|e| CliError::Transport(format!("serialize request: {e}")))?;
+        let line = encode_request(request)?;
         stream
             .write_all(format!("{line}\n").as_bytes())
             .map_err(|e| CliError::Transport(format!("write request: {e}")))?;
@@ -129,6 +138,17 @@ impl DaemonTransport for SocketTransport {
         serde_json::from_str(&resp_line)
             .map_err(|e| CliError::Transport(format!("parse response: {e}")))
     }
+}
+
+fn encode_request(request: &IpcRequest) -> Result<String, CliError> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| CliError::Transport(format!("resolve caller working directory: {e}")))?;
+    let wire = WireRequest {
+        request: request.clone(),
+        caller_cwd: Some(farsite_proto::format_display_path(&cwd)),
+        timeout_ms: None,
+    };
+    serde_json::to_string(&wire).map_err(|e| CliError::Transport(format!("serialize request: {e}")))
 }
 
 /// Quote an argument according to Windows `CommandLineToArgvW` rules.

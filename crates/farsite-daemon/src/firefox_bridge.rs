@@ -1,6 +1,7 @@
 //! Bridge routing daemon IPC commands to real Firefox (`farsite-bidi::FirefoxTab`)
 //! when `--engine firefox` is active, reusing the exact same semantic, paint, and policy crates.
 
+use crate::daemon::LaunchConfig;
 use crate::external_bridge::{
     check_open_preconditions, load_optional_storage_state, resolve_open_profile, tab_list_entries,
 };
@@ -14,137 +15,85 @@ use farsite_proto::{
 };
 use farsite_semantic::SemanticOptions;
 use serde_json::json;
-use std::path::PathBuf;
 use std::time::Duration;
+use tokio::sync::Mutex;
 
 #[derive(Default)]
 pub struct FirefoxHost {
     process: Option<FirefoxProcess>,
-    headed: bool,
-    fake_audio: bool,
-    proxy_server: Option<String>,
-    proxy_bypass: Vec<String>,
-    ignore_https_errors: bool,
-    profile_dir: Option<PathBuf>,
+    pub(crate) config: LaunchConfig,
 }
 
 impl FirefoxHost {
-    #[allow(clippy::too_many_arguments)]
-    pub async fn connect_or_launch(
+    pub(crate) fn new(config: LaunchConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
+    }
+
+    pub async fn connection(
         &mut self,
         session: &mut Session,
-        connect: Option<&str>,
-        profile_dir: Option<&str>,
         viewport: (u32, u32),
-        headed: bool,
-        fake_audio: bool,
-        proxy_server: Option<&str>,
-        proxy_bypass: &[String],
-        ignore_https_errors: bool,
     ) -> Result<BidiConnection, ActionDiagnostic> {
-        if let Some(endpoint) = connect {
-            if let Some((saved, bidi)) = &session.firefox_external
+        if let Some(endpoint) = self.config.connect.as_deref() {
+            if let Some((saved, connection)) = &session.firefox_external
                 && saved == endpoint
+                && !matches!(
+                    connection
+                        .send_with_timeout("session.status", json!({}), Duration::from_secs(1))
+                        .await,
+                    Err(farsite_bidi::BidiError::Closed | farsite_bidi::BidiError::WebSocket(_))
+                )
             {
-                return Ok(bidi.clone());
+                return Ok(connection.clone());
             }
-            let bidi = BidiConnection::connect(endpoint)
+            let connection = BidiConnection::connect(endpoint)
                 .await
                 .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-            session.firefox_external = Some((endpoint.to_string(), bidi.clone()));
-            return Ok(bidi);
+            session.firefox_external = Some((endpoint.to_owned(), connection.clone()));
+            return Ok(connection);
         }
-        if let Some((_, bidi)) = &session.firefox_external {
-            return Ok(bidi.clone());
-        }
-        self.get_or_launch_with_profile(
-            profile_dir,
-            viewport,
-            headed,
-            fake_audio,
-            proxy_server,
-            proxy_bypass,
-            ignore_https_errors,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn get_or_launch(
-        &mut self,
-        session: &Session,
-        viewport: (u32, u32),
-        headed: bool,
-        fake_audio: bool,
-        proxy_server: Option<&str>,
-        proxy_bypass: &[String],
-        ignore_https_errors: bool,
-    ) -> Result<BidiConnection, ActionDiagnostic> {
-        if let Some((_, bidi)) = &session.firefox_external {
-            return Ok(bidi.clone());
-        }
-        self.get_or_launch_with_profile(
-            None,
-            viewport,
-            headed,
-            fake_audio,
-            proxy_server,
-            proxy_bypass,
-            ignore_https_errors,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn get_or_launch_with_profile(
-        &mut self,
-        profile_dir: Option<&str>,
-        viewport: (u32, u32),
-        headed: bool,
-        fake_audio: bool,
-        proxy_server: Option<&str>,
-        proxy_bypass: &[String],
-        ignore_https_errors: bool,
-    ) -> Result<BidiConnection, ActionDiagnostic> {
-        let norm_profile = profile_dir.map(farsite_proto::normalize_os_path);
-        let proxy_changed = proxy_server.is_some() && proxy_server != self.proxy_server.as_deref();
-        let tls_changed = ignore_https_errors && !self.ignore_https_errors;
-        let profile_changed = norm_profile.is_some() && norm_profile != self.profile_dir;
-        if self.process.is_none()
-            || (headed && !self.headed)
-            || (fake_audio && !self.fake_audio)
-            || proxy_changed
-            || tls_changed
-            || profile_changed
+        session.firefox_external = None;
+        if let Some(proc) = &self.process
+            && matches!(
+                proc.bidi()
+                    .send_with_timeout("session.status", json!({}), Duration::from_secs(1))
+                    .await,
+                Err(farsite_bidi::BidiError::Closed | farsite_bidi::BidiError::WebSocket(_))
+            )
         {
-            if let Some(old) = self.process.take() {
-                old.close().await;
-            }
-            let proc = FirefoxProcess::launch(FirefoxLaunchOptions {
-                headed,
-                viewport,
-                fake_audio,
-                proxy_server: proxy_server.map(ToString::to_string),
-                proxy_bypass: proxy_bypass.to_vec(),
-                ignore_https_errors,
-                profile_dir: norm_profile.clone(),
-                ..FirefoxLaunchOptions::default()
-            })
-            .await
-            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-            self.headed = headed;
-            self.fake_audio = fake_audio;
-            self.proxy_server = proxy_server.map(ToString::to_string);
-            self.proxy_bypass = proxy_bypass.to_vec();
-            self.ignore_https_errors = ignore_https_errors;
-            self.profile_dir = norm_profile;
-            self.process = Some(proc);
+            self.shutdown().await;
         }
-        Ok(self.process.as_ref().expect("firefox launched").bidi().clone())
+        if self.process.is_none() {
+            let config = &self.config;
+            let launch_opts = FirefoxLaunchOptions {
+                headed: config.headed,
+                viewport,
+                fake_audio: config.fake_audio.is_some(),
+                proxy_server: config.proxy.clone(),
+                proxy_bypass: config.proxy_bypass.clone(),
+                ignore_https_errors: config.ignore_https_errors,
+                profile_dir: config.profile_dir.clone(),
+                ..FirefoxLaunchOptions::default()
+            };
+            self.process = Some(
+                FirefoxProcess::launch(launch_opts)
+                    .await
+                    .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?,
+            );
+        }
+        Ok(self
+            .process
+            .as_ref()
+            .expect("firefox launched")
+            .bidi()
+            .clone())
     }
 
     pub fn has_persistent_profile(&self) -> bool {
-        self.profile_dir.is_some()
+        self.config.profile_dir.is_some()
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -152,6 +101,9 @@ impl FirefoxHost {
     }
 
     pub fn profile_dir(&self) -> Option<String> {
+        if self.has_persistent_profile() {
+            return None;
+        }
         self.process
             .as_ref()
             .map(|p| p.profile_dir().display().to_string())
@@ -164,9 +116,6 @@ impl FirefoxHost {
     pub async fn shutdown(&mut self) -> bool {
         if let Some(proc) = self.process.take() {
             proc.close().await;
-            self.headed = false;
-            self.fake_audio = false;
-            self.profile_dir = None;
             return true;
         }
         false
@@ -174,7 +123,7 @@ impl FirefoxHost {
 }
 
 pub async fn handle_firefox_request(
-    host: &mut FirefoxHost,
+    host: &Mutex<FirefoxHost>,
     session: &mut Session,
     req: IpcRequest,
     default_viewport: (u32, u32),
@@ -194,20 +143,7 @@ pub async fn handle_firefox_request(
             }
             let (resolved, open_vp, has_override) =
                 resolve_open_profile(&req.options, default_viewport);
-            let bidi = match host
-                .connect_or_launch(
-                    session,
-                    req.options.connect.as_deref(),
-                    req.options.profile_dir.as_deref(),
-                    open_vp,
-                    headed,
-                    req.options.fake_audio.is_some(),
-                    req.options.proxy.as_deref(),
-                    &req.options.proxy_bypass,
-                    req.options.ignore_https_errors,
-                )
-                .await
-            {
+            let bidi = match host.lock().await.connection(session, open_vp).await {
                 Ok(b) => b,
                 Err(d) => return IpcResponse::Error { diagnostic: d },
             };
@@ -215,6 +151,8 @@ pub async fn handle_firefox_request(
                 load_optional_storage_state(req.options.state_path.as_deref());
             let tab_id = session.alloc_tab_id();
             let extra_headers = merged_tab_extra_headers(&session.net, &url);
+            let use_default_ctx =
+                session.firefox_external.is_some() || host.lock().await.has_persistent_profile();
             match FirefoxTab::open_with_options(
                 bidi,
                 tab_id,
@@ -224,7 +162,7 @@ pub async fn handle_firefox_request(
                 session.net.policy(),
                 session.net.mocks(),
                 initial_storage.as_ref(),
-                session.firefox_external.is_some() || host.has_persistent_profile(),
+                use_default_ctx,
                 &session.init_scripts,
                 &extra_headers,
             )
@@ -282,10 +220,15 @@ pub async fn handle_firefox_request(
             let tabs = tab_list_entries(
                 "firefox",
                 session.active_firefox_tab,
-                session
-                    .firefox_tabs
-                    .values()
-                    .map(|t| (t.id, t.url().to_string(), t.title().to_string(), t.generation(), t.attached)),
+                session.firefox_tabs.values().map(|t| {
+                    (
+                        t.id,
+                        t.url().to_string(),
+                        t.title().to_string(),
+                        t.generation(),
+                        t.attached,
+                    )
+                }),
             );
             IpcResponse::Json {
                 value: json!({ "session": session.id, "tabs": tabs }),
@@ -340,15 +283,9 @@ pub async fn handle_firefox_request(
                     url
                 };
                 let bidi = match host
-                    .get_or_launch(
-                        session,
-                        default_viewport,
-                        false,
-                        req.options.fake_audio.is_some(),
-                        req.options.proxy.as_deref(),
-                        &req.options.proxy_bypass,
-                        req.options.ignore_https_errors,
-                    )
+                    .lock()
+                    .await
+                    .connection(session, default_viewport)
                     .await
                 {
                     Ok(b) => b,
@@ -356,6 +293,8 @@ pub async fn handle_firefox_request(
                 };
                 let tab_id = session.alloc_tab_id();
                 let extra_headers = merged_tab_extra_headers(&session.net, &target_url);
+                let use_default_ctx = session.firefox_external.is_some()
+                    || host.lock().await.has_persistent_profile();
                 match FirefoxTab::open_with_options(
                     bidi,
                     tab_id,
@@ -365,7 +304,7 @@ pub async fn handle_firefox_request(
                     session.net.policy(),
                     session.net.mocks(),
                     None,
-                    session.firefox_external.is_some() || host.has_persistent_profile(),
+                    use_default_ctx,
                     &session.init_scripts,
                     &extra_headers,
                 )
@@ -462,7 +401,9 @@ pub async fn handle_firefox_request(
                 .map(|t| t.url().to_string())
                 .unwrap_or_else(|_| "about:blank".into());
             let bidi = match host
-                .get_or_launch(session, default_viewport, false, false, None, &[], false)
+                .lock()
+                .await
+                .connection(session, default_viewport)
                 .await
             {
                 Ok(b) => b,
@@ -470,7 +411,7 @@ pub async fn handle_firefox_request(
             };
             let tid = session.alloc_tab_id();
             let use_default_ctx =
-                session.firefox_external.is_some() || host.has_persistent_profile();
+                session.firefox_external.is_some() || host.lock().await.has_persistent_profile();
             let extra_headers = merged_tab_extra_headers(&session.net, &url);
             match FirefoxTab::open_with_options(
                 bidi,
@@ -524,7 +465,9 @@ pub async fn handle_firefox_request(
                 };
             };
             let bidi = match host
-                .get_or_launch(session, default_viewport, false, false, None, &[], false)
+                .lock()
+                .await
+                .connection(session, default_viewport)
                 .await
             {
                 Ok(b) => b,
@@ -532,7 +475,7 @@ pub async fn handle_firefox_request(
             };
             let tid = session.alloc_tab_id();
             let use_default_ctx =
-                session.firefox_external.is_some() || host.has_persistent_profile();
+                session.firefox_external.is_some() || host.lock().await.has_persistent_profile();
             let extra_headers = merged_tab_extra_headers(&session.net, &cp.url);
             match FirefoxTab::fork_from_checkpoint_with_options(
                 bidi,
@@ -575,7 +518,9 @@ pub async fn handle_firefox_request(
                 };
             };
             let bidi = match host
-                .get_or_launch(session, default_viewport, false, false, None, &[], false)
+                .lock()
+                .await
+                .connection(session, default_viewport)
                 .await
             {
                 Ok(b) => b,
@@ -583,7 +528,7 @@ pub async fn handle_firefox_request(
             };
             let tid = session.alloc_tab_id();
             let use_default_ctx =
-                session.firefox_external.is_some() || host.has_persistent_profile();
+                session.firefox_external.is_some() || host.lock().await.has_persistent_profile();
             let extra_headers = merged_tab_extra_headers(&session.net, &cp.url);
             match FirefoxTab::fork_from_checkpoint_with_options(
                 bidi,
@@ -624,10 +569,12 @@ fn active_ff_ref(session: &Session) -> Result<&FirefoxTab, ActionDiagnostic> {
             "no open Firefox tab in session; run `farsite --engine firefox open <url>` first",
         )
     })?;
-    session
-        .firefox_tabs
-        .get(&tid)
-        .ok_or_else(|| diag_err(DiagnosticCode::Detached, format!("Firefox tab {tid} not found")))
+    session.firefox_tabs.get(&tid).ok_or_else(|| {
+        diag_err(
+            DiagnosticCode::Detached,
+            format!("Firefox tab {tid} not found"),
+        )
+    })
 }
 
 fn diag_err(code: DiagnosticCode, message: impl Into<String>) -> ActionDiagnostic {
