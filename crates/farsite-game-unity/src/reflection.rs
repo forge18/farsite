@@ -10,7 +10,8 @@
 use crate::client::{SdbClient, SdbSession, SdbWireValue};
 use farsite_game_adapter::EntityIdTable;
 use farsite_game_proto::{
-    CameraState, ClockOp, DebugDrawMode, InputEvent, Quat, Transform3D, Vec3, WorldEntity,
+    CameraState, ClockOp, DebugDrawMode, InputEvent, Quat, Transform3D, UiActionOp, UiNode,
+    UiState, Vec3, WorldEntity,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -23,6 +24,7 @@ pub struct NativeUnitySnapshot {
     pub scene_name: String,
     pub time_scale: f32,
     pub entities: Vec<WorldEntity>,
+    pub ui_nodes: Vec<UiNode>,
     pub camera: Option<CameraState>,
     /// Live Mono `ObjectId`s for each entity key (`"go:<instanceId>"`).
     pub object_ids: HashMap<String, u32>,
@@ -58,17 +60,26 @@ struct ResolvedUnityApi {
     cam_get_pixel_w: Option<u32>,
     cam_get_pixel_h: Option<u32>,
     cam_get_transform: Option<u32>,
-    // Time / GL / EditorApplication
+    // Time / GL / EditorApplication / ScreenCapture
     time_get_scale: Option<u32>,
     time_set_scale: Option<u32>,
     gl_set_wireframe: Option<u32>,
     editor_step: Option<u32>,
+    screen_capture_shot: Option<u32>,
+    shot_seq: u64,
     // UnityEngine.InputSystem (optional package, Unity 2022.3 LTS / Unity 6)
     input_add_device: Option<u32>,
     input_queue_gamepad_state: Option<u32>,
+    input_queue_mouse_state: Option<u32>,
+    input_queue_text_event: Option<u32>,
     gamepad_state_type_id: Option<u32>,
+    mouse_state_type_id: Option<u32>,
     vector2_type_id: Option<u32>,
     virtual_gamepad_obj_id: Option<u32>,
+    virtual_mouse_obj_id: Option<u32>,
+    virtual_keyboard_obj_id: Option<u32>,
+    mouse_pos: (f32, f32),
+    mouse_buttons: u16,
     pad_buttons: u32,
     pad_lx: f32,
     pad_ly: f32,
@@ -151,21 +162,32 @@ impl UnityNativeReflection {
         if let Ok(Some(t)) = sess.find_type("UnityEditor.EditorApplication").await {
             self.api.editor_step = sess.find_method(t, "Step", 0).await.ok().flatten();
         }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.ScreenCapture").await {
+            self.api.screen_capture_shot = sess.find_method(t, "CaptureScreenshot", 1).await.ok().flatten();
+        }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.InputSystem.InputSystem").await {
             // `InputSystem.AddDevice(string layout, string name = null, string variants = null)` has 3 IL params.
             self.api.input_add_device = sess.find_method(t, "AddDevice", 3).await.ok().flatten();
-            if let Ok(Some(gs_ty)) = sess
-                .find_type("UnityEngine.InputSystem.LowLevel.GamepadState")
-                .await
-                && let Ok(Some(v2_ty)) = sess.find_type("UnityEngine.Vector2").await
-            {
-                self.api.gamepad_state_type_id = Some(gs_ty);
+            self.api.input_queue_text_event = sess.find_method(t, "QueueTextEvent", 3).await.ok().flatten();
+            if let Ok(Some(v2_ty)) = sess.find_type("UnityEngine.Vector2").await {
                 self.api.vector2_type_id = Some(v2_ty);
-                // Inflate `InputSystem.QueueStateEvent<GamepadState>(InputDevice, GamepadState, double)`.
-                if let Ok(Some(gen_mid)) = sess.find_generic_method(t, "QueueStateEvent", 3, 1).await
-                    && let Ok(inst_mid) = sess.method_make_generic(gen_mid, &[gs_ty]).await
-                {
-                    self.api.input_queue_gamepad_state = Some(inst_mid);
+                if let Ok(Some(gen_mid)) = sess.find_generic_method(t, "QueueStateEvent", 3, 1).await {
+                    if let Ok(Some(gs_ty)) = sess
+                        .find_type("UnityEngine.InputSystem.LowLevel.GamepadState")
+                        .await
+                        && let Ok(inst_mid) = sess.method_make_generic(gen_mid, &[gs_ty]).await
+                    {
+                        self.api.gamepad_state_type_id = Some(gs_ty);
+                        self.api.input_queue_gamepad_state = Some(inst_mid);
+                    }
+                    if let Ok(Some(ms_ty)) = sess
+                        .find_type("UnityEngine.InputSystem.LowLevel.MouseState")
+                        .await
+                        && let Ok(inst_mid) = sess.method_make_generic(gen_mid, &[ms_ty]).await
+                    {
+                        self.api.mouse_state_type_id = Some(ms_ty);
+                        self.api.input_queue_mouse_state = Some(inst_mid);
+                    }
                 }
             }
         }
@@ -224,6 +246,7 @@ impl UnityNativeReflection {
         };
 
         let mut entities = Vec::new();
+        let mut ui_nodes = Vec::new();
         let mut object_ids = HashMap::new();
         let mut component_ids = HashMap::new();
 
@@ -246,6 +269,7 @@ impl UnityNativeReflection {
                         "",
                         0,
                         &mut entities,
+                        &mut ui_nodes,
                         &mut object_ids,
                         &mut component_ids,
                     )
@@ -260,6 +284,7 @@ impl UnityNativeReflection {
             scene_name,
             time_scale,
             entities,
+            ui_nodes,
             camera,
             object_ids,
             component_ids,
@@ -276,6 +301,7 @@ impl UnityNativeReflection {
         parent_path: &str,
         depth: usize,
         out_entities: &mut Vec<WorldEntity>,
+        out_ui_nodes: &mut Vec<UiNode>,
         out_obj_ids: &mut HashMap<String, u32>,
         out_comp_ids: &mut HashMap<String, Vec<u32>>,
     ) {
@@ -424,6 +450,23 @@ impl UnityNativeReflection {
 
         out_obj_ids.insert(key.clone(), go_obj_id);
         out_comp_ids.insert(key, comp_objs);
+        if let Some((role, actions)) = classify_unity_ui_component(&comp_names) {
+            let mut states = Vec::new();
+            if active {
+                states.push(UiState::Visible);
+                states.push(UiState::Enabled);
+            }
+            out_ui_nodes.push(UiNode {
+                id: entity_id,
+                parent_id,
+                role: role.to_string(),
+                name: Some(name.clone()),
+                value: None,
+                rect: None,
+                states,
+                actions,
+            });
+        }
         out_entities.push(WorldEntity {
             id: entity_id,
             parent_id,
@@ -449,6 +492,7 @@ impl UnityNativeReflection {
                 &path,
                 depth + 1,
                 out_entities,
+                out_ui_nodes,
                 out_obj_ids,
                 out_comp_ids,
             ))
@@ -622,6 +666,70 @@ impl UnityNativeReflection {
         res
     }
 
+    /// Perform a UI action (`click`, `focus`, `set_value`) on a Unity UGUI component over stock Mono SDB.
+    pub async fn invoke_ui_action(
+        &mut self,
+        sdb: &SdbClient,
+        entity_key: &str,
+        op: &UiActionOp,
+    ) -> Result<bool, String> {
+        let Some(comps) = self.component_ids.get(entity_key).cloned() else {
+            return Ok(false);
+        };
+        let mut sess = sdb.lock_session().await;
+        let res = async {
+            self.ensure_api(&mut sess).await?;
+            for obj_id in comps {
+                let Ok(tid) = sess.object_get_type(obj_id).await else {
+                    continue;
+                };
+                match op {
+                    UiActionOp::Click => {
+                        if let Ok(Some(mid)) = sess.find_method(tid, "get_onClick", 0).await
+                            && let Ok(evt_val) =
+                                sess.invoke_method(mid, &SdbWireValue::ObjectId(obj_id), &[]).await
+                            && let Some(evt_oid) = evt_val.as_object_id()
+                            && let Ok(evt_tid) = sess.object_get_type(evt_oid).await
+                            && let Ok(Some(inv_mid)) = sess.find_method(evt_tid, "Invoke", 0).await
+                        {
+                            let _ = sess
+                                .invoke_method(inv_mid, &SdbWireValue::ObjectId(evt_oid), &[])
+                                .await?;
+                            return Ok(true);
+                        }
+                    }
+                    UiActionOp::Focus => {
+                        if let Ok(Some(mid)) = sess.find_method(tid, "Select", 0).await {
+                            let _ = sess
+                                .invoke_method(mid, &SdbWireValue::ObjectId(obj_id), &[])
+                                .await?;
+                            return Ok(true);
+                        }
+                    }
+                    UiActionOp::SetValue { value } => {
+                        if let Ok(Some(mid)) = sess.find_method(tid, "set_text", 1).await {
+                            let sid = sess
+                                .domain_create_string(self.api.root_domain, value)
+                                .await?;
+                            let _ = sess
+                                .invoke_method(
+                                    mid,
+                                    &SdbWireValue::ObjectId(obj_id),
+                                    &[SdbWireValue::StringId(sid)],
+                                )
+                                .await?;
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            Ok(false)
+        }
+        .await;
+        sess.resume().await;
+        res
+    }
+
     /// Invoke a static or instance method by name on an entity key or fully-qualified type name.
     pub async fn invoke_member(
         &mut self,
@@ -769,6 +877,249 @@ impl UnityNativeReflection {
                 ClockOp::Status => {}
             }
             Ok(())
+        }
+        .await;
+        sess.resume().await;
+        res
+    }
+
+    /// Capture a frame PNG directly via `UnityEngine.ScreenCapture.CaptureScreenshot(path)`
+    /// over stock Mono SDB (zero OS Screen Recording permissions).
+    pub async fn capture_screenshot_png(&mut self, sdb: &SdbClient) -> Result<Option<Vec<u8>>, String> {
+        self.api.shot_seq = self.api.shot_seq.wrapping_add(1);
+        let out_path = std::env::temp_dir().join(format!(
+            "farsite_unity_shot_{}_{}.png",
+            std::process::id(),
+            self.api.shot_seq
+        ));
+        let _ = std::fs::remove_file(&out_path);
+        let path_str = out_path.to_string_lossy().to_string();
+
+        let invoked = {
+            let mut sess = sdb.lock_session().await;
+            let res: Result<bool, String> = async {
+                self.ensure_api(&mut sess).await?;
+                let Some(mid) = self.api.screen_capture_shot else {
+                    return Ok(false);
+                };
+                let sid = sess
+                    .domain_create_string(self.api.root_domain, &path_str)
+                    .await?;
+                let _ = sess
+                    .invoke_method(mid, &SdbWireValue::Null, &[SdbWireValue::StringId(sid)])
+                    .await?;
+                Ok(true)
+            }
+            .await;
+            sess.resume().await;
+            res?
+        };
+        if !invoked {
+            return Ok(None);
+        }
+
+        // `ScreenCapture.CaptureScreenshot` writes asynchronously at end of frame.
+        for _ in 0..50 {
+            if let Ok(bytes) = std::fs::read(&out_path)
+                && bytes.len() > 24
+                && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            {
+                let _ = std::fs::remove_file(&out_path);
+                return Ok(Some(bytes));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        let _ = std::fs::remove_file(&out_path);
+        Ok(None)
+    }
+
+    /// Inject keyboard, mouse, or gamepad input via `UnityEngine.InputSystem` over stock Mono SDB.
+    pub async fn send_input_event(
+        &mut self,
+        sdb: &SdbClient,
+        event: &InputEvent,
+    ) -> Result<bool, String> {
+        match event {
+            InputEvent::GamepadButton { .. } | InputEvent::GamepadAxis { .. } => {
+                self.send_gamepad_input(sdb, event).await
+            }
+            InputEvent::MouseClick { x, y, button } => {
+                let mask = match button.trim().to_ascii_lowercase().as_str() {
+                    "right" | "r" | "secondary" => 2u16,
+                    "middle" | "m" | "wheel" => 4u16,
+                    _ => 1u16,
+                };
+                let (lx, ly) = self.api.mouse_pos;
+                self.api.mouse_pos = (*x, *y);
+                self.api.mouse_buttons |= mask;
+                let ok = self
+                    .flush_mouse_state(sdb, (*x - lx, *y - ly), (0.0, 0.0), 1)
+                    .await?;
+                if !ok {
+                    self.api.mouse_buttons &= !mask;
+                    return Ok(false);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                self.api.mouse_buttons &= !mask;
+                let _ = self.flush_mouse_state(sdb, (0.0, 0.0), (0.0, 0.0), 0).await;
+                Ok(true)
+            }
+            InputEvent::MouseDelta { dx, dy } => {
+                let (lx, ly) = self.api.mouse_pos;
+                self.api.mouse_pos = (lx + dx, ly + dy);
+                self.flush_mouse_state(sdb, (*dx, *dy), (0.0, 0.0), 0).await
+            }
+            InputEvent::KeyPress { key, .. } => {
+                let trimmed = key.trim();
+                let ch = if trimmed.len() == 1 {
+                    trimmed.chars().next()
+                } else if trimmed.eq_ignore_ascii_case("space") {
+                    Some(' ')
+                } else if trimmed.eq_ignore_ascii_case("enter")
+                    || trimmed.eq_ignore_ascii_case("return")
+                {
+                    Some('\n')
+                } else {
+                    None
+                };
+                if let Some(c) = ch {
+                    self.queue_keyboard_char(sdb, c).await
+                } else {
+                    Ok(false)
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn flush_mouse_state(
+        &mut self,
+        sdb: &SdbClient,
+        delta: (f32, f32),
+        scroll: (f32, f32),
+        click_count: u16,
+    ) -> Result<bool, String> {
+        let mut sess = sdb.lock_session().await;
+        let res = async {
+            self.ensure_api(&mut sess).await?;
+            let (Some(m_add), Some(m_queue), Some(ms_ty), Some(v2_ty)) = (
+                self.api.input_add_device,
+                self.api.input_queue_mouse_state,
+                self.api.mouse_state_type_id,
+                self.api.vector2_type_id,
+            ) else {
+                return Ok(false);
+            };
+            let mouse_id = if let Some(id) = self.api.virtual_mouse_obj_id {
+                id
+            } else {
+                let layout_str = sess.domain_create_string(self.api.root_domain, "Mouse").await?;
+                let dev = sess
+                    .invoke_method(
+                        m_add,
+                        &SdbWireValue::Null,
+                        &[
+                            SdbWireValue::StringId(layout_str),
+                            SdbWireValue::Null,
+                            SdbWireValue::Null,
+                        ],
+                    )
+                    .await?;
+                let Some(id) = dev.as_object_id() else {
+                    return Ok(false);
+                };
+                self.api.virtual_mouse_obj_id = Some(id);
+                id
+            };
+            let ms_val = SdbWireValue::ValueType {
+                is_enum: false,
+                klass: ms_ty,
+                fields: vec![
+                    SdbWireValue::ValueType {
+                        is_enum: false,
+                        klass: v2_ty,
+                        fields: vec![
+                            SdbWireValue::F32(self.api.mouse_pos.0),
+                            SdbWireValue::F32(self.api.mouse_pos.1),
+                        ],
+                    },
+                    SdbWireValue::ValueType {
+                        is_enum: false,
+                        klass: v2_ty,
+                        fields: vec![SdbWireValue::F32(delta.0), SdbWireValue::F32(delta.1)],
+                    },
+                    SdbWireValue::ValueType {
+                        is_enum: false,
+                        klass: v2_ty,
+                        fields: vec![SdbWireValue::F32(scroll.0), SdbWireValue::F32(scroll.1)],
+                    },
+                    SdbWireValue::I32(i32::from(self.api.mouse_buttons)),
+                    SdbWireValue::I32(0),
+                    SdbWireValue::I32(i32::from(click_count)),
+                ],
+            };
+            let _ = sess
+                .invoke_method(
+                    m_queue,
+                    &SdbWireValue::Null,
+                    &[
+                        SdbWireValue::ObjectId(mouse_id),
+                        ms_val,
+                        SdbWireValue::F64(-1.0),
+                    ],
+                )
+                .await?;
+            Ok(true)
+        }
+        .await;
+        sess.resume().await;
+        res
+    }
+
+    async fn queue_keyboard_char(&mut self, sdb: &SdbClient, ch: char) -> Result<bool, String> {
+        let mut sess = sdb.lock_session().await;
+        let res = async {
+            self.ensure_api(&mut sess).await?;
+            let (Some(m_add), Some(m_text)) =
+                (self.api.input_add_device, self.api.input_queue_text_event)
+            else {
+                return Ok(false);
+            };
+            let kb_id = if let Some(id) = self.api.virtual_keyboard_obj_id {
+                id
+            } else {
+                let layout_str = sess
+                    .domain_create_string(self.api.root_domain, "Keyboard")
+                    .await?;
+                let dev = sess
+                    .invoke_method(
+                        m_add,
+                        &SdbWireValue::Null,
+                        &[
+                            SdbWireValue::StringId(layout_str),
+                            SdbWireValue::Null,
+                            SdbWireValue::Null,
+                        ],
+                    )
+                    .await?;
+                let Some(id) = dev.as_object_id() else {
+                    return Ok(false);
+                };
+                self.api.virtual_keyboard_obj_id = Some(id);
+                id
+            };
+            let _ = sess
+                .invoke_method(
+                    m_text,
+                    &SdbWireValue::Null,
+                    &[
+                        SdbWireValue::ObjectId(kb_id),
+                        SdbWireValue::I32(ch as i32),
+                        SdbWireValue::F64(-1.0),
+                    ],
+                )
+                .await?;
+            Ok(true)
         }
         .await;
         sess.resume().await;
@@ -1067,4 +1418,24 @@ fn unity_gamepad_button_bit(lower: &str) -> Option<u32> {
         "select" | "back" | "view" | "share" => Some(1 << 13),
         _ => None,
     }
+}
+
+fn classify_unity_ui_component(components: &[String]) -> Option<(&'static str, Vec<String>)> {
+    for c in components {
+        match c.as_str() {
+            "Button" => return Some(("button", vec!["click".into(), "focus".into()])),
+            "Toggle" => return Some(("checkbox", vec!["click".into(), "focus".into()])),
+            "InputField" | "TMP_InputField" => {
+                return Some(("textbox", vec!["focus".into(), "set_value".into()]));
+            }
+            "Slider" | "Scrollbar" => return Some(("slider", vec!["focus".into()])),
+            "Dropdown" | "TMP_Dropdown" => {
+                return Some(("combobox", vec!["click".into(), "focus".into()]));
+            }
+            "Text" | "TextMeshProUGUI" => return Some(("label", vec![])),
+            "UIDocument" => return Some(("panel", vec!["focus".into()])),
+            _ => {}
+        }
+    }
+    None
 }

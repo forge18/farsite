@@ -381,7 +381,10 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
             Some(DaemonSubcommand::Stop) => GameIpcCommand::DaemonStop,
             None => return Err(CliError::Usage("daemon server mode is handled directly".into())),
         },
-        GameCommand::Batch { .. } | GameCommand::Skill { .. } => {
+        GameCommand::Batch { .. }
+        | GameCommand::Skill { .. }
+        | GameCommand::Doctor { .. }
+        | GameCommand::Setup { .. } => {
             return Err(CliError::Usage("command is handled directly by CLI".into()));
         }
     };

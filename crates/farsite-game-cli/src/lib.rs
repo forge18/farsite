@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod convert;
 pub mod format;
+pub mod setup;
 pub mod transport;
 
 pub use commands::{GameCli, GameCommand};
@@ -44,6 +45,19 @@ pub fn run_with_transport<T: GameDaemonTransport>(
             output: SKILL_MD.to_string(),
             exit_code: 0,
         }),
+        GameCommand::Doctor { project } => {
+            let (output, exit_code) = setup::run_doctor(project.as_deref(), cli.json);
+            Ok(CliOutcome { output, exit_code })
+        }
+        GameCommand::Setup {
+            project,
+            open,
+            non_interactive,
+        } => {
+            let (output, exit_code) =
+                setup::run_setup(project.as_deref(), *open, *non_interactive, cli.json);
+            Ok(CliOutcome { output, exit_code })
+        }
         GameCommand::Batch { file } => run_batch(cli, file.as_deref(), transport),
         _ => {
             let req = cli_to_request(cli)?;

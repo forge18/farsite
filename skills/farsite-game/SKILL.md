@@ -9,8 +9,10 @@ description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot
 
 ## Core Agent Loop (Minimal Tokens)
 
-1. **Attach or launch a dev target** -> receives a compact dual-tree `WorldMap` (UI summary + spatial entity clusters + wiring health):
+1. **Check host permissions / engine setup or attach to a dev target** -> receives a compact dual-tree `WorldMap` (UI summary + spatial entity clusters + wiring health):
    ```bash
+   farsite-game doctor --project ./my-game
+   farsite-game setup --open
    farsite-game targets
    farsite-game launch ./my-game --engine godot
    farsite-game attach mock-1 --session playtest

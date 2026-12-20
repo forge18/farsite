@@ -409,6 +409,7 @@ impl EngineAdapter for UnityAdapter {
                         }
                     }
                     self.entities = next_entities;
+                    self.ui_nodes = snap.ui_nodes;
                     self.camera = snap.camera;
                 }
             } else if let Some(ref sdb) = self.sdb {
@@ -636,13 +637,10 @@ impl EngineAdapter for UnityAdapter {
     fn send_input(&mut self, event: &InputEvent) -> AdapterFuture<'_, AdapterResult<()>> {
         let event = event.clone();
         Box::pin(async move {
-            if matches!(
-                event,
-                InputEvent::GamepadButton { .. } | InputEvent::GamepadAxis { .. }
-            ) && let Some(ref sdb) = self.sdb
+            if let Some(ref sdb) = self.sdb
                 && matches!(sdb.wire_format(), SdbWireFormat::NativeBinary { .. })
             {
-                match self.native_refl.send_gamepad_input(sdb, &event).await {
+                match self.native_refl.send_input_event(sdb, &event).await {
                     Ok(true) => return Ok(AdapterDispatch::Handled(())),
                     Ok(false) => return Ok(AdapterDispatch::UseCoreDefault),
                     Err(e) => return Err(diag(DiagnosticCode::EngineError, e)),
@@ -675,7 +673,12 @@ impl EngineAdapter for UnityAdapter {
             };
             let sdb = self.require_sdb()?;
             if matches!(sdb.wire_format(), SdbWireFormat::NativeBinary { .. }) {
-                return Ok(AdapterDispatch::UseCoreDefault);
+                let sdb = self.sdb.as_ref().unwrap();
+                match self.native_refl.invoke_ui_action(sdb, &key, &op).await {
+                    Ok(true) => return Ok(AdapterDispatch::Handled(())),
+                    Ok(false) => return Ok(AdapterDispatch::UseCoreDefault),
+                    Err(e) => return Err(diag(DiagnosticCode::EngineError, e)),
+                }
             }
             let (method, args) = match op {
                 UiActionOp::Click => ("Click", json!([])),
@@ -692,20 +695,30 @@ impl EngineAdapter for UnityAdapter {
 
     fn capture_frame(&mut self) -> AdapterFuture<'_, AdapterResult<FrameCapture>> {
         Box::pin(async move {
-            if let Ok(sdb) = self.require_sdb()
-                && matches!(sdb.wire_format(), SdbWireFormat::JsonBridge)
-                && let Ok(val) = sdb
+            if let Some(ref sdb) = self.sdb {
+                if matches!(sdb.wire_format(), SdbWireFormat::NativeBinary { .. }) {
+                    if let Ok(Some(raw)) = self.native_refl.capture_screenshot_png(sdb).await
+                        && let Ok(frame) = decode_image_to_frame(&raw)
+                    {
+                        return Ok(AdapterDispatch::Handled(FrameCapture::Rgba {
+                            width: frame.width,
+                            height: frame.height,
+                            bytes: frame.rgba,
+                        }));
+                    }
+                } else if let Ok(val) = sdb
                     .invoke_suspended("UnityEngine.ScreenCapture", "CaptureScreenshotAsPngPath", &json!([]))
                     .await
-                && let Some(path) = val.as_str().or_else(|| val.get("path").and_then(Value::as_str))
-                && let Ok(raw) = std::fs::read(path)
-                && let Ok(frame) = decode_image_to_frame(&raw)
-            {
-                return Ok(AdapterDispatch::Handled(FrameCapture::Rgba {
-                    width: frame.width,
-                    height: frame.height,
-                    bytes: frame.rgba,
-                }));
+                    && let Some(path) = val.as_str().or_else(|| val.get("path").and_then(Value::as_str))
+                    && let Ok(raw) = std::fs::read(path)
+                    && let Ok(frame) = decode_image_to_frame(&raw)
+                {
+                    return Ok(AdapterDispatch::Handled(FrameCapture::Rgba {
+                        width: frame.width,
+                        height: frame.height,
+                        bytes: frame.rgba,
+                    }));
+                }
             }
             Ok(AdapterDispatch::UseCoreDefault)
         })
