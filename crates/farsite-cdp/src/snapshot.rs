@@ -303,8 +303,13 @@ pub(crate) async fn collect_page_snapshot_with_routes(
     next_idx: &mut u64,
 ) -> Result<(PageSnapshot, Vec<FrameRoute>), CdpError> {
     let main = FrameRoute::main(main_session_id);
-    ensure_preload_installed(cdp, main_session_id).await?;
-    let mut main_payload = eval_frame_snapshot(cdp, &main, 0.0, 0.0, generation).await?;
+    let mut main_payload = match eval_frame_snapshot(cdp, &main, 0.0, 0.0, generation).await {
+        Ok(payload) => payload,
+        Err(_) => {
+            ensure_preload_installed(cdp, main_session_id).await?;
+            eval_frame_snapshot(cdp, &main, 0.0, 0.0, generation).await?
+        }
+    };
     let tree = cdp
         .send(Some(main_session_id), "Page.getFrameTree", json!({}))
         .await?;
