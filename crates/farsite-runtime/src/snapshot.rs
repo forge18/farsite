@@ -228,7 +228,6 @@ pub fn match_iframe_offset(rects: &[IframeRect], child_url: &str) -> (f32, f32) 
     rects
         .iter()
         .find(|r| r.matches_url(child_url))
-        .or_else(|| rects.first())
         .map_or((0.0, 0.0), IframeRect::content_origin)
 }
 

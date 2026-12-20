@@ -11,29 +11,24 @@
     const pat = String(pattern || "");
     const val = String(value || "");
     if (!pat) return false;
-    if (!pat.includes("*")) return val === pat || val.endsWith(pat);
-    const parts = pat.split("*");
-    let rest = val;
-    for (let i = 0; i < parts.length; i++) {
-      const p = parts[i];
-      if (!p) continue;
-      if (i === parts.length - 1 && !pat.endsWith("*")) return rest.endsWith(p);
-      const pos = rest.indexOf(p);
-      if (pos < 0) return false;
-      rest = rest.slice(pos + p.length);
-    }
-    return true;
+    if (pat === "*") return true;
+    const escaped = pat.split(/(\*\*|\*)/).map(part => {
+      if (part === "**") return ".*";
+      if (part === "*") return "[^/]*";
+      return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }).join("");
+    return new RegExp("^(?:" + escaped + ")$").test(val);
   };
 
   globalThis.__farsiteJsonMergePatch = function (target, patch) {
     if (patch === null || typeof patch !== "object" || Array.isArray(patch)) return patch;
     const base =
       target && typeof target === "object" && !Array.isArray(target)
-        ? Object.assign({}, target)
+        ? { ...target }
         : {};
     for (const k of Object.keys(patch)) {
       if (patch[k] === null) delete base[k];
-      else base[k] = globalThis.__farsiteJsonMergePatch(base[k], patch[k]);
+      else Object.defineProperty(base, k, { value: globalThis.__farsiteJsonMergePatch(Object.prototype.hasOwnProperty.call(base, k) ? base[k] : undefined, patch[k]), enumerable: true, configurable: true, writable: true });
     }
     return base;
   };
@@ -69,6 +64,7 @@
       for (const fn of this._listeners[type] || []) fn.call(this, ev);
     }
     start() {
+      if (this._started) throw socketError("Recognition already started", "InvalidStateError");
       this._started = true;
       this._emit("start", { type: "start", target: this });
       while (speechQueue.length > 0 && this._started) {
@@ -82,11 +78,18 @@
       this._emit("end", { type: "end", target: this });
     }
     abort() {
-      this.stop();
+      if (!this._started) return;
+      this._started = false;
+      this._emit("error", { type: "error", error: "aborted", target: this });
+      this._emit("end", { type: "end", target: this });
     }
     _deliver(transcript, interim, confidence) {
-      const alt = { transcript: String(transcript), confidence: Number(confidence) };
-      const resItem = [alt];
+      if (interim && !this.interimResults) return;
+      const alternatives = Array.isArray(transcript) ? transcript : [transcript];
+      const resItem = alternatives.slice(0, Math.max(1, this.maxAlternatives)).map(item => ({
+        transcript: String(item?.transcript ?? item),
+        confidence: Number(item?.confidence ?? confidence),
+      }));
       resItem.isFinal = !interim;
       const results = [resItem];
       const ev = { type: "result", resultIndex: 0, results, target: this };
@@ -512,102 +515,152 @@
     return text;
   };
 
-  // --- 5. WebSocket & EventSource (SSE) interception, heartbeat coalescing & mocking ---
+  // --- 5. WebSocket & EventSource interception and mocking ---
   const wsConns = [];
   const wsMsgs = [];
   const wsMocks = [];
   let wsNextId = 1;
+  let wsNextSeq = 1;
+
+  function socketError(message, name) {
+    if (typeof DOMException === "function") return new DOMException(message, name);
+    const err = new Error(message);
+    err.name = name;
+    return err;
+  }
 
   function isHeartbeat(raw) {
-    const s = String(raw || "").trim();
-    if (s === "" || s === "ping" || s === "pong" || s === "2" || s === "3") return true;
+    const s = raw.trim().toLowerCase();
+    if (["ping", "pong", "2", "3", ""].includes(s)) return true;
     if (s.startsWith("{") && s.length < 120) {
       try {
         const o = JSON.parse(s);
-        const t = String(o.type || o.op || o.event || "").toLowerCase();
-        if (t === "ping" || t === "pong" || t === "heartbeat" || t === "keepalive") return true;
+        return ["ping", "pong", "heartbeat", "keepalive"].includes(String(o.type || o.op || o.event || "").toLowerCase());
       } catch (_) {}
     }
     return false;
   }
-  function decodePayload(raw) {
-    const s = String(raw || "").trim();
-    if (s.startsWith("{") || s.startsWith("[")) {
-      try { return JSON.parse(s); } catch (_) {}
-    }
-    return null;
-  }
+
   function wsMatchUrl(pat, url) {
     if (!pat) return false;
     if (pat.endsWith("*")) return url.includes(pat.slice(0, -1));
     return url === pat || url.includes(pat);
   }
-  function pushWsMsg(rec, dir, data) {
-    const text = typeof data === "string" ? data : String(data === undefined || data === null ? "" : data);
-    const hb = isHeartbeat(text);
-    if (hb) rec.heartbeats_coalesced++;
-    wsMsgs.push({
-      id: rec.id,
-      kind: rec.kind,
-      url: rec.url,
-      direction: dir,
-      data: text,
-      decoded: decodePayload(text),
-      is_heartbeat: hb,
-      ts_ms: Date.now(),
-    });
+
+  function encodeBytes(bytes) {
+    // Also works in the embedded JS engine, which need not supply btoa.
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 3) {
+      const bits = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
+      out += alphabet[bits >> 18] + alphabet[(bits >> 12) & 63] +
+        (i + 1 < bytes.length ? alphabet[(bits >> 6) & 63] : "=") +
+        (i + 2 < bytes.length ? alphabet[bits & 63] : "=");
+    }
+    return out;
+  }
+
+  function pushWsMsg(rec, direction, data, event) {
+    const row = {
+      id: rec.id, kind: rec.kind, url: rec.url, direction, seq: wsNextSeq++,
+      data: null, decoded: null, binary: false, is_heartbeat: false, ts_ms: Date.now(),
+    };
+    if (event && rec.kind === "sse") {
+      row.event = event.type;
+      row.lastEventId = event.lastEventId || "";
+    }
+    if (typeof data === "string") {
+      row.data = data;
+      row.is_heartbeat = isHeartbeat(data);
+      try { row.decoded = JSON.parse(data); } catch (_) {}
+    } else if (typeof ArrayBuffer !== "undefined" && (data instanceof ArrayBuffer || ArrayBuffer.isView(data))) {
+      const bytes = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : new Uint8Array(data);
+      row.binary = true;
+      row.data = { encoding: "base64", data: encodeBytes(bytes) };
+    } else if (typeof Blob !== "undefined" && data instanceof Blob) {
+      row.binary = true;
+      row.data = { encoding: "base64", data: null };
+      data.arrayBuffer().then(buffer => {
+        row.data.data = encodeBytes(new Uint8Array(buffer));
+      }, err => { row.data.error = String(err); });
+    } else {
+      row.data = String(data ?? "");
+    }
+    if (row.is_heartbeat) rec.heartbeats_coalesced++;
+    wsMsgs.push(row);
     if (wsMsgs.length > 400) wsMsgs.shift();
   }
-  function makeMessageEv(data) {
-    if (typeof MessageEvent === "function") {
-      return new MessageEvent("message", { data: String(data) });
-    }
-    return { type: "message", data: String(data) };
+
+  function makeMessageEv(data, kind) {
+    const init = kind === "sse" && data && typeof data === "object" && "data" in data
+      ? data : { data };
+    const type = kind === "sse" ? init.event || init.type || "message" : "message";
+    return typeof MessageEvent === "function" ? new MessageEvent(type, init) : { ...init, type };
   }
-  function makeMockSocket(kind, urlStr) {
-    const listeners = {};
-    const fake = {
-      url: urlStr,
-      readyState: 1,
-      onopen: null,
-      onmessage: null,
-      onerror: null,
-      onclose: null,
-      addEventListener(t, fn) {
-        (listeners[t] = listeners[t] || []).push(fn);
-      },
-      removeEventListener(t, fn) {
-        if (listeners[t]) listeners[t] = listeners[t].filter((f) => f !== fn);
-      },
-      _emit(t, ev) {
-        if (typeof this["on" + t] === "function") this["on" + t].call(this, ev);
-        for (const fn of listeners[t] || []) fn.call(this, ev);
-      },
-      _injectInbound(msg) {
-        pushWsMsg(rec, "in", msg);
-        this._emit("message", makeMessageEv(msg));
-      },
-      send(data) {
-        pushWsMsg(rec, "out", data);
-      },
-      close() {
-        this.readyState = kind === "sse" ? 2 : 3;
-        rec.status = "closed";
-        if (kind === "ws") {
-          const ev = typeof CloseEvent === "function"
-            ? new CloseEvent("close", { code: 1000 })
-            : { type: "close", code: 1000, target: this };
-          this._emit("close", ev);
-        }
-      },
-    };
-    const rec = { id: wsNextId++, kind, url: urlStr, status: "open", heartbeats_coalesced: 0, inst: fake };
+
+  function recordSocket(kind, socket, mock) {
+    const rec = { id: wsNextId++, kind, url: socket.url, inst: socket, mock,
+      heartbeats_coalesced: 0, closeCode: null, closeReason: null };
     wsConns.push(rec);
     if (wsConns.length > 200) wsConns.shift();
+    return rec;
+  }
+
+  function makeMockSocket(kind, urlStr, protocols) {
+    const offered = protocols === undefined ? [] : typeof protocols === "string" ? [protocols] : Array.from(protocols);
+    if (new Set(offered).size !== offered.length || offered.some(p => !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(p))) {
+      throw socketError("Invalid WebSocket subprotocol", "SyntaxError");
+    }
+    const listeners = new Map();
+    const fake = {
+      url: urlStr, readyState: 0, protocol: "", extensions: "", binaryType: "blob", bufferedAmount: 0,
+      onopen: null, onmessage: null, onerror: null, onclose: null,
+      addEventListener(t, fn) {
+        if (!listeners.has(t)) listeners.set(t, new Set());
+        listeners.get(t).add(fn);
+      },
+      removeEventListener(t, fn) { listeners.get(t)?.delete(fn); },
+      _emit(t, ev) {
+        if (typeof this["on" + t] === "function") this["on" + t].call(this, ev);
+        for (const fn of listeners.get(t) || []) {
+          if (typeof fn === "function") fn.call(this, ev);
+          else fn?.handleEvent?.(ev);
+        }
+      },
+      _injectInbound(msg) {
+        if (this.readyState !== 1) return;
+        const ev = makeMessageEv(msg, kind);
+        pushWsMsg(rec, "in", ev.data, ev);
+        this._emit(ev.type, ev);
+      },
+      send(data) {
+        if (this.readyState === 0) throw socketError("Socket is connecting", "InvalidStateError");
+        if (this.readyState === 1) pushWsMsg(rec, "out", data);
+      },
+      close(code = 1000, reason = "") {
+        if (kind === "ws" && (code !== 1000 && !(code >= 3000 && code <= 4999))) {
+          throw socketError("Invalid close code", "InvalidAccessError");
+        }
+        if (this.readyState >= 2) return;
+        this.readyState = 2;
+        if (kind === "sse") return;
+        Promise.resolve().then(() => {
+          this.readyState = 3;
+          rec.closeCode = code;
+          rec.closeReason = String(reason);
+          const init = { code, reason: String(reason), wasClean: true };
+          this._emit("close", typeof CloseEvent === "function" ? new CloseEvent("close", init) : { type: "close", ...init });
+        });
+      },
+    };
+    const rec = recordSocket(kind, fake, true);
     Promise.resolve().then(() => {
-      const openEv = typeof Event === "function" ? new Event("open") : { type: "open", target: fake };
-      fake._emit("open", openEv);
-      for (const m of wsMocks) {
+      if (fake.readyState !== 0) return;
+      fake.readyState = 1;
+      fake.protocol = offered[0] || "";
+      const pendingMocks = wsMocks.slice();
+      fake._emit("open", typeof Event === "function" ? new Event("open") : { type: "open", target: fake });
+      for (const m of pendingMocks) {
         if (wsMatchUrl(m.url_pattern, urlStr)) fake._injectInbound(m.message);
       }
     });
@@ -615,90 +668,84 @@
   }
 
   if (typeof globalThis.WebSocket === "function") {
-    const OrigWS = globalThis.WebSocket;
-    const WrappedWS = function (url, protocols) {
+    const Original = globalThis.WebSocket;
+    const Wrapped = function (url, protocols) {
       const urlStr = String(url);
-      if (wsMocks.some((m) => wsMatchUrl(m.url_pattern, urlStr))) {
-        return makeMockSocket("ws", urlStr);
-      }
-      const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
-      const rec = { id: wsNextId++, kind: "ws", url: urlStr, status: "connecting", heartbeats_coalesced: 0, inst: ws };
-      wsConns.push(rec);
-      if (wsConns.length > 200) wsConns.shift();
-      ws.addEventListener("open", () => { rec.status = "open"; });
-      ws.addEventListener("close", () => { rec.status = "closed"; });
-      ws.addEventListener("message", (ev) => { pushWsMsg(rec, "in", ev.data); });
-      const origSend = ws.send.bind(ws);
+      if (wsMocks.some(m => wsMatchUrl(m.url_pattern, urlStr))) return makeMockSocket("ws", urlStr, protocols);
+      const ws = protocols === undefined ? new Original(url) : new Original(url, protocols);
+      const rec = recordSocket("ws", ws, false);
+      ws.addEventListener("close", ev => { rec.closeCode = ev.code; rec.closeReason = ev.reason; });
+      ws.addEventListener("message", ev => pushWsMsg(rec, "in", ev.data, ev));
+      const send = ws.send.bind(ws);
       ws.send = function (data) {
-        pushWsMsg(rec, "out", data);
-        return origSend(data);
+        const open = ws.readyState === 1;
+        const result = send(data);
+        if (open) pushWsMsg(rec, "out", data);
+        return result;
       };
-      ws._injectInbound = function (msg) {
-        pushWsMsg(rec, "in", msg);
-        ws.dispatchEvent(makeMessageEv(msg));
-      };
+      ws._injectInbound = msg => ws.dispatchEvent(makeMessageEv(msg, "ws"));
       return ws;
     };
-    WrappedWS.prototype = OrigWS.prototype;
-    WrappedWS.CONNECTING = 0;
-    WrappedWS.OPEN = 1;
-    WrappedWS.CLOSING = 2;
-    WrappedWS.CLOSED = 3;
-    globalThis.WebSocket = WrappedWS;
+    Wrapped.prototype = Original.prototype;
+    globalThis.WebSocket = Wrapped;
   } else {
-    const MockWS = function (url) { return makeMockSocket("ws", String(url)); };
-    MockWS.CONNECTING = 0;
-    MockWS.OPEN = 1;
-    MockWS.CLOSING = 2;
-    MockWS.CLOSED = 3;
-    globalThis.WebSocket = MockWS;
+    globalThis.WebSocket = function (url, protocols) { return makeMockSocket("ws", String(url), protocols); };
   }
+  Object.assign(globalThis.WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
 
   if (typeof globalThis.EventSource === "function") {
-    const OrigES = globalThis.EventSource;
-    const WrappedES = function (url, init) {
-      const es = init !== undefined ? new OrigES(url, init) : new OrigES(url);
-      const rec = { id: wsNextId++, kind: "sse", url: String(url), status: "open", heartbeats_coalesced: 0, inst: es };
-      wsConns.push(rec);
-      if (wsConns.length > 200) wsConns.shift();
-      es.addEventListener("message", (ev) => { pushWsMsg(rec, "in", ev.data); });
-      es._injectInbound = function (msg) {
-        pushWsMsg(rec, "in", msg);
-        es.dispatchEvent(makeMessageEv(msg));
+    const Original = globalThis.EventSource;
+    const Wrapped = function (url, init) {
+      const es = new Original(url, init);
+      const rec = recordSocket("sse", es, false);
+      const types = new Set();
+      const add = es.addEventListener.bind(es);
+      function watch(type) {
+        if (types.has(type)) return;
+        types.add(type);
+        add(type, ev => { if ("data" in ev) pushWsMsg(rec, "in", ev.data, ev); });
+      }
+      watch("message");
+      es.addEventListener = function (type, listener, options) {
+        watch(String(type));
+        return add(type, listener, options);
+      };
+      es._injectInbound = msg => {
+        const ev = makeMessageEv(msg, "sse");
+        watch(ev.type);
+        es.dispatchEvent(ev);
       };
       return es;
     };
-    WrappedES.prototype = OrigES.prototype;
-    globalThis.EventSource = WrappedES;
+    Wrapped.prototype = Original.prototype;
+    globalThis.EventSource = Wrapped;
   } else {
     globalThis.EventSource = function (url) { return makeMockSocket("sse", String(url)); };
   }
+  Object.assign(globalThis.EventSource, { CONNECTING: 0, OPEN: 1, CLOSED: 2 });
 
   globalThis.__farsiteWs = {
     list() {
-      return JSON.stringify(
-        wsConns.map((c) => ({
-          id: c.id,
-          kind: c.kind,
-          url: c.url,
-          status: c.status,
-          heartbeats_coalesced: c.heartbeats_coalesced,
-        }))
-      );
+      return JSON.stringify(wsConns.map(c => ({
+        id: c.id, kind: c.kind, url: c.url,
+        status: c.inst.readyState === 0 ? "connecting" : c.inst.readyState === 1 ? "open" :
+          c.kind === "ws" && c.inst.readyState === 2 ? "closing" : "closed",
+        heartbeats_coalesced: c.heartbeats_coalesced, readyState: c.inst.readyState,
+        subprotocol: c.inst.protocol || "", closeCode: c.closeCode, closeReason: c.closeReason,
+      })));
     },
-    messages(id, includeHeartbeats, limit) {
-      const lim = Number(limit || 50);
-      let rows = wsMsgs.filter((m) => (id ? m.id === Number(id) : true));
-      const coalesced = rows.filter((m) => m.is_heartbeat).length;
-      if (!includeHeartbeats) rows = rows.filter((m) => !m.is_heartbeat);
-      if (rows.length > lim) rows = rows.slice(rows.length - lim);
-      return JSON.stringify({ messages: rows, heartbeats_coalesced: coalesced });
+    messages(id, includeHeartbeats, limit, minSeq = 0, direction = null) {
+      const rows = wsMsgs.filter(m => (!id || m.id === Number(id)) && m.seq >= minSeq && (!direction || m.direction === direction));
+      const coalesced = rows.filter(m => m.is_heartbeat).length;
+      const visible = includeHeartbeats === false ? rows.filter(m => !m.is_heartbeat) : rows;
+      return JSON.stringify({ messages: visible.slice(-Math.max(1, Number(limit) || 50)), heartbeats_coalesced: coalesced });
     },
     mock(urlPattern, message) {
-      wsMocks.push({ url_pattern: String(urlPattern), message: String(message) });
+      wsMocks.push({ url_pattern: String(urlPattern), message });
       let delivered = 0;
       for (const c of wsConns) {
-        if (c.status !== "closed" && wsMatchUrl(urlPattern, c.url) && typeof c.inst._injectInbound === "function") {
+        // Existing real sockets keep their native traffic. Only mocks receive simulated messages.
+        if (c.mock && c.inst.readyState === 1 && wsMatchUrl(urlPattern, c.url)) {
           c.inst._injectInbound(message);
           delivered++;
         }
@@ -706,30 +753,42 @@
       return JSON.stringify({ url_pattern: urlPattern, delivered });
     },
     send(id, message) {
-      const target = id ? wsConns.find((c) => c.id === Number(id)) : wsConns[wsConns.length - 1];
+      const target = id ? wsConns.find(c => c.id === Number(id)) : wsConns[wsConns.length - 1];
       if (!target) return JSON.stringify({ sent: false, error: "no active WebSocket/SSE connection" });
-      if (typeof target.inst._injectInbound === "function" && target.inst.readyState === 1) {
-        // Real WS exposes native send; mock WS injects inbound for deterministic tests.
-        if (typeof globalThis.WebSocket === "function" && target.inst instanceof globalThis.WebSocket) {
-          try {
-            target.inst.send(String(message));
-            return JSON.stringify({ sent: true, id: target.id, url: target.url });
-          } catch (_) {}
-        }
-        target.inst._injectInbound(message);
-        return JSON.stringify({ sent: true, id: target.id, url: target.url });
+      if (target.inst.readyState !== 1 || (!target.mock && target.kind !== "ws")) {
+        return JSON.stringify({ sent: false, error: "connection not writable" });
       }
-      return JSON.stringify({ sent: false, error: "connection not writable" });
+      try {
+        if (target.mock) target.inst._injectInbound(message);
+        else target.inst.send(message);
+        return JSON.stringify({ sent: true, id: target.id, url: target.url });
+      } catch (err) {
+        return JSON.stringify({ sent: false, error: String(err) });
+      }
     },
-    hasMatch(pattern) {
+    hasMatch(pattern, minSeq = 0, direction = null, includeHeartbeats = true) {
+      if (minSeq && typeof minSeq === "object") {
+        ({ minSeq = 0, direction = null, includeHeartbeats = true } = minSeq);
+      }
       const pat = String(pattern || "");
-      const hit = wsMsgs.find((m) => !m.is_heartbeat && m.data.includes(pat));
+      const hit = wsMsgs.find(m => m.seq >= minSeq && (!direction || m.direction === direction) &&
+        (includeHeartbeats || !m.is_heartbeat) && (typeof m.data === "string" ? m.data : m.data?.data || "").includes(pat));
       return JSON.stringify(hit || null);
     },
   };
 
   // --- 6. Service Worker registry & blocker ---
+  const swStorageKey = "__farsiteBlockSw";
+  try {
+    if (globalThis.__farsiteBlockSw === undefined) {
+      globalThis.__farsiteBlockSw = globalThis.sessionStorage?.getItem(swStorageKey) === "true";
+    }
+  } catch (_) {}
   const swBlocked = () => Boolean(globalThis.__farsiteBlockSw);
+  function setSwBlocked(enabled) {
+    globalThis.__farsiteBlockSw = Boolean(enabled);
+    try { globalThis.sessionStorage?.setItem(swStorageKey, String(swBlocked())); } catch (_) {}
+  }
   if (globalThis.navigator && globalThis.navigator.serviceWorker && typeof globalThis.navigator.serviceWorker.register === "function") {
     const origReg = globalThis.navigator.serviceWorker.register.bind(globalThis.navigator.serviceWorker);
     globalThis.navigator.serviceWorker.register = function (...args) {
@@ -768,11 +827,13 @@
         }
         return JSON.stringify({ cleared, blocked: swBlocked() });
       },
-      block(enabled) {
-        globalThis.__farsiteBlockSw = Boolean(enabled);
+      async block(enabled) {
+        setSwBlocked(enabled);
+        if (swBlocked()) await this.clear();
         return JSON.stringify({ blocked: swBlocked() });
       },
     };
+    if (swBlocked()) globalThis.__farsiteSw.clear().catch(console.error);
   } else {
     const swRegs = [];
     if (!globalThis.navigator || typeof globalThis.navigator !== "object") {
@@ -813,7 +874,8 @@
         return JSON.stringify({ cleared: count, blocked: swBlocked() });
       },
       block(enabled) {
-        globalThis.__farsiteBlockSw = Boolean(enabled);
+        setSwBlocked(enabled);
+        if (swBlocked()) this.clear();
         return JSON.stringify({ blocked: swBlocked() });
       },
     };

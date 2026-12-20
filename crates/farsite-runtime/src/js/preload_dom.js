@@ -172,180 +172,6 @@
   }
 
 
-  // Extend the shared socket shim with browser-native event and binary capture.
-  // The shared shim still owns connection IDs, mock registration, and message delivery.
-  const realtime = globalThis.__farsiteWs;
-  if (realtime) {
-    const connections = new Map();
-    const socketRecords = new WeakMap();
-    const messages = [];
-    const seenEvents = new WeakSet();
-    const originalList = realtime.list.bind(realtime);
-    const encodeBytes = (bytes) => {
-      let binary = "";
-      for (let i = 0; i < bytes.length; i += 8192) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-      }
-      return { encoding: "base64", data: btoa(binary) };
-    };
-    function capture(rec, direction, data, event) {
-      if (event) {
-        if (seenEvents.has(event)) return;
-        seenEvents.add(event);
-      }
-      const row = {
-        id: rec.id, kind: rec.kind, url: rec.url, direction,
-        data: null, decoded: null, is_heartbeat: false, ts_ms: OrigDate.now(),
-      };
-      if (event && rec.kind === "sse") {
-        row.event = event.type;
-        row.lastEventId = event.lastEventId || "";
-      }
-      if (typeof data === "string") {
-        row.data = data;
-        const trimmed = data.trim();
-        row.is_heartbeat = ["", "ping", "pong", "2", "3"].includes(trimmed);
-        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-          try {
-            row.decoded = JSON.parse(trimmed);
-            if (trimmed.length < 120 && row.decoded) {
-              const type = String(row.decoded.type || row.decoded.op || row.decoded.event || "").toLowerCase();
-              row.is_heartbeat ||= ["ping", "pong", "heartbeat", "keepalive"].includes(type);
-            }
-          } catch (_) {}
-        }
-      } else if (data instanceof ArrayBuffer) {
-        row.data = encodeBytes(new Uint8Array(data));
-      } else if (ArrayBuffer.isView(data)) {
-        row.data = encodeBytes(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-      } else if (data instanceof Blob) {
-        row.data = { encoding: "base64", data: null };
-        data.arrayBuffer().then(
-          (buffer) => { row.data = encodeBytes(new Uint8Array(buffer)); },
-          () => { row.data = { encoding: "base64", data: null, error: "Blob read failed" }; }
-        );
-      } else {
-        row.data = String(data ?? "");
-      }
-      if (row.is_heartbeat) rec.heartbeats_coalesced++;
-      messages.push(row);
-      if (messages.length > 400) messages.shift();
-    }
-
-    function watchEvent(socket, type, addListener) {
-      const rec = socketRecords.get(socket);
-      if (!rec || rec.types.has(type)) return;
-      rec.types.add(type);
-      addListener.call(socket, type, (event) => {
-        if ("data" in event) capture(rec, "in", event.data, event);
-      });
-    }
-
-    function watchConnection(socket, kind) {
-      const entries = JSON.parse(originalList());
-      const entry = entries[entries.length - 1];
-      if (!entry) return socket;
-      const rec = { ...entry, socket, types: new Set(), heartbeats_coalesced: 0, closeCode: null, closeReason: null };
-      connections.set(rec.id, rec);
-      if (connections.size > 200) connections.delete(connections.keys().next().value);
-      socketRecords.set(socket, rec);
-      const addListener = socket.addEventListener;
-      if (Object.prototype.hasOwnProperty.call(socket, "_emit")) {
-        const inject = socket._injectInbound;
-        const beforeOpen = new Map();
-        let opening = true;
-        let replaying = false;
-        addListener.call(socket, "open", () => {
-          opening = false;
-          replaying = true;
-          Promise.resolve().then(() => { replaying = false; beforeOpen.clear(); });
-        });
-        socket._injectInbound = function (message) {
-          const count = beforeOpen.get(message) || 0;
-          if (opening) beforeOpen.set(message, count + 1);
-          else if (replaying && count > 0) {
-            beforeOpen.set(message, count - 1);
-            return;
-          }
-          return inject.call(this, message);
-        };
-      }
-      watchEvent(socket, "message", addListener);
-      if (kind === "ws") {
-        addListener.call(socket, "close", (event) => {
-          rec.closeCode = event.code ?? null;
-          rec.closeReason = event.reason ?? "";
-        });
-        const send = socket.send;
-        socket.send = function (data) {
-          const result = send.call(this, data);
-          capture(rec, "out", data);
-          return result;
-        };
-      } else if (Object.prototype.hasOwnProperty.call(socket, "addEventListener")) {
-        // Mock EventSources have their own listener registry.
-        socket.addEventListener = function (type, listener, options) {
-          watchEvent(this, String(type), addListener);
-          return addListener.call(this, type, listener, options);
-        };
-      }
-      return socket;
-    }
-
-    if (typeof WebSocket === "function") {
-      const Original = WebSocket;
-      globalThis.WebSocket = function (url, protocols) {
-        return watchConnection(protocols === undefined ? new Original(url) : new Original(url, protocols), "ws");
-      };
-      globalThis.WebSocket.prototype = Original.prototype;
-      for (const name of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) {
-        globalThis.WebSocket[name] = Original[name];
-      }
-    }
-    if (typeof EventSource === "function") {
-      const Original = EventSource;
-      const addListener = Original.prototype.addEventListener;
-      if (typeof addListener === "function") {
-        Original.prototype.addEventListener = function (type, listener, options) {
-          watchEvent(this, String(type), addListener);
-          return addListener.call(this, type, listener, options);
-        };
-      }
-      globalThis.EventSource = function (url, options) {
-        return watchConnection(options === undefined ? new Original(url) : new Original(url, options), "sse");
-      };
-      globalThis.EventSource.prototype = Original.prototype;
-      globalThis.EventSource.CONNECTING = 0;
-      globalThis.EventSource.OPEN = 1;
-      globalThis.EventSource.CLOSED = 2;
-    }
-    realtime.list = function () {
-      return JSON.stringify(JSON.parse(originalList()).map((entry) => {
-        const rec = connections.get(entry.id);
-        if (!rec) return entry;
-        const readyState = rec.socket.readyState;
-        const closed = readyState === (rec.kind === "ws" ? 3 : 2);
-        return {
-          ...entry, status: closed ? "closed" : readyState === 0 ? "connecting" : entry.status,
-          heartbeats_coalesced: rec.heartbeats_coalesced,
-          subprotocol: rec.socket.protocol || "",
-          readyState, closeCode: rec.closeCode, closeReason: rec.closeReason,
-        };
-      }));
-    };
-    realtime.messages = function (id, includeHeartbeats, limit) {
-      const rows = messages.filter((m) => !id || m.id === Number(id));
-      const coalesced = rows.filter((m) => m.is_heartbeat).length;
-      const visible = includeHeartbeats ? rows : rows.filter((m) => !m.is_heartbeat);
-      return JSON.stringify({ messages: visible.slice(-Math.max(1, Number(limit) || 50)), heartbeats_coalesced: coalesced });
-    };
-    realtime.hasMatch = function (pattern) {
-      const pat = String(pattern || "");
-      return JSON.stringify(messages.find((m) => !m.is_heartbeat &&
-        (typeof m.data === "string" ? m.data : m.data?.data || "").includes(pat)) || null);
-    };
-  }
-
   // Stealth guard: keep navigator.webdriver false.
   try {
     Object.defineProperty(Navigator.prototype, "webdriver", {
@@ -955,7 +781,7 @@
       const role = inferRole(el);
       const listeners = getListeners(el);
       const hasPointerListener = listeners.some((type) => ["click", "mousedown", "pointerdown"].includes(type));
-      const name = inferName(el, role) || (hasPointerListener ? nameFromContent(el, false).slice(0, 120) || null : null);
+      const name = (inferName(el, role) || (hasPointerListener ? nameFromContent(el, false) || null : null))?.slice(0, 1024) ?? null;
       const cs = window.getComputedStyle(el);
       const opacity = cs ? parseFloat(cs.opacity || "1") : 1.0;
       const fontSize = cs ? parseFloat(cs.fontSize || "16") : 16.0;
@@ -993,14 +819,20 @@
       if (isInert(el)) states.push("inert");
       if (el.checked || el.getAttribute("aria-checked") === "true") states.push("checked");
       if (el.indeterminate || el.getAttribute("aria-checked") === "mixed" || el.getAttribute("aria-pressed") === "mixed") states.push("mixed");
-      if (el.getAttribute("aria-pressed") === "true") states.push("pressed");
+      const pressed = el.getAttribute("aria-pressed");
+      if (pressed === "true") states.push("pressed");
+      else if (pressed === "false") states.push("not_pressed");
       const summaryDetails = tag === "summary" && el.parentElement && el.parentElement.tagName === "DETAILS"
         ? el.parentElement : null;
       const details = summaryDetails || (tag === "details" ? el : null);
       const expanded = el.getAttribute("aria-expanded") ?? (details ? String(details.open) : null);
       if (expanded === "true") states.push("expanded");
-      if (el.selected || el.getAttribute("aria-selected") === "true") states.push("selected");
-      if (el.getAttribute("aria-invalid") === "true") states.push("invalid");
+      else if (expanded === "false") states.push("collapsed");
+      const selected = el.getAttribute("aria-selected");
+      if (el.selected || selected === "true") states.push("selected");
+      else if (selected === "false") states.push("not_selected");
+      const invalid = el.getAttribute("aria-invalid");
+      if (invalid === "true" || invalid === "grammar" || invalid === "spelling") states.push("invalid");
       if (el.required || el.getAttribute("aria-required") === "true") states.push("required");
       if (el.readOnly || el.getAttribute("aria-readonly") === "true") states.push("readonly");
       if (active === el) states.push("focused");
@@ -1045,7 +877,7 @@
           if (!cur) continue;
           if (cur.nodeType === 3) {
             const v = cur.nodeValue;
-            if (v) out += v + " ";
+            if (v) out += v;
           } else if (cur.nodeType === 1) {
             const t = cur.tagName ? cur.tagName.toLowerCase() : "";
             if (t === "script" || t === "style" || t === "noscript" || t === "template") continue;
@@ -1552,7 +1384,7 @@
   // Supports deep open/closed Shadow DOM piercing (default) and explicit `>>>` shadow combinator.
   function queryShadowDeep(root, selector, max, out, seen) {
     if (!root || out.length >= max) return;
-    try {
+    {
       const matched = root.querySelectorAll(selector);
       for (const el of matched) {
         if (out.length >= max) break;
@@ -1561,7 +1393,7 @@
           out.push(el);
         }
       }
-    } catch (_) {}
+    }
     if (out.length >= max) return;
     try {
       const all = root.querySelectorAll("*");
@@ -1615,6 +1447,7 @@
   function findInDoc(doc, selector, isXpath, limit, pierceShadow) {
     const max = Math.max(1, Number(limit || 10));
     const pierce = pierceShadow !== false;
+    if (!pierce && String(selector).includes(">>>")) throw new SyntaxError("Shadow combinator requires shadow piercing");
     const out = [];
     try {
       if (isXpath) {
