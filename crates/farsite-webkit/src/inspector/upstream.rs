@@ -120,6 +120,14 @@ impl Page {
             }
             let response = request.send().await.map_err(|e| transport(e.to_string()))?;
             let status = response.status().as_u16();
+            let protocol = match response.version() {
+                reqwest::Version::HTTP_09 => "HTTP/0.9",
+                reqwest::Version::HTTP_10 => "HTTP/1.0",
+                reqwest::Version::HTTP_11 => "HTTP/1.1",
+                reqwest::Version::HTTP_2 => "HTTP/2",
+                reqwest::Version::HTTP_3 => "HTTP/3",
+                _ => "unknown",
+            };
             if matches!(status, 301 | 302 | 303 | 307 | 308)
                 && let Some(location) = response.headers().get("location")
             {
@@ -183,6 +191,17 @@ impl Page {
             } else {
                 (status, hdrs, bytes)
             };
+            {
+                let mut state = self.state.lock().unwrap();
+                if let Some(id) = state
+                    .request_ids
+                    .get(&(target.to_string(), rid.to_string()))
+                    .copied()
+                    && let Some(entry) = state.requests.get_mut(&id)
+                {
+                    entry.http_version = protocol.to_string();
+                }
+            }
             return Ok(fulfillment(status, &mime, &hdrs, &bytes));
         }
         Err(transport("intercepted request exceeded redirect limit"))

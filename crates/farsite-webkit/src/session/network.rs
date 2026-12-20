@@ -18,16 +18,25 @@ impl WebKitTab {
         target: SnapshotRef,
         styles: bool,
         html: bool,
-        _listeners: bool,
+        listeners: bool,
     ) -> Result<Value, ActionDiagnostic> {
-        farsite_semantic::validate_target_in_snapshot(&self.snapshot, target)?;
+        self.ensure_live_document().await?;
+        self.validate_ref(target)?;
         let (_, local) = farsite_runtime::split_frame_node_id(target.node_id);
         let expr = farsite_runtime::inspect_node_js(local, styles, html);
         let raw = self
             .eval_node(target.node_id, &expr)
             .await
             .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-        Ok(serde_json::from_str(&raw).unwrap_or_else(|_| json!({})))
+        let mut value: Value = serde_json::from_str(&raw)
+            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+        let fields = value
+            .as_object_mut()
+            .ok_or_else(|| diag_err(DiagnosticCode::Detached, "node is detached"))?;
+        if !listeners {
+            fields.remove("listeners");
+        }
+        Ok(value)
     }
 
     pub async fn capture_frame(&self) -> Result<RenderedFrame, WebKitError> {
@@ -39,7 +48,7 @@ impl WebKitTab {
         full_page: bool,
         clip: Option<farsite_proto::Rect>,
     ) -> Result<RenderedFrame, WebKitError> {
-        let val = if let Some(page) = &self.page {
+        let val = if let Some(page) = self.backend.page() {
             let (w, h) = if full_page {
                 let size = page.evaluate("JSON.stringify([Math.max(document.documentElement.scrollWidth,innerWidth),Math.max(document.documentElement.scrollHeight,innerHeight)])",None,true).await?;
                 serde_json::from_str::<(u32, u32)>(
@@ -59,7 +68,12 @@ impl WebKitTab {
             let screenshot = page.target("Page.snapshotRect",json!({"x":rect.x.round() as i32,"y":rect.y.round() as i32,"width":rect.width.ceil().max(1.0) as u32,"height":rect.height.ceil().max(1.0) as u32,"coordinateSystem":if full_page {"Page"}else{"Viewport"},"format":"png"})).await?;
             screenshot["dataURL"].clone()
         } else {
-            self.client.get(&self.session_id, "/screenshot").await?
+            if full_page {
+                return Err(crate::pipe::transport(
+                    "full-page screenshot is unsupported on WebDriver",
+                ));
+            }
+            self.backend.driver()?.get("/screenshot").await?
         };
         let b64 = val.as_str().ok_or_else(|| WebKitError::Protocol {
             error: "missing_data".into(),
@@ -91,8 +105,8 @@ impl WebKitTab {
             };
             params["page"] = json!({ "width": w, "height": h });
         }
-        if self.page.is_none()
-            && let Ok(val) = self.client.post(&self.session_id, "/print", params).await
+        if self.backend.page().is_none()
+            && let Ok(val) = self.backend.driver()?.post("/print", params).await
             && let Some(b64) = val.as_str()
             && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
         {
@@ -100,7 +114,7 @@ impl WebKitTab {
         }
         // Fallback: rasterize screenshot and wrap as pure-Rust PDF 1.4 when driver lacks /print.
         let frame = self
-            .capture_frame_with_options(self.page.is_some(), None)
+            .capture_frame_with_options(self.backend.page().is_some(), None)
             .await?;
         encode_frame_as_pdf_with_options(&frame, opts.format.as_deref(), opts.landscape, 0.0)
             .map_err(|e| WebKitError::Protocol {
@@ -142,7 +156,7 @@ impl WebKitTab {
             .as_f64()
             .or_else(|| c["expires"].as_f64())
             .filter(|e| *e >= 0.0);
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             if cookie["domain"].is_null() {
                 return Err(crate::pipe::transport("cookie requires a domain"));
             }
@@ -235,15 +249,16 @@ impl WebKitTab {
             if let Some(expiry) = expiry {
                 cookie["expiry"] = json!(expiry as u64);
             }
-            self.client
-                .post(&self.session_id, "/cookie", json!({"cookie":cookie}))
+            self.backend
+                .driver()?
+                .post("/cookie", json!({"cookie":cookie}))
                 .await?;
         }
         Ok(())
     }
 
     pub async fn get_cookies(&self) -> Result<Vec<Value>, WebKitError> {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             let result = page
                 .context_call("Playwright.getAllCookies", json!({}))
                 .await?;
@@ -262,7 +277,7 @@ impl WebKitTab {
             }
             return Ok(cookies);
         }
-        let val = self.client.get(&self.session_id, "/cookie").await?;
+        let val = self.backend.driver()?.get("/cookie").await?;
         Ok(val.as_array().cloned().unwrap_or_default())
     }
 
@@ -291,13 +306,13 @@ impl WebKitTab {
     }
 
     pub fn in_flight_count(&self) -> usize {
-        self.page
-            .as_ref()
+        self.backend
+            .page()
             .map_or(0, |p| p.state.lock().unwrap().in_flight.len())
     }
 
     pub async fn delete_cookie(&self, name: &str) -> Result<(), WebKitError> {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             let cookies = page
                 .context_call("Playwright.getAllCookies", json!({}))
                 .await?;
@@ -316,24 +331,25 @@ impl WebKitTab {
             return Ok(());
         }
         let _ = self
-            .client
-            .delete(&self.session_id, &format!("/cookie/{name}"))
+            .backend
+            .driver()?
+            .delete(&format!("/cookie/{name}"))
             .await?;
         Ok(())
     }
 
     pub async fn clear_cookies(&self) -> Result<(), WebKitError> {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             page.context_call("Playwright.deleteAllCookies", json!({}))
                 .await?;
             return Ok(());
         }
-        let _ = self.client.delete(&self.session_id, "/cookie").await?;
+        let _ = self.backend.driver()?.delete("/cookie").await?;
         Ok(())
     }
 
     pub async fn export_storage_state(&mut self) -> Result<WebKitStorageState, WebKitError> {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             let origin = page.capture_origins().await?;
             let cookies = self.get_cookies().await?;
             let state = page.state.lock().unwrap();
@@ -391,7 +407,7 @@ impl WebKitTab {
         &mut self,
         storage: &WebKitStorageState,
     ) -> Result<(), WebKitError> {
-        if self.page.is_some() {
+        if self.backend.page().is_some() {
             for cookie in &storage.cookies {
                 self.set_cookie_raw(cookie).await?;
             }
@@ -408,13 +424,14 @@ impl WebKitTab {
         &mut self,
         st: &WebKitStorageState,
     ) -> Result<(), WebKitError> {
-        for c in &st.cookies {
-            self.set_cookie_raw(c).await?;
-        }
+        super::webdriver::validate_storage(st)?;
         if !st.origin.is_empty() && self.eval("location.origin").await? != st.origin {
             return Err(crate::pipe::transport(
                 "storage state origin does not match current page",
             ));
+        }
+        for c in &st.cookies {
+            self.set_cookie_raw(c).await?;
         }
         for (k, v) in &st.local_storage {
             let kj = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into());
@@ -432,7 +449,7 @@ impl WebKitTab {
     }
 
     pub async fn emulate(&mut self, cfg: &EmulateConfig) -> Result<(), WebKitError> {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             if cfg.cpu_throttle.is_some() {
                 return Err(crate::pipe::transport(
                     "WebKit Inspector has no CPU throttling command",
@@ -456,6 +473,19 @@ impl WebKitTab {
                         json!({"width":settings.viewport.0,"height":settings.viewport.1}),
                     )
                     .await?;
+            }
+            if let Some(ua) = &cfg.user_agent {
+                // WebKit can cache Navigator.userAgent before the native override.
+                // Keep already-created execution contexts in sync with the network override.
+                let ua = json!(ua);
+                let expression = format!(
+                    "(()=>{{if(navigator.userAgent!=={ua})Object.defineProperty(Navigator.prototype,'userAgent',{{configurable:true,get:()=>{ua}}});return navigator.userAgent;}})()"
+                );
+                let contexts = page.state.lock().unwrap().contexts.clone();
+                for ((target, _), context) in contexts {
+                    page.evaluate_on_target(&target, &expression, Some(context), true)
+                        .await?;
+                }
             }
             if let Some(locale) = &cfg.locale {
                 page.context_call("Playwright.setLanguages", json!({"languages":[locale]}))
@@ -495,35 +525,53 @@ impl WebKitTab {
         }
         if let Some((w, h)) = cfg.viewport {
             self.viewport = (w, h);
-            self.client
-                .post(
-                    &self.session_id,
-                    "/window/rect",
-                    json!({ "width": w, "height": h }),
-                )
+            self.backend
+                .driver()?
+                .post("/window/rect", json!({ "width": w, "height": h }))
                 .await?;
         }
-        let patch = farsite_runtime::build_browser_emulation_js(cfg);
+        let driver = self.backend.driver()?;
+        let mut effective = driver.emulation.lock().unwrap().clone();
+        merge_emulation(&mut effective, cfg);
+        if cfg.clear_permissions {
+            effective.grant_permissions.clear();
+            effective.clear_permissions = true;
+        } else if !cfg.grant_permissions.is_empty() {
+            effective.clear_permissions = false;
+            for permission in &cfg.grant_permissions {
+                if !effective.grant_permissions.contains(permission) {
+                    effective.grant_permissions.push(permission.clone());
+                }
+            }
+        }
+        let patch = farsite_runtime::build_browser_emulation_js(&effective);
         if !patch.is_empty() {
             self.execute_sync(&patch).await?;
         }
+        *driver.emulation.lock().unwrap() = effective;
         Ok(())
     }
 
     pub fn set_dialog_policy(&mut self, action: DialogAction, prompt: Option<String>) {
         self.dialog_policy = (action, prompt);
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             page.state.lock().unwrap().settings.dialog = self.dialog_policy.clone();
         }
     }
 
     pub async fn set_http_policy(&mut self, policy: HttpPolicy) {
         self.http_policy = policy;
-        let _ = self.apply_network_shims().await;
+        if let Ok(driver) = self.backend.driver()
+            && !self.http_policy.is_empty()
+        {
+            driver.block().await;
+        } else {
+            let _ = self.apply_network_shims().await;
+        }
     }
 
     pub async fn add_mock(&mut self, rule: MockRule) -> Result<(), WebKitError> {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             let (before, after) = {
                 let mut state = page.state.lock().unwrap();
                 let before = state.settings.routes.clone();
@@ -535,18 +583,36 @@ impl WebKitTab {
                 return Err(e);
             }
         }
+        if let Ok(driver) = self.backend.driver() {
+            let mut rules = self.mocks.clone();
+            rules.push(rule.clone());
+            driver
+                .install_network(&self.http_policy, &rules, &self.extra_headers)
+                .await?;
+            self.mocks = rules;
+            return Ok(());
+        }
         self.mocks.push(rule);
         self.apply_network_shims().await
     }
 
     pub fn list_mocks(&self) -> Vec<MockRule> {
-        self.page
-            .as_ref()
+        self.backend
+            .page()
             .map(|p| p.state.lock().unwrap().settings.routes.rules().to_vec())
             .unwrap_or_else(|| self.mocks.clone())
     }
 
     pub async fn set_strict_unmatched_abort(&self, enabled: bool) -> Result<(), WebKitError> {
+        if self.backend.page().is_none() {
+            return if enabled {
+                Err(crate::pipe::transport(
+                    "strict unmatched abort requires the inspector backend",
+                ))
+            } else {
+                Ok(())
+            };
+        }
         self.inspector_page()?
             .state
             .lock()
@@ -558,7 +624,7 @@ impl WebKitTab {
     }
 
     pub async fn route_hits(&mut self, url_pattern: Option<&str>) -> BTreeMap<String, usize> {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             return page
                 .state
                 .lock()
@@ -583,7 +649,7 @@ impl WebKitTab {
     }
 
     pub async fn unroute(&mut self, url_pattern: Option<&str>) -> usize {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             let (before, after, count) = {
                 let mut state = page.state.lock().unwrap();
                 let before = state.settings.routes.clone();
@@ -636,7 +702,7 @@ impl WebKitTab {
     }
 
     pub async fn window_op(&mut self, op: &WindowOp) -> Result<Value, WebKitError> {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             match op {
                 WindowOp::SetRect { width, height, .. } => {
                     self.viewport = (
@@ -662,33 +728,33 @@ impl WebKitTab {
             );
         }
         let (state, rect_val) = match op {
-            WindowOp::Get => (
-                "normal",
-                self.client.get(&self.session_id, "/window/rect").await?,
-            ),
+            WindowOp::Get => ("normal", self.backend.driver()?.get("/window/rect").await?),
             WindowOp::Maximize => (
                 "maximized",
-                self.client
-                    .post(&self.session_id, "/window/maximize", json!({}))
+                self.backend
+                    .driver()?
+                    .post("/window/maximize", json!({}))
                     .await?,
             ),
             WindowOp::Minimize => (
                 "minimized",
-                self.client
-                    .post(&self.session_id, "/window/minimize", json!({}))
+                self.backend
+                    .driver()?
+                    .post("/window/minimize", json!({}))
                     .await?,
             ),
             WindowOp::Fullscreen => (
                 "fullscreen",
-                self.client
-                    .post(&self.session_id, "/window/fullscreen", json!({}))
+                self.backend
+                    .driver()?
+                    .post("/window/fullscreen", json!({}))
                     .await?,
             ),
             WindowOp::Restore => (
                 "normal",
-                self.client
+                self.backend
+                    .driver()?
                     .post(
-                        &self.session_id,
                         "/window/rect",
                         json!({ "width": self.viewport.0, "height": self.viewport.1 }),
                     )
@@ -717,8 +783,9 @@ impl WebKitTab {
                 }
                 (
                     "normal",
-                    self.client
-                        .post(&self.session_id, "/window/rect", Value::Object(body))
+                    self.backend
+                        .driver()?
+                        .post("/window/rect", Value::Object(body))
                         .await?,
                 )
             }
@@ -742,8 +809,13 @@ impl WebKitTab {
         &mut self,
         headers: Vec<(String, String)>,
     ) -> Result<(), WebKitError> {
+        if let Ok(driver) = self.backend.driver() {
+            driver.set_required_headers(&headers);
+            self.extra_headers = headers;
+            return self.apply_network_shims().await;
+        }
         self.extra_headers = headers;
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             page.state.lock().unwrap().settings.auth_origin = reqwest::Url::parse(&self.url)
                 .ok()
                 .map(|u| u.origin().ascii_serialization());
@@ -753,7 +825,7 @@ impl WebKitTab {
 
     pub async fn add_init_script(&mut self, script: String) {
         self.init_scripts.push(script.clone());
-        if self.page.is_some() {
+        if self.backend.page().is_some() {
             let _ = self.update_bootstrap().await;
         } else {
             let _ = self.execute_sync(&script).await;
@@ -762,14 +834,14 @@ impl WebKitTab {
 
     pub fn clear_init_scripts(&mut self) {
         self.init_scripts.clear();
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             page.state.lock().unwrap().settings.bootstrap = super::bootstrap_script(&[]);
             page.notify_bootstrap();
         }
     }
 
     pub async fn network_history(&mut self) -> Vec<WebKitNetworkEntry> {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             return page
                 .state
                 .lock()
@@ -779,31 +851,43 @@ impl WebKitTab {
                 .cloned()
                 .collect();
         }
-        let raw = self
-            .eval("JSON.stringify(globalThis.__farsiteWkNet || [])")
-            .await
-            .unwrap_or_else(|_| "[]".into());
-        serde_json::from_str(&raw).unwrap_or_default()
+        match self.backend.driver() {
+            Ok(driver) => driver.network_history().await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
     }
 
     pub async fn get_response_body(&mut self, id: u64) -> Result<String, WebKitError> {
-        let hist = self.network_history().await;
+        let hist = match self.backend.driver() {
+            Ok(driver) => driver.network_history().await?,
+            Err(_) => self.network_history().await,
+        };
         let Some(entry) = hist.into_iter().find(|e| e.id == id) else {
             return Err(WebKitError::Protocol {
                 error: "no such request".into(),
                 message: format!("request id {id} not found"),
             });
         };
+        if entry.truncated {
+            return Err(crate::pipe::transport(format!(
+                "response body for {id} is truncated"
+            )));
+        }
         if let Some(body) = entry.body.or_else(|| entry.body_base64.clone()) {
             return Ok(body);
         }
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             page.capture_response_body(id).await?;
             let state = page.state.lock().unwrap();
             let entry = state
                 .requests
                 .get(&id)
                 .ok_or_else(|| crate::pipe::transport("missing response"))?;
+            if entry.truncated {
+                return Err(crate::pipe::transport(format!(
+                    "response body for {id} is truncated"
+                )));
+            }
             return entry
                 .body
                 .clone()
@@ -812,20 +896,9 @@ impl WebKitTab {
                     crate::pipe::transport(format!("response body for {id} is unavailable"))
                 });
         }
-        let u_json = serde_json::to_string(&entry.url).unwrap_or_else(|_| "\"\"".into());
-        let m_json = serde_json::to_string(&entry.method).unwrap_or_else(|_| "\"GET\"".into());
-        if let Ok(raw) = self
-            .eval(&format!(
-                "globalThis.__farsiteGetNetBody ? globalThis.__farsiteGetNetBody({u_json}, {m_json}) : JSON.stringify({{found:false}})"
-            ))
-            .await
-            && let Ok(val) = serde_json::from_str::<Value>(&raw)
-            && val["found"].as_bool() == Some(true)
-        {
-            return Ok(val["body"].as_str().unwrap_or("").to_string());
-        }
-        self.eval("document.documentElement ? document.documentElement.outerHTML : ''")
-            .await
+        Err(crate::pipe::transport(format!(
+            "response body for {id} is unavailable"
+        )))
     }
 
     pub async fn diagnostics(&mut self) -> Value {
@@ -854,7 +927,7 @@ impl WebKitTab {
     }
 
     pub async fn har_json(&mut self) -> Value {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             let ids: Vec<_> = page
                 .state
                 .lock()

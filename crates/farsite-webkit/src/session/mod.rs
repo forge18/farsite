@@ -10,8 +10,9 @@ mod input;
 mod inspector;
 mod inspector_input;
 mod network;
+mod webdriver;
 
-use crate::inspector::{Page, PageSettings};
+use crate::inspector::PageSettings;
 use crate::transport::{WebDriverClient, WebKitError};
 use farsite_net::MockRule;
 use farsite_proto::{
@@ -21,7 +22,6 @@ use farsite_runtime::PRELOAD_SCRIPT;
 use farsite_semantic::{SemanticGraph, SemanticOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +30,10 @@ pub struct WebKitNetworkEntry {
     pub method: String,
     pub url: String,
     pub status: u16,
+    #[serde(default = "unknown_protocol")]
+    pub http_version: String,
+    #[serde(default)]
+    pub truncated: bool,
     pub mime_type: Option<String>,
     pub request_headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,18 +46,26 @@ pub struct WebKitNetworkEntry {
     pub body_base64: Option<String>,
 }
 
+fn unknown_protocol() -> String {
+    "unknown".into()
+}
+
 impl WebKitNetworkEntry {
     pub(crate) fn into_har_entry(self) -> farsite_runtime::HarNetEntry {
         farsite_runtime::HarNetEntry {
             method: self.method,
             url: self.url,
             status: self.status,
-            http_version: "HTTP/1.1".into(),
+            http_version: self.http_version,
             mime_type: self.mime_type,
             request_headers: self.request_headers,
             response_headers: self.response_headers,
-            body_text: self.body,
-            body_base64: self.body_base64,
+            body_text: if self.truncated { None } else { self.body },
+            body_base64: if self.truncated {
+                None
+            } else {
+                self.body_base64
+            },
             duration_ms: None,
         }
     }
@@ -67,7 +79,9 @@ pub struct WebKitTab {
     pub attached: bool,
     client: WebDriverClient,
     session_id: String,
-    page: Option<Arc<Page>>,
+    backend: webdriver::Backend,
+    frame_owners: std::collections::HashMap<u64, (u64, u64)>,
+    driver_document: Option<String>,
     doc_epoch: u64,
     last_dialog: std::sync::Mutex<Option<String>>,
     url: String,
@@ -75,6 +89,7 @@ pub struct WebKitTab {
     generation: u64,
     snapshot: PageSnapshot,
     graph: SemanticGraph,
+    semantic_options: SemanticOptions,
     dialog_policy: (DialogAction, Option<String>),
     http_policy: HttpPolicy,
     mocks: Vec<MockRule>,
@@ -100,6 +115,12 @@ impl WebKitTab {
     ) -> Result<Self, WebKitError> {
         if let Err(reason) = http_policy.check("GET", url) {
             return Err(WebKitError::Transport(reason));
+        }
+        if client.inspector.is_none() {
+            webdriver::validate_network(&http_policy, &mocks, extra_headers)?;
+            if let Some(storage) = initial_storage {
+                webdriver::validate_storage(storage)?;
+            }
         }
         let client = if initial_storage.is_some() {
             client.isolated()
@@ -176,9 +197,17 @@ impl WebKitTab {
         let mut tab = Self {
             id: tab_id,
             attached,
-            client,
-            session_id,
-            page,
+            client: client.clone(),
+            session_id: session_id.clone(),
+            backend: match page {
+                Some(page) => webdriver::Backend::Inspector(page),
+                None => webdriver::Backend::Driver(Box::new(webdriver::Driver::new(
+                    client.clone(),
+                    session_id.clone(),
+                ))),
+            },
+            frame_owners: Default::default(),
+            driver_document: None,
             doc_epoch: 1,
             last_dialog: Default::default(),
             url: url.to_string(),
@@ -186,6 +215,7 @@ impl WebKitTab {
             generation: 1,
             snapshot: empty_snap,
             graph: empty_graph,
+            semantic_options: SemanticOptions::default(),
             dialog_policy: (DialogAction::Accept, None),
             http_policy,
             mocks,
@@ -194,14 +224,17 @@ impl WebKitTab {
         };
 
         let result = async {
+            if let Ok(driver) = tab.backend.driver() {
+                driver.initialize_handles().await;
+            }
             if let Some(st) = initial_storage {
-                if tab.page.is_some() {
+                if tab.backend.page().is_some() {
                     for cookie in &st.cookies {
                         tab.set_cookie_raw(cookie).await?;
                     }
                     tab.set_storage_bootstrap(st).await?;
                     tab.navigate(url).await?;
-                    tab.page.as_ref().unwrap().finish_storage_restore().await?;
+                    tab.backend.page().unwrap().finish_storage_restore().await?;
                 } else {
                     tab.navigate(url).await?;
                     tab.apply_storage_state(st).await?;
@@ -255,12 +288,13 @@ impl WebKitTab {
         cp: &WebKitCheckpoint,
         sem_opts: SemanticOptions,
     ) -> Result<&PageSnapshot, WebKitError> {
-        if self.page.is_some() {
+        if self.backend.page().is_some() {
             for cookie in &cp.storage.cookies {
                 self.set_cookie_raw(cookie).await?;
             }
             self.set_storage_bootstrap(&cp.storage).await?;
         } else {
+            webdriver::validate_storage(&cp.storage)?;
             self.navigate(&cp.url).await?;
             self.apply_storage_state(&cp.storage).await?;
         }
@@ -272,7 +306,7 @@ impl WebKitTab {
         if let Err(reason) = self.http_policy.check("GET", url) {
             return Err(WebKitError::Transport(reason));
         }
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             let _ = page.capture_origins().await;
             page.state.lock().unwrap().navigation_error = None;
             page.install_bootstrap().await?;
@@ -283,34 +317,49 @@ impl WebKitTab {
                     json!({"pageProxyId":page.id,"url":url}),
                 )
                 .await?;
-            self.wait_for_navigation(result["loaderId"].as_str())
+            self.wait_for_navigation(result["loaderId"].as_str(), Duration::from_secs(30))
                 .await?;
             self.url = url.to_string();
             return Ok(());
         }
+        webdriver::validate_network(&self.http_policy, &self.mocks, &self.extra_headers)?;
         self.doc_epoch += 1;
         let _ = self
-            .client
-            .post(&self.session_id, "/url", json!({ "url": url }))
+            .backend
+            .driver()?
+            .post("/url", json!({ "url": url }))
             .await?;
         self.url = url.to_string();
-        self.install_runtime().await;
+        self.install_runtime().await?;
         Ok(())
     }
 
-    async fn install_runtime(&self) {
-        if self.page.is_some() {
-            return;
+    async fn install_runtime(&mut self) -> Result<(), WebKitError> {
+        if self.backend.page().is_some() {
+            return Ok(());
         }
-        let _ = self.execute_sync(PRELOAD_SCRIPT).await;
-        let _ = self.apply_network_shims().await;
+        self.execute_sync(PRELOAD_SCRIPT).await?;
+        self.apply_network_shims().await?;
         for script in &self.init_scripts {
-            let _ = self.execute_sync(script).await;
+            self.execute_sync(script).await?;
         }
+        let driver = self.backend.driver()?;
+        let cfg = driver.emulation.lock().unwrap().clone();
+        let patch = farsite_runtime::build_browser_emulation_js(&cfg);
+        if !patch.is_empty() {
+            driver.execute_sync(&patch).await?;
+        }
+        self.driver_document = driver.document_token(true).await?;
+        if self.driver_document.is_none() {
+            return Err(crate::pipe::transport(
+                "WebDriver document identity is unavailable",
+            ));
+        }
+        Ok(())
     }
 
     async fn apply_network_shims(&self) -> Result<(), WebKitError> {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             let headers: serde_json::Map<String, Value> = self
                 .extra_headers
                 .iter()
@@ -326,108 +375,28 @@ impl WebKitTab {
                 .await?;
             return Ok(());
         }
-        let req_rules: Vec<Value> = self
-            .mocks
-            .iter()
-            .filter(|m| m.stage == farsite_proto::InterceptStage::Request)
-            .map(|m| {
-                Ok::<_, WebKitError>(json!({
-                    "url_pattern": m.url_pattern,
-                    "action": m.action,
-                    "status": m.status,
-                    "content_type": m.content_type,
-                    "body": std::str::from_utf8(&m.body).map_err(|_| crate::pipe::transport("binary routing requires the inspector backend"))?,
-                    "delay_ms": m.delay_ms,
-                }))
-            })
-            .collect::<Result<_, _>>()?;
-        let resp_rules: Vec<Value> = self
-            .mocks
-            .iter()
-            .filter(|m| m.stage == farsite_proto::InterceptStage::Response)
-            .map(|m| {
-                json!({
-                    "url_pattern": m.url_pattern,
-                    "status": m.status,
-                    "replace_body": m.replace_body,
-                    "patch_json": m.patch_json,
-                    "set_headers": m.extra_headers,
-                })
-            })
-            .collect();
-        let req_json = serde_json::to_string(&req_rules).unwrap_or_else(|_| "[]".into());
-        let resp_json = serde_json::to_string(&resp_rules).unwrap_or_else(|_| "[]".into());
-        let hdrs_json = serde_json::to_string(&self.extra_headers).unwrap_or_else(|_| "[]".into());
-        let policy_json = if self.http_policy.is_empty() {
-            "null".to_string()
-        } else {
-            serde_json::to_string(&self.http_policy).unwrap_or_else(|_| "null".into())
-        };
-        let shim = format!(
-            "(() => {{ \
-                if (globalThis.__farsiteSetHttpPolicy) globalThis.__farsiteSetHttpPolicy({policy_json}); \
-                if (globalThis.__farsiteSetExtraHeaders) globalThis.__farsiteSetExtraHeaders({hdrs_json}); \
-                if (globalThis.__farsiteSetRequestRules) globalThis.__farsiteSetRequestRules({req_json}); \
-                if (globalThis.__farsiteSetResponseRules) globalThis.__farsiteSetResponseRules({resp_json}); \
-                return true; \
-            }})()"
-        );
-        let _ = self.execute_sync(&shim).await?;
-        Ok(())
+        self.backend
+            .driver()?
+            .install_network(&self.http_policy, &self.mocks, &self.extra_headers)
+            .await
     }
 
     async fn execute_sync(&self, script: &str) -> Result<Value, WebKitError> {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             return page
                 .evaluate(&format!("(function(){{{script}\n}})()"), None, true)
                 .await;
         }
-        self.client
-            .post(
-                &self.session_id,
-                "/execute/sync",
-                json!({ "script": script, "args": [] }),
-            )
-            .await
-    }
-
-    async fn execute_async(&self, script: &str) -> Result<Value, WebKitError> {
-        self.client
-            .post(
-                &self.session_id,
-                "/execute/async",
-                json!({ "script": script, "args": [] }),
-            )
-            .await
+        self.backend.driver()?.execute_sync(script).await
     }
 
     pub async fn eval(&mut self, expression: &str) -> Result<String, WebKitError> {
-        if let Some(page) = &self.page {
-            return Self::inspector_eval(page, expression, None).await;
+        match &self.backend {
+            webdriver::Backend::Inspector(page) => {
+                Self::inspector_eval(page, expression, None).await
+            }
+            webdriver::Backend::Driver(driver) => driver.eval(expression).await,
         }
-        let expr_json = serde_json::to_string(expression).unwrap_or_else(|_| "\"\"".into());
-        let val = if expression.trim_start().starts_with("(async") || expression.contains(".then(")
-        {
-            let wrapped = format!(
-                "const __done = arguments[arguments.length - 1]; \
-                 Promise.resolve().then(() => (0, eval)({expr_json})).then((__r) => {{ \
-                   if (__r === undefined) __done('undefined'); \
-                   else if (typeof __r === 'string') __done(__r); \
-                   else {{ try {{ __done(JSON.stringify(__r)); }} catch (_) {{ __done(String(__r)); }} }} \
-                 }}, (e) => __done('Error: ' + String(e)));"
-            );
-            self.execute_async(&wrapped).await?
-        } else {
-            let wrapped = format!(
-                "const __r = (0, eval)({expr_json}); if (__r === undefined) return 'undefined'; if (typeof __r === 'string') return __r; try {{ return JSON.stringify(__r); }} catch (_) {{ return String(__r); }}"
-            );
-            self.execute_sync(&wrapped).await?
-        };
-        Ok(match val {
-            Value::String(s) => s,
-            Value::Null => "null".into(),
-            other => other.to_string(),
-        })
     }
 
     pub async fn eval_in_frame(
@@ -438,36 +407,14 @@ impl WebKitTab {
         if frame_id == 0 {
             return self.eval(expression).await;
         }
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             let (target, context) = self.frame_context(frame_id).await?;
             return Self::inspector_eval(page, expression, Some((&target, context))).await;
         }
-        let url_hint = self
-            .snapshot
-            .frames
-            .iter()
-            .find(|f| f.frame_id == frame_id)
-            .map(|f| f.url.clone())
-            .unwrap_or_default();
-        let hint_json = serde_json::to_string(&url_hint).unwrap_or_else(|_| "\"\"".into());
-        let expr_json = serde_json::to_string(expression).unwrap_or_else(|_| "\"\"".into());
-        let raw = self
-            .eval(&format!(
-                "globalThis.__farsiteEvalSameOriginFrame ? globalThis.__farsiteEvalSameOriginFrame({hint_json}, {expr_json}) : JSON.stringify({{ok:false,error:'frame not found'}})"
-            ))
-            .await?;
-        let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "ok": false }));
-        if parsed["ok"].as_bool() == Some(true) {
-            Ok(parsed["value"].as_str().unwrap_or("").to_string())
-        } else {
-            Err(WebKitError::Protocol {
-                error: "no such frame".into(),
-                message: parsed["error"]
-                    .as_str()
-                    .unwrap_or("frame not found")
-                    .to_string(),
-            })
-        }
+        self.backend
+            .driver()?
+            .eval_in_frame(frame_id, expression)
+            .await
     }
 
     pub async fn find_by_selector(
@@ -480,33 +427,27 @@ impl WebKitTab {
     ) -> Result<Value, WebKitError> {
         let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
         let fid = frame_id.unwrap_or(0);
-        let raw = if self.page.is_some() {
-            self.eval_in_frame(fid,&format!("globalThis.__farsiteFindSelector({sel_json}, {xpath}, {limit}, {pierce_shadow})")).await?
-        } else if fid > 0 {
-            let url_hint = self
-                .snapshot
-                .frames
-                .iter()
-                .find(|f| f.frame_id == fid)
-                .map(|f| f.url.clone())
-                .unwrap_or_default();
-            let hint_json = serde_json::to_string(&url_hint).unwrap_or_else(|_| "\"\"".into());
-            self.eval(&format!(
-                "globalThis.__farsiteFindSelectorInFrame ? globalThis.__farsiteFindSelectorInFrame({hint_json}, {sel_json}, {xpath}, {limit}, {pierce_shadow}) : JSON.stringify({{hits:[]}})"
-            ))
-            .await?
-        } else {
-            self.eval(&format!(
-                "globalThis.__farsiteFindSelector ? globalThis.__farsiteFindSelector({sel_json}, {xpath}, {limit}, {pierce_shadow}) : JSON.stringify({{hits:[]}})"
-            ))
-            .await?
-        };
+        let epoch = self.doc_epoch;
+        let raw = self.eval_in_frame(fid, &format!("globalThis.__farsiteFindSelector({sel_json}, {xpath}, {limit}, {pierce_shadow})")).await?;
         let mut parsed: Value = serde_json::from_str(&raw).map_err(|e| WebKitError::Protocol {
             error: "invalid_json".into(),
             message: e.to_string(),
         })?;
+        self.refresh_snapshot(self.semantic_options).await?;
         if let Some(arr) = parsed.get_mut("hits").and_then(Value::as_array_mut) {
             let stride_base = fid.saturating_mul(farsite_runtime::FRAME_ID_STRIDE);
+            arr.retain(|item| {
+                epoch == self.doc_epoch
+                    && item["id"].as_u64().is_some_and(|id| {
+                        id > 0
+                            && id < farsite_runtime::FRAME_ID_STRIDE
+                            && self
+                                .snapshot
+                                .nodes
+                                .iter()
+                                .any(|node| node.id == stride_base + id && node.frame_id == fid)
+                    })
+            });
             for item in arr {
                 let local_id = item["id"].as_u64().unwrap_or(0);
                 let global_id = stride_base + local_id;
@@ -521,10 +462,21 @@ impl WebKitTab {
         &mut self,
         sem_opts: SemanticOptions,
     ) -> Result<&PageSnapshot, WebKitError> {
-        if self.page.is_some() {
+        self.semantic_options = sem_opts;
+        if self.backend.page().is_some() {
             return self.refresh_inspector_snapshot(sem_opts).await;
         }
-        let _ = self.execute_sync(PRELOAD_SCRIPT).await;
+        let document = self.backend.driver()?.document_token(true).await?;
+        if document.is_none() {
+            return Err(crate::pipe::transport(
+                "WebDriver document identity is unavailable",
+            ));
+        }
+        if self.driver_document != document {
+            self.doc_epoch += 1;
+            self.install_runtime().await?;
+        }
+        self.execute_sync(PRELOAD_SCRIPT).await?;
         let next_gen = self.generation + 1;
         let expr = farsite_runtime::collect_snapshot_expr(0, 0.0, 0.0, next_gen, 0);
         let raw = self
@@ -539,12 +491,21 @@ impl WebKitTab {
                 message,
             }
         })?;
+        let children = self
+            .backend
+            .driver()?
+            .collect_frames(&payload, next_gen)
+            .await;
+        self.frame_owners = children
+            .iter()
+            .filter_map(|(id, _, _, p)| Some((*id, (p.parent_frame_id?, p.owner_node_id?))))
+            .collect();
         self.generation = next_gen;
         self.url = payload.url.clone();
         let mut snap = farsite_runtime::stitch_page_snapshot(
             EngineKind::Webkit,
             payload,
-            Vec::new(),
+            children,
             self.generation,
             None,
         );
@@ -554,86 +515,95 @@ impl WebKitTab {
         Ok(&self.snapshot)
     }
 
-    pub async fn settle(&self, _timeout: Duration) -> Result<(), ActionDiagnostic> {
-        if self.page.is_some() {
-            self.wait_for_navigation(None)
-                .await
-                .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-        } else {
-            let _ = self.handle_pending_alert().await;
-        }
-        Ok(())
+    pub async fn settle(&self, timeout: Duration) -> Result<(), ActionDiagnostic> {
+        tokio::time::timeout(timeout, async {
+            match &self.backend {
+                webdriver::Backend::Inspector(_) => self.wait_for_navigation(None, timeout).await,
+                webdriver::Backend::Driver(driver) => {
+                    loop {
+                        if self.handle_pending_alert().await.is_some() {
+                            return Ok(());
+                        }
+                        let ready = driver.eval("document.readyState === 'complete' && (!globalThis.__farsiteNavPending || !globalThis.__farsiteNavToken)").await?;
+                        if ready == "true" {
+                            return Ok(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        }).await.map_err(|_| diag_err(DiagnosticCode::SettleTimeout, "WebKit navigation did not settle before the deadline"))?
+          .map_err(|e| {
+              let message = e.to_string();
+              let code = if message.contains("navigation did not settle") { DiagnosticCode::SettleTimeout } else { DiagnosticCode::Detached };
+              diag_err(code, message)
+          })
     }
 
     async fn handle_pending_alert(&self) -> Option<String> {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             return page.state.lock().unwrap().last_dialog.clone();
         }
         let text = self
-            .client
-            .get(&self.session_id, "/alert/text")
+            .backend
+            .driver()
+            .ok()?
+            .get("/alert/text")
             .await
             .ok()
             .and_then(|v| v.as_str().map(ToString::to_string))?;
         if let Some(ref p) = self.dialog_policy.1 {
             let _ = self
-                .client
-                .post(&self.session_id, "/alert/text", json!({ "text": p }))
+                .backend
+                .driver()
+                .ok()?
+                .post("/alert/text", json!({ "text": p }))
                 .await;
         }
         let ep = match self.dialog_policy.0 {
             DialogAction::Accept => "/alert/accept",
             DialogAction::Dismiss => "/alert/dismiss",
         };
-        let _ = self.client.post(&self.session_id, ep, json!({})).await;
+        let _ = self.backend.driver().ok()?.post(ep, json!({})).await;
         *self.last_dialog.lock().unwrap() = Some(text.clone());
         Some(text)
     }
 
     pub async fn back(&mut self, sem_opts: SemanticOptions) -> Result<(), WebKitError> {
-        if self.page.is_some() {
+        if self.backend.page().is_some() {
             self.history_navigation("Page.goBack").await?;
             self.refresh_snapshot(sem_opts).await?;
             return Ok(());
         }
         self.doc_epoch += 1;
-        let _ = self
-            .client
-            .post(&self.session_id, "/back", json!({}))
-            .await?;
-        self.install_runtime().await;
+        let _ = self.backend.driver()?.post("/back", json!({})).await?;
+        self.install_runtime().await?;
         self.refresh_snapshot(sem_opts).await?;
         Ok(())
     }
 
     pub async fn forward(&mut self, sem_opts: SemanticOptions) -> Result<(), WebKitError> {
-        if self.page.is_some() {
+        if self.backend.page().is_some() {
             self.history_navigation("Page.goForward").await?;
             self.refresh_snapshot(sem_opts).await?;
             return Ok(());
         }
         self.doc_epoch += 1;
-        let _ = self
-            .client
-            .post(&self.session_id, "/forward", json!({}))
-            .await?;
-        self.install_runtime().await;
+        let _ = self.backend.driver()?.post("/forward", json!({})).await?;
+        self.install_runtime().await?;
         self.refresh_snapshot(sem_opts).await?;
         Ok(())
     }
 
     pub async fn reload(&mut self, sem_opts: SemanticOptions) -> Result<(), WebKitError> {
-        if self.page.is_some() {
+        if self.backend.page().is_some() {
             self.history_navigation("Page.reload").await?;
             self.refresh_snapshot(sem_opts).await?;
             return Ok(());
         }
         self.doc_epoch += 1;
-        let _ = self
-            .client
-            .post(&self.session_id, "/refresh", json!({}))
-            .await?;
-        self.install_runtime().await;
+        let _ = self.backend.driver()?.post("/refresh", json!({})).await?;
+        self.install_runtime().await?;
         self.refresh_snapshot(sem_opts).await?;
         Ok(())
     }
@@ -643,20 +613,18 @@ impl WebKitTab {
         html: &str,
         sem_opts: SemanticOptions,
     ) -> Result<(), WebKitError> {
-        if self.page.is_some() {
-            self.doc_epoch += 1;
-        }
+        self.doc_epoch += 1;
         let enc = serde_json::to_string(html).unwrap_or_else(|_| "\"\"".into());
         let _ = self
             .eval(&format!(
                 "document.open(); document.write({enc}); document.close(); true"
             ))
             .await?;
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             page.evaluate(PRELOAD_SCRIPT, None, true).await?;
             page.state.lock().unwrap().epoch += 1;
         } else {
-            self.install_runtime().await;
+            self.install_runtime().await?;
         }
         self.generation += 1;
         self.refresh_snapshot(sem_opts).await?;
@@ -703,8 +671,8 @@ impl WebKitTab {
     pub async fn close(&self) {
         if let Some(browser) = &self.client.inspector {
             let _ = browser.close_page(&self.session_id).await;
-        } else {
-            let _ = self.client.delete_session(&self.session_id).await;
+        } else if let Ok(driver) = self.backend.driver() {
+            driver.close().await;
         }
     }
 }

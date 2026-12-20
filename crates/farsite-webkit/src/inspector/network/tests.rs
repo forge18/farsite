@@ -108,6 +108,41 @@ fn binary_har_bodies_are_stored_with_real_response_headers() {
     assert_eq!(response["content"]["size"], 2);
 }
 
+#[tokio::test]
+async fn loading_metrics_record_protocol_and_truncated_body_is_not_exported() {
+    let page = super::super::test_support::test_page(RouteInterceptor::default());
+    page.network_event(
+        "target",
+        "Network.requestWillBeSent",
+        &json!({"requestId":"req","request":{"url":"https://x.test"}}),
+    );
+    {
+        let mut state = page.state.lock().unwrap();
+        let entry = state.requests.get_mut(&1).unwrap();
+        assert_eq!(entry.http_version, "unknown");
+        store_response_body(entry, &json!({"body":"partial","truncated":true})).unwrap();
+    }
+    page.network_event(
+        "target",
+        "Network.loadingFinished",
+        &json!({"requestId":"req","metrics":{"protocol":"h2"}}),
+    );
+    let entry = page.state.lock().unwrap().requests[&1].clone();
+    assert_eq!(entry.http_version, "h2");
+    assert!(entry.truncated);
+    assert!(entry.into_har_entry().body_text.is_none());
+}
+
+#[test]
+fn json_patch_preserves_invalid_utf8_response_bytes() {
+    let mut rule = MockRule::new("*", 200, "application/octet-stream", vec![]);
+    rule.patch_json = Some(r#"{"new":true}"#.into());
+    let original = vec![b'{', b'"', b'x', b'"', b':', b'"', 255, b'"', b'}'];
+    let result = mutate_response(&rule, 201, vec![], original.clone());
+    assert_eq!(result.body, original);
+    assert_eq!(result.status, 201);
+}
+
 #[test]
 fn repeated_redirect_and_failed_events_do_not_leak_in_flight_requests() {
     let page = super::super::test_support::test_page(RouteInterceptor::default());

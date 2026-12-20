@@ -162,6 +162,37 @@ impl WebKitTab {
         Ok(())
     }
 
+    pub(super) async fn inspector_swipe(
+        &self,
+        from: (f32, f32),
+        to: (f32, f32),
+        steps: u8,
+    ) -> Result<(), WebKitError> {
+        let page = self.inspector_page()?;
+        let points = |x: f32, y: f32| json!([{"id":1,"x":x.round() as i32,"y":y.round() as i32}]);
+        page.target("Page.setTouchEmulationEnabled", json!({"enabled":true}))
+            .await?;
+        page.proxy(
+            "Input.dispatchTouchEvent",
+            json!({"type":"touchStart","touchPoints":points(from.0,from.1)}),
+        )
+        .await?;
+        let result = async {
+            for i in 1..=steps.max(1) {
+                let t=f32::from(i)/f32::from(steps.max(1));
+                page.proxy("Input.dispatchTouchEvent",json!({"type":"touchMove","touchPoints":points(from.0+(to.0-from.0)*t,from.1+(to.1-from.1)*t)})).await?;
+            }
+            Ok(())
+        }.await;
+        let release = page
+            .proxy(
+                "Input.dispatchTouchEvent",
+                json!({"type":"touchEnd","touchPoints":[]}),
+            )
+            .await;
+        result.and(release.map(|_| ()))
+    }
+
     pub async fn touch(&mut self, op: &TouchOp) -> Result<Value, WebKitError> {
         let page = self.inspector_page()?;
         match op {

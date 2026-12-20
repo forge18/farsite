@@ -49,7 +49,19 @@ async fn inspector_download_records_finished_file() {
     )
     .await
     .unwrap();
-    let artifact = tokio::time::timeout(Duration::from_secs(5), async {
+    let artifact = finished_download(&tab).await;
+    assert_eq!(artifact["suggestedFilename"], "report.txt");
+    assert!(artifact["error"].is_null() || artifact["error"] == "");
+    assert_eq!(
+        std::fs::read(artifact["path"].as_str().unwrap()).unwrap(),
+        b"download payload"
+    );
+    tab.close().await;
+    client.close_context().await.unwrap();
+}
+
+async fn finished_download(tab: &WebKitTab) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(download) = tab
                 .downloads()
@@ -63,13 +75,5 @@ async fn inspector_download_records_finished_file() {
         }
     })
     .await
-    .expect("download completion");
-    assert_eq!(artifact["suggestedFilename"], "report.txt");
-    assert!(artifact["error"].is_null() || artifact["error"] == "");
-    assert_eq!(
-        std::fs::read(artifact["path"].as_str().unwrap()).unwrap(),
-        b"download payload"
-    );
-    tab.close().await;
-    client.close_context().await.unwrap();
+    .expect("download completion")
 }
