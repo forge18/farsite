@@ -10,15 +10,17 @@ use crate::page_audit::{
 };
 use crate::session_state::Session;
 use farsite_proto::{
-    CoverageOp, DiagnosticCode, EngineKind, FrameOp, GetProp, IpcCommand, IpcRequest, IpcResponse,
+    ActionDiagnostic, AssertOp, CoverageOp, DiagnosticCode, EngineKind, FrameOp, GetProp, IpcCommand, IpcRequest, IpcResponse,
     PageSnapshot, SnapshotRef,
 };
 use farsite_semantic::{
     MASKED_PLACEHOLDER, SemanticGraph, SemanticOptions, audit_snapshot, diff_a11y_reports,
-    extract_links_from_snapshot, extract_region, extract_with_schema,
+    extract_links_from_snapshot, extract_region, extract_with_schema, find_targets_strict, TextMatcher,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+use tokio::time::Instant;
 
 pub(super) async fn dispatch_inspect_cmd(
     session: &mut Session,
@@ -74,7 +76,27 @@ pub(super) async fn dispatch_inspect_cmd(
             let snap = tab.snapshot();
             let mut query = query.clone();
             query.frame_id = req.options.frame.or(query.frame_id);
-            let value = run_find_with_adaptive(&snap, tab.graph(), &query);
+            let hits = match find_targets_strict(&snap, tab.graph(), &query) {
+                Ok(hits) => hits,
+                Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }),
+            };
+            let allow_heal = !query.strict && query.nth.is_none() && !query.exact
+                && query.has_text.is_none() && query.has_not_text.is_none()
+                && query.visible_only.is_none() && query.level.is_none()
+                && query.checked.is_none() && query.pressed.is_none()
+                && query.expanded.is_none() && query.disabled.is_none();
+            let value = if query.adaptive_key.is_some() && (allow_heal || !hits.is_empty()) {
+                run_find_with_adaptive(&snap, tab.graph(), &query)
+            } else {
+                json!({
+                    "query": query.query,
+                    "generation": snap.generation,
+                    "hits": hits,
+                    "adaptive_key": query.adaptive_key,
+                    "adaptive_saved": false,
+                    "adaptive_healed": false,
+                })
+            };
             Some(IpcResponse::Json { value })
         }
         IpcCommand::FindSelector {
@@ -352,20 +374,12 @@ pub(super) async fn dispatch_inspect_cmd(
                 }),
             })
         }
-        IpcCommand::Assert { op } => {
+        IpcCommand::Assert { op, timeout_ms } => {
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            let vitals = tab.vitals().await.ok();
-            let hits = tab.route_hits(None).await;
-            let snap = tab.snapshot();
-            Some(
-                match evaluate_assert_with_extras(op, &snap, tab.graph(), vitals.as_ref(), &hits) {
-                    Ok(value) => IpcResponse::Json { value },
-                    Err(d) => IpcResponse::Error { diagnostic: d },
-                },
-            )
+            Some(dispatch_assert(&mut tab, op, timeout_ms.or(req.options.timeout_ms), sem_opts).await)
         }
         IpcCommand::A11y(opts) => {
             let mut report = {
@@ -648,4 +662,145 @@ fn target_masked(snap: &PageSnapshot, target: SnapshotRef) -> bool {
         .iter()
         .find(|n| n.id == target.node_id)
         .is_none_or(|n| n.text == MASKED_PLACEHOLDER)
+}
+
+/// Refresh only within the original document; a ref must never retarget after navigation.
+async fn dispatch_assert(
+    tab: &mut EngineTab<'_>,
+    op: &AssertOp,
+    timeout_ms: Option<u64>,
+    sem_opts: SemanticOptions,
+) -> IpcResponse {
+    let before = tab.snapshot();
+    let mut op = op.clone();
+    if let Some(target) = assertion_ref(&mut op)
+        && !target.matches_snapshot(&before)
+    {
+        return IpcResponse::Error {
+            diagnostic: diag(DiagnosticCode::StaleRef, format!("stale assertion target {target}")),
+        };
+    }
+    let deadline = timeout_ms.filter(|ms| *ms > 0)
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let mut last = None;
+    loop {
+        let attempt = async {
+            tab.refresh_snapshot_checked(sem_opts).await?;
+            let snapshot = tab.snapshot();
+            if let Some(target) = assertion_ref(&mut op) {
+                if snapshot.tab_id != before.tab_id || snapshot.doc_epoch != before.doc_epoch {
+                    return Err(diag(DiagnosticCode::StaleRef, "assertion target document changed"));
+                }
+                *target = snapshot.node_ref(target.node_id);
+            }
+            evaluate_live_assert(tab, &op, &snapshot).await
+        };
+        let result = if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(deadline, attempt).await {
+                Ok(result) => result,
+                Err(_) => return last.unwrap_or_else(|| IpcResponse::Error {
+                    diagnostic: diag(DiagnosticCode::SettleTimeout, "assertion timed out"),
+                }),
+            }
+        } else {
+            attempt.await
+        };
+        let response = match result {
+            Ok(value) if value["passed"] == true => return IpcResponse::Json { value },
+            Ok(value) => IpcResponse::Json { value },
+            Err(diagnostic) if diagnostic.code == DiagnosticCode::Detached => {
+                IpcResponse::Error { diagnostic }
+            }
+            Err(diagnostic) => return IpcResponse::Error { diagnostic },
+        };
+        let Some(deadline) = deadline else { return response; };
+        if Instant::now() >= deadline {
+            return response;
+        }
+        last = Some(response);
+        tokio::time::sleep_until((Instant::now() + Duration::from_millis(50)).min(deadline)).await;
+    }
+}
+
+fn assertion_ref(op: &mut AssertOp) -> Option<&mut SnapshotRef> {
+    match op {
+        AssertOp::Visible { target }
+        | AssertOp::Value { target, .. }
+        | AssertOp::Attr { target, .. }
+        | AssertOp::Css { target, .. }
+        | AssertOp::Class { target, .. }
+        | AssertOp::Focused { target }
+        | AssertOp::Editable { target }
+        | AssertOp::Checked { target }
+        | AssertOp::Enabled { target } => Some(target),
+        AssertOp::Not { inner } => assertion_ref(inner),
+        _ => None,
+    }
+}
+
+async fn evaluate_live_assert(
+    tab: &mut EngineTab<'_>,
+    op: &AssertOp,
+    snapshot: &PageSnapshot,
+) -> Result<Value, ActionDiagnostic> {
+    let mut inner = op;
+    let mut negations = 0;
+    while let AssertOp::Not { inner: next } = inner {
+        inner = next;
+        negations += 1;
+    }
+    let mut value = if let AssertOp::Css { target, property, expected } = inner {
+        let matcher = TextMatcher::new(expected)
+            .map_err(|message| diag(DiagnosticCode::InvalidQuery, message))?;
+        if !snapshot.nodes.iter().any(|node| node.id == target.node_id) {
+            return Err(diag(DiagnosticCode::Detached, format!("ref {target} is detached")));
+        }
+        let (frame, local) = farsite_runtime::split_frame_node_id(target.node_id);
+        let property_json = json!(property);
+        let expression = format!(
+            "(() => {{ const el = globalThis.__farsiteResolveElement({local}); return JSON.stringify(el?.isConnected ? getComputedStyle(el).getPropertyValue({property_json}) : null); }})()"
+        );
+        let raw = eval_in_target_frame(tab, frame, &expression).await?;
+        let actual: Option<String> = serde_json::from_str(&raw)
+            .map_err(|error| diag(DiagnosticCode::Detached, error.to_string()))?;
+        let actual = actual.ok_or_else(|| diag(DiagnosticCode::Detached, format!("ref {target} is detached")))?;
+        json!({
+            "passed": matcher.matches(&actual),
+            "assert": "css",
+            "target": target,
+            "property": property,
+            "expected": expected,
+            "actual": actual,
+        })
+    } else {
+        let vitals = if matches!(inner, AssertOp::Vitals { .. }) {
+            tab.vitals().await.ok()
+        } else {
+            None
+        };
+        let hits = if matches!(inner, AssertOp::RouteHits { .. }) {
+            tab.route_hits(None).await
+        } else {
+            Default::default()
+        };
+        evaluate_assert_with_extras(inner, snapshot, tab.graph(), vitals.as_ref(), &hits)?
+    };
+    if negations > 0 {
+        value["passed"] = json!((value["passed"] == true) ^ (negations % 2 == 1));
+        value["negated"] = json!(true);
+    }
+    Ok(value)
+}
+
+/// WebKit's generic eval seam uses the main frame; its native frame API handles child refs.
+pub(super) async fn eval_in_target_frame(
+    tab: &mut EngineTab<'_>,
+    frame: u64,
+    expression: &str,
+) -> Result<String, ActionDiagnostic> {
+    match tab {
+        EngineTab::WebKit(tab) => tab.eval_in_frame(frame, expression).await
+            .map_err(|error| diag(DiagnosticCode::Detached, error.to_string())),
+        _ => tab.eval_js(expression, Some(frame), Duration::from_millis(500)).await,
+    }
 }

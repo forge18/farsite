@@ -10,7 +10,7 @@ use farsite_proto::{
     A11yOptions, ClipboardOp, CoverageOp, DownloadOp, EnvOp, FrameOp, GetProp, HttpPolicy,
     InitScriptOp, InlineCaptureOptions, IpcCommand, IpcRequest, IsState, ListenOptions, MouseOp,
     PdfOptions, RequestOptions, ShotOptions, SwOp, TabOp, TraceOp, WaitSpec, WindowOp,
-    FileChooserOp, TouchOp, normalize_os_path,
+    FileChooserOp, TouchOp, VideoOp, MediaOp, normalize_os_path,
 };
 
 impl Cli {
@@ -83,7 +83,7 @@ impl Cli {
             engine: match self.command {
                 Commands::Cdp { .. } => farsite_proto::EngineKind::Chrome,
                 Commands::Bidi { .. } => farsite_proto::EngineKind::Firefox,
-                _ => self.engine.into(),
+                _ => self.engine.unwrap_or_default().into(),
             },
             profile: self.profile.map(Into::into),
             device: self.device.clone(),
@@ -110,6 +110,7 @@ impl Cli {
             profile_dir: self.profile_dir.as_deref().map(norm_path),
             frame: self.frame,
             expect: self.expect.clone(),
+            timeout_ms: self.timeout,
         };
 
         let command = match &self.command {
@@ -304,7 +305,7 @@ impl Cli {
                     response_url: w.response_url.clone(),
                     response_status: w.response_status,
                     any: w.any,
-                    timeout_ms: w.timeout,
+                    timeout_ms: self.timeout.unwrap_or(5000),
                 })
             }
             Commands::Download { op } => IpcCommand::Download {
@@ -610,6 +611,27 @@ impl Cli {
                 out: out.as_deref().map(norm_path),
                 base64: *base64,
             },
+            Commands::Video { op } => IpcCommand::Video {
+                op: match op {
+                    VideoSubcommand::Start { path, mask } => VideoOp::Start {
+                        path: absolute_path(path)?,
+                        mask: mask.clone(),
+                    },
+                    VideoSubcommand::Stop => VideoOp::Stop,
+                    VideoSubcommand::Status => VideoOp::Status,
+                },
+            },
+            Commands::Media { op } => IpcCommand::Media {
+                op: match op {
+                    MediaSubcommand::List => MediaOp::List,
+                    MediaSubcommand::Play { target } => MediaOp::Play { target: *target },
+                    MediaSubcommand::Pause { target } => MediaOp::Pause { target: *target },
+                    MediaSubcommand::Seek { target, value } => MediaOp::Seek { target: *target, value: *value },
+                    MediaSubcommand::Mute { target, value } => MediaOp::Mute { target: *target, value: *value },
+                    MediaSubcommand::Volume { target, value } => MediaOp::Volume { target: *target, value: *value },
+                    MediaSubcommand::Rate { target, value } => MediaOp::Rate { target: *target, value: *value },
+                },
+            },
             Commands::Pdf(p) => IpcCommand::Pdf(PdfOptions {
                 path: norm_path(&p.path),
                 format: p.format.clone(),
@@ -624,7 +646,7 @@ impl Cli {
                 scrub_pii: *scrub_pii,
             },
             Commands::Clock { op } => net_assert::convert_clock(op)?,
-            Commands::Ws { op } => net_assert::convert_ws(op),
+            Commands::Ws { op } => net_assert::convert_ws(op, self.timeout),
             Commands::Sw { op } => IpcCommand::Sw {
                 op: match op {
                     SwSubcommand::List => SwOp::List,
@@ -642,7 +664,7 @@ impl Cli {
                 diff: *diff,
             }),
             Commands::Webauthn { op } => net_assert::convert_webauthn(op),
-            Commands::Assert(a) => net_assert::convert_assert(a.negate, &a.op),
+            Commands::Assert(a) => net_assert::convert_assert(a.negate, &a.op, self.timeout),
             Commands::Trace { op } => IpcCommand::Trace {
                 op: match op {
                     TraceSubcommand::Start => TraceOp::Start,
@@ -697,4 +719,16 @@ impl Cli {
 
         Ok(IpcRequest { options, command })
     }
+}
+
+fn absolute_path(raw: &str) -> Result<String, CliError> {
+    let path = normalize_os_path(raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map_err(|e| CliError::InvalidArgument(format!("resolve output path: {e}")))?
+            .join(path)
+    };
+    Ok(farsite_proto::format_display_path(&path))
 }

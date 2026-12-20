@@ -3,7 +3,8 @@
 use crate::CliError;
 use crate::commands::Cli;
 use clap::Parser;
-use farsite_proto::{IpcCommand, format_display_path, normalize_os_path};
+use farsite_proto::{BatchStep, BatchStepOptions, IpcCommand, format_display_path, normalize_os_path};
+use serde_json::Value;
 
 pub(crate) fn parse_viewport(raw: &str) -> Result<(u32, u32), CliError> {
     let (w, h) = raw
@@ -45,21 +46,100 @@ pub fn parse_batch_input(raw: &str) -> Result<Vec<IpcCommand>, CliError> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if trimmed.starts_with('{') {
-            let cmd: IpcCommand = serde_json::from_str(trimmed).map_err(|e| {
-                CliError::InvalidArgument(format!("batch line {}: {e}", i + 1))
-            })?;
-            commands.push(cmd);
-        } else {
-            let mut argv = vec!["farsite".to_string()];
-            argv.extend(split_batch_line(trimmed));
-            let sub = Cli::try_parse_from(argv).map_err(|e| {
-                CliError::InvalidArgument(format!("batch line {}: {e}", i + 1))
-            })?;
-            commands.push(sub.to_ipc_request()?.command);
-        }
+        let command = parse_batch_line(trimmed).map_err(|error| {
+            CliError::InvalidArgument(format!("batch line {}: {error}", i + 1))
+        })?;
+        commands.push(command);
     }
     Ok(commands)
+}
+
+fn parse_batch_line(line: &str) -> Result<IpcCommand, CliError> {
+    let invalid = |error: serde_json::Error| CliError::InvalidArgument(error.to_string());
+    if line.starts_with('{') {
+        let value: Value = serde_json::from_str(line).map_err(invalid)?;
+        if value.get("command").is_some() {
+            let step: BatchStep = serde_json::from_value(value).map_err(invalid)?;
+            return Ok(IpcCommand::BatchStep(step));
+        }
+        if contains_ref_variable(&value) {
+            return Ok(IpcCommand::BatchStep(BatchStep {
+                command: value,
+                options: BatchStepOptions::default(),
+            }));
+        }
+        return serde_json::from_value(value).map_err(invalid);
+    }
+
+    // Clap expects a SnapshotRef at parse time. Temporarily replace only complete
+    // reference arguments, and restore them in the serialized declarative command.
+    let mut argv = vec!["farsite".to_string()];
+    let mut replacements = Vec::new();
+    for mut token in split_batch_line(line) {
+        let (prefix, value) = token.split_once('=').map_or(("", token.as_str()), |(key, value)| {
+            (key, value)
+        });
+        if is_ref_variable(value) {
+            let sentinel = format!("@g{}:e{}", u64::MAX, replacements.len());
+            let variable = value.to_owned();
+            token = if prefix.is_empty() { sentinel.clone() } else { format!("{prefix}={sentinel}") };
+            replacements.push((sentinel, variable));
+        }
+        argv.push(token);
+    }
+    let sub = Cli::try_parse_from(argv)
+        .map_err(|error| CliError::InvalidArgument(error.to_string()))?;
+    let request = sub.to_ipc_request()?;
+    let options = BatchStepOptions {
+        engine: if sub.engine.is_some() || matches!(request.command, IpcCommand::Cdp { .. } | IpcCommand::Bidi { .. }) {
+            Some(request.options.engine)
+        } else {
+            None
+        },
+        dry_run: request.options.dry_run,
+        confirm_writes: request.options.confirm_writes,
+        expect: request.options.expect,
+        frame: request.options.frame,
+        timeout_ms: request.options.timeout_ms,
+    };
+    if replacements.is_empty() && options == BatchStepOptions::default() {
+        return Ok(request.command);
+    }
+    let mut command = serde_json::to_value(request.command).map_err(invalid)?;
+    restore_variables(&mut command, &replacements);
+    Ok(IpcCommand::BatchStep(BatchStep { command, options }))
+}
+
+fn is_ref_variable(value: &str) -> bool {
+    value == "$last_ref" || value.strip_prefix("$step")
+        .and_then(|value| value.strip_suffix(".ref"))
+        .is_some_and(|index| index.parse::<usize>().is_ok_and(|index| index > 0))
+}
+
+fn contains_ref_variable(value: &Value) -> bool {
+    match value {
+        Value::String(value) => is_ref_variable(value),
+        Value::Array(values) => values.iter().any(contains_ref_variable),
+        Value::Object(values) => values.values().any(contains_ref_variable),
+        _ => false,
+    }
+}
+
+fn restore_variables(value: &mut Value, replacements: &[(String, String)]) {
+    match value {
+        Value::String(raw) => {
+            if let Some((_, original)) = replacements.iter().find(|(sentinel, _)| sentinel == raw) {
+                raw.clone_from(original);
+            }
+        }
+        Value::Array(values) => {
+            for value in values { restore_variables(value, replacements); }
+        }
+        Value::Object(values) => {
+            for value in values.values_mut() { restore_variables(value, replacements); }
+        }
+        _ => {}
+    }
 }
 
 fn split_batch_line(line: &str) -> Vec<String> {

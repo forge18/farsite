@@ -79,6 +79,7 @@ async fn vitals_readability_links_security_and_crawl_work_end_to_end() {
     assert!(vitals["lcp_ms"].is_number() || vitals["grades"]["lcp"] == "unavailable");
     let IpcResponse::Json { value: v_assert } = send(&mut daemon, "s1", IpcCommand::Assert {
         op: AssertOp::Vitals { lcp_ms: vitals["lcp_ms"].as_f64().map(|_| 5000.0), cls: Some(0.5), inp_ms: None, fcp_ms: None, ttfb_ms: Some(5000.0) },
+        timeout_ms: None,
     }).await else { panic!("assert vitals"); };
     assert_eq!(v_assert["passed"], true);
 

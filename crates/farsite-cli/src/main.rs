@@ -106,7 +106,7 @@ fn main() {
 
 fn response_failed(response: &IpcResponse, command: &Commands) -> bool {
     match response {
-        IpcResponse::Diff { diff, .. } => diff.expectations.iter().any(|e| !e.passed),
+        IpcResponse::Diff { diff, diagnostic } => diagnostic.is_some() || diff.expectations.iter().any(|e| !e.passed),
         IpcResponse::Json { value } => {
             let mut result = value;
             loop {
@@ -116,6 +116,8 @@ fn response_failed(response: &IpcResponse, command: &Commands) -> bool {
                         .any(|item| item["passed"].as_bool() == Some(false))
                 }) || (matches!(command, Commands::Batch { .. }) && result["ok"] == false)
                     || (matches!(command, Commands::Replay { .. }) && result["replayed"] == false)
+                    || (matches!(command, Commands::Assert(_)) && result["passed"] == false)
+                    || result.get("diagnostic").is_some_and(|d| !d.is_null())
                 {
                     return true;
                 }

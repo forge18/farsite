@@ -82,13 +82,13 @@ async fn chrome_assertions_aria_snapshot_and_compact_trace_digest() {
     };
     let main_id = map.regions.iter().find(|r| r.kind == RegionKind::Main).map(|r| r.id).unwrap_or(RegionId(0));
 
-    let IpcResponse::Json { value: pass } = daemon.handle_request(req(IpcCommand::Assert { op: AssertOp::Text { needle: "Pro Plan".into() } }, opts.clone())).await else { panic!("pass") };
-    let IpcResponse::Json { value: fail } = daemon.handle_request(req(IpcCommand::Assert { op: AssertOp::Text { needle: "Nonexistent Banner".into() } }, opts.clone())).await else { panic!("fail") };
+    let IpcResponse::Json { value: pass } = daemon.handle_request(req(IpcCommand::Assert { op: AssertOp::Text { needle: "Pro Plan".into() }, timeout_ms: None }, opts.clone())).await else { panic!("pass") };
+    let IpcResponse::Json { value: fail } = daemon.handle_request(req(IpcCommand::Assert { op: AssertOp::Text { needle: "Nonexistent Banner".into() }, timeout_ms: None }, opts.clone())).await else { panic!("fail") };
     assert_eq!((&pass["passed"], &fail["passed"]), (&serde_json::json!(true), &serde_json::json!(false)));
 
     let baseline = sb.file("main.aria.yml").to_string_lossy().into_owned();
-    let IpcResponse::Json { value: upd } = daemon.handle_request(req(IpcCommand::Assert { op: AssertOp::Snapshot { region: main_id, baseline: baseline.clone(), update: true } }, opts.clone())).await else { panic!("upd") };
-    let IpcResponse::Json { value: ver } = daemon.handle_request(req(IpcCommand::Assert { op: AssertOp::Snapshot { region: main_id, baseline, update: false } }, opts.clone())).await else { panic!("ver") };
+    let IpcResponse::Json { value: upd } = daemon.handle_request(req(IpcCommand::Assert { op: AssertOp::Snapshot { region: main_id, baseline: baseline.clone(), update: true }, timeout_ms: None }, opts.clone())).await else { panic!("upd") };
+    let IpcResponse::Json { value: ver } = daemon.handle_request(req(IpcCommand::Assert { op: AssertOp::Snapshot { region: main_id, baseline, update: false }, timeout_ms: None }, opts.clone())).await else { panic!("ver") };
     assert_eq!((&upd["updated"], &ver["passed"]), (&serde_json::json!(true), &serde_json::json!(true)));
 
     let trace_file = sb.file("trace.json").to_string_lossy().into_owned();
