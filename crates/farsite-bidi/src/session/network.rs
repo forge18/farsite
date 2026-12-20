@@ -587,17 +587,22 @@ impl FirefoxTab {
     }
 
     pub async fn window_op(&mut self, op: &WindowOp) -> Result<Value, BidiError> {
-        let wins = self
+        let tree = self
             .bidi
-            .send("browser.getClientWindows", json!({}))
-            .await
-            .unwrap_or_else(|_| json!({ "clientWindows": [] }));
-        let first = wins["clientWindows"]
+            .send("browsingContext.getTree", json!({ "root": self.context_id, "maxDepth": 0 }))
+            .await?;
+        let cw_id = tree["contexts"]
             .as_array()
-            .and_then(|a| a.first())
+            .and_then(|contexts| contexts.iter().find(|context| context["context"] == self.context_id))
+            .and_then(|context| context["clientWindow"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let windows = self.bidi.send("browser.getClientWindows", json!({})).await?;
+        let first = windows["clientWindows"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["clientWindow"] == cw_id))
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let cw_id = first["clientWindow"].as_str().unwrap_or("").to_string();
         if !cw_id.is_empty() {
             let params = match op {
                 WindowOp::Get => None,

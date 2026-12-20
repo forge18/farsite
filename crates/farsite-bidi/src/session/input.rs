@@ -589,7 +589,7 @@ impl FirefoxTab {
             // in `in_flight` / `document.readyState` before the settle check runs.
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
-        let _ = self.settle(settle_timeout).await;
+        self.settle(settle_timeout).await?;
         self.generation += 1;
         self.refresh_snapshot(options)
             .await
@@ -777,7 +777,7 @@ impl FirefoxTab {
             .await;
         self.capture_before_navigation().await;
         self.dispatch_key_chord(key, mode).await?;
-        let _ = self.settle(settle_timeout).await;
+        self.settle(settle_timeout).await?;
         self.generation += 1;
         self.refresh_snapshot(options)
             .await
