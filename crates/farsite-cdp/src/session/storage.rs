@@ -25,13 +25,16 @@ pub(super) async fn install_child_restore_scripts(
     cdp: &CdpConnection,
     shared: &SharedTabState,
     sid: &str,
-) {
+) -> Vec<CdpError> {
+    let mut errors = Vec::new();
     let mut restores = shared.storage_scripts.lock().await;
     for restore in restores.values_mut() {
-        if let Ok(id) = register_restore(cdp, sid, &restore.source, true).await {
-            restore.scripts.insert(sid.to_owned(), id);
+        match register_restore(cdp, sid, &restore.source, true).await {
+            Ok(id) => { restore.scripts.insert(sid.to_owned(), id); }
+            Err(error) => errors.push(error),
         }
     }
+    errors
 }
 
 pub(super) async fn detach_restore_scripts(shared: &SharedTabState, sid: &str) {

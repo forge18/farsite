@@ -232,3 +232,67 @@ async fn multi_origin_restore_keeps_unvisited_preload_and_records_pagehide_state
     assert_eq!(other.indexed_db[0].name, "db");
     tab.close().await;
 }
+
+#[tokio::test]
+async fn response_body_never_substitutes_current_document() {
+    let mock = MockBrowser::new(false).await;
+    let tab = mock.open(support::read_only(), vec![], None, &[]).await;
+    mock.emit(vec![request("root","missing","GET",URL)]).await;
+    mock.wait_for_request_action("network.continueRequest","missing").await;
+    let entry = tab.network_history().await.into_iter().find(|entry| entry.request_id == "missing").unwrap();
+    assert!(tab.get_response_body(entry.id).await.is_err());
+    tab.close().await;
+}
+
+#[tokio::test]
+async fn owned_worker_realm_requests_are_recorded_and_foreign_realms_are_ignored() {
+    let mock = MockBrowser::new(false).await;
+    let tab = mock.open(support::read_only(), vec![], None, &[]).await;
+    mock.emit(vec![
+        event("script.realmCreated",json!({"realm":"window","type":"window","context":"root","origin":URL})),
+        event("script.realmCreated",json!({"realm":"worker","type":"dedicated-worker","owners":["window"],"origin":URL})),
+        event("network.beforeRequestSent",json!({"context":null,"realm":"worker","request":{"request":"owned","url":URL}})),
+        event("network.beforeRequestSent",json!({"context":null,"realm":"foreign","request":{"request":"foreign","url":URL}})),
+        request("root","barrier","GET",URL)
+    ]).await;
+    mock.wait_for_request_action("network.continueRequest","barrier").await;
+    let history = tab.network_history().await;
+    assert!(history.iter().any(|entry| entry.request_id == "owned"));
+    assert!(!history.iter().any(|entry| entry.request_id == "foreign"));
+    tab.close().await;
+}
+
+#[tokio::test]
+async fn auth_intercept_scopes_credentials_and_cancels_repeated_challenges() {
+    let mock = MockBrowser::new(false).await;
+    let tab = mock.open(HttpPolicy::default(), vec![], None, &[]).await;
+    tab.set_extra_headers(&[("Authorization".into(),"Basic dTpw".into())]).await.unwrap();
+    assert!(mock.params("network.addIntercept").await.iter().any(|p| p["phases"] == json!(["authRequired"])));
+    let challenge = |id: &str, url: &str| event("network.authRequired",json!({
+        "context":"root","isBlocked":true,"request":{"request":id,"url":url},"response":{"status":401}
+    }));
+    mock.emit(vec![challenge("one",URL),challenge("one",URL),challenge("two","https://foreign.test/"),
+        request("root","barrier","GET",URL)]).await;
+    mock.wait_for_request_action("network.continueRequest","barrier").await;
+    let calls = mock.params("network.continueWithAuth").await;
+    assert_eq!(calls[0]["credentials"],json!({"type":"password","username":"u","password":"p"}));
+    assert_eq!(calls[1]["action"],"cancel");
+    assert_eq!(calls[2]["action"],"default");
+    assert!(calls[2].get("credentials").is_none());
+    tab.close().await;
+}
+
+#[tokio::test]
+async fn unavailable_request_bytes_are_visible_in_history_diagnostics() {
+    let mock = MockBrowser::new(false).await;
+    let tab = mock.open(support::read_only(), vec![], None, &[]).await;
+    let mut large = request("root","large","POST",URL);
+    large["params"]["request"]["bodySize"] = json!(400000);
+    mock.emit(vec![large]).await;
+    mock.wait_for_request_action("network.failRequest","large").await;
+    let entries = tab.network_history().await;
+    assert!(entries[0].request_body.is_none());
+    assert!(entries[0].request_body_error.as_deref().unwrap().contains("truncated"));
+    assert!(tab.diagnostics().await["network_errors"].to_string().contains("400000"));
+    tab.close().await;
+}

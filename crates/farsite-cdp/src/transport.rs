@@ -46,6 +46,7 @@ pub type CdpEvent = JsonRpcEvent;
 #[derive(Clone)]
 pub struct CdpConnection {
     inner: JsonRpcWsClient,
+    pub(crate) proxy_credentials: Option<Arc<ProxyCredentials>>,
     download_dirs: Arc<Mutex<HashMap<String, Weak<DownloadDirectory>>>>,
 }
 
@@ -85,11 +86,64 @@ impl Drop for DownloadDirectory {
     }
 }
 
+pub(crate) struct ProxyCredentials {
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+}
+
+pub(crate) fn http_origin(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default()
+}
+
+// Keep proxy credentials off browser command lines and in the protocol client.
+pub(crate) fn proxy_settings(proxy: &str) -> (String, Option<Arc<ProxyCredentials>>) {
+    let input = if proxy.contains("://") {
+        proxy.to_owned()
+    } else {
+        format!("http://{proxy}")
+    };
+    if let Ok(mut url) = url::Url::parse(&input)
+        && !url.username().is_empty()
+        && url.host_str().is_some()
+        && matches!(url.scheme(), "http" | "https")
+    {
+        let decode = |s: &str| {
+            url::form_urlencoded::parse(
+                s.replace('+', "%2B")
+                    .replace('&', "%26")
+                    .replace('=', "%3D")
+                    .as_bytes(),
+            )
+            .next()
+            .map(|(key, _)| key.into_owned())
+            .unwrap_or_default()
+        };
+        let credentials = Arc::new(ProxyCredentials {
+            origin: url.origin().ascii_serialization(),
+            username: decode(url.username()),
+            password: decode(url.password().unwrap_or("")),
+        });
+        let _ = url.set_password(None);
+        let _ = url.set_username("");
+        return (
+            url.as_str().trim_end_matches('/').to_owned(),
+            Some(credentials),
+        );
+    }
+    (proxy.to_owned(), None)
+}
+
 impl CdpConnection {
     pub async fn connect(ws_url: &str) -> Result<Self, CdpError> {
         let inner = JsonRpcWsClient::connect(ws_url, RpcDialect::Cdp).await?;
         Ok(Self {
             inner,
+            proxy_credentials: None,
             download_dirs: Arc::new(Mutex::new(HashMap::new())),
         })
     }

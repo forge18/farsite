@@ -53,6 +53,10 @@ pub struct CdpNetworkEntry {
     #[serde(serialize_with = "network::serialize_redacted_headers")]
     pub response_headers: Vec<(String, String)>,
     pub failed: bool,
+    #[serde(default)]
+    pub transport_failed: bool,
+    #[serde(default)]
+    pub redirected: bool,
     pub mocked: bool,
 }
 
@@ -79,6 +83,12 @@ pub use network::redact_headers;
 pub type ChromeStorageState = farsite_runtime::BrowserStorageState;
 pub type ChromeCheckpoint = farsite_runtime::BrowserCheckpoint;
 
+#[derive(Default)]
+struct AuthAttempt {
+    network_id: Option<String>,
+    provided: bool,
+}
+
 struct SharedTabState {
     target_id: String,
     main_session_id: String,
@@ -100,6 +110,11 @@ struct SharedTabState {
     in_flight: SyncMutex<HashSet<(String, String)>>,
     next_net_id: AtomicU64,
     network_history: Mutex<Vec<CdpNetworkEntry>>,
+    websocket_events: Mutex<Vec<Value>>,
+    history_evicted: AtomicU64,
+    events_lost: AtomicU64,
+    network_errors: Mutex<Vec<Value>>,
+    auth_attempts: Mutex<BTreeMap<(String, String), AuthAttempt>>,
     http_policy: Mutex<HttpPolicy>,
     interceptor: Mutex<RouteInterceptor>,
     dialog_policy: Mutex<(DialogAction, Option<String>)>,
@@ -255,7 +270,10 @@ impl ChromeTab {
         let has_auth_header = extra_headers
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
-        let needs_fetch = !http_policy.is_empty() || !mocks.is_empty() || has_auth_header;
+        let needs_fetch = !http_policy.is_empty()
+            || !mocks.is_empty()
+            || has_auth_header
+            || cdp.proxy_credentials.is_some();
         let shared = Arc::new(SharedTabState {
             target_id: target_id.clone(),
             main_session_id: session_id.clone(),
@@ -277,6 +295,11 @@ impl ChromeTab {
             in_flight: SyncMutex::new(HashSet::new()),
             next_net_id: AtomicU64::new(1),
             network_history: Mutex::new(Vec::new()),
+            websocket_events: Mutex::new(Vec::new()),
+            history_evicted: AtomicU64::new(0),
+            events_lost: AtomicU64::new(0),
+            network_errors: Mutex::new(Vec::new()),
+            auth_attempts: Mutex::new(BTreeMap::new()),
             http_policy: Mutex::new(http_policy),
             interceptor: Mutex::new(RouteInterceptor::from_rules(mocks)),
             dialog_policy: Mutex::new((DialogAction::Dismiss, None)),
@@ -286,7 +309,7 @@ impl ChromeTab {
             fetch_response_enabled: Mutex::new(false),
             pending_popups: Mutex::new(Vec::new()),
             authenticator_id: Mutex::new(None),
-            auth_origin: Mutex::new(farsite_runtime::url_origin(url)),
+            auth_origin: Mutex::new(crate::transport::http_origin(url)),
             scoped_auth_header: Mutex::new(None),
         });
 
@@ -367,7 +390,7 @@ impl ChromeTab {
                     "Target.setAutoAttach",
                     json!({
                         "autoAttach": true,
-                        "waitForDebuggerOnStart": false,
+                        "waitForDebuggerOnStart": true,
                         "flatten": true
                     }),
                 )
@@ -400,7 +423,7 @@ impl ChromeTab {
                 let _ = tab.add_init_script(script).await;
             }
             if !extra_headers.is_empty() {
-                let _ = tab.set_extra_headers(extra_headers).await;
+                tab.set_extra_headers(extra_headers).await?;
             }
 
             tab.navigate(url, Duration::from_secs(5), SemanticOptions::default())
@@ -832,7 +855,8 @@ impl ChromeTab {
         };
         let worker_origin =
             farsite_runtime::url_origin(target_info["targetInfo"]["url"].as_str().unwrap_or(""));
-        let needs_fetch = !http_policy.is_empty() || !mocks.is_empty();
+        let needs_fetch =
+            !http_policy.is_empty() || !mocks.is_empty() || cdp.proxy_credentials.is_some();
         let shared = Arc::new(SharedTabState {
             target_id: target_id.clone(),
             main_session_id: session_id.clone(),
@@ -854,6 +878,11 @@ impl ChromeTab {
             in_flight: SyncMutex::new(HashSet::new()),
             next_net_id: AtomicU64::new(1),
             network_history: Mutex::new(Vec::new()),
+            websocket_events: Mutex::new(Vec::new()),
+            history_evicted: AtomicU64::new(0),
+            events_lost: AtomicU64::new(0),
+            network_errors: Mutex::new(Vec::new()),
+            auth_attempts: Mutex::new(BTreeMap::new()),
             http_policy: Mutex::new(http_policy),
             interceptor: Mutex::new(RouteInterceptor::from_rules(mocks)),
             dialog_policy: Mutex::new((DialogAction::Dismiss, None)),
@@ -932,7 +961,7 @@ impl ChromeTab {
                 .send(
                     Some(&tab.session_id),
                     "Target.setAutoAttach",
-                    json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+                    json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true }),
                 )
                 .await?;
             let _ = tab

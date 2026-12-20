@@ -36,10 +36,62 @@ pub(super) async fn enable_fetch_for_session(
     cdp.send(
         Some(session_id),
         "Fetch.enable",
-        json!({ "patterns": patterns }),
+        json!({ "patterns": patterns, "handleAuthRequests": true }),
     )
     .await?;
     Ok(())
+}
+
+fn user_agent_override(ua: &str, locale: Option<&str>) -> Value {
+    let (platform, navigator_platform) = if ua.contains("Android") {
+        ("Android", "Linux armv8l")
+    } else if ua.contains("Windows") {
+        ("Windows", "Win32")
+    } else if ua.contains("iPhone") || ua.contains("iPad") {
+        (
+            "iOS",
+            if ua.contains("iPad") {
+                "iPad"
+            } else {
+                "iPhone"
+            },
+        )
+    } else if ua.contains("Macintosh") {
+        ("macOS", "MacIntel")
+    } else if ua.contains("CrOS") {
+        ("Chrome OS", "Linux x86_64")
+    } else {
+        ("Linux", "Linux x86_64")
+    };
+    let version = ua
+        .split("Chrome/")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap_or("");
+    let major = version.split('.').next().unwrap_or("");
+    let mut brands = Vec::new();
+    let mut full_versions = Vec::new();
+    if !major.is_empty() {
+        for brand in ["Chromium", "Google Chrome"] {
+            brands.push(json!({"brand":brand, "version":major}));
+            full_versions.push(json!({"brand":brand, "version":version}));
+        }
+    }
+    let mut params = json!({
+        "userAgent":ua,
+        "platform":navigator_platform,
+        "userAgentMetadata":{
+            "brands":brands, "fullVersionList":full_versions, "fullVersion":version,
+            "platform":platform, "platformVersion":"",
+            "architecture":if ua.contains("arm") || ua.contains("aarch64") {"arm"} else {"x86"},
+            "model":"", "mobile":ua.contains("Mobile"),
+            "bitness":if ua.contains("64") {"64"} else {""}
+        }
+    });
+    if let Some(locale) = locale {
+        params["acceptLanguage"] = json!(locale);
+    }
+    params
 }
 
 impl ChromeTab {
@@ -129,19 +181,19 @@ impl ChromeTab {
                 // Scope Authorization headers to the tab's origin via Fetch.requestPaused so
                 // credentials never leak to cross-origin third-party requests.
                 auth_val = Some(v.clone());
-            } else {
+            } else if !k.eq_ignore_ascii_case("proxy-authorization") {
                 map.insert(k.clone(), Value::String(v.clone()));
             }
         }
         {
             let mut ao = self.shared.auth_origin.lock().await;
             if ao.is_empty() && !self.last_snapshot.url.is_empty() {
-                *ao = farsite_runtime::url_origin(&self.last_snapshot.url);
+                *ao = crate::transport::http_origin(&self.last_snapshot.url);
             }
         }
         *self.shared.scoped_auth_header.lock().await = auth_val.clone();
         if auth_val.is_some() {
-            let _ = self.ensure_fetch_enabled(false).await;
+            self.ensure_fetch_enabled(false).await?;
         }
         self.cdp
             .send(
@@ -225,10 +277,29 @@ impl ChromeTab {
     }
 
     pub async fn get_response_body(&self, id: u64) -> Result<String, CdpError> {
+        let body = self.get_response_body_encoded(id).await?;
+        let raw = body["body"].as_str().unwrap_or("");
+        if body["base64Encoded"] == true {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(raw)
+                .map_err(|e| CdpError::Protocol {
+                    code: -1,
+                    message: format!("decode response body: {e}"),
+                })?;
+            return String::from_utf8(bytes).map_err(|_| CdpError::Protocol {
+                code: -1,
+                message: "response body is binary; use get_response_body_encoded".into(),
+            });
+        }
+        Ok(raw.to_owned())
+    }
+
+    /// Return the body and its original CDP base64Encoded flag.
+    pub async fn get_response_body_encoded(&self, id: u64) -> Result<Value, CdpError> {
         let req_id = {
             let hist = self.shared.network_history.lock().await;
             hist.iter()
-                .find(|e| e.id == id)
+                .find(|e| e.id == id && !e.redirected)
                 .map(|e| (e.session_id.clone(), e.request_id.clone()))
         };
         let Some((session_id, request_id)) = req_id else {
@@ -245,18 +316,13 @@ impl ChromeTab {
                 json!({ "requestId": request_id }),
             )
             .await?;
-        let raw = res["body"].as_str().unwrap_or("");
-        if res["base64Encoded"].as_bool().unwrap_or(false) {
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(raw)
-                .map_err(|e| CdpError::Protocol {
-                    code: -1,
-                    message: format!("decode response body: {e}"),
-                })?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
-        } else {
-            Ok(raw.to_string())
+        if !res["body"].is_string() {
+            return Err(CdpError::Protocol {
+                code: -1,
+                message: "response body unavailable".into(),
+            });
         }
+        Ok(res)
     }
 
     pub async fn set_partitioned_cookie(
@@ -417,7 +483,18 @@ impl ChromeTab {
         html: bool,
         listeners: bool,
     ) -> Result<Value, ActionDiagnostic> {
-        let raw_node = validate_target_in_snapshot(&self.last_snapshot, target)?;
+        if !target.matches_snapshot(&self.last_snapshot) {
+            return Err(diag_err(
+                DiagnosticCode::StaleRef,
+                format!("stale ref {target}"),
+            ));
+        }
+        let raw_node = self
+            .last_snapshot
+            .nodes
+            .iter()
+            .find(|n| n.id == target.node_id)
+            .ok_or_else(|| diag_err(DiagnosticCode::Detached, format!("detached ref {target}")))?;
         let (_, local_id) = split_frame_node_id(target.node_id);
         let route = self
             .resolve_frame_session(raw_node.frame_id)
@@ -434,6 +511,12 @@ impl ChromeTab {
         let mut parsed: Value =
             serde_json::from_str(res["result"]["value"].as_str().unwrap_or("{}"))
                 .unwrap_or_else(|_| json!({}));
+        if !parsed.is_object() || parsed.get("tag").is_none() {
+            return Err(diag_err(
+                DiagnosticCode::Detached,
+                format!("detached ref {target}"),
+            ));
+        }
         parsed["ref"] = Value::String(target.to_string());
         if !listeners && let Some(obj) = parsed.as_object_mut() {
             obj.remove("listeners");
@@ -442,214 +525,226 @@ impl ChromeTab {
     }
 
     pub async fn emulate(&mut self, cfg: &EmulateConfig) -> Result<(), CdpError> {
+        let mut state = self.emulate_state.clone();
+        // Keep incremental overrides, while applying one-shot commands only from cfg.
+        state.viewport = cfg.viewport.or(state.viewport);
+        state.dpr = cfg.dpr.or(state.dpr);
+        state.landscape = cfg.landscape.or(state.landscape);
+        state.is_mobile = cfg.is_mobile.or(state.is_mobile);
+        state.has_touch = cfg.has_touch.or(state.has_touch);
+        state.user_agent = cfg.user_agent.clone().or(state.user_agent.take());
+        state.locale = cfg.locale.clone().or(state.locale.take());
+        state.timezone = cfg.timezone.clone().or(state.timezone.take());
+        state.geolocation = cfg.geolocation.or(state.geolocation);
+        state.offline = cfg.offline.or(state.offline);
+        state.color_scheme = cfg.color_scheme.clone().or(state.color_scheme.take());
+        state.reduced_motion = cfg.reduced_motion.or(state.reduced_motion);
+        state.throttle = cfg.throttle.clone().or(state.throttle.take());
+        state.prefers_contrast = cfg
+            .prefers_contrast
+            .clone()
+            .or(state.prefers_contrast.take());
+        state.forced_colors = cfg.forced_colors.clone().or(state.forced_colors.take());
+        state.media = cfg.media.clone().or(state.media.take());
+        state.cpu_throttle = cfg.cpu_throttle.or(state.cpu_throttle);
+        let mut errors = Vec::new();
+        // Record rejected commands while letting independent requested settings apply.
+        macro_rules! apply {
+            ($session:expr, $method:expr, $params:expr) => {{
+                match self.cdp.send($session, $method, $params).await {
+                    Ok(_) => true,
+                    Err(error) => {
+                        errors.push(format!("{}: {error}", $method));
+                        false
+                    }
+                }
+            }};
+        }
+        let session = Some(self.session_id.as_str());
         if cfg.viewport.is_some()
             || cfg.dpr.is_some()
             || cfg.is_mobile.is_some()
             || cfg.landscape.is_some()
         {
-            let mut viewport = cfg.viewport.unwrap_or(self.viewport);
-            let landscape = cfg.landscape.or(self.emulate_state.landscape);
-            if let Some(land) = landscape {
-                let (w, h) = viewport;
-                if (land && h > w) || (!land && w > h) {
-                    viewport = (h, w);
-                }
+            let mut viewport = state.viewport.unwrap_or(self.viewport);
+            if let Some(landscape) = state.landscape
+                && ((landscape && viewport.1 > viewport.0)
+                    || (!landscape && viewport.0 > viewport.1))
+            {
+                viewport = (viewport.1, viewport.0);
             }
-            let dpr = cfg.dpr.or(self.emulate_state.dpr);
-            let is_mobile = cfg.is_mobile.or(self.emulate_state.is_mobile);
-            let is_land = viewport.0 >= viewport.1;
-            let orient_type = if is_land {
-                "landscapePrimary"
-            } else {
-                "portraitPrimary"
-            };
-            let orient_angle = if is_land { 90 } else { 0 };
-            self.cdp
-                .send(
-                    Some(&self.session_id),
-                    "Emulation.setDeviceMetricsOverride",
-                    json!({
-                        "width": viewport.0,
-                        "height": viewport.1,
-                        "deviceScaleFactor": dpr.unwrap_or(1.0),
-                        "mobile": is_mobile.unwrap_or(false),
-                        "screenOrientation": {
-                            "type": orient_type,
-                            "angle": orient_angle
-                        }
-                    }),
-                )
-                .await?;
-            self.viewport = viewport;
-            self.emulate_state.viewport = Some(viewport);
-            self.emulate_state.dpr = dpr;
-            self.emulate_state.is_mobile = is_mobile;
-            self.emulate_state.landscape = landscape;
+            let landscape = viewport.0 >= viewport.1;
+            if apply!(
+                session,
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width":viewport.0, "height":viewport.1, "deviceScaleFactor":state.dpr.unwrap_or(1.0),
+                    "mobile":state.is_mobile.unwrap_or(false),
+                    "screenOrientation":{"type":if landscape {"landscapePrimary"} else {"portraitPrimary"},
+                        "angle":if landscape {90} else {0}}
+                })
+            ) {
+                self.viewport = viewport;
+                self.emulate_state.viewport = Some(viewport);
+                self.emulate_state.dpr = state.dpr;
+                self.emulate_state.is_mobile = state.is_mobile;
+                self.emulate_state.landscape = state.landscape;
+            }
         }
         if let Some(touch) = cfg.has_touch {
-            let _ = self
-                .cdp
-                .send(
-                    Some(&self.session_id),
-                    "Emulation.setTouchEmulationEnabled",
-                    json!({ "enabled": touch, "maxTouchPoints": if touch { 5 } else { 1 } }),
-                )
-                .await;
-            let _ = self
-                .cdp
-                .send(
-                    Some(&self.session_id),
-                    "Emulation.setEmitTouchEventsForMouse",
-                    json!({
-                        "enabled": touch,
-                        "configuration": if self.emulate_state.is_mobile.unwrap_or(false) { "mobile" } else { "desktop" }
-                    }),
-                )
-                .await;
+            let enabled = apply!(
+                session,
+                "Emulation.setTouchEmulationEnabled",
+                json!({"enabled":touch,"maxTouchPoints":if touch {5} else {1}})
+            );
+            let emitted = apply!(
+                session,
+                "Emulation.setEmitTouchEventsForMouse",
+                json!({
+                    "enabled":touch,"configuration":if self.emulate_state.is_mobile.unwrap_or(false) {"mobile"} else {"desktop"}
+                })
+            );
+            if enabled && emitted {
+                self.emulate_state.has_touch = Some(touch);
+            }
         }
         if cfg.color_scheme.is_some()
             || cfg.reduced_motion.is_some()
             || cfg.prefers_contrast.is_some()
             || cfg.forced_colors.is_some()
+            || cfg.media.is_some()
         {
             let mut features = Vec::new();
-            if let Some(ref cs) = cfg.color_scheme {
-                features.push(json!({ "name": "prefers-color-scheme", "value": cs.to_ascii_lowercase() }));
+            for (name, value) in [
+                ("prefers-color-scheme", state.color_scheme.as_deref()),
+                (
+                    "prefers-reduced-motion",
+                    state
+                        .reduced_motion
+                        .map(|reduce| if reduce { "reduce" } else { "no-preference" }),
+                ),
+                ("prefers-contrast", state.prefers_contrast.as_deref()),
+                ("forced-colors", state.forced_colors.as_deref()),
+            ] {
+                if let Some(value) = value {
+                    features.push(json!({"name":name,"value":value.to_ascii_lowercase()}));
+                }
             }
-            if let Some(rm) = cfg.reduced_motion {
-                features.push(json!({
-                    "name": "prefers-reduced-motion",
-                    "value": if rm { "reduce" } else { "no-preference" }
-                }));
+            let mut params = json!({"features":features});
+            if let Some(media) = &state.media {
+                params["media"] = json!(media);
             }
-            if let Some(ref contrast) = cfg.prefers_contrast {
-                features.push(json!({
-                    "name": "prefers-contrast",
-                    "value": contrast.to_ascii_lowercase()
-                }));
+            if apply!(session, "Emulation.setEmulatedMedia", params) {
+                self.emulate_state.color_scheme = state.color_scheme;
+                self.emulate_state.reduced_motion = state.reduced_motion;
+                self.emulate_state.prefers_contrast = state.prefers_contrast;
+                self.emulate_state.forced_colors = state.forced_colors;
+                self.emulate_state.media = state.media;
             }
-            if let Some(ref fc) = cfg.forced_colors {
-                features.push(json!({
-                    "name": "forced-colors",
-                    "value": fc.to_ascii_lowercase()
-                }));
+        }
+        if let Some(rate) = cfg.cpu_throttle
+            && apply!(
+                session,
+                "Emulation.setCPUThrottlingRate",
+                json!({"rate":rate.max(1.0)})
+            )
+        {
+            self.emulate_state.cpu_throttle = Some(rate);
+        }
+        if cfg.user_agent.is_some() || cfg.locale.is_some() {
+            let ua = if let Some(ua) = &state.user_agent {
+                Some(ua.clone())
+            } else {
+                match self.cdp.send(None, "Browser.getVersion", json!({})).await {
+                    Ok(result) => result["userAgent"].as_str().map(str::to_owned),
+                    Err(error) => {
+                        errors.push(format!("Browser.getVersion: {error}"));
+                        None
+                    }
+                }
+            };
+            if let Some(ua) = ua {
+                let params = user_agent_override(&ua, state.locale.as_deref());
+                if apply!(session, "Emulation.setUserAgentOverride", params) {
+                    self.emulate_state.user_agent = state.user_agent;
+                }
+            } else {
+                errors.push("Emulation.setUserAgentOverride: missing browser user agent".into());
             }
-            let mut params = json!({ "features": features });
-            if let Some(ref media) = cfg.media {
-                params["media"] = Value::String(media.clone());
-            }
-            let _ = self
-                .cdp
-                .send(Some(&self.session_id), "Emulation.setEmulatedMedia", params)
-                .await;
-        } else if let Some(ref media) = cfg.media {
-            let _ = self
-                .cdp
-                .send(
-                    Some(&self.session_id),
-                    "Emulation.setEmulatedMedia",
-                    json!({ "media": media }),
-                )
-                .await;
         }
-        if let Some(rate) = cfg.cpu_throttle {
-            self
-                .cdp
-                .send(
-                    Some(&self.session_id),
-                    "Emulation.setCPUThrottlingRate",
-                    json!({ "rate": rate.max(1.0) }),
-                )
-                .await?;
+        if let Some(locale) = &cfg.locale
+            && apply!(
+                session,
+                "Emulation.setLocaleOverride",
+                json!({"locale":locale})
+            )
+        {
+            self.emulate_state.locale = state.locale;
         }
-        if let Some(ref ua) = cfg.user_agent {
-            self.cdp
-                .send(
-                    Some(&self.session_id),
-                    "Emulation.setUserAgentOverride",
-                    json!({ "userAgent": ua }),
-                )
-                .await?;
+        if let Some(timezone) = &cfg.timezone
+            && apply!(
+                session,
+                "Emulation.setTimezoneOverride",
+                json!({"timezoneId":timezone})
+            )
+        {
+            self.emulate_state.timezone = state.timezone;
         }
-        if let Some(ref loc) = cfg.locale {
-            let _ = self
-                .cdp
-                .send(
-                    Some(&self.session_id),
-                    "Emulation.setLocaleOverride",
-                    json!({ "locale": loc }),
-                )
-                .await;
-        }
-        if let Some(ref tz) = cfg.timezone {
-            let _ = self
-                .cdp
-                .send(
-                    Some(&self.session_id),
-                    "Emulation.setTimezoneOverride",
-                    json!({ "timezoneId": tz }),
-                )
-                .await;
-        }
-        if let Some((lat, lon)) = cfg.geolocation {
-            let _ = self
-                .cdp
-                .send(
-                    Some(&self.session_id),
-                    "Emulation.setGeolocationOverride",
-                    json!({ "latitude": lat, "longitude": lon, "accuracy": 10 }),
-                )
-                .await;
+        if let Some((lat, lon)) = cfg.geolocation
+            && apply!(
+                session,
+                "Emulation.setGeolocationOverride",
+                json!({"latitude":lat,"longitude":lon,"accuracy":10})
+            )
+        {
+            self.emulate_state.geolocation = state.geolocation;
         }
         if cfg.offline.is_some() || cfg.throttle.is_some() {
-            let offline = cfg.offline.or(self.emulate_state.offline);
-            let throttle = cfg
+            let (latency, down, up) = match state
                 .throttle
-                .clone()
-                .or_else(|| self.emulate_state.throttle.clone());
-            let (latency, down, up) =
-                match throttle.as_deref().map(str::to_ascii_lowercase).as_deref() {
-                    Some("slow-3g" | "slow3g") => (400, 50 * 1024, 25 * 1024),
-                    Some("fast-3g" | "3g" | "fast3g") => (150, 180 * 1024, 84 * 1024),
-                    Some("4g" | "lte") => (40, 1500 * 1024, 750 * 1024),
-                    _ => (0, -1, -1),
-                };
-            self.cdp
-                .send(
-                    Some(&self.session_id),
-                    "Network.emulateNetworkConditions",
-                    json!({
-                        "offline": offline.unwrap_or(false),
-                        "latency": latency,
-                        "downloadThroughput": down,
-                        "uploadThroughput": up
-                    }),
-                )
-                .await?;
-            self.emulate_state.offline = offline;
-            self.emulate_state.throttle = throttle;
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("slow-3g" | "slow3g") => (400, 50 * 1024, 25 * 1024),
+                Some("fast-3g" | "3g" | "fast3g") => (150, 180 * 1024, 84 * 1024),
+                Some("4g" | "lte") => (40, 1500 * 1024, 750 * 1024),
+                _ => (0, -1, -1),
+            };
+            if apply!(
+                session,
+                "Network.emulateNetworkConditions",
+                json!({
+                    "offline":state.offline.unwrap_or(false),"latency":latency,
+                    "downloadThroughput":down,"uploadThroughput":up
+                })
+            ) {
+                self.emulate_state.offline = state.offline;
+                self.emulate_state.throttle = state.throttle;
+            }
         }
         if cfg.clear_permissions {
             let mut params = json!({});
             if !self.browser_context_id.is_empty() {
-                params["browserContextId"] = Value::String(self.browser_context_id.clone());
+                params["browserContextId"] = json!(self.browser_context_id);
             }
-            let _ = self
-                .cdp
-                .send(None, "Browser.resetPermissions", params)
-                .await;
+            apply!(None, "Browser.resetPermissions", params);
         }
         if !cfg.grant_permissions.is_empty() {
-            let mut params = json!({ "permissions": cfg.grant_permissions });
+            let mut params = json!({"permissions":cfg.grant_permissions});
             if !self.browser_context_id.is_empty() {
-                params["browserContextId"] = Value::String(self.browser_context_id.clone());
+                params["browserContextId"] = json!(self.browser_context_id);
             }
-            let _ = self
-                .cdp
-                .send(None, "Browser.grantPermissions", params)
-                .await;
+            apply!(None, "Browser.grantPermissions", params);
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(CdpError::Protocol {
+                code: -1,
+                message: errors.join("; "),
+            })
+        }
     }
 
     pub async fn set_dialog_policy(&self, action: DialogAction, prompt: Option<String>) {
@@ -1124,6 +1219,9 @@ impl ChromeTab {
             val[key].as_array_mut().unwrap().extend(entries);
         }
         val["failed_requests"] = Value::Array(failed);
+        val["network_history_metadata"] = self.network_history_metadata().await;
+        val["websocket_events"] = json!(*self.shared.websocket_events.lock().await);
+        val["network_errors"] = json!(*self.shared.network_errors.lock().await);
         val
     }
 
@@ -1145,6 +1243,14 @@ impl ChromeTab {
             .unwrap_or_default()
     }
 
+    pub async fn network_history_metadata(&self) -> Value {
+        use std::sync::atomic::Ordering;
+        json!({
+            "evicted": self.shared.history_evicted.load(Ordering::Relaxed),
+            "events_lost": self.shared.events_lost.load(Ordering::Relaxed),
+        })
+    }
+
     pub async fn network_history(&self) -> Vec<CdpNetworkEntry> {
         self.shared.network_history.lock().await.clone()
     }
@@ -1160,6 +1266,7 @@ impl ChromeTab {
             let mut body_text = None;
             let mut body_base64 = None;
             if e.completed
+                && !e.redirected
                 && let Ok(res) = self
                     .cdp
                     .send(

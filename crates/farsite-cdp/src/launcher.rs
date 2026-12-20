@@ -318,7 +318,8 @@ impl ChromeProcess {
         }
 
         if let Some(ref proxy) = opts.proxy_server {
-            cmd.arg(format!("--proxy-server={proxy}"));
+            let (server, _) = crate::transport::proxy_settings(proxy);
+            cmd.arg(format!("--proxy-server={server}"));
             if !opts.proxy_bypass.is_empty() {
                 cmd.arg(format!("--proxy-bypass-list={}", opts.proxy_bypass.join(";")));
             }
@@ -376,7 +377,11 @@ impl ChromeProcess {
         .await
         .map_err(|_| CdpError::Launch("timed out waiting for Chrome DevTools WS URL".into()))??;
 
-        let cdp = CdpConnection::connect(&ws_url).await?;
+        let mut cdp = CdpConnection::connect(&ws_url).await?;
+        cdp.proxy_credentials = opts
+            .proxy_server
+            .as_deref()
+            .and_then(|proxy| crate::transport::proxy_settings(proxy).1);
 
         Ok(Self {
             child,

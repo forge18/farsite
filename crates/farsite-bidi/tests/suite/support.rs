@@ -178,7 +178,11 @@ fn mock_result(req: &Value) -> Value {
         "network.getData" if req["params"]["request"] == "hit" => json!({"bytes":{"type":"string","value":"GetUser"}}),
         "network.getData" if req["params"]["request"] == "response" => json!({"bytes":{"type":"string","value":"{\"a\":1}"}}),
         "script.addPreloadScript" => json!({ "script": format!("script-{}", req["id"]) }),
-        "storage.getCookies" => json!({ "cookies": [cookie()] }),
+        "storage.getCookies" => {
+            let mut cookie = cookie();
+            cookie["value"] = json!({"type":"base64","value":"ZXhhbXBsZQ=="});
+            json!({"cookies":[cookie],"partitionKey":{"userContext":"uc-1"}})
+        }
         "browsingContext.getTree" => json!({ "contexts": [] }),
         "script.evaluate" => {
             let expr = req["params"]["expression"].as_str().unwrap();

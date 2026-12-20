@@ -5,8 +5,49 @@ use crate::transport::CdpError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const CFT_VERSIONS_URL: &str =
-    "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+const CFT_VERSIONS_URL: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+
+fn validate_release_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 64
+        && !v.starts_with('.')
+        && !v.ends_with('.')
+        && !v.contains("..")
+        && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn allowed_download_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && matches!(
+                url.host_str(),
+                Some("storage.googleapis.com" | "edgedl.me.gvt1.com")
+            )
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port_or_known_default() == Some(443)
+    })
+}
+
+fn safe_archive_entry(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.contains('\\')
+        && !name
+            .split('/')
+            .any(|part| part.trim_end_matches(' ') == ".." || part.contains(':'))
+}
+
+fn validate_archive_listing(output: std::process::Output) -> Result<(), CdpError> {
+    let listing = std::str::from_utf8(&output.stdout)
+        .map_err(|_| CdpError::Install("non-UTF-8 archive listing".into()))?;
+    if !output.status.success() || listing.is_empty() || !listing.lines().all(safe_archive_entry) {
+        return Err(CdpError::Install(
+            "unsafe or unreadable archive entries".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledChrome {
@@ -93,6 +134,8 @@ pub async fn ensure_chrome(force_download: bool) -> Result<InstalledChrome, CdpE
         .send()
         .await
         .map_err(|e| CdpError::Install(format!("fetch CfT manifest: {e}")))?
+        .error_for_status()
+        .map_err(|e| CdpError::Install(format!("manifest HTTP status: {e}")))?
         .text()
         .await
         .map_err(|e| CdpError::Install(format!("read CfT manifest: {e}")))?;
@@ -104,6 +147,9 @@ pub async fn ensure_chrome(force_download: bool) -> Result<InstalledChrome, CdpE
         .as_str()
         .ok_or_else(|| CdpError::Install("missing Stable version in CfT manifest".into()))?
         .to_string();
+    if !validate_release_version(&version) {
+        return Err(CdpError::Install("invalid release version".into()));
+    }
 
     let download_url = stable["downloads"]["chrome"]
         .as_array()
@@ -119,6 +165,19 @@ pub async fn ensure_chrome(force_download: bool) -> Result<InstalledChrome, CdpE
         })?
         .to_string();
 
+    if !allowed_download_url(&download_url) {
+        return Err(CdpError::Install("untrusted Chrome download URL".into()));
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if allowed_download_url(attempt.url().as_str()) && attempt.previous().len() < 10 {
+                attempt.follow()
+            } else {
+                attempt.error("untrusted Chrome download redirect")
+            }
+        }))
+        .build()
+        .map_err(|e| CdpError::Install(format!("create download client: {e}")))?;
     let target_dir = chrome_cache_root().join(&version);
     if let Some(existing) = locate_chrome_binary_in(&target_dir) {
         return Ok(InstalledChrome {
@@ -137,32 +196,35 @@ pub async fn ensure_chrome(force_download: bool) -> Result<InstalledChrome, CdpE
         .send()
         .await
         .map_err(|e| CdpError::Install(format!("download Chrome for Testing: {e}")))?
+        .error_for_status()
+        .map_err(|e| CdpError::Install(format!("download HTTP status: {e}")))?
         .bytes()
         .await
         .map_err(|e| CdpError::Install(format!("read download stream: {e}")))?;
     std::fs::write(&zip_path, &bytes)
         .map_err(|e| CdpError::Install(format!("write zip: {e}")))?;
 
-    // Extract with system unzip / tar so we keep zero extra C zip dependencies.
-    let status = if cfg!(target_os = "windows") {
-        let zip_ps = farsite_proto::format_display_path(&zip_path).replace('\'', "''");
-        let dst_ps = farsite_proto::format_display_path(&target_dir).replace('\'', "''");
+    let listing = if cfg!(target_os = "windows") {
         std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("Expand-Archive -Path '{zip_ps}' -DestinationPath '{dst_ps}' -Force"),
-            ])
+            .env("FARSITE_ZIP", &zip_path)
+            .args(["-NoProfile", "-Command",
+                "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip = [IO.Compression.ZipFile]::OpenRead($env:FARSITE_ZIP); try { $zip.Entries | ForEach-Object { $_.FullName } } finally { $zip.Dispose() }"])
+            .output()
+    } else {
+        std::process::Command::new("unzip").arg("-Z1").arg(&zip_path).output()
+    }.map_err(|e| CdpError::Install(format!("list Chrome zip: {e}")))?;
+    validate_archive_listing(listing)?;
+
+    let status = if cfg!(target_os = "windows") {
+        std::process::Command::new("powershell")
+            .env("FARSITE_ZIP", &zip_path)
+            .env("FARSITE_DST", &target_dir)
+            .args(["-NoProfile", "-Command",
+                "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $env:FARSITE_ZIP -DestinationPath $env:FARSITE_DST -Force"])
             .status()
     } else {
         std::process::Command::new("unzip")
-            .args([
-                "-q",
-                "-o",
-                &zip_path.display().to_string(),
-                "-d",
-                &target_dir.display().to_string(),
-            ])
+            .args(["-q", "-o"]).arg(&zip_path).arg("-d").arg(&target_dir)
             .status()
     }
     .map_err(|e| CdpError::Install(format!("extract Chrome zip: {e}")))?;
@@ -184,4 +246,68 @@ pub async fn ensure_chrome(force_download: bool) -> Result<InstalledChrome, CdpE
         executable_path: bin.display().to_string(),
         source: "chrome_for_testing".to_string(),
     })
+}
+
+// Reject remote metadata and archive paths that could escape the browser cache.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_version_validation() {
+        for valid in ["1", "123.0.4", &"1".repeat(64)] {
+            assert!(validate_release_version(valid));
+        }
+        for invalid in [
+            "",
+            ".1",
+            "1.",
+            "1..2",
+            "../1",
+            "1/2",
+            "1;whoami",
+            "１",
+            &"1".repeat(65),
+        ] {
+            assert!(!validate_release_version(invalid));
+        }
+    }
+
+    #[test]
+    fn archive_entry_validation() {
+        for valid in ["chrome/", "./firefox/file", "dir/file..txt"] {
+            assert!(safe_archive_entry(valid));
+        }
+        for invalid in [
+            "../x",
+            "a/../x",
+            "a/.. /x",
+            "/etc/passwd",
+            "\\root",
+            "C:/x",
+            "a/C:x",
+            "a\\..\\x",
+        ] {
+            assert!(!safe_archive_entry(invalid));
+        }
+    }
+
+    #[test]
+    fn chrome_download_hosts() {
+        for valid in [
+            "https://storage.googleapis.com/file",
+            "https://edgedl.me.gvt1.com/file",
+        ] {
+            assert!(allowed_download_url(valid));
+        }
+        for invalid in [
+            "http://storage.googleapis.com/file",
+            "https://storage.googleapis.com.evil.test/file",
+            "https://storage.googleapis.com@evil.test/file",
+            "https://evil.test/file",
+            "file:///tmp",
+        ] {
+            assert!(!allowed_download_url(invalid));
+        }
+    }
 }

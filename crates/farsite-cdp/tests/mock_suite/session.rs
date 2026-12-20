@@ -76,7 +76,7 @@ async fn attached_oopif_enables_network_and_both_fetch_stages() {
     let auto_attach = mock.calls("Target.setAutoAttach").await;
     assert_eq!(
         auto_attach[0]["params"],
-        json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true})
+        json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})
     );
     let main_fetch = mock.calls("Fetch.enable").await;
     assert_eq!(
@@ -93,6 +93,9 @@ async fn attached_oopif_enables_network_and_both_fetch_stages() {
     .await;
     mock.wait_for("Network.enable", "child").await;
     let fetch = mock.wait_for("Fetch.enable", "child").await;
+    assert_eq!(fetch["params"]["handleAuthRequests"], true);
+    mock.wait_for("Page.addScriptToEvaluateOnNewDocument", "child").await;
+    mock.wait_for("Runtime.runIfWaitingForDebugger", "child").await;
     assert_eq!(
         fetch["params"]["patterns"],
         main_fetch[0]["params"]["patterns"]
@@ -323,3 +326,38 @@ fn redaction_covers_all_sensitive_header_names_case_insensitively() {
     assert_eq!(redacted[5], headers[5]);
 }
 
+
+#[tokio::test]
+async fn media_and_ua_overrides_preserve_incremental_settings() {
+    let mock = MockCdp::new(None).await;
+    let mut tab = mock.open(None).await;
+    tab.emulate(&EmulateConfig {
+        color_scheme:Some("dark".into()), locale:Some("fr-FR".into()),
+        user_agent:Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/123.0.0.0".into()),
+        ..Default::default()
+    }).await.unwrap();
+    tab.emulate(&EmulateConfig {
+        prefers_contrast:Some("more".into()), media:Some("print".into()), ..Default::default()
+    }).await.unwrap();
+    let media = mock.calls("Emulation.setEmulatedMedia").await;
+    assert_eq!(media[1]["params"],json!({"features":[
+        {"name":"prefers-color-scheme","value":"dark"},{"name":"prefers-contrast","value":"more"}
+    ],"media":"print"}));
+    let ua = mock.calls("Emulation.setUserAgentOverride").await;
+    assert_eq!(ua[0]["params"]["acceptLanguage"],"fr-FR");
+    assert_eq!(ua[0]["params"]["platform"],"Win32");
+    assert_eq!(ua[0]["params"]["userAgentMetadata"]["platform"],"Windows");
+    tab.close().await;
+}
+
+#[tokio::test]
+async fn emulation_rejection_is_reported_and_other_settings_apply() {
+    let mock = MockCdp::new(Some("Emulation.setEmulatedMedia")).await;
+    let mut tab = mock.open(None).await;
+    let error = tab.emulate(&EmulateConfig {
+        color_scheme: Some("dark".into()), timezone: Some("UTC".into()), ..Default::default()
+    }).await.unwrap_err();
+    assert!(error.to_string().contains("Emulation.setEmulatedMedia"));
+    assert_eq!(mock.calls("Emulation.setTimezoneOverride").await[0]["params"]["timezoneId"], "UTC");
+    tab.close().await;
+}
