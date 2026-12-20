@@ -540,7 +540,7 @@ pub(super) async fn dispatch_interact_cmd(
             })
         }
 
-        IpcCommand::Collect { list, limit, .. } => {
+        IpcCommand::Collect { list, limit, out, format, schema } => {
             let mut popups = Vec::new();
             let result = {
                 let mut tab = match EngineTab::from_session(session, engine) {
@@ -551,12 +551,22 @@ pub(super) async fn dispatch_interact_cmd(
             };
             let popup = EngineTab::open_popup_targets(session, popups, max_tabs, default_viewport).await;
             Some(match result {
-                Ok(report) => IpcResponse::Json { value: json!({
-                    "region": list, "pages_traversed": report.pages_traversed,
-                    "count": report.items.len(), "items": report.items,
-                    "complete": report.complete, "stop_reason": report.stop_reason,
-                    "popup_opened": popup,
-                }) },
+                Ok(report) => {
+                    let rows: Vec<serde_json::Value> = report.items.iter().map(|item| json!(item)).collect();
+                    if let Some(path) = out {
+                        let fmt = crate::export::infer_export_format(path, *format);
+                        match crate::export::write_rows_export(path, &rows, fmt, schema.as_deref()) {
+                            Ok(mut value) => { value["region"] = json!(list); value["pages_traversed"] = json!(report.pages_traversed); value["complete"] = json!(report.complete); value["stop_reason"] = json!(report.stop_reason); value["popup_opened"] = json!(popup); IpcResponse::Json { value } }
+                            Err(diagnostic) => IpcResponse::Error { diagnostic },
+                        }
+                    } else {
+                        let validation = schema.as_deref().map(|s| crate::export::validate_rows_against_schema(&rows,s)).transpose();
+                        match validation {
+                            Err(e) => IpcResponse::Error { diagnostic: super::diag(farsite_proto::DiagnosticCode::InvalidQuery,e) },
+                            Ok(validation) => IpcResponse::Json { value: json!({ "region": list, "pages_traversed": report.pages_traversed, "count": report.items.len(), "items": report.items, "complete": report.complete, "stop_reason": report.stop_reason, "popup_opened": popup, "schema_valid": validation.as_ref().is_none_or(|(n,_)| *n==0), "invalid_rows": validation.map(|(n,_)|n).unwrap_or(0) }) }
+                        }
+                    }
+                },
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
         }

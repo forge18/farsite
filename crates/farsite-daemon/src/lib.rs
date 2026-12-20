@@ -15,6 +15,7 @@ pub mod daemon;
 pub mod dispatch;
 pub mod downloads;
 pub mod engine_tab;
+pub mod export;
 pub mod external_bridge;
 pub mod firefox_bridge;
 pub mod guardrails;
