@@ -9,8 +9,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-base64.workspace = true
+farsite-core = { workspace = true, features = ["image-ops"] }
 image.workspace = true
-png.workspace = true
 farsite-proto.workspace = true
-thiserror.workspace = true

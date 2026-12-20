@@ -1,0 +1,25 @@
+[package]
+name = "farsite-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+ipc-async = ["dep:tokio"]
+image-ops = ["dep:base64", "dep:image", "dep:png"]
+
+[dependencies]
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+base64 = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }

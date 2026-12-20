@@ -22,6 +22,7 @@ farsite-bidi.workspace = true
 farsite-webkit.workspace = true
 farsite-cache.workspace = true
 farsite-cdp.workspace = true
+farsite-core = { workspace = true, features = ["ipc-async"] }
 farsite-net.workspace = true
 farsite-paint.workspace = true
 farsite-proto.workspace = true

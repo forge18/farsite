@@ -30,12 +30,5 @@ pub enum BrowserProfile {
     Webkit,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShotFormat {
-    #[default]
-    Png,
-    Jpeg,
-    Webp,
-}
+pub use farsite_core::ShotFormat;
 

@@ -169,13 +169,7 @@ impl<'de> Deserialize<'de> for RegionId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Rect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
+pub use farsite_core::Rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1163,6 +1157,20 @@ fn default_handoff_timeout_ms() -> u64 {
 pub struct IpcRequest {
     pub options: RequestOptions,
     pub command: IpcCommand,
+}
+
+impl farsite_core::WirePayload for IpcRequest {
+    fn timeout_ms(&self) -> Option<u64> {
+        self.options.timeout_ms
+    }
+
+    fn protocol_version() -> u32 {
+        IPC_PROTOCOL_VERSION
+    }
+
+    fn client_version() -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
