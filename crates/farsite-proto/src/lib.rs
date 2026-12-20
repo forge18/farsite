@@ -843,6 +843,8 @@ pub struct BatchStepOptions {
     pub expect: Vec<String>,
     pub frame: Option<u64>,
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_as: Option<String>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -908,7 +910,11 @@ pub enum IpcCommand {
     Coverage { op: CoverageOp },
     Vault { op: VaultOp },
     InitScript { op: InitScriptOp },
-    Batch { commands: Vec<IpcCommand> },
+    Batch {
+        commands: Vec<IpcCommand>,
+        #[serde(default)]
+        continue_on_error: bool,
+    },
     /// A declarative batch step. The command is decoded after earlier refs are substituted.
     BatchStep(BatchStep),
     Query { include: Vec<String> },
@@ -944,6 +950,12 @@ pub enum IpcCommand {
         format: Option<ExportFormat>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema: Option<String>,
+        #[serde(default)]
+        scroll_all: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_ref: Option<SnapshotRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_pages: Option<usize>,
     },
     Net { op: NetOp },
     ScanJs {
@@ -1067,11 +1079,25 @@ pub enum IpcCommand {
         respect_robots: bool,
         #[serde(default)]
         format: ReadFormat,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rps: Option<f64>,
     },
     Window {
         op: WindowOp,
     },
     Diag,
+    Tail {
+        #[serde(default)]
+        console: bool,
+        #[serde(default)]
+        network: bool,
+        #[serde(default)]
+        errors: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
     Targets,
     AttachTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]

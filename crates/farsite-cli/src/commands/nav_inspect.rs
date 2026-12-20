@@ -317,10 +317,26 @@ pub enum WindowSubcommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliSkillTarget {
+    Claude,
+    Codex,
+    Agents,
+    All,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum SkillSubcommand {
     /// Print the embedded `SKILL.md` teaching coding agents how to use `farsite` via CLI
     Print,
+    /// Install the embedded `SKILL.md` into agent skill directories (`claude`, `codex`, `agents`, or `all`)
+    Install {
+        #[arg(long, value_enum, default_value_t = CliSkillTarget::Agents)]
+        target: CliSkillTarget,
+        /// Optional custom destination directory override
+        #[arg(long)]
+        dir: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

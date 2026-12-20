@@ -621,6 +621,9 @@ pub(super) async fn dispatch_inspect_cmd(
                 value: tab.perf_metrics(&sid, est_mem),
             })
         }
+        IpcCommand::Tail { .. } => Some(IpcResponse::Json {
+            value: serde_json::json!({ "events": [], "count": 0 }),
+        }),
         IpcCommand::Diag => {
             let net = session.net.clone();
             match EngineTab::from_session(session, engine) {

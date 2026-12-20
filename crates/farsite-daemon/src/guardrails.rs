@@ -60,7 +60,7 @@ pub(crate) fn check_request_guardrail(req: &farsite_proto::IpcRequest) -> Option
         | IpcCommand::ScanJs { .. } | IpcCommand::ApiList
         | IpcCommand::DomInspect { .. } | IpcCommand::Workers | IpcCommand::Perf
         | IpcCommand::Vitals | IpcCommand::Read { .. } | IpcCommand::Links { .. }
-        | IpcCommand::AuditSecurity | IpcCommand::AuditUi { .. } | IpcCommand::Crawl { .. } | IpcCommand::Diag
+        | IpcCommand::AuditSecurity | IpcCommand::AuditUi { .. } | IpcCommand::Crawl { .. } | IpcCommand::Diag | IpcCommand::Tail { .. }
         | IpcCommand::Targets | IpcCommand::Scene { .. } | IpcCommand::A11y(_)
         | IpcCommand::SessionList { .. } | IpcCommand::DaemonStatus | IpcCommand::DaemonLogs { .. }
         | IpcCommand::InstallList | IpcCommand::Doctor => true,

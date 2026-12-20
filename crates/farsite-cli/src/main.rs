@@ -7,21 +7,45 @@ use farsite_daemon::{DaemonConfig, DaemonServer, default_socket_path};
 use std::io::Write;
 
 fn main() {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    farsite_cli::config::apply_project_config(&mut cli);
     let socket = cli
         .socket
         .as_deref()
         .map(|p| farsite_proto::normalize_os_path(&p.to_string_lossy()))
         .unwrap_or_else(default_socket_path);
 
-    if matches!(
-        cli.command,
-        Commands::Skill {
-            op: SkillSubcommand::Print
-        }
-    ) {
-        print!("{AGENT_SKILL_MD}");
+    if let Commands::Completions { shell } = cli.command {
+        print!("{}", farsite_cli::completions::generate_completions(shell));
         return;
+    }
+
+    if let Commands::Skill { ref op } = cli.command {
+        match op {
+            SkillSubcommand::Print => {
+                print!("{AGENT_SKILL_MD}");
+                return;
+            }
+            SkillSubcommand::Install { target, dir } => {
+                match farsite_cli::completions::install_skill(*target, dir.as_deref()) {
+                    Ok(paths) => {
+                        if cli.json {
+                            let list: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                            println!("{}", serde_json::json!({"installed": list}));
+                        } else {
+                            for path in paths {
+                                println!("installed {}", path.display());
+                            }
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
     }
 
     if matches!(

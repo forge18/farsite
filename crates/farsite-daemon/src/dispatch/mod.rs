@@ -98,6 +98,7 @@ async fn dispatch_unified(
         | IpcCommand::DomInspect { .. }
         | IpcCommand::Perf
         | IpcCommand::Diag
+        | IpcCommand::Tail { .. }
         | IpcCommand::Scene { .. }
         | IpcCommand::Coverage { .. } => {
             inspect::dispatch_inspect_cmd(session, engine, req, sem_opts).await

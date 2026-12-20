@@ -260,7 +260,10 @@ impl Cli {
                     InitScriptSubcommand::Clear => InitScriptOp::Clear,
                 },
             },
-            Commands::Batch { file } => {
+            Commands::Batch {
+                file,
+                continue_on_error,
+            } => {
                 let raw = match file {
                     Some(p) => {
                         let norm = normalize_os_path(p);
@@ -280,6 +283,7 @@ impl Cli {
                 };
                 IpcCommand::Batch {
                     commands: parse_batch_input(&raw)?,
+                    continue_on_error: *continue_on_error,
                 }
             }
             Commands::Query { include } => IpcCommand::Query {
@@ -415,6 +419,9 @@ impl Cli {
                     out: c.out.as_deref().map(norm_path),
                     format: c.format.map(Into::into),
                     schema: resolved_schema,
+                    scroll_all: c.scroll_all,
+                    next_ref: c.next_ref,
+                    max_pages: c.max_pages,
                 }
             }
             Commands::Net(n) => net_assert::convert_net(&n.op)?,
@@ -482,9 +489,31 @@ impl Cli {
                 html: *html,
                 listeners: *listeners,
             },
-            Commands::Eval { expression } => IpcCommand::Eval {
-                expression: expression.clone(),
-            },
+            Commands::Eval { expression, file } => {
+                let source = if let Some(path) = file {
+                    let norm = normalize_os_path(path);
+                    std::fs::read_to_string(&norm).map_err(|e| {
+                        CliError::InvalidArgument(format!(
+                            "failed to read eval file '{}': {e}",
+                            norm.display()
+                        ))
+                    })?
+                } else if expression.as_deref() == Some("-") {
+                    use std::io::Read as _;
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| CliError::InvalidArgument(format!("read eval stdin: {e}")))?;
+                    buf
+                } else if let Some(expr) = expression {
+                    expr.clone()
+                } else {
+                    return Err(CliError::InvalidArgument(
+                        "eval requires an expression, `-` for stdin, or `--file <path>`".into(),
+                    ));
+                };
+                IpcCommand::Eval { expression: source }
+            }
             Commands::Cdp { method, params } | Commands::Bidi { method, params } => {
                 let params =
                     serde_json::from_str(params.as_deref().unwrap_or("{}")).map_err(|e| {
@@ -603,6 +632,7 @@ impl Cli {
                 same_origin: !args.allow_external,
                 respect_robots: !args.ignore_robots,
                 format: args.format.into(),
+                rps: args.rps,
             },
             Commands::Window { op } => IpcCommand::Window {
                 op: match op {
@@ -625,6 +655,13 @@ impl Cli {
                 },
             },
             Commands::Diag => IpcCommand::Diag,
+            Commands::Tail(args) => IpcCommand::Tail {
+                console: args.console,
+                network: args.network,
+                errors: args.errors,
+                duration_ms: args.duration,
+                limit: args.limit,
+            },
             Commands::Targets => IpcCommand::Targets,
             Commands::AttachTarget { target, url_match } => IpcCommand::AttachTarget {
                 target: target.clone(),
@@ -757,9 +794,9 @@ impl Cli {
                 }
             }
             Commands::Doctor => IpcCommand::Doctor,
-            Commands::Skill { .. } => {
+            Commands::Completions { .. } | Commands::Skill { .. } => {
                 return Err(CliError::Transport(
-                    "skill print executes locally, not over IPC".into(),
+                    "completions and skill commands execute locally, not over IPC".into(),
                 ));
             }
             Commands::Checkpoint { name } => IpcCommand::Checkpoint { name: name.clone() },

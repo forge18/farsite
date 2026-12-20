@@ -187,6 +187,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub owner: Option<String>,
 
+    /// Maximum response output size in bytes (truncates deterministically with continuation cursor)
+    #[arg(long = "max-bytes", global = true)]
+    pub max_bytes: Option<usize>,
+
+    /// Continuation byte offset returned by a previous `--max-bytes` truncated output
+    #[arg(long, global = true)]
+    pub cursor: Option<usize>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -366,6 +374,9 @@ pub enum Commands {
     Batch {
         #[arg(long)]
         file: Option<String>,
+        /// Continue executing remaining steps after a step fails
+        #[arg(long = "continue-on-error")]
+        continue_on_error: bool,
     },
     /// Batched multi-slice read in one IPC round-trip (e.g. `--include map,net:failed,console:error`)
     Query {
@@ -441,8 +452,12 @@ pub enum Commands {
         #[arg(long)]
         listeners: bool,
     },
-    /// Console REPL: evaluate JS in the active tab's runtime
-    Eval { expression: String },
+    /// Console REPL: evaluate JS in the active tab's runtime (inline expression, `--file <path>`, or `-` for stdin)
+    Eval {
+        expression: Option<String>,
+        #[arg(long)]
+        file: Option<String>,
+    },
     /// Send a raw Chrome DevTools Protocol command
     Cdp {
         method: String,
@@ -543,6 +558,8 @@ pub enum Commands {
     },
     /// Show console logs, uncaught JS errors, and failed fetches
     Diag,
+    /// Stream recent console, network, and error events from the active tab
+    Tail(Box<TailArgs>),
     /// List live attachable CDP targets (Electron/CEF/WebView2/Qt/Android/MAUI/extension windows)
     Targets,
     /// Attach to an existing open CDP target window/webview instead of creating a new tab
@@ -635,7 +652,12 @@ pub enum Commands {
     },
     /// Inspect browsers, daemon health, permissions, and runtime libraries
     Doctor,
-    /// Print or inspect the built-in CLI agent skill (`skill print`)
+    /// Generate shell completion script (`completions bash|zsh|fish|powershell`)
+    Completions {
+        #[arg(value_enum)]
+        shell: CliShell,
+    },
+    /// Print or install the built-in CLI agent skill (`skill print|install`)
     Skill {
         #[command(subcommand)]
         op: SkillSubcommand,
@@ -716,6 +738,36 @@ pub struct CrawlArgs {
     pub ignore_robots: bool,
     #[arg(long, value_enum, default_value_t = CliReadFormat::Md)]
     pub format: CliReadFormat,
+    /// Maximum requests per second per origin (pacing cap)
+    #[arg(long)]
+    pub rps: Option<f64>,
+}
+
+#[derive(Debug, Args)]
+pub struct TailArgs {
+    /// Include console messages
+    #[arg(long)]
+    pub console: bool,
+    /// Include network requests
+    #[arg(long)]
+    pub network: bool,
+    /// Include page errors and failed requests only
+    #[arg(long)]
+    pub errors: bool,
+    /// Capture window duration in milliseconds (default 1000)
+    #[arg(long)]
+    pub duration: Option<u64>,
+    /// Maximum events to return (default 100)
+    #[arg(long)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliShell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
 }
 
 #[derive(Debug, Args)]
@@ -745,6 +797,15 @@ pub struct CollectArgs {
     /// Optional JSON Schema (inline JSON or `@file.json`) to validate collected rows
     #[arg(long)]
     pub schema: Option<String>,
+    /// Auto-scroll virtualized lists to accumulate unique rows
+    #[arg(long = "scroll-all")]
+    pub scroll_all: bool,
+    /// Click a pagination "Next" button ref repeatedly to accumulate multi-page rows
+    #[arg(long = "next-ref")]
+    pub next_ref: Option<SnapshotRef>,
+    /// Maximum scroll/pagination pages to traverse (default 10)
+    #[arg(long = "max-pages")]
+    pub max_pages: Option<usize>,
 }
 
 #[derive(Debug, Args)]
