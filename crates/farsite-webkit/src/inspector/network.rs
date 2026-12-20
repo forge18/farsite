@@ -1,4 +1,5 @@
 use super::{Page, events::headers_object};
+use crate::launcher::redact_proxy_authorization;
 use crate::{pipe::transport, session::WebKitNetworkEntry, transport::WebKitError};
 use base64::Engine;
 use farsite_net::{MockRule, RouteInterceptor};
@@ -268,7 +269,7 @@ impl Page {
                         http_version: "unknown".into(),
                         truncated: false,
                         mime_type: None,
-                        request_headers: headers(&req["headers"]),
+                        request_headers: redacted_headers(&req["headers"]),
                         request_body,
                         response_headers: Vec::new(),
                         failed: false,
@@ -441,11 +442,23 @@ impl Page {
                 .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
                 .map(|(_, v)| v.as_str()),
         );
-        let Ok((mut effective, overrides)) =
+        let Ok((mut effective, mut overrides)) =
             rewritten_request(req, rule.as_ref(), &settings.policy, auth)
         else {
             return abort("AccessControl");
         };
+        effective["headers"] = headers_object(&redacted_headers(&effective["headers"]));
+        let mut override_headers = redacted_headers(&overrides["headers"]);
+        if let Some((_, authorization)) = settings
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("proxy-authorization"))
+        {
+            override_headers.push(("Proxy-Authorization".into(), authorization.clone()));
+        }
+        if !override_headers.is_empty() {
+            overrides["headers"] = headers_object(&override_headers);
+        }
         effective["originalUrl"] = json!(url);
         let key = (target.to_string(), rid.as_str().unwrap_or("").to_string());
         {
@@ -458,7 +471,7 @@ impl Page {
             {
                 entry.url = effective["url"].as_str().unwrap_or(url).to_string();
                 entry.method = effective["method"].as_str().unwrap_or("GET").to_string();
-                entry.request_headers = headers(&effective["headers"]);
+                entry.request_headers = redacted_headers(&effective["headers"]);
                 if let Some(body) = request_body_utf8(&effective) {
                     entry.request_body = Some(body);
                 }
@@ -507,7 +520,7 @@ impl Page {
         {
             entry.status = body["status"].as_u64().unwrap_or(0) as u16;
             entry.mime_type = body["mimeType"].as_str().map(str::to_string);
-            entry.response_headers = headers(&body["headers"]);
+            entry.response_headers = redacted_headers(&body["headers"]);
             let _ =
                 store_response_body(entry, &json!({"body":body["content"],"base64Encoded":true}));
         }
@@ -621,7 +634,7 @@ fn update_response(entry: &mut WebKitNetworkEntry, response: &Value) {
             entry.http_version = protocol.to_string();
         }
         entry.mime_type = response["mimeType"].as_str().map(str::to_string);
-        entry.response_headers = headers(&response["headers"]);
+        entry.response_headers = redacted_headers(&response["headers"]);
     }
 }
 
@@ -663,6 +676,12 @@ fn abort(reason: &str) -> (&'static str, Value) {
         "Network.interceptRequestWithError",
         json!({"errorType":reason}),
     )
+}
+
+fn redacted_headers(value: &Value) -> Vec<(String, String)> {
+    let mut headers = headers(value);
+    redact_proxy_authorization(&mut headers);
+    headers
 }
 fn continue_stage(stage: &str) -> (&'static str, Value) {
     ("Network.interceptContinue", json!({"stage":stage}))

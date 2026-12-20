@@ -52,7 +52,7 @@ impl WebKitTab {
         expression: &str,
     ) -> Result<String, WebKitError> {
         self.inspector_page()?
-            .eval_worker(worker_id, expression)
+            .eval_worker_value(worker_id, expression)
             .await
     }
 
