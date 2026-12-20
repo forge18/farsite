@@ -1,12 +1,16 @@
 //! Trusted CDP input dispatch, element actions, pointer/touch gestures, and key chords.
 
 use super::{ChromeTab, KeyDispatchMode, diag_err};
-use crate::snapshot::split_frame_node_id;
+use crate::snapshot::{FrameRoute, split_frame_node_id};
 use crate::transport::CdpError;
 use farsite_proto::{
-    ActionDiagnostic, ActionOp, DiagnosticCode, MouseOp, SemanticDiff, SnapshotRef,
+    ActionDiagnostic, ActionOp, DiagnosticCode, FileChooserOp, MouseOp, SemanticDiff, SnapshotRef,
+    TouchOp,
 };
-use farsite_semantic::{SemanticOptions, compute_diff_from_snapshot, validate_target_in_snapshot};
+use farsite_semantic::{
+    SemanticOptions, compute_diff_from_snapshot, validate_action_target_in_snapshot,
+    validate_target_in_snapshot,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -19,164 +23,221 @@ impl ChromeTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<SemanticDiff, ActionDiagnostic> {
-        let raw_node = validate_target_in_snapshot(&self.last_snapshot, target)?;
+        let click_options = match action {
+            ActionOp::Click {
+                modifiers,
+                force,
+                trial,
+                button,
+                click_count,
+            } => Some((
+                modifiers,
+                *force,
+                *trial,
+                button.as_deref().unwrap_or("left"),
+                click_count.unwrap_or(1),
+                None,
+            )),
+            ActionOp::ClickAt {
+                x,
+                y,
+                modifiers,
+                force,
+                trial,
+                button,
+                click_count,
+            } => Some((
+                modifiers,
+                *force,
+                *trial,
+                button.as_deref().unwrap_or("left"),
+                click_count.unwrap_or(1),
+                Some((*x, *y)),
+            )),
+            _ => None,
+        };
+        let raw_node = if click_options.is_some() {
+            if !target.matches_snapshot(&self.last_snapshot) {
+                return Err(diag_err(
+                    DiagnosticCode::StaleRef,
+                    format!("stale ref {target}"),
+                ));
+            }
+            self.last_snapshot
+                .nodes
+                .iter()
+                .find(|n| n.id == target.node_id)
+                .ok_or_else(|| {
+                    diag_err(DiagnosticCode::Detached, format!("detached ref {target}"))
+                })?
+        } else {
+            validate_action_target_in_snapshot(&self.last_snapshot, target, action)?
+        };
         let frame_id = raw_node.frame_id;
+        let draggable = raw_node.attr("draggable") == Some("true");
         let (_, local_id) = split_frame_node_id(target.node_id);
-
-        let (target_sid, frame_ox, frame_oy) = self.resolve_frame_session(frame_id).await;
+        let target_route = self
+            .resolve_frame_session(frame_id)
+            .await
+            .map_err(detached)?;
         let before_graph = self.graph.clone();
         let prev_url = self.last_snapshot.url.clone();
 
-        // Clear dirty mutation markers before dispatching the trusted input event.
-        let _ = self
-            .cdp
-            .send(
-                Some(&target_sid),
-                "Runtime.evaluate",
-                json!({ "expression": "globalThis.__farsiteClearDirty && globalThis.__farsiteClearDirty()" }),
+        let _ = target_route
+            .evaluate(
+                &self.cdp,
+                "globalThis.__farsiteClearDirty && globalThis.__farsiteClearDirty()",
+                true,
             )
             .await;
-
-        let loc_res = self
-            .cdp
-            .send(
-                Some(&target_sid),
-                "Runtime.evaluate",
-                json!({
-                    "expression": farsite_runtime::locate_node_js(local_id),
-                    "returnByValue": true
-                }),
-            )
+        let upload = matches!(
+            action,
+            ActionOp::Upload { .. } | ActionOp::UploadFiles { .. }
+        );
+        let loc = if let Some((_, force, trial, _, _, offset)) = click_options {
+            let expr = farsite_runtime::prepare_action_js(local_id, force, offset);
+            let deadline = tokio::time::Instant::now() + settle_timeout;
+            let loc = loop {
+                let res = target_route
+                    .evaluate(&self.cdp, &expr, true)
+                    .await
+                    .map_err(detached)?;
+                let value: Value =
+                    serde_json::from_str(res["result"]["value"].as_str().unwrap_or("null"))
+                        .unwrap_or(Value::Null);
+                if value["reason"] != "unstable" || tokio::time::Instant::now() >= deadline {
+                    break value;
+                }
+            };
+            check_prepared(&loc)?;
+            if trial {
+                return Ok(compute_diff_from_snapshot(
+                    &self.last_snapshot,
+                    &before_graph,
+                    &self.graph,
+                    &prev_url,
+                ));
+            }
+            loc
+        } else if upload {
+            Value::Null
+        } else {
+            let res = target_route
+                .evaluate(&self.cdp, &farsite_runtime::locate_node_js(local_id), true)
+                .await
+                .map_err(detached)?;
+            let loc: Value =
+                serde_json::from_str(res["result"]["value"].as_str().unwrap_or("null"))
+                    .unwrap_or(Value::Null);
+            if loc.is_null() {
+                return Err(diag_err(
+                    DiagnosticCode::Detached,
+                    format!("ref {target} is no longer connected in DOM"),
+                ));
+            }
+            loc
+        };
+        let transform = target_route
+            .transform(&self.cdp, &self.frame_routes)
             .await
-            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-        let loc_str = loc_res["result"]["value"].as_str().unwrap_or("null");
-        let loc: Value = serde_json::from_str(loc_str).unwrap_or(Value::Null);
-        if loc.is_null() {
-            return Err(diag_err(
-                DiagnosticCode::Detached,
-                format!("ref {target} is no longer connected in DOM"),
-            ));
-        }
-
-        let cx = loc["x"].as_f64().unwrap_or(0.0) + frame_ox as f64;
-        let cy = loc["y"].as_f64().unwrap_or(0.0) + frame_oy as f64;
-        let left = loc["left"].as_f64().unwrap_or(0.0) + frame_ox as f64;
-        let top = loc["top"].as_f64().unwrap_or(0.0) + frame_oy as f64;
+            .map_err(detached)?;
+        let (cx, cy) = transform.point(
+            loc["x"].as_f64().unwrap_or(0.0),
+            loc["y"].as_f64().unwrap_or(0.0),
+        );
+        let (left, top) = transform.point(
+            loc["left"].as_f64().unwrap_or(0.0),
+            loc["top"].as_f64().unwrap_or(0.0),
+        );
 
         match action {
-            ActionOp::Click => {
-                self.dispatch_mouse_click(cx, cy).await?;
-            }
-            ActionOp::ClickAt { x, y } => {
-                self.dispatch_mouse_click(left + *x as f64, top + *y as f64)
-                    .await?;
+            ActionOp::Click { .. } | ActionOp::ClickAt { .. } => {
+                let (modifiers, _, _, button, count, _) = click_options.expect("click options");
+                self.click_at(cx, cy, button, count, modifiers)
+                    .await
+                    .map_err(detached)?;
             }
             ActionOp::DoubleClick => {
-                self.dispatch_mouse_double_click(cx, cy).await?;
+                self.click_at(cx, cy, "left", 2, &[])
+                    .await
+                    .map_err(detached)?;
             }
             ActionOp::RightClick => {
-                self.dispatch_mouse_right_click(cx, cy).await?;
+                self.click_at(cx, cy, "right", 1, &[])
+                    .await
+                    .map_err(detached)?;
             }
             ActionOp::Hover => {
-                self.cdp
-                    .send(
-                        Some(&self.session_id),
-                        "Input.dispatchMouseEvent",
-                        json!({
-                            "type": "mouseMoved",
-                            "x": cx,
-                            "y": cy,
-                            "button": "none",
-                            "clickCount": 0
-                        }),
-                    )
+                self.send_mouse(json!({"type":"mouseMoved", "x":cx, "y":cy}))
                     .await
-                    .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+                    .map_err(detached)?;
             }
             ActionOp::Focus => {
-                let _ = self
-                    .cdp
-                    .send(
-                        Some(&target_sid),
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": format!("globalThis.__farsiteFocusElement({local_id})"),
-                            "returnByValue": true
-                        }),
+                let _ = target_route
+                    .evaluate(
+                        &self.cdp,
+                        &format!("globalThis.__farsiteFocusElement({local_id})"),
+                        true,
                     )
                     .await
                     .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
             }
             ActionOp::Blur => {
-                let _ = self
-                    .cdp
-                    .send(
-                        Some(&target_sid),
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": format!("globalThis.__farsiteBlurElement({local_id})"),
-                            "returnByValue": true
-                        }),
+                let _ = target_route
+                    .evaluate(
+                        &self.cdp,
+                        &format!("globalThis.__farsiteBlurElement({local_id})"),
+                        true,
                     )
                     .await
                     .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
             }
             ActionOp::Check => {
-                let _ = self
-                    .cdp
-                    .send(
-                        Some(&target_sid),
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": farsite_runtime::set_checked_js(local_id, true),
-                            "returnByValue": true
-                        }),
+                let _ = target_route
+                    .evaluate(
+                        &self.cdp,
+                        &farsite_runtime::set_checked_js(local_id, true),
+                        true,
                     )
                     .await
                     .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
             }
             ActionOp::Uncheck => {
-                let _ = self
-                    .cdp
-                    .send(
-                        Some(&target_sid),
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": farsite_runtime::set_checked_js(local_id, false),
-                            "returnByValue": true
-                        }),
+                let _ = target_route
+                    .evaluate(
+                        &self.cdp,
+                        &farsite_runtime::set_checked_js(local_id, false),
+                        true,
                     )
                     .await
                     .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
             }
             ActionOp::DragTo { target: dst_ref } => {
-                let (dst_cx, dst_cy) = self.locate_ref_center(*dst_ref).await?;
-                self.dispatch_mouse_drag(cx, cy, dst_cx, dst_cy, 10).await?;
+                let (dst_frame, dst_local) = split_frame_node_id(dst_ref.node_id);
+                let fallback = (draggable && dst_frame == frame_id).then_some((
+                    &target_route,
+                    local_id,
+                    dst_local,
+                ));
+                self.dispatch_mouse_drag(cx, cy, (cx, cy), Some(*dst_ref), 10, fallback)
+                    .await?;
             }
             ActionOp::Press { key } => {
-                let _ = self
-                    .cdp
-                    .send(
-                        Some(&target_sid),
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": format!("globalThis.__farsiteFocusElement({local_id})"),
-                            "returnByValue": true
-                        }),
+                let _ = target_route
+                    .evaluate(
+                        &self.cdp,
+                        &format!("globalThis.__farsiteFocusElement({local_id})"),
+                        true,
                     )
                     .await;
                 self.dispatch_key_chord(key, KeyDispatchMode::Press).await?;
             }
             ActionOp::KeyDown { key } => {
-                let _ = self
-                    .cdp
-                    .send(
-                        Some(&target_sid),
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": format!("globalThis.__farsiteFocusElement({local_id})"),
-                            "returnByValue": true
-                        }),
+                let _ = target_route
+                    .evaluate(
+                        &self.cdp,
+                        &format!("globalThis.__farsiteFocusElement({local_id})"),
+                        true,
                     )
                     .await;
                 self.dispatch_key_chord(key, KeyDispatchMode::Down).await?;
@@ -192,11 +253,15 @@ impl ChromeTab {
                 steps,
             } => {
                 self.dispatch_mouse_drag(
-                    left + *from_x as f64,
-                    top + *from_y as f64,
-                    left + *to_x as f64,
-                    top + *to_y as f64,
+                    left + *from_x as f64 * transform.sx,
+                    top + *from_y as f64 * transform.sy,
+                    (
+                        left + *to_x as f64 * transform.sx,
+                        top + *to_y as f64 * transform.sy,
+                    ),
+                    None,
                     (*steps).max(2),
+                    None,
                 )
                 .await?;
             }
@@ -210,15 +275,11 @@ impl ChromeTab {
             ActionOp::Type { text, clear } => {
                 self.dispatch_mouse_click(cx, cy).await?;
                 if *clear {
-                    let _ = self
-                        .cdp
-                        .send(
-                            Some(&target_sid),
-                            "Runtime.evaluate",
-                            json!({
-                                "expression": farsite_runtime::set_value_js(local_id, "", true),
-                                "returnByValue": true
-                            }),
+                    let _ = target_route
+                        .evaluate(
+                            &self.cdp,
+                            &farsite_runtime::set_value_js(local_id, "", true),
+                            true,
                         )
                         .await;
                 }
@@ -231,60 +292,45 @@ impl ChromeTab {
                     .await
                     .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
                 // Also dispatch change so form listeners fire cleanly.
-                let _ = self
-                    .cdp
-                    .send(
-                        Some(&target_sid),
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": format!("(function(){{ const el = globalThis.__farsiteResolveElement({local_id}); if (el) el.dispatchEvent(new Event('change', {{bubbles:true}})); }})()")
-                        }),
-                    )
-                    .await;
+                let _ = target_route.evaluate(&self.cdp, &format!("(function(){{ const el = globalThis.__farsiteResolveElement({local_id}); if (el) el.dispatchEvent(new Event('change', {{bubbles:true}})); }})()"), true).await;
             }
-            ActionOp::Select { value } => {
-                let encoded = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
-                self.cdp
-                    .send(
-                        Some(&target_sid),
-                        "Runtime.evaluate",
-                        json!({
-                            "expression": format!("globalThis.__farsiteSelectOption({local_id}, {encoded})"),
-                            "returnByValue": true
-                        }),
+            ActionOp::Select { .. } | ActionOp::SelectMultiple { .. } => {
+                let values = match action {
+                    ActionOp::Select { value } => std::slice::from_ref(value),
+                    ActionOp::SelectMultiple { values } => values.as_slice(),
+                    _ => unreachable!(),
+                };
+                let res = target_route
+                    .evaluate(
+                        &self.cdp,
+                        &farsite_runtime::select_options_js(local_id, values),
+                        true,
                     )
                     .await
-                    .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+                    .map_err(detached)?;
+                check_prepared(
+                    &serde_json::from_str(res["result"]["value"].as_str().unwrap_or("null"))
+                        .unwrap_or(Value::Null),
+                )?;
             }
             ActionOp::Scroll { dx, dy } => {
-                self.cdp
-                    .send(
-                        Some(&self.session_id),
-                        "Input.dispatchMouseEvent",
-                        json!({
-                            "type": "mouseWheel",
-                            "x": cx,
-                            "y": cy,
-                            "deltaX": dx,
-                            "deltaY": dy
-                        }),
-                    )
+                self.send_mouse(json!({"type":"mouseWheel","x":cx,"y":cy,"deltaX":dx,"deltaY":dy}))
                     .await
-                    .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+                    .map_err(detached)?;
             }
             ActionOp::Upload { path } => {
-                self.set_file_input_files(&target_sid, local_id, std::slice::from_ref(path))
+                self.set_file_input_files(&target_route, local_id, std::slice::from_ref(path))
                     .await?;
             }
             ActionOp::UploadFiles { paths } => {
-                self.set_file_input_files(&target_sid, local_id, paths)
+                self.set_file_input_files(&target_route, local_id, paths)
                     .await?;
             }
         }
 
         if matches!(
             action,
-            ActionOp::Click
+            ActionOp::Click { .. }
                 | ActionOp::ClickAt { .. }
                 | ActionOp::DoubleClick
                 | ActionOp::Tap
@@ -310,76 +356,69 @@ impl ChromeTab {
         Ok(diff)
     }
 
-    async fn dispatch_mouse_click(&self, x: f64, y: f64) -> Result<(), ActionDiagnostic> {
-        for (ev_type, click_count) in [
-            ("mouseMoved", 0),
-            ("mousePressed", 1),
-            ("mouseReleased", 1),
-        ] {
-            self.cdp
-                .send(
-                    Some(&self.session_id),
-                    "Input.dispatchMouseEvent",
-                    json!({
-                        "type": ev_type,
-                        "x": x,
-                        "y": y,
-                        "button": "left",
-                        "clickCount": click_count
-                    }),
-                )
-                .await
-                .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+    async fn dispatch_mouse_click(&mut self, x: f64, y: f64) -> Result<(), ActionDiagnostic> {
+        self.click_at(x, y, "left", 1, &[]).await.map_err(detached)
+    }
+
+    async fn click_at(
+        &mut self,
+        x: f64,
+        y: f64,
+        button: &str,
+        count: u8,
+        modifiers: &[String],
+    ) -> Result<(), CdpError> {
+        let button = button.to_ascii_lowercase();
+        let mask = modifiers.iter().fold(0, |mask, modifier| {
+            mask | match modifier.to_ascii_lowercase().as_str() {
+                "alt" | "option" => 1,
+                "control" | "ctrl" => 2,
+                "meta" | "cmd" | "command" => 4,
+                "shift" => 8,
+                _ => 0,
+            }
+        });
+        self.send_mouse(json!({"type":"mouseMoved", "x":x, "y":y, "modifiers":mask}))
+            .await?;
+        for click_count in 1..=count.max(1) {
+            for kind in ["mousePressed", "mouseReleased"] {
+                self.send_mouse(json!({"type":kind, "x":x, "y":y, "button":button,
+                    "clickCount":click_count, "modifiers":mask}))
+                    .await?;
+            }
         }
         Ok(())
     }
 
-    async fn dispatch_mouse_double_click(&self, x: f64, y: f64) -> Result<(), ActionDiagnostic> {
-        for (ev_type, click_count) in [
-            ("mouseMoved", 0),
-            ("mousePressed", 1),
-            ("mouseReleased", 1),
-            ("mousePressed", 2),
-            ("mouseReleased", 2),
-        ] {
-            self.cdp
-                .send(
-                    Some(&self.session_id),
-                    "Input.dispatchMouseEvent",
-                    json!({
-                        "type": ev_type,
-                        "x": x,
-                        "y": y,
-                        "button": "left",
-                        "clickCount": click_count
-                    }),
-                )
-                .await
-                .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+    async fn send_mouse(&mut self, mut params: Value) -> Result<(), CdpError> {
+        if let Some(button) = params["button"].as_str() {
+            params["button"] = json!(button.to_ascii_lowercase());
         }
-        Ok(())
-    }
-
-    async fn dispatch_mouse_right_click(&self, x: f64, y: f64) -> Result<(), ActionDiagnostic> {
-        for (ev_type, click_count) in [
-            ("mouseMoved", 0),
-            ("mousePressed", 1),
-            ("mouseReleased", 1),
-        ] {
-            self.cdp
-                .send(
-                    Some(&self.session_id),
-                    "Input.dispatchMouseEvent",
-                    json!({
-                        "type": ev_type,
-                        "x": x,
-                        "y": y,
-                        "button": "right",
-                        "clickCount": click_count
-                    }),
-                )
-                .await
-                .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+        let bit = match params["button"].as_str() {
+            Some("left") => 1,
+            Some("right") => 2,
+            Some("middle") => 4,
+            Some("back") => 8,
+            Some("forward") => 16,
+            _ => 0,
+        };
+        let buttons = match params["type"].as_str() {
+            Some("mousePressed") => self.mouse_buttons | bit,
+            Some("mouseReleased") => self.mouse_buttons & !bit,
+            _ => self.mouse_buttons,
+        };
+        params["buttons"] = json!(buttons);
+        self.cdp
+            .send(
+                Some(&self.session_id),
+                "Input.dispatchMouseEvent",
+                params.clone(),
+            )
+            .await?;
+        self.mouse_buttons = buttons;
+        if let (Some(x), Some(y)) = (params["x"].as_f64(), params["y"].as_f64()) {
+            self.last_mouse_x = x;
+            self.last_mouse_y = y;
         }
         Ok(())
     }
@@ -387,30 +426,30 @@ impl ChromeTab {
     async fn locate_ref_center(&self, target: SnapshotRef) -> Result<(f64, f64), ActionDiagnostic> {
         validate_target_in_snapshot(&self.last_snapshot, target)?;
         let (frame_id, local_id) = split_frame_node_id(target.node_id);
-        let (target_sid, frame_ox, frame_oy) = self.resolve_frame_session(frame_id).await;
-        let loc_res = self
-            .cdp
-            .send(
-                Some(&target_sid),
-                "Runtime.evaluate",
-                json!({
-                    "expression": farsite_runtime::locate_node_js(local_id),
-                    "returnByValue": true
-                }),
-            )
+        let route = self
+            .resolve_frame_session(frame_id)
             .await
-            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-        let loc_str = loc_res["result"]["value"].as_str().unwrap_or("null");
-        let loc: Value = serde_json::from_str(loc_str).unwrap_or(Value::Null);
+            .map_err(detached)?;
+        let loc_res = route
+            .evaluate(&self.cdp, &farsite_runtime::locate_node_js(local_id), true)
+            .await
+            .map_err(detached)?;
+        let loc: Value =
+            serde_json::from_str(loc_res["result"]["value"].as_str().unwrap_or("null"))
+                .unwrap_or(Value::Null);
         if loc.is_null() {
             return Err(diag_err(
                 DiagnosticCode::Detached,
                 format!("ref {target} is no longer connected in DOM"),
             ));
         }
-        Ok((
-            loc["x"].as_f64().unwrap_or(0.0) + frame_ox as f64,
-            loc["y"].as_f64().unwrap_or(0.0) + frame_oy as f64,
+        let transform = route
+            .transform(&self.cdp, &self.frame_routes)
+            .await
+            .map_err(detached)?;
+        Ok(transform.point(
+            loc["x"].as_f64().unwrap_or(0.0),
+            loc["y"].as_f64().unwrap_or(0.0),
         ))
     }
 
@@ -500,22 +539,23 @@ impl ChromeTab {
 
     async fn set_file_input_files(
         &self,
-        target_sid: &str,
+        target_route: &FrameRoute,
         local_id: u64,
         files: &[String],
     ) -> Result<(), ActionDiagnostic> {
-        let eval = self
-            .cdp
-            .send(
-                Some(target_sid),
-                "Runtime.evaluate",
-                json!({
-                    "expression": format!("globalThis.__farsiteResolveElement({local_id})"),
-                    "returnByValue": false
-                }),
+        let target_sid = &target_route.session_id;
+        let files: Vec<_> = files
+            .iter()
+            .map(|path| farsite_proto::format_display_path(&farsite_proto::normalize_os_path(path)))
+            .collect();
+        let eval = target_route
+            .evaluate(
+                &self.cdp,
+                &format!("globalThis.__farsiteResolveElement({local_id})"),
+                false,
             )
             .await
-            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+            .map_err(detached)?;
         let obj_id = eval["result"]["objectId"]
             .as_str()
             .ok_or_else(|| diag_err(DiagnosticCode::Detached, "file input handle missing"))?;
@@ -524,10 +564,18 @@ impl ChromeTab {
             .send(
                 Some(target_sid),
                 "DOM.describeNode",
-                json!({ "objectId": obj_id }),
+                json!({"objectId":obj_id}),
             )
-            .await
-            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+            .await;
+        let _ = self
+            .cdp
+            .send(
+                Some(target_sid),
+                "Runtime.releaseObject",
+                json!({"objectId":obj_id}),
+            )
+            .await;
+        let desc = desc.map_err(detached)?;
         let backend_node_id = desc["node"]["backendNodeId"]
             .as_i64()
             .ok_or_else(|| diag_err(DiagnosticCode::Detached, "backendNodeId missing"))?;
@@ -546,62 +594,85 @@ impl ChromeTab {
     }
 
     async fn dispatch_mouse_drag(
-        &self, from_x: f64, from_y: f64, to_x: f64, to_y: f64, steps: u8,
+        &mut self,
+        from_x: f64,
+        from_y: f64,
+        destination: (f64, f64),
+        target: Option<SnapshotRef>,
+        steps: u8,
+        fallback: Option<(&FrameRoute, u64, u64)>,
     ) -> Result<(), ActionDiagnostic> {
-        self.cdp.send(Some(&self.session_id), "Input.setInterceptDrags", json!({ "enabled": true }))
-            .await.map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-        let result = self.dispatch_intercepted_drag(from_x, from_y, to_x, to_y, steps).await;
-        let _ = self.cdp.send(Some(&self.session_id), "Input.setInterceptDrags", json!({ "enabled": false })).await;
-        result
+        self.cdp
+            .send(
+                Some(&self.session_id),
+                "Input.setInterceptDrags",
+                json!({"enabled":true}),
+            )
+            .await
+            .map_err(detached)?;
+        let result = self
+            .dispatch_intercepted_drag(from_x, from_y, destination, target, steps, fallback)
+            .await;
+        if self.mouse_buttons & 1 != 0 {
+            let _ = self
+                .mouse(&MouseOp::Up {
+                    button: "left".into(),
+                })
+                .await;
+        }
+        let disable = self
+            .cdp
+            .send(
+                Some(&self.session_id),
+                "Input.setInterceptDrags",
+                json!({"enabled":false}),
+            )
+            .await;
+        result?;
+        disable.map_err(detached)?;
+        Ok(())
     }
 
     async fn dispatch_intercepted_drag(
-        &self,
+        &mut self,
         from_x: f64,
         from_y: f64,
-        to_x: f64,
-        to_y: f64,
+        destination: (f64, f64),
+        target: Option<SnapshotRef>,
         steps: u8,
+        fallback: Option<(&FrameRoute, u64, u64)>,
     ) -> Result<(), ActionDiagnostic> {
         let mut events = self.cdp.subscribe();
-        self.cdp
-            .send(
-                Some(&self.session_id),
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mouseMoved", "x": from_x, "y": from_y }),
-            )
+        self.send_mouse(json!({"type":"mouseMoved", "x":from_x, "y":from_y}))
             .await
-            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-        self.cdp
-            .send(
-                Some(&self.session_id),
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mousePressed",
-                    "x": from_x,
-                    "y": from_y,
-                    "button": "left",
-                    "buttons": 1,
-                    "clickCount": 1
-                }),
-            )
-            .await
-            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-
+            .map_err(detached)?;
+        self.send_mouse(
+            json!({"type":"mousePressed", "x":from_x, "y":from_y, "button":"left", "clickCount":1}),
+        )
+        .await
+        .map_err(detached)?;
+        let (to_x, to_y) = if let Some(target) = target {
+            // Start the drag while the source is still in view, before scrolling the destination.
+            if fallback.is_some() {
+                self.send_mouse(
+                    json!({"type":"mouseMoved", "x":from_x + 6.0, "y":from_y, "button":"left"}),
+                )
+                .await
+                .map_err(detached)?;
+            }
+            self.locate_ref_center(target).await?
+        } else {
+            destination
+        };
         let n = steps.max(2) as usize;
         let mut drag_data = None;
         for i in 1..=n {
             let f = i as f64 / n as f64;
             let x = from_x + (to_x - from_x) * f;
             let y = from_y + (to_y - from_y) * f;
-            self.cdp
-                .send(
-                    Some(&self.session_id),
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1 }),
-                )
+            self.send_mouse(json!({"type":"mouseMoved", "x":x, "y":y, "button":"left"}))
                 .await
-                .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+                .map_err(detached)?;
             while let Ok(event) = events.try_recv() {
                 if event.session_id.as_deref() == Some(&self.session_id)
                     && event.method == "Input.dragIntercepted"
@@ -614,28 +685,51 @@ impl ChromeTab {
                 break;
             }
         }
+        if drag_data.is_none() && fallback.is_some() {
+            drag_data = tokio::time::timeout(Duration::from_millis(250), async {
+                while let Ok(event) = events.recv().await {
+                    if event.session_id.as_deref() == Some(&self.session_id)
+                        && event.method == "Input.dragIntercepted"
+                    {
+                        return Some(event.params["data"].clone());
+                    }
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten();
+        }
         if let Some(data) = drag_data {
             for kind in ["dragEnter", "dragOver", "drop"] {
-                self.cdp.send(Some(&self.session_id), "Input.dispatchDragEvent",
-                    json!({ "type": kind, "x": to_x, "y": to_y, "data": data }))
-                    .await.map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+                self.cdp
+                    .send(
+                        Some(&self.session_id),
+                        "Input.dispatchDragEvent",
+                        json!({"type":kind,"x":to_x,"y":to_y,"data":data}),
+                    )
+                    .await
+                    .map_err(detached)?;
             }
+        } else if let Some((route, source, destination)) = fallback {
+            let res = route
+                .evaluate(
+                    &self.cdp,
+                    &farsite_runtime::html5_drag_js(source, destination),
+                    true,
+                )
+                .await
+                .map_err(detached)?;
+            check_prepared(
+                &serde_json::from_str(res["result"]["value"].as_str().unwrap_or("null"))
+                    .unwrap_or(Value::Null),
+            )?;
         }
-
-        self.cdp
-            .send(
-                Some(&self.session_id),
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": "mouseReleased",
-                    "x": to_x,
-                    "y": to_y,
-                    "button": "left",
-                    "clickCount": 1
-                }),
-            )
-            .await
-            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+        self.send_mouse(
+            json!({"type":"mouseReleased","x":to_x,"y":to_y,"button":"left","clickCount":1}),
+        )
+        .await
+        .map_err(detached)?;
         Ok(())
     }
 
@@ -717,50 +811,159 @@ impl ChromeTab {
         Ok(())
     }
 
-    pub async fn mouse(&self, op: &MouseOp) -> Result<(), CdpError> {
+    pub async fn mouse(&mut self, op: &MouseOp) -> Result<(), CdpError> {
+        let x = self.last_mouse_x;
+        let y = self.last_mouse_y;
         match op {
             MouseOp::Move { x, y } => {
-                let _ = self
-                    .cdp
-                    .send(
-                        Some(&self.session_id),
-                        "Input.dispatchMouseEvent",
-                        json!({ "type": "mouseMoved", "x": x, "y": y }),
-                    )
-                    .await?;
+                self.send_mouse(json!({"type":"mouseMoved", "x":x, "y":y}))
+                    .await
             }
             MouseOp::Down { button } => {
-                let _ = self
-                    .cdp
-                    .send(
-                        Some(&self.session_id),
-                        "Input.dispatchMouseEvent",
-                        json!({ "type": "mousePressed", "x": 0, "y": 0, "button": button, "clickCount": 1 }),
-                    )
-                    .await?;
+                self.send_mouse(
+                    json!({"type":"mousePressed", "x":x, "y":y, "button":button, "clickCount":1}),
+                )
+                .await
             }
             MouseOp::Up { button } => {
-                let _ = self
-                    .cdp
-                    .send(
-                        Some(&self.session_id),
-                        "Input.dispatchMouseEvent",
-                        json!({ "type": "mouseReleased", "x": 0, "y": 0, "button": button, "clickCount": 1 }),
-                    )
-                    .await?;
+                self.send_mouse(
+                    json!({"type":"mouseReleased", "x":x, "y":y, "button":button, "clickCount":1}),
+                )
+                .await
             }
             MouseOp::Wheel { dx, dy } => {
-                let _ = self
-                    .cdp
-                    .send(
-                        Some(&self.session_id),
-                        "Input.dispatchMouseEvent",
-                        json!({ "type": "mouseWheel", "x": 0, "y": 0, "deltaX": dx, "deltaY": dy }),
-                    )
-                    .await?;
+                self.send_mouse(
+                    json!({"type":"mouseWheel", "x":x, "y":y, "deltaX":dx, "deltaY":dy}),
+                )
+                .await
+            }
+            MouseOp::Click {
+                x,
+                y,
+                button,
+                click_count,
+                modifiers,
+            } => {
+                self.click_at((*x).into(), (*y).into(), button, *click_count, modifiers)
+                    .await
+            }
+            MouseOp::DoubleClick { x, y, button } => {
+                self.click_at((*x).into(), (*y).into(), button, 2, &[])
+                    .await
             }
         }
+    }
+
+    pub async fn touch(&mut self, op: &TouchOp) -> Result<Value, CdpError> {
+        match *op {
+            TouchOp::Tap { x, y } => {
+                self.send_touch("touchStart", json!([{"x":x, "y":y, "id":1}]))
+                    .await?;
+            }
+            TouchOp::Pinch {
+                x,
+                y,
+                start_distance,
+                end_distance,
+                steps,
+                angle_deg,
+            } => {
+                let (sin, cos) = f64::from(angle_deg).to_radians().sin_cos();
+                let steps = steps.max(4);
+                for i in 0..=steps {
+                    let fraction = f64::from(i) / f64::from(steps);
+                    let radius = (f64::from(start_distance)
+                        + (f64::from(end_distance) - f64::from(start_distance)) * fraction)
+                        / 2.0;
+                    let points = [(-1.0, 1), (1.0, 2)].map(|(sign, id)| json!({
+                        "x":f64::from(x) + sign * radius * cos, "y":f64::from(y) + sign * radius * sin,
+                        "id":id, "radiusX":5, "radiusY":5, "force":1.0
+                    }));
+                    if let Err(err) = self
+                        .send_touch(
+                            if i == 0 { "touchStart" } else { "touchMove" },
+                            json!(points),
+                        )
+                        .await
+                    {
+                        let _ = self.send_touch("touchCancel", json!([])).await;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        self.send_touch("touchEnd", json!([])).await?;
+        Ok(json!({"ok":true}))
+    }
+
+    async fn send_touch(&self, kind: &str, points: Value) -> Result<(), CdpError> {
+        self.cdp
+            .send(
+                Some(&self.session_id),
+                "Input.dispatchTouchEvent",
+                json!({"type":kind, "touchPoints":points}),
+            )
+            .await?;
         Ok(())
+    }
+
+    pub async fn set_file_chooser(&mut self, paths: &[String]) -> Result<(), CdpError> {
+        let paths = paths
+            .iter()
+            .map(|p| farsite_proto::format_display_path(&farsite_proto::normalize_os_path(p)))
+            .collect();
+        self.configure_file_chooser(Some(paths)).await
+    }
+
+    pub(super) async fn configure_file_chooser(
+        &self,
+        paths: Option<Vec<String>>,
+    ) -> Result<(), CdpError> {
+        let mut armed = self.shared.file_chooser_paths.lock().await;
+        let enabled = paths.is_some();
+        let previous = armed.is_some();
+        if enabled != previous {
+            let children = self.shared.child_frames.lock().await.clone();
+            let mut changed: Vec<&str> = Vec::new();
+            for sid in
+                std::iter::once(&self.session_id).chain(children.iter().map(|c| &c.session_id))
+            {
+                let result = self
+                    .cdp
+                    .send(
+                        Some(sid),
+                        "Page.setInterceptFileChooserDialog",
+                        json!({"enabled":enabled}),
+                    )
+                    .await;
+                if let Err(err) = result {
+                    for sid in changed {
+                        let _ = self
+                            .cdp
+                            .send(
+                                Some(sid),
+                                "Page.setInterceptFileChooserDialog",
+                                json!({"enabled":previous}),
+                            )
+                            .await;
+                    }
+                    return Err(err);
+                }
+                changed.push(sid);
+            }
+        }
+        *armed = paths;
+        Ok(())
+    }
+
+    pub async fn file_chooser(&mut self, op: &FileChooserOp) -> Result<Value, CdpError> {
+        match op {
+            FileChooserOp::Set { paths } => self.set_file_chooser(paths).await?,
+            FileChooserOp::Clear => self.configure_file_chooser(None).await?,
+            FileChooserOp::Status => {}
+        }
+        let paths = self.shared.file_chooser_paths.lock().await;
+        Ok(json!({"armed":paths.is_some(), "paths":paths.as_deref().unwrap_or_default()}))
     }
 
     pub async fn scroll_page(&mut self, dx: i32, dy: i32) -> Result<(), CdpError> {
@@ -769,13 +972,77 @@ impl ChromeTab {
     }
 
     pub async fn scroll_into_view(&mut self, target: SnapshotRef) -> Result<(), CdpError> {
-        let nid = target.node_id;
-        let _ = self
-            .eval(&format!(
-                "(() => {{ const el = globalThis.__farsiteNodeById && globalThis.__farsiteNodeById({nid}); if (el && el.scrollIntoView) el.scrollIntoView({{ block: 'center', inline: 'center' }}); return Boolean(el); }})()"
-            ))
-            .await?;
+        let (frame, local) = split_frame_node_id(target.node_id);
+        if !target.matches_snapshot(&self.last_snapshot)
+            || !self
+                .last_snapshot
+                .nodes
+                .iter()
+                .any(|node| node.id == target.node_id)
+        {
+            return Err(crate::snapshot::detached_frame(frame));
+        }
+        let value = self.eval_in_frame(frame, &format!("(() => {{ const el = globalThis.__farsiteResolveElement({local}); if (!el || !el.isConnected) return false; el.scrollIntoView({{block:'center',inline:'center'}}); return true; }})()")).await?;
+        if value != "true" {
+            return Err(crate::snapshot::detached_frame(frame));
+        }
         Ok(())
+    }
+
+    pub async fn scroll_container(
+        &mut self,
+        target: SnapshotRef,
+        dx: i32,
+        dy: i32,
+    ) -> Result<Value, CdpError> {
+        let (frame, local) = split_frame_node_id(target.node_id);
+        if !target.matches_snapshot(&self.last_snapshot)
+            || !self
+                .last_snapshot
+                .nodes
+                .iter()
+                .any(|node| node.id == target.node_id)
+        {
+            return Err(crate::snapshot::detached_frame(frame));
+        }
+        let raw = self
+            .eval_in_frame(
+                frame,
+                &format!("globalThis.__farsiteScrollContainer({local}, {dx}, {dy})"),
+            )
+            .await?;
+        let value: Value = serde_json::from_str(&raw).map_err(|e| CdpError::Protocol {
+            code: -1,
+            message: e.to_string(),
+        })?;
+        if value["ok"] != true {
+            return Err(crate::snapshot::detached_frame(frame));
+        }
+        Ok(value)
+    }
+
+    pub async fn highlight(&mut self, target: SnapshotRef) -> Result<Value, CdpError> {
+        let (frame, local) = split_frame_node_id(target.node_id);
+        if !target.matches_snapshot(&self.last_snapshot)
+            || !self
+                .last_snapshot
+                .nodes
+                .iter()
+                .any(|node| node.id == target.node_id)
+        {
+            return Err(crate::snapshot::detached_frame(frame));
+        }
+        let raw = self
+            .eval_in_frame(frame, &format!("globalThis.__farsiteHighlight({local})"))
+            .await?;
+        let value: Value = serde_json::from_str(&raw).map_err(|e| CdpError::Protocol {
+            code: -1,
+            message: e.to_string(),
+        })?;
+        if value["highlighted"] != true {
+            return Err(crate::snapshot::detached_frame(frame));
+        }
+        Ok(value)
     }
 
     pub async fn type_focused(&self, text: &str) -> Result<(), CdpError> {
@@ -842,4 +1109,25 @@ fn parse_cdp_key_chord(chord: &str) -> (u8, String, String, u32, Option<String>)
         }
     };
     (modifiers, key.to_string(), code.to_string(), vk, text)
+}
+
+fn detached(err: CdpError) -> ActionDiagnostic {
+    diag_err(DiagnosticCode::Detached, err.to_string())
+}
+
+#[allow(clippy::result_large_err)]
+fn check_prepared(value: &Value) -> Result<(), ActionDiagnostic> {
+    if value["ok"] == true {
+        return Ok(());
+    }
+    let reason = value["reason"]
+        .as_str()
+        .or_else(|| value["error"].as_str())
+        .unwrap_or("action preparation failed");
+    let code = match reason {
+        "occluded" => DiagnosticCode::Occluded,
+        "disabled" | "inert" => DiagnosticCode::Disabled,
+        _ => DiagnosticCode::Detached,
+    };
+    Err(diag_err(code, reason))
 }

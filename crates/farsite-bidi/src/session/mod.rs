@@ -9,13 +9,14 @@ mod network;
 
 use self::events::spawn_bidi_watcher;
 use crate::snapshot::{
-    BidiFrameRef, collect_bidi_snapshot, ensure_preload_in_context, install_preload_script,
+    BidiFrameRef, collect_bidi_snapshot_with_routes, ensure_preload_in_context,
+    install_preload_script,
 };
 use crate::transport::{BidiConnection, BidiError};
 use farsite_net::{MockRule, RouteInterceptor};
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, DialogAction, EmulateConfig, EngineKind, HttpPolicy,
-    PageSnapshot, SnapshotRef,
+    PageSnapshot,
 };
 use farsite_runtime::FRAME_ID_STRIDE;
 use farsite_semantic::{SemanticGraph, SemanticOptions};
@@ -60,6 +61,7 @@ struct SharedBidiState {
     extra_headers: Mutex<Vec<(String, String)>>,
     dialog_policy: Mutex<(DialogAction, Option<String>)>,
     last_dialog: Mutex<Option<String>>,
+    file_chooser_paths: Mutex<Option<Vec<String>>>,
     intercept_id: Mutex<Option<String>>,
     pending_popups: Mutex<Vec<String>>,
     offline: AtomicBool,
@@ -79,8 +81,13 @@ pub struct FirefoxTab {
     pub attached: bool,
     viewport: (u32, u32),
     generation: u64,
+    last_mouse_x: f64,
+    last_mouse_y: f64,
+    semantic_options: SemanticOptions,
     last_snapshot: PageSnapshot,
     child_frames: Vec<BidiFrameRef>,
+    next_snapshot_frame_idx: u64,
+    document_realm: String,
     graph: SemanticGraph,
     shared: Arc<SharedBidiState>,
     watcher: JoinHandle<()>,
@@ -184,6 +191,7 @@ impl FirefoxTab {
             extra_headers: Mutex::new(extra_headers.to_vec()),
             dialog_policy: Mutex::new((DialogAction::Dismiss, None)),
             last_dialog: Mutex::new(None),
+            file_chooser_paths: Mutex::new(None),
             intercept_id: Mutex::new(None),
             pending_popups: Mutex::new(Vec::new()),
             offline: AtomicBool::new(false),
@@ -197,6 +205,8 @@ impl FirefoxTab {
             url: url.to_string(),
             title: String::new(),
             generation: 1,
+            tab_id: id,
+            doc_epoch: 0,
             engine: EngineKind::Firefox,
             viewport,
             frames: Vec::new(),
@@ -223,8 +233,13 @@ impl FirefoxTab {
             attached: headed,
             viewport,
             generation: 1,
+            last_mouse_x: 0.0,
+            last_mouse_y: 0.0,
+            semantic_options: SemanticOptions::default(),
             last_snapshot: placeholder_snap,
             child_frames: Vec::new(),
+            next_snapshot_frame_idx: 1,
+            document_realm: String::new(),
             graph: placeholder_graph,
             shared,
             watcher,
@@ -472,9 +487,15 @@ impl FirefoxTab {
         options: SemanticOptions,
     ) -> Result<&PageSnapshot, BidiError> {
         let active_dialog = self.shared.last_dialog.lock().await.clone();
-        let (snap, children) =
-            collect_bidi_snapshot(&self.bidi, &self.context_id, self.generation, active_dialog)
-                .await?;
+        let (mut snap, children, realm) = collect_bidi_snapshot_with_routes(
+            &self.bidi,
+            &self.context_id,
+            self.generation,
+            active_dialog,
+            &self.child_frames,
+            &mut self.next_snapshot_frame_idx,
+        )
+        .await?;
         let main_status = {
             let hist = self.shared.network_history.lock().await;
             hist.iter()
@@ -482,6 +503,10 @@ impl FirefoxTab {
                 .find(|e| e.status > 0 && e.url == snap.url)
                 .map(|e| e.status)
         };
+        snap.tab_id = self.id;
+        snap.doc_epoch = self.last_snapshot.doc_epoch + u64::from(realm != self.document_realm);
+        self.document_realm = realm;
+        self.semantic_options = options;
         let mut graph = SemanticGraph::from_snapshot(&snap, options);
         if let Some(status) = main_status {
             graph.set_page_health(farsite_semantic::classify_page_health(&snap, Some(status)));
@@ -502,30 +527,12 @@ impl FirefoxTab {
         frame_id: u64,
         expression: &str,
     ) -> Result<String, BidiError> {
-        if frame_id == 0 {
-            return self.eval_in_context(&self.context_id, expression).await;
-        }
-        if let Some(c) = self.child_frames.iter().find(|c| c.frame_idx == frame_id) {
-            return self.eval_in_context(&c.context_id, expression).await;
-        }
-        let url_hint = self
-            .last_snapshot
-            .frames
-            .iter()
-            .find(|f| f.frame_id == frame_id)
-            .map(|f| f.url.clone())
-            .unwrap_or_default();
-        let u_json = serde_json::to_string(&url_hint).unwrap_or_else(|_| "\"\"".into());
-        let e_json = serde_json::to_string(expression).unwrap_or_else(|_| "\"\"".into());
-        self.eval_in_context(
-            &self.context_id,
-            &format!("globalThis.__farsiteEvalSameOriginFrame({u_json}, {e_json})"),
-        )
-        .await
+        let ctx = self.resolve_frame_context(frame_id).await?;
+        self.eval_in_context(&ctx, expression).await
     }
 
     pub async fn find_by_selector(
-        &self,
+        &mut self,
         selector: &str,
         xpath: bool,
         limit: usize,
@@ -533,50 +540,37 @@ impl FirefoxTab {
         pierce_shadow: bool,
     ) -> Result<Value, BidiError> {
         let fid = frame_id.unwrap_or(0);
-        let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
-        let raw = if fid == 0 {
-            self.eval_in_context(
-                &self.context_id,
-                &format!(
-                    "globalThis.__farsiteFindSelector({sel_json}, {xpath}, {limit}, {pierce_shadow})"
-                ),
-            )
-            .await?
-        } else if let Some(c) = self.child_frames.iter().find(|c| c.frame_idx == fid) {
-            self.eval_in_context(
-                &c.context_id,
-                &format!(
-                    "globalThis.__farsiteFindSelector({sel_json}, {xpath}, {limit}, {pierce_shadow})"
-                ),
-            )
-            .await?
-        } else {
-            let url_hint = self
-                .last_snapshot
-                .frames
-                .iter()
-                .find(|f| f.frame_id == fid)
-                .map(|f| f.url.clone())
-                .unwrap_or_default();
-            let u_json = serde_json::to_string(&url_hint).unwrap_or_else(|_| "\"\"".into());
-            self.eval_in_context(
-                &self.context_id,
-                &format!(
-                    "globalThis.__farsiteFindSelectorInFrame({u_json}, {sel_json}, {xpath}, {limit}, {pierce_shadow})"
-                ),
-            )
-            .await?
-        };
-        let mut parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "hits": [] }));
-        if let Some(arr) = parsed.get_mut("hits").and_then(Value::as_array_mut) {
-            let gen_id = self.generation;
-            let stride_base = fid.saturating_mul(FRAME_ID_STRIDE);
-            for item in arr {
-                let local_id = item["id"].as_u64().unwrap_or(0);
-                item["ref"] =
-                    Value::String(SnapshotRef::new(gen_id, stride_base + local_id).to_string());
+        let sel_json = json!(selector);
+        let raw = self.eval_in_frame(fid, &format!(
+            "globalThis.__farsiteFindSelector({sel_json}, {xpath}, {limit}, {pierce_shadow})"
+        )).await?;
+        let mut parsed: Value = serde_json::from_str(&raw).map_err(|e| BidiError::Protocol {
+            error: "invalid_result".into(),
+            message: e.to_string(),
+        })?;
+        let previous_epoch = self.last_snapshot.doc_epoch;
+        self.refresh_snapshot(self.semantic_options).await?;
+        if let Some(hits) = parsed["hits"].as_array_mut() {
+            hits.retain_mut(|item| {
+                if previous_epoch != self.last_snapshot.doc_epoch {
+                    return false;
+                }
+                let Some(local) = item["id"].as_u64() else {
+                    return false;
+                };
+                let global = fid * FRAME_ID_STRIDE + local;
+                if !self
+                    .last_snapshot
+                    .nodes
+                    .iter()
+                    .any(|node| node.id == global)
+                {
+                    return false;
+                }
+                item["ref"] = json!(self.last_snapshot.node_ref(global).to_string());
                 item["frame_id"] = json!(fid);
-            }
+                true
+            });
         }
         Ok(parsed)
     }
@@ -616,6 +610,7 @@ impl FirefoxTab {
             extra_headers: Mutex::new(Vec::new()),
             dialog_policy: Mutex::new((DialogAction::Dismiss, None)),
             last_dialog: Mutex::new(None),
+            file_chooser_paths: Mutex::new(None),
             intercept_id: Mutex::new(None),
             pending_popups: Mutex::new(Vec::new()),
             offline: AtomicBool::new(false),
@@ -629,6 +624,8 @@ impl FirefoxTab {
             url: "about:blank".into(),
             title: String::new(),
             generation: 1,
+            tab_id: id,
+            doc_epoch: 0,
             viewport,
             frames: Vec::new(),
             nodes: Vec::new(),
@@ -652,8 +649,13 @@ impl FirefoxTab {
             attached,
             viewport,
             generation: 1,
+            last_mouse_x: 0.0,
+            last_mouse_y: 0.0,
+            semantic_options: SemanticOptions::default(),
             last_snapshot: placeholder_snap,
             child_frames: Vec::new(),
+            next_snapshot_frame_idx: 1,
+            document_realm: String::new(),
             graph: placeholder_graph,
             shared,
             watcher,
@@ -669,21 +671,87 @@ impl FirefoxTab {
         Ok(tab)
     }
 
-    fn resolve_frame_context(&self, frame_id: u64) -> (String, f32, f32) {
+    async fn resolve_frame_context(&self, frame_id: u64) -> Result<String, BidiError> {
         if frame_id == 0 {
-            return (self.context_id.clone(), 0.0, 0.0);
+            return Ok(self.context_id.clone());
         }
-        let offset = self
-            .last_snapshot
-            .frames
+        let child = self
+            .child_frames
             .iter()
-            .find(|f| f.frame_id == frame_id)
-            .map(|f| (f.offset_x, f.offset_y))
-            .unwrap_or((0.0, 0.0));
-        if let Some(c) = self.child_frames.iter().find(|c| c.frame_idx == frame_id) {
-            return (c.context_id.clone(), offset.0, offset.1);
+            .find(|c| c.frame_idx == frame_id)
+            .ok_or_else(|| detached_frame(frame_id))?;
+        // Check the live context: snapshots can outlive a removed iframe.
+        let tree = self
+            .bidi
+            .send(
+                "browsingContext.getTree",
+                json!({"root":child.context_id, "maxDepth":0}),
+            )
+            .await
+            .map_err(|_| detached_frame(frame_id))?;
+        if !tree["contexts"]
+            .as_array()
+            .is_some_and(|contexts| contexts.iter().any(|c| c["context"] == child.context_id))
+        {
+            return Err(detached_frame(frame_id));
         }
-        (self.context_id.clone(), 0.0, 0.0)
+        Ok(child.context_id.clone())
+    }
+
+    async fn frame_transform(&self, frame_id: u64) -> Result<[f64; 4], BidiError> {
+        let mut transform = [0.0, 0.0, 1.0, 1.0];
+        let mut id = frame_id;
+        while id != 0 {
+            let frame = self
+                .child_frames
+                .iter()
+                .find(|frame| frame.frame_idx == id)
+                .ok_or_else(|| detached_frame(id))?;
+            let parent = if frame.parent_idx == 0 {
+                &self.context_id
+            } else {
+                &self
+                    .child_frames
+                    .iter()
+                    .find(|parent| parent.frame_idx == frame.parent_idx)
+                    .ok_or_else(|| detached_frame(id))?
+                    .context_id
+            };
+            let index = self.eval_in_context(&frame.context_id, "(() => { for (let i=0;i<parent.length;i++) if (parent.frames[i]===window) return i; return -1; })()").await?
+                .parse::<usize>().map_err(|_| detached_frame(id))?;
+            let resolve = if let Some(owner) = frame.owner_node_id {
+                format!(
+                    "globalThis.__farsiteResolveElement({})",
+                    owner % FRAME_ID_STRIDE
+                )
+            } else {
+                format!(
+                    "Array.from(document.querySelectorAll('iframe,frame')).find(el => el.contentWindow === window.frames[{index}])"
+                )
+            };
+            let expr = format!(
+                r#"(() => {{
+                const el = {resolve};
+                if (!el || !el.isConnected || el.contentWindow !== window.frames[{index}]) return "null";
+                const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+                const n = p => parseFloat(cs[p]) || 0;
+                const sx = r.width / (el.clientWidth + n("borderLeftWidth") + n("borderRightWidth") || 1);
+                const sy = r.height / (el.clientHeight + n("borderTopWidth") + n("borderBottomWidth") || 1);
+                return JSON.stringify([r.left + (n("borderLeftWidth") + n("paddingLeft"))*sx,
+                    r.top + (n("borderTopWidth") + n("paddingTop"))*sy, sx, sy]);
+            }})()"#
+            );
+            let raw = self.eval_in_context(parent, &expr).await?;
+            let local: [f64; 4] = serde_json::from_str(&raw).map_err(|_| detached_frame(id))?;
+            transform = [
+                local[0] + local[2] * transform[0],
+                local[1] + local[3] * transform[1],
+                local[2] * transform[2],
+                local[3] * transform[3],
+            ];
+            id = frame.parent_idx;
+        }
+        Ok(transform)
     }
 
     pub async fn eval(&mut self, expression: &str) -> Result<String, BidiError> {
@@ -833,5 +901,12 @@ fn diag_err(code: DiagnosticCode, message: impl Into<String>) -> ActionDiagnosti
         target: None,
         blocking_ref: None,
         suggested_ref: None,
+    }
+}
+
+fn detached_frame(frame_id: u64) -> BidiError {
+    BidiError::Protocol {
+        error: "no such frame".into(),
+        message: format!("Detached frame {frame_id}"),
     }
 }

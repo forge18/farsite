@@ -22,7 +22,10 @@ impl FirefoxTab {
     ) -> Result<(Option<String>, Option<String>), ActionDiagnostic> {
         validate_target_in_snapshot(&self.last_snapshot, target)?;
         let (frame_id, local_id) = split_frame_node_id(target.node_id);
-        let (target_ctx, _, _) = self.resolve_frame_context(frame_id);
+        let target_ctx = self
+            .resolve_frame_context(frame_id)
+            .await
+            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
         let raw = self
             .eval_in_context(&target_ctx, &format!("globalThis.__farsiteGetHref({local_id})"))
             .await
@@ -232,7 +235,10 @@ impl FirefoxTab {
     ) -> Result<Value, ActionDiagnostic> {
         let raw_node = validate_target_in_snapshot(&self.last_snapshot, target)?;
         let (_, local_id) = split_frame_node_id(target.node_id);
-        let (ctx, _, _) = self.resolve_frame_context(raw_node.frame_id);
+        let ctx = self
+            .resolve_frame_context(raw_node.frame_id)
+            .await
+            .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
         let raw = self
             .eval_in_context(
                 &ctx,
