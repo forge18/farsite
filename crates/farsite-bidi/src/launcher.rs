@@ -19,6 +19,7 @@ pub struct FirefoxLaunchOptions {
     pub headed: bool,
     pub viewport: (u32, u32),
     pub fake_audio: bool,
+    pub fake_video: bool,
     pub proxy_server: Option<String>,
     pub proxy_bypass: Vec<String>,
     pub ignore_https_errors: bool,
@@ -33,6 +34,7 @@ impl Default for FirefoxLaunchOptions {
             headed: false,
             viewport: (1280, 720),
             fake_audio: false,
+            fake_video: false,
             proxy_server: None,
             proxy_bypass: Vec::new(),
             ignore_https_errors: false,
@@ -176,13 +178,7 @@ user_pref("browser.helperApps.neverAsk.saveToDisk", "application/octet-stream,ap
 user_pref("browser.download.alwaysOpenPanel", false);
 user_pref("browser.download.always_ask_before_handling_new_types", false);
 "#);
-        if opts.fake_audio {
-            prefs.push_str(
-                r#"user_pref("media.navigator.streams.fake", true);
-user_pref("media.navigator.permission.disabled", true);
-"#,
-            );
-        }
+        prefs.push_str(fake_media_preferences(opts.fake_audio || opts.fake_video));
         std::fs::write(profile_dir.join("user.js"), prefs)
             .map_err(|e| BidiError::Launch(format!("write user.js: {e}")))?;
 
@@ -396,6 +392,14 @@ user_pref("media.navigator.permission.disabled", true);
     }
 }
 
+fn fake_media_preferences(enabled: bool) -> &'static str {
+    if enabled {
+        "user_pref(\"media.navigator.streams.fake\", true);\nuser_pref(\"media.navigator.permission.disabled\", true);\n"
+    } else {
+        ""
+    }
+}
+
 impl Drop for FirefoxProcess {
     fn drop(&mut self) {
         if let Some(p) = self.child.id() {
@@ -429,5 +433,18 @@ fn kill_process_group(pid: u32) {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .status();
+    }
+}
+
+#[cfg(test)]
+mod fake_media_tests {
+    use super::*;
+
+    #[test]
+    fn fake_video_enables_firefox_fake_stream_preferences() {
+        let opts = FirefoxLaunchOptions { fake_video: true, ..Default::default() };
+        let prefs = fake_media_preferences(opts.fake_audio || opts.fake_video);
+        assert!(prefs.contains("media.navigator.streams.fake"));
+        assert!(prefs.contains("media.navigator.permission.disabled"));
     }
 }

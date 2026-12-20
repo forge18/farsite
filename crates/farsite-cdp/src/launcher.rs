@@ -24,6 +24,7 @@ pub struct ChromeLaunchOptions {
     pub disk_cache_dir: Option<PathBuf>,
     pub profile_dir: Option<PathBuf>,
     pub fake_audio: Option<PathBuf>,
+    pub fake_video: Option<PathBuf>,
     pub extra_args: Vec<String>,
 }
 
@@ -40,6 +41,7 @@ impl Default for ChromeLaunchOptions {
             disk_cache_dir: Some(default_chrome_disk_cache_dir()),
             profile_dir: None,
             fake_audio: None,
+            fake_video: None,
             extra_args: Vec::new(),
         }
     }
@@ -308,13 +310,8 @@ impl ChromeProcess {
             cmd.arg(format!("--load-extension={joined}"));
         }
 
-        if let Some(ref wav_path) = opts.fake_audio {
-            cmd.arg("--use-fake-ui-for-media-stream")
-                .arg("--use-fake-device-for-media-stream")
-                .arg(format!(
-                    "--use-file-for-fake-audio-capture={}",
-                    wav_path.display()
-                ));
+        for arg in fake_media_args(opts.fake_audio.as_ref(), opts.fake_video.as_ref()) {
+            cmd.arg(arg);
         }
 
         if let Some(ref proxy) = opts.proxy_server {
@@ -460,6 +457,21 @@ impl ChromeProcess {
     }
 }
 
+fn fake_media_args(fake_audio: Option<&PathBuf>, fake_video: Option<&PathBuf>) -> Vec<String> {
+    let mut args = Vec::new();
+    if fake_audio.is_some() || fake_video.is_some() {
+        args.push("--use-fake-ui-for-media-stream".into());
+        args.push("--use-fake-device-for-media-stream".into());
+    }
+    if let Some(path) = fake_audio {
+        args.push(format!("--use-file-for-fake-audio-capture={}", path.display()));
+    }
+    if let Some(path) = fake_video {
+        args.push(format!("--use-file-for-fake-video-capture={}", path.display()));
+    }
+    args
+}
+
 impl Drop for ChromeProcess {
     fn drop(&mut self) {
         if let Some(p) = self.child.id() {
@@ -494,5 +506,20 @@ fn kill_process_group(pid: u32) {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .status();
+    }
+}
+
+#[cfg(test)]
+mod fake_media_tests {
+    use super::*;
+
+    #[test]
+    fn fake_video_and_audio_share_media_flags_once() {
+        let audio = PathBuf::from("audio.wav");
+        let video = PathBuf::from("video.y4m");
+        let args = fake_media_args(Some(&audio), Some(&video));
+        assert_eq!(args.iter().filter(|arg| *arg == "--use-fake-ui-for-media-stream").count(), 1);
+        assert_eq!(args.iter().filter(|arg| *arg == "--use-fake-device-for-media-stream").count(), 1);
+        assert!(args.iter().any(|arg| arg == "--use-file-for-fake-video-capture=video.y4m"));
     }
 }
