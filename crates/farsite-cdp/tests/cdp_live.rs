@@ -2,5 +2,5 @@
 
 mod live_suite;
 
-#[path = "live_suite/chrome_pool.rs"]
+#[path = "live_suite/pool.rs"]
 mod chrome_pool;
