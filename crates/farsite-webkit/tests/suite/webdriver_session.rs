@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 #[derive(Default)]
@@ -49,18 +49,39 @@ async fn start_mock_webdriver() -> (String, Arc<Mutex<MockWdState>>) {
             let png_b64_c = png_b64.clone();
             let pdf_b64_c = pdf_b64.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
-                let Ok(n) = sock.read(&mut buf).await else {
+                let mut reader = BufReader::new(&mut sock);
+                let mut first = String::new();
+                if reader.read_line(&mut first).await.unwrap_or(0) == 0 {
                     return;
-                };
-                let raw = String::from_utf8_lossy(&buf[..n]);
-                let first = raw.lines().next().unwrap_or("");
+                }
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = header.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).await.unwrap();
                 let mut parts = first.split_whitespace();
                 let method = parts.next().unwrap_or("GET");
                 let path = parts.next().unwrap_or("/");
-                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("");
-                let body: Value = serde_json::from_str(body_str).unwrap_or_else(|_| json!({}));
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
 
+                if path == "/session/wk-sess-1/malformed" {
+                    let response =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot-json";
+                    sock.write_all(response.as_bytes()).await.unwrap();
+                    return;
+                }
                 let resp_val: Value = match (method, path) {
                     ("GET", "/status") => json!({ "ready": true }),
                     ("POST", "/session") => json!({ "sessionId": "wk-sess-1", "capabilities": {} }),
@@ -144,19 +165,38 @@ async fn start_mock_webdriver() -> (String, Arc<Mutex<MockWdState>>) {
                                 "removed_refs": [],
                                 "iframe_rects": []
                             })).unwrap())
-                        } else if script.contains("document.readyState") {
-                            json!(r#"{"rs":"complete","pending":false,"tok":false}"#)
-                        } else if script.contains("document.styleSheets") {
-                            json!(
-                                r#"{"engine":"webkit","js_files":1,"js_used_bytes":42,"js_total_bytes":42,"js_pct":100.0,"css_rules_used":2,"css_rules_total":4,"css_pct":50.0}"#
-                            )
-                        } else if script.contains("__farsiteWkNet") {
-                            json!(
-                                r#"[{"id":1,"method":"GET","url":"https://wk.test/api","status":200,"mime_type":"application/json","request_headers":[],"request_body":null,"response_headers":[],"failed":false,"body":"{\"ok\":true}"}]"#
-                            )
                         } else {
                             json!("ok")
                         }
+                    }
+                    ("POST", "/session/wk-sess-1/execute/async") => {
+                        let script = body["script"].as_str().unwrap_or("");
+                        if script.contains("Promise.reject") {
+                            let payload = json!({"value":{"ok":false,"message":"Error: rejected"}})
+                                .to_string();
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                                payload.len()
+                            );
+                            sock.write_all(response.as_bytes()).await.unwrap();
+                            return;
+                        }
+                        let value = if script.contains("__farsitePrepareAction(") {
+                            json!({"ok":true,"x":80,"y":58,"left":20,"top":40}).to_string()
+                        } else if script.contains("document.readyState") {
+                            "true".to_string()
+                        } else if script.contains("document.styleSheets") {
+                            r#"{"engine":"webkit","js_files":1,"js_used_bytes":42,"js_total_bytes":42,"js_pct":100.0,"css_rules_used":2,"css_rules_total":4,"css_pct":50.0}"#.into()
+                        } else if script.contains("__farsiteWkNet") {
+                            json!([
+                                {"id":1,"method":"GET","url":"https://wk.test/api","status":200,"mime_type":"application/json","request_headers":[],"response_headers":[],"failed":false,"body":"{\"ok\":true}"},
+                                {"id":2,"method":"GET","url":"https://wk.test/api","status":200,"mime_type":"text/plain","request_headers":[],"response_headers":[],"failed":false,"body":"partial","truncated":true},
+                                {"id":3,"method":"GET","url":"https://wk.test/api","status":200,"mime_type":"text/plain","request_headers":[],"response_headers":[],"failed":false}
+                            ]).to_string()
+                        } else {
+                            "ok".into()
+                        };
+                        json!({"ok":true,"value":value})
                     }
                     _ => json!(null),
                 };
@@ -175,12 +215,11 @@ async fn start_mock_webdriver() -> (String, Arc<Mutex<MockWdState>>) {
     (format!("http://127.0.0.1:{port}"), state)
 }
 
-#[tokio::test]
-async fn webkit_tab_drives_webdriver_actions_cookies_pdf_routes_and_coverage() {
+async fn open_mock_tab() -> (WebKitTab, Arc<Mutex<MockWdState>>) {
     let (base_url, state) = start_mock_webdriver().await;
     let client = WebDriverClient::new(&base_url).expect("client");
 
-    let mut tab = WebKitTab::open_with_options(
+    let tab = WebKitTab::open_with_options(
         client.clone(),
         1,
         "https://wk.test/home",
@@ -197,11 +236,17 @@ async fn webkit_tab_drives_webdriver_actions_cookies_pdf_routes_and_coverage() {
         )],
         None,
         &["window.__wkInit = true;".into()],
-        &[("X-Test".into(), "1".into())],
+        &[],
     )
     .await
     .expect("open webkit tab");
 
+    (tab, state)
+}
+
+#[tokio::test]
+async fn webkit_tab_drives_actions_and_routes() {
+    let (mut tab, state) = open_mock_tab().await;
     assert_eq!(tab.url(), "https://wk.test/home");
     assert_eq!(tab.snapshot().title, "WebKit Test");
     assert_eq!(tab.list_mocks().len(), 1);
@@ -231,6 +276,13 @@ async fn webkit_tab_drives_webdriver_actions_cookies_pdf_routes_and_coverage() {
     tab.type_focused("hello").await.expect("type focused");
     assert!(state.lock().unwrap().actions_log.len() >= 3);
 
+    tab.close().await;
+    assert_eq!(state.lock().unwrap().closed_sessions, vec!["wk-sess-1"]);
+}
+
+#[tokio::test]
+async fn webkit_tab_manages_cookies() {
+    let (tab, _) = open_mock_tab().await;
     // Cookie CRUD including single-key delete
     tab.set_cookie("sid", "abc").await.expect("set cookie");
     tab.set_cookie("keep", "1").await.expect("set keep");
@@ -240,6 +292,12 @@ async fn webkit_tab_drives_webdriver_actions_cookies_pdf_routes_and_coverage() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0]["name"], "keep");
 
+    tab.close().await;
+}
+
+#[tokio::test]
+async fn webkit_tab_exports_screenshot_pdf_network_and_coverage() {
+    let (mut tab, state) = open_mock_tab().await;
     // Screenshot, PDF options, net body, emulate, coverage, and clean close
     let frame = tab.capture_frame().await.expect("screenshot");
     assert_eq!((frame.width, frame.height), (2, 2));
@@ -272,4 +330,59 @@ async fn webkit_tab_drives_webdriver_actions_cookies_pdf_routes_and_coverage() {
 
     tab.close().await;
     assert_eq!(state.lock().unwrap().closed_sessions, vec!["wk-sess-1"]);
+}
+
+#[tokio::test]
+async fn webdriver_rejections_and_unsupported_operations_are_errors() {
+    let (mut tab, _) = open_mock_tab().await;
+    assert!(
+        tab.eval("Promise.reject(new Error('rejected'))")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("rejected")
+    );
+    assert!(tab.capture_frame_with_options(true, None).await.is_err());
+    assert!(
+        tab.get_response_body(2)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("truncated")
+    );
+    assert!(
+        tab.get_response_body(3)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unavailable")
+    );
+    assert!(tab.get_response_body(99).await.is_err());
+    assert!(tab.set_strict_unmatched_abort(true).await.is_err());
+    assert!(
+        tab.set_extra_headers(vec![("X-Required".into(), "yes".into())])
+            .await
+            .is_err()
+    );
+    tab.set_http_policy(HttpPolicy {
+        read_only_http: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        tab.eval("1")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("HTTP policy")
+    );
+    tab.close().await;
+}
+
+#[tokio::test]
+async fn webdriver_transport_rejects_malformed_success_response() {
+    let (base_url, _) = start_mock_webdriver().await;
+    let client = WebDriverClient::new(&base_url).unwrap();
+    let error = client.get("wk-sess-1", "/malformed").await.unwrap_err();
+    assert!(error.to_string().contains("invalid_json"));
 }

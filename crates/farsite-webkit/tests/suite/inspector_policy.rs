@@ -15,23 +15,7 @@ async fn inspector_origin_policy_checks_every_redirect_hop() {
     let Some(client) = isolated_client().await else {
         return;
     };
-    let hits = Arc::new(AtomicUsize::new(0));
-    let counter = hits.clone();
-    let blocked = start_route_server(move |_, _| {
-        counter.fetch_add(1, Ordering::SeqCst);
-        RouteResponse::text("200 OK", "blocked destination")
-    })
-    .await;
-    let dest = blocked.clone();
-    let source = start_route_server(move |path, _| match path {
-        "/redirect" => RouteResponse::text("302 Found", "").with_header("Location", "/next"),
-        "/next" => RouteResponse::text("302 Found", "").with_header("Location", format!("{dest}/")),
-        "/allowed" => RouteResponse::text("302 Found", "").with_header("Location", "/final"),
-        "/final" => RouteResponse::text("200 OK", "allowed destination"),
-        _ => RouteResponse::html("200 OK", "<title>Source</title>")
-            .with_header("Set-Cookie", "guarded=1; Path=/; HttpOnly; SameSite=Strict"),
-    })
-    .await;
+    let (source, blocked, hits) = redirect_fixture().await;
     let mut tab = WebKitTab::open_with_options(
         client.clone(),
         1,
@@ -73,4 +57,25 @@ async fn inspector_origin_policy_checks_every_redirect_hop() {
     );
     tab.close().await;
     client.close_context().await.unwrap();
+}
+
+async fn redirect_fixture() -> (String, String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let blocked = start_route_server(move |_, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        RouteResponse::text("200 OK", "blocked destination")
+    })
+    .await;
+    let dest = blocked.clone();
+    let source = start_route_server(move |path, _| match path {
+        "/redirect" => RouteResponse::text("302 Found", "").with_header("Location", "/next"),
+        "/next" => RouteResponse::text("302 Found", "").with_header("Location", format!("{dest}/")),
+        "/allowed" => RouteResponse::text("302 Found", "").with_header("Location", "/final"),
+        "/final" => RouteResponse::text("200 OK", "allowed destination"),
+        _ => RouteResponse::html("200 OK", "<title>Source</title>")
+            .with_header("Set-Cookie", "guarded=1; Path=/; HttpOnly; SameSite=Strict"),
+    })
+    .await;
+    (source, blocked, hits)
 }

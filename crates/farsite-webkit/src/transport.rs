@@ -216,8 +216,10 @@ impl WebDriverClient {
             .text()
             .await
             .map_err(|e| WebKitError::Transport(e.to_string()))?;
-        let parsed: Value =
-            serde_json::from_str(&text).unwrap_or_else(|_| json!({ "value": text }));
+        let parsed: Value = serde_json::from_str(&text).map_err(|e| WebKitError::Protocol {
+            error: "invalid_json".into(),
+            message: format!("WebDriver HTTP {status}: {e}"),
+        })?;
         let value = parsed.get("value").cloned().unwrap_or(parsed);
         if !status.is_success() || value.get("error").is_some() {
             let err = value["error"]

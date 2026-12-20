@@ -4,8 +4,7 @@ use crate::pipe::transport;
 use crate::transport::WebKitError;
 use farsite_proto::{EngineKind, FileChooserOp, PageSnapshot};
 use farsite_runtime::{
-    FRAME_ID_STRIDE, collect_snapshot_expr, decode_frame_snapshot, match_iframe_offset,
-    stitch_page_snapshot,
+    FRAME_ID_STRIDE, collect_snapshot_expr, decode_frame_snapshot, stitch_page_snapshot,
 };
 use farsite_semantic::{SemanticGraph, SemanticOptions};
 use serde_json::{Value, json};
@@ -14,8 +13,8 @@ use std::time::Duration;
 
 impl WebKitTab {
     pub(super) fn inspector_page(&self) -> Result<&Arc<Page>, WebKitError> {
-        self.page
-            .as_ref()
+        self.backend
+            .page()
             .ok_or_else(|| transport("operation requires the WebKit inspector backend"))
     }
 
@@ -41,8 +40,8 @@ impl WebKitTab {
     }
 
     pub async fn list_workers(&self) -> Vec<Value> {
-        self.page
-            .as_ref()
+        self.backend
+            .page()
             .map(|p| p.list_workers())
             .unwrap_or_default()
     }
@@ -72,7 +71,7 @@ impl WebKitTab {
     ) -> Result<String, WebKitError> {
         let expr = json!(expression);
         let wrapper = format!(
-            "(()=>{{const stringify=r=>{{if(r===undefined)return 'undefined';if(typeof r==='string')return r;try{{return JSON.stringify(r)}}catch(_){{return String(r)}}}};const r=(0,eval)({expr});return r&&typeof r.then==='function'?r.then(stringify):stringify(r)}})()"
+            "(()=>{{const stringify=r=>{{if(r===undefined)return 'undefined';if(typeof r==='string')return r;try{{return JSON.stringify(r)}}catch(_){{return String(r)}}}};const r=(0,eval)({expr});return r&&typeof r.then==='function'?Promise.resolve(r).then(stringify):stringify(r)}})()"
         );
         let value = if let Some((target, context)) = context {
             page.evaluate_on_target(target, &wrapper, Some(context), true)
@@ -95,9 +94,10 @@ impl WebKitTab {
     pub(super) async fn wait_for_navigation(
         &self,
         loader: Option<&str>,
+        timeout: Duration,
     ) -> Result<(), WebKitError> {
         let page = self.inspector_page()?;
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(timeout, async {
             loop {
                 {
                     let state = page.state.lock().unwrap();
@@ -142,7 +142,12 @@ impl WebKitTab {
                 if let Ok(tree) = page.target("Page.getResourceTree", json!({})).await {
                     let frame = &tree["frameTree"]["frame"];
                     if frame["loaderId"] != before["loaderId"] || frame["url"] != before["url"] {
-                        return self.wait_for_navigation(frame["loaderId"].as_str()).await;
+                        return self
+                            .wait_for_navigation(
+                                frame["loaderId"].as_str(),
+                                Duration::from_secs(30),
+                            )
+                            .await;
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -174,6 +179,61 @@ impl WebKitTab {
         })
         .await
         .map_err(|_| transport(format!("frame {frame} has no execution context")))
+    }
+
+    /// Resolve owners from the current frame contexts, verifying each window identity.
+    pub(super) async fn frame_chain(
+        &mut self,
+        mut frame: u64,
+    ) -> Result<Vec<(u64, String)>, WebKitError> {
+        let mut chain = Vec::new();
+        while frame != 0 {
+            let (parent, owner) = *self
+                .frame_owners
+                .get(&frame)
+                .ok_or_else(|| transport("frame owner is unavailable"))?;
+            let index = self.eval_in_frame(frame, "(()=>{for(let i=0;i<parent.length;i++)if(parent.frames[i]===window)return i;return -1})()").await?
+                .parse::<usize>().map_err(|_| transport("frame is detached"))?;
+            let (_, local) = farsite_runtime::split_frame_node_id(owner);
+            let resolve = format!(
+                "const el=globalThis.__farsiteResolveElement({local}); if(!el||!el.isConnected||el.contentWindow!==window.frames[{index}]) throw new Error('frame owner detached');"
+            );
+            chain.push((parent, resolve));
+            frame = parent;
+        }
+        Ok(chain)
+    }
+
+    pub(super) async fn scroll_frame_owners(&mut self, frame: u64) -> Result<(), WebKitError> {
+        for (parent, resolve) in self.frame_chain(frame).await?.into_iter().rev() {
+            self.eval_in_frame(parent, &format!("(()=>{{{resolve} el.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}});return true}})()")).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn frame_point(
+        &mut self,
+        frame: u64,
+        mut x: f64,
+        mut y: f64,
+        hit: bool,
+    ) -> Result<(f32, f32), WebKitError> {
+        for (parent, resolve) in self.frame_chain(frame).await? {
+            let raw = self.eval_in_frame(parent, &format!(r#"(()=>{{{resolve}
+                const r=el.getBoundingClientRect(), cs=getComputedStyle(el);
+                const n=p=>parseFloat(cs[p])||0;
+                const sx=r.width/(el.clientWidth+n('borderLeftWidth')+n('borderRightWidth')||1);
+                const sy=r.height/(el.clientHeight+n('borderTopWidth')+n('borderBottomWidth')||1);
+                const x=r.left+(n('borderLeftWidth')+n('paddingLeft')+{x})*sx;
+                const y=r.top+(n('borderTopWidth')+n('paddingTop')+{y})*sy;
+                if({hit}){{let root=el.getRootNode(),target=root.elementFromPoint(x,y);
+                    if(target!==el)throw new Error('frame owner is occluded');
+                    while(root.host){{const host=root.host;root=host.getRootNode();if(root.elementFromPoint(x,y)!==host)throw new Error('frame owner is occluded');}}
+                }}
+                return JSON.stringify([x,y]);}})()"#)).await?;
+            [x, y] = serde_json::from_str(&raw).map_err(|_| transport("invalid frame geometry"))?;
+        }
+        Ok((x as f32, y as f32))
     }
 
     pub(super) async fn eval_node(
@@ -231,7 +291,7 @@ impl WebKitTab {
             }
         }
 
-        for (wire_id, url, parent) in frames {
+        for (wire_id, _url, parent) in frames {
             let (id, context) = {
                 let mut state = page.state.lock().unwrap();
                 let next_id = state.frame_ids.values().max().copied().unwrap_or(0) + 1;
@@ -242,34 +302,56 @@ impl WebKitTab {
             let Some((target, context)) = context else {
                 continue;
             };
-            let rects = if let Some(parent) = parent.as_ref() {
-                children
-                    .iter()
-                    .find(|(child_id, _, _, _)| {
-                        let state = page.state.lock().unwrap();
-                        state.frame_ids.get(parent) == Some(child_id)
-                    })
-                    .map(
-                        |(_, _, _, payload): &(
-                            u64,
-                            f32,
-                            f32,
-                            farsite_runtime::FrameSnapshotPayload,
-                        )| &payload.iframe_rects,
-                    )
-                    .unwrap_or(&main.iframe_rects)
-            } else {
-                &main.iframe_rects
-            };
-            let (x, y) = match_iframe_offset(rects, &url);
-            let expr = collect_snapshot_expr(id, x, y, next, id * FRAME_ID_STRIDE);
+            let expr = collect_snapshot_expr(id, 0.0, 0.0, next, id * FRAME_ID_STRIDE);
             if let Ok(raw) = page
                 .evaluate_on_target(&target, &expr, Some(context), true)
                 .await
                 && let Some(raw) = raw.as_str()
-                && let Ok(payload) = decode_frame_snapshot(raw)
+                && let Ok(mut payload) = decode_frame_snapshot(raw)
             {
-                children.push((id, x, y, payload));
+                payload.parent_frame_id = parent
+                    .as_ref()
+                    .and_then(|parent| page.state.lock().unwrap().frame_ids.get(parent).copied())
+                    .or(Some(0));
+                children.push((id, 0.0, 0.0, payload));
+            }
+        }
+        // Associate each child with its actual DOM owner using the frame path.
+        // Drop unresolved contexts so URL matching cannot attach them to the wrong iframe.
+        let owners: Vec<_> = std::iter::once((0, &main))
+            .chain(children.iter().map(|(id, _, _, p)| (*id, p)))
+            .flat_map(|(parent, p)| {
+                p.iframe_rects
+                    .iter()
+                    .filter_map(move |r| Some((parent, r.frame_path.clone()?, r.owner_node_id?)))
+            })
+            .collect();
+        self.frame_owners.clear();
+        children.retain_mut(|(id, _, _, child)| {
+            if let Some((parent, _, owner)) = owners
+                .iter()
+                .find(|(_, path, _)| child.frame_path.as_ref() == Some(path))
+            {
+                child.parent_frame_id = Some(*parent);
+                child.owner_node_id = Some(*owner);
+                self.frame_owners.insert(*id, (*parent, *owner));
+                true
+            } else {
+                false
+            }
+        });
+        // A child whose parent could not be resolved cannot be safely placed either.
+        loop {
+            let ids: std::collections::HashSet<_> =
+                children.iter().map(|(id, _, _, _)| *id).collect();
+            let before = children.len();
+            children.retain(|(_, _, _, child)| {
+                child
+                    .parent_frame_id
+                    .is_some_and(|parent| parent == 0 || ids.contains(&parent))
+            });
+            if children.len() == before {
+                break;
             }
         }
         self.doc_epoch = page.state.lock().unwrap().epoch;
@@ -283,29 +365,44 @@ impl WebKitTab {
     }
 
     pub async fn drain_popups(&mut self) -> Vec<String> {
-        self.page
-            .as_ref()
-            .map(|p| std::mem::take(&mut p.state.lock().unwrap().popups))
-            .unwrap_or_default()
+        match &self.backend {
+            super::webdriver::Backend::Inspector(page) => {
+                std::mem::take(&mut page.state.lock().unwrap().popups)
+            }
+            super::webdriver::Backend::Driver(driver) => driver.drain_popups().await,
+        }
     }
 
     /// Adopt a popup discovered by drain_popups in the same browser context.
     pub async fn adopt_popup(&self, id: u64, proxy_id: &str) -> Result<Self, WebKitError> {
-        let parent = self.inspector_page()?;
-        let page = self
-            .client
-            .inspector
-            .as_ref()
-            .and_then(|b| b.page(proxy_id))
-            .filter(|p| p.context == parent.context)
-            .ok_or_else(|| transport("popup is not in this context"))?;
-        page.wait_ready().await?;
+        let backend = match &self.backend {
+            super::webdriver::Backend::Inspector(parent) => {
+                let page = self
+                    .client
+                    .inspector
+                    .as_ref()
+                    .and_then(|b| b.page(proxy_id))
+                    .filter(|p| p.context == parent.context)
+                    .ok_or_else(|| transport("popup is not in this context"))?;
+                page.wait_ready().await?;
+                super::webdriver::Backend::Inspector(page)
+            }
+            super::webdriver::Backend::Driver(driver) => {
+                super::webdriver::Backend::Driver(Box::new(driver.adopt(proxy_id).await?))
+            }
+        };
         let mut tab = Self {
             id,
             attached: false,
             client: self.client.clone(),
-            session_id: proxy_id.to_string(),
-            page: Some(page),
+            session_id: if backend.page().is_some() {
+                proxy_id.to_string()
+            } else {
+                self.session_id.clone()
+            },
+            backend,
+            frame_owners: Default::default(),
+            driver_document: None,
             doc_epoch: 1,
             last_dialog: Default::default(),
             url: "about:blank".into(),
@@ -313,18 +410,22 @@ impl WebKitTab {
             generation: 0,
             snapshot: self.snapshot.clone(),
             graph: self.graph.clone(),
+            semantic_options: self.semantic_options,
             dialog_policy: self.dialog_policy.clone(),
             http_policy: self.http_policy.clone(),
             mocks: self.mocks.clone(),
             extra_headers: self.extra_headers.clone(),
             init_scripts: self.init_scripts.clone(),
         };
-        tab.refresh_snapshot(SemanticOptions::default()).await?;
+        if let Err(error) = tab.refresh_snapshot(self.semantic_options).await {
+            tab.close().await;
+            return Err(error);
+        }
         Ok(tab)
     }
 
     pub async fn last_dialog_message(&self) -> Option<String> {
-        if let Some(page) = &self.page {
+        if let Some(page) = self.backend.page() {
             return page.state.lock().unwrap().last_dialog.take();
         }
         self.last_dialog.lock().unwrap().take()
@@ -350,8 +451,8 @@ impl WebKitTab {
     }
 
     pub async fn downloads(&self) -> Vec<Value> {
-        self.page
-            .as_ref()
+        self.backend
+            .page()
             .map(|p| p.state.lock().unwrap().downloads.clone())
             .unwrap_or_default()
     }

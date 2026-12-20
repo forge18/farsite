@@ -211,10 +211,14 @@ impl Browser {
                 page.changed.notify_one();
             }
             "Playwright.downloadCreated" => {
+                let Some(path) = params["uuid"]
+                    .as_str()
+                    .and_then(|uuid| download_path(&self.download_dir, uuid))
+                else {
+                    return;
+                };
                 let mut download = params.clone();
-                if let Some(uuid) = params["uuid"].as_str() {
-                    download["path"] = json!(self.download_dir.join(uuid));
-                }
+                download["path"] = json!(path);
                 page.state.lock().unwrap().downloads.push(download);
             }
             "Network.requestIntercepted" | "Network.responseIntercepted" => {
@@ -476,6 +480,13 @@ impl Page {
                         state.loader = loader.to_string();
                         state.chooser = None;
                     }
+                } else if frame["id"]
+                    .as_str()
+                    .is_some_and(|id| state.frame_ids.contains_key(id))
+                {
+                    // A frame can navigate without changing the top-level loader.
+                    // Its local runtime node IDs may be reused in the new document.
+                    state.epoch += 1;
                 }
 
                 self.changed.notify_one();
@@ -486,6 +497,9 @@ impl Page {
                     state
                         .contexts
                         .remove(&(target.to_string(), frame.to_string()));
+                    if state.frame_ids.contains_key(frame) {
+                        state.epoch += 1;
+                    }
                 }
             }
             "Page.fileChooserOpened" => {
@@ -511,4 +525,43 @@ impl Page {
 
 pub(super) fn headers_object(headers: &[(String, String)]) -> Value {
     Value::Object(headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
+}
+
+fn download_path(dir: &std::path::Path, uuid: &str) -> Option<std::path::PathBuf> {
+    if uuid.is_empty() || !uuid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    Some(dir.join(uuid))
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::download_path;
+    use std::path::Path;
+
+    #[test]
+    fn valid_download_uuid_stays_inside_directory() {
+        let dir = Path::new("downloads");
+        let path = download_path(dir, "Ab01-23cd").unwrap();
+        assert_eq!(path.parent(), Some(dir));
+        assert_eq!(path.file_name().unwrap(), "Ab01-23cd");
+    }
+
+    #[test]
+    fn rejects_unsafe_download_identifiers() {
+        for uuid in [
+            "",
+            "../etc/passwd",
+            "/etc/passwd",
+            "C:\\secret",
+            ".",
+            "a_b",
+            "é",
+        ] {
+            assert!(
+                download_path(Path::new("downloads"), uuid).is_none(),
+                "{uuid}"
+            );
+        }
+    }
 }

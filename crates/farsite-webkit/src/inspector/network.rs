@@ -178,6 +178,16 @@ pub(super) fn mutate_response(
         rule.patch_json = None;
         return RouteInterceptor::apply_response_mutation(&rule, status, hdrs, bytes);
     }
+    if rule.patch_json.is_some()
+        && rule.replace_body.is_none()
+        && std::str::from_utf8(&bytes).is_err()
+    {
+        // A JSON patch cannot be applied to invalid UTF-8. Preserve the upstream bytes.
+        let mut rule = rule.clone();
+        rule.patch_json = None;
+        rule.body.clear();
+        return RouteInterceptor::apply_response_mutation(&rule, status, hdrs, bytes);
+    }
     RouteInterceptor::apply_response_mutation(rule, status, hdrs, bytes)
 }
 
@@ -242,6 +252,8 @@ impl Page {
                         url: req["url"].as_str().unwrap_or("").to_string(),
                         method: req["method"].as_str().unwrap_or("GET").to_string(),
                         status: 0,
+                        http_version: "unknown".into(),
+                        truncated: false,
                         mime_type: None,
                         request_headers: headers(&req["headers"]),
                         request_body: req["postData"].as_str().map(str::to_string),
@@ -268,6 +280,13 @@ impl Page {
                 update_response(entry, &params["response"]);
             } else if method == "Network.loadingFailed" {
                 entry.failed = true;
+            } else if method == "Network.loadingFinished"
+                && let Some(protocol) = params["metrics"]["protocol"]
+                    .as_str()
+                    .filter(|p| !p.is_empty())
+                && entry.http_version == "unknown"
+            {
+                entry.http_version = protocol.to_string();
             }
             id
         };
@@ -574,6 +593,9 @@ impl Page {
 fn update_response(entry: &mut WebKitNetworkEntry, response: &Value) {
     if response.is_object() {
         entry.status = response["status"].as_u64().unwrap_or(0) as u16;
+        if let Some(protocol) = response["protocol"].as_str().filter(|v| !v.is_empty()) {
+            entry.http_version = protocol.to_string();
+        }
         entry.mime_type = response["mimeType"].as_str().map(str::to_string);
         entry.response_headers = headers(&response["headers"]);
     }
@@ -596,6 +618,7 @@ fn store_response_body(
     entry: &mut WebKitNetworkEntry,
     response: &Value,
 ) -> Result<(), WebKitError> {
+    entry.truncated = response["truncated"] == true || response["bodyTruncated"] == true;
     let bytes = response_bytes(response)?;
     match String::from_utf8(bytes) {
         Ok(text) => {
