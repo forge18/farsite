@@ -47,6 +47,18 @@ pub struct BrowserStorageState {
 }
 
 impl BrowserStorageState {
+    /// Reject origins that cannot safely scope authentication storage.
+    pub fn validate_origins(&self) -> Result<(), String> {
+        for origin in self.all_origins() {
+            let parsed = url::Url::parse(&origin.origin)
+                .map_err(|_| format!("invalid storage origin: {}", origin.origin))?;
+            if parsed.host_str().is_none() || !matches!(parsed.scheme(), "http" | "https") {
+                return Err(format!("opaque or unsupported storage origin: {}", origin.origin));
+            }
+        }
+        Ok(())
+    }
+
     /// Merge legacy single-origin storage; explicit per-origin values take precedence.
     pub fn all_origins(&self) -> Vec<OriginStorageState> {
         let mut origins = self.origins.clone();
