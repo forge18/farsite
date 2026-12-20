@@ -7,10 +7,10 @@ use crate::CliError;
 use crate::batch::{norm_path, parse_batch_input};
 use crate::commands::*;
 use farsite_proto::{
-    A11yOptions, ClipboardOp, CoverageOp, DownloadOp, EnvOp, FrameOp, GetProp, HttpPolicy,
-    InitScriptOp, InlineCaptureOptions, IpcCommand, IpcRequest, IsState, ListenOptions, MouseOp,
-    PdfOptions, RequestOptions, ShotOptions, SwOp, TabOp, TraceOp, WaitSpec, WindowOp,
-    FileChooserOp, TouchOp, VideoOp, MediaOp, normalize_os_path,
+    A11yOptions, CassetteOp, ClipboardOp, CoverageOp, DownloadOp, EnvOp, FileChooserOp, FrameOp,
+    GetProp, HttpPolicy, InitScriptOp, InlineCaptureOptions, IpcCommand, IpcRequest, IsState,
+    ListenOptions, MediaOp, MouseOp, PdfOptions, RequestOptions, ShotOptions, SwOp, TabOp,
+    TouchOp, TraceOp, VideoOp, WaitSpec, WindowOp, normalize_os_path,
 };
 
 impl Cli {
@@ -78,6 +78,14 @@ impl Cli {
         } else {
             Vec::new()
         };
+        let (wait_popup, popup_timeout_ms) = match &self.command {
+            Commands::Act {
+                wait_popup,
+                popup_timeout,
+                ..
+            } => (*wait_popup, *popup_timeout),
+            _ => (false, None),
+        };
         let options = RequestOptions {
             session: self.session.clone(),
             engine: match self.command {
@@ -111,6 +119,8 @@ impl Cli {
             frame: self.frame,
             expect: self.expect.clone(),
             timeout_ms: self.timeout,
+            wait_popup,
+            popup_timeout_ms,
         };
 
         let command = match &self.command {
@@ -277,11 +287,26 @@ impl Cli {
             Commands::Query { include } => IpcCommand::Query {
                 include: include.clone(),
             },
-            Commands::Act { target, adaptive, op } => interact::convert_act(*target, adaptive.as_deref(), op)?,
+            Commands::Act {
+                target,
+                adaptive,
+                op,
+                ..
+            } => interact::convert_act(*target, adaptive.as_deref(), op)?,
             Commands::Press { key } => IpcCommand::Press { key: key.clone() },
             Commands::Keydown { key } => IpcCommand::KeyDown { key: key.clone() },
             Commands::Keyup { key } => IpcCommand::KeyUp { key: key.clone() },
             Commands::Wait(w) => {
+                if w.settle_ms.is_some() && !w.changed {
+                    return Err(CliError::InvalidArgument(
+                        "--settle requires --changed".into(),
+                    ));
+                }
+                if w.region.is_some() && !w.changed {
+                    return Err(CliError::InvalidArgument(
+                        "--region requires --changed".into(),
+                    ));
+                }
                 if w.target.is_none()
                     && w.url.is_none()
                     && w.text.is_none()
@@ -289,6 +314,7 @@ impl Cli {
                     && !w.network_idle
                     && w.request_url.is_none()
                     && w.response_url.is_none()
+                    && !w.changed
                 {
                     return Err(CliError::InvalidArgument(
                         "wait requires at least one condition".into(),
@@ -304,6 +330,9 @@ impl Cli {
                     request_url: w.request_url.clone(),
                     response_url: w.response_url.clone(),
                     response_status: w.response_status,
+                    region: w.region,
+                    changed: w.changed,
+                    settle_ms: w.settle_ms.unwrap_or(if w.changed { 300 } else { 0 }),
                     any: w.any,
                     timeout_ms: self.timeout.unwrap_or(5000),
                 })
@@ -346,17 +375,13 @@ impl Cli {
                 target: *target,
                 iso_date: iso_date.clone(),
             },
-            Commands::Extract {
-                region,
-                format,
-                schema,
-            } => {
-                let resolved_schema = match schema {
+            Commands::Extract(e) => {
+                let resolved_schema = match &e.schema {
                     Some(raw) if raw.starts_with('@') => {
                         let p = normalize_os_path(&raw[1..]);
-                        let txt = std::fs::read_to_string(&p).map_err(|e| {
+                        let txt = std::fs::read_to_string(&p).map_err(|err| {
                             CliError::InvalidArgument(format!(
-                                "failed to read schema file '{}': {e}",
+                                "failed to read schema file '{}': {err}",
                                 p.display()
                             ))
                         })?;
@@ -365,15 +390,34 @@ impl Cli {
                     other => other.clone(),
                 };
                 IpcCommand::Extract {
-                    region: *region,
-                    format: (*format).into(),
+                    region: e.region,
+                    format: e.format.into(),
+                    schema: resolved_schema,
+                    out: e.out.as_deref().map(norm_path),
+                }
+            }
+            Commands::Collect(c) => {
+                let resolved_schema = match &c.schema {
+                    Some(raw) if raw.starts_with('@') => {
+                        let p = normalize_os_path(&raw[1..]);
+                        let txt = std::fs::read_to_string(&p).map_err(|err| {
+                            CliError::InvalidArgument(format!(
+                                "failed to read schema file '{}': {err}",
+                                p.display()
+                            ))
+                        })?;
+                        Some(txt)
+                    }
+                    other => other.clone(),
+                };
+                IpcCommand::Collect {
+                    list: c.list,
+                    limit: c.limit,
+                    out: c.out.as_deref().map(norm_path),
+                    format: c.format.map(Into::into),
                     schema: resolved_schema,
                 }
             }
-            Commands::Collect { list, limit } => IpcCommand::Collect {
-                list: *list,
-                limit: *limit,
-            },
             Commands::Net(n) => net_assert::convert_net(&n.op)?,
             Commands::Route(args) => net_assert::convert_route(args)?,
             Commands::ScanJs {
@@ -527,6 +571,36 @@ impl Cli {
                 include_sitemap: *include_sitemap,
             },
             Commands::AuditSecurity => IpcCommand::AuditSecurity,
+            Commands::AuditUi { no_contrast } => IpcCommand::AuditUi {
+                check_contrast: !no_contrast,
+            },
+            Commands::Handoff(h) => {
+                if h.no_wait_ready && h.until_url.is_none() {
+                    return Err(CliError::InvalidArgument(
+                        "--no-wait-ready requires --until-url".into(),
+                    ));
+                }
+                IpcCommand::Handoff {
+                    until_url: h.until_url.clone(),
+                    wait_ready: !h.no_wait_ready,
+                    timeout_ms: self.timeout.unwrap_or(300_000),
+                    return_headless: !h.keep_headed,
+                    save_state: h.save_state.as_deref().map(norm_path),
+                }
+            }
+            Commands::Cassette { op } => IpcCommand::Cassette {
+                op: match op {
+                    CassetteSubcommand::Record { path } => CassetteOp::Record {
+                        path: norm_path(path),
+                    },
+                    CassetteSubcommand::Stop => CassetteOp::Stop,
+                    CassetteSubcommand::Replay { path, passthrough } => CassetteOp::Replay {
+                        path: norm_path(path),
+                        strict: !passthrough,
+                    },
+                    CassetteSubcommand::Status => CassetteOp::Status,
+                },
+            },
             Commands::Memory {
                 set_baseline,
                 diff_baseline,
@@ -600,16 +674,12 @@ impl Cli {
                     .as_deref()
                     .is_some_and(|a| a.eq_ignore_ascii_case("disabled")),
             }),
-            Commands::DiffShot {
-                baseline,
-                threshold,
-                out,
-                base64,
-            } => IpcCommand::DiffShot {
-                baseline: norm_path(baseline),
-                threshold: *threshold,
-                out: out.as_deref().map(norm_path),
-                base64: *base64,
+            Commands::DiffShot(d) => IpcCommand::DiffShot {
+                baseline: norm_path(&d.baseline),
+                threshold: d.threshold,
+                out: d.out.as_deref().map(norm_path),
+                base64: d.base64,
+                mask: d.mask.clone(),
             },
             Commands::Video { op } => IpcCommand::Video {
                 op: match op {

@@ -96,7 +96,7 @@ async fn explicit_untrusted_mask_covers_raw_inspection_and_permission_grants() {
     assert_eq!(value["hits"][0]["name"], farsite_semantic::MASKED_PLACEHOLDER);
     for command in [
         IpcCommand::Read { format: ReadFormat::Text },
-        IpcCommand::Extract { region: section, format: ExtractFormat::Md, schema: None },
+        IpcCommand::Extract { region: section, format: ExtractFormat::Md, schema: None, out: None },
         IpcCommand::Get { prop: GetProp::Html, target: Some(reference) },
         IpcCommand::DomInspect { target: reference, styles: true, html: true, listeners: true },
     ] {

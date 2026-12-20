@@ -35,6 +35,12 @@ pub struct WaitSpec {
     pub response_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<RegionId>,
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub settle_ms: u64,
     #[serde(default)]
     pub any: bool,
     #[serde(default = "default_wait_timeout_ms")]
@@ -53,6 +59,9 @@ impl Default for WaitSpec {
             request_url: None,
             response_url: None,
             response_status: None,
+            region: None,
+            changed: false,
+            settle_ms: 0,
             any: false,
             timeout_ms: default_wait_timeout_ms(),
         }

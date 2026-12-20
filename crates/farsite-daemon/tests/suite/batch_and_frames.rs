@@ -270,7 +270,7 @@ async fn chrome_frames_scoped_extract() {
     let top_region = map.regions.first().expect("top region").id;
     let child_opts = RequestOptions { frame: Some(child_id), ..RequestOptions::default() };
     let denied = daemon.handle_request(req(
-        IpcCommand::Extract { region: top_region, format: farsite_proto::ExtractFormat::Md, schema: None },
+        IpcCommand::Extract { region: top_region, format: farsite_proto::ExtractFormat::Md, schema: None, out: None },
         child_opts.clone(),
     )).await;
     assert!(matches!(denied, IpcResponse::Error { .. }), "expected top region rejected in child frame: {denied:?}");
@@ -279,7 +279,7 @@ async fn chrome_frames_scoped_extract() {
     };
     let child_region = child_map.regions.first().expect("child region").id;
     let extracted = daemon.handle_request(req(
-        IpcCommand::Extract { region: child_region, format: farsite_proto::ExtractFormat::Md, schema: None },
+        IpcCommand::Extract { region: child_region, format: farsite_proto::ExtractFormat::Md, schema: None, out: None },
         child_opts,
     )).await;
     match extracted {

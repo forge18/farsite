@@ -464,6 +464,7 @@ pub(super) async fn dispatch_inspect_cmd(
             region,
             format,
             schema,
+            ..
         } => {
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,

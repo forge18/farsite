@@ -72,7 +72,7 @@ async fn collect_scrolls_virtual_rows_without_collapsing_identical_text() {
     let IpcResponse::Map(map) = daemon.handle_request(req(IpcCommand::Open { url, headed: false }, opts.clone())).await
     else { panic!("expected a map"); };
     let list = map.regions.iter().find(|r| r.kind == RegionKind::Main).unwrap().id;
-    let response = daemon.handle_request(req(IpcCommand::Collect { list, limit: Some(30) }, opts.clone())).await;
+    let response = daemon.handle_request(req(IpcCommand::Collect { list, limit: Some(30), out: None, format: None, schema: None }, opts.clone())).await;
     let IpcResponse::Json { value } = response else { panic!("{response:?}"); };
     let rendered = eval_text(&mut daemon, &opts, "JSON.stringify({rendered:window.rendered,top:viewport.scrollTop})").await;
     assert_eq!(value["count"], 15, "{value}; {rendered}");
@@ -257,7 +257,7 @@ async fn pagination_deduplicates_record_keys_and_keeps_identical_rows() {
     let IpcResponse::Map(map) = daemon.handle_request(req(IpcCommand::Open { url, headed: false }, opts.clone())).await
     else { panic!("expected map"); };
     let list = map.regions.iter().find(|r| r.kind == RegionKind::List).unwrap().id;
-    let response = daemon.handle_request(req(IpcCommand::Collect { list, limit: Some(10) }, opts.clone())).await;
+    let response = daemon.handle_request(req(IpcCommand::Collect { list, limit: Some(10), out: None, format: None, schema: None }, opts.clone())).await;
     let IpcResponse::Json { value } = response else { panic!("{response:?}"); };
     assert_eq!(value["count"], 5, "{value}");
     assert_eq!(value["pages_traversed"], 2);

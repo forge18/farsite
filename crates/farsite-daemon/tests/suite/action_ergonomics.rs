@@ -286,7 +286,7 @@ async fn chrome_parity_collect_list() {
         .unwrap_or(RegionId(0));
     let IpcResponse::Json { value } = daemon
         .handle_request(IpcRequest {
-            command: IpcCommand::Collect { list: main_region, limit: Some(10) },
+            command: IpcCommand::Collect { list: main_region, limit: Some(10), out: None, format: None, schema: None },
             options: opts.clone(),
         })
         .await
