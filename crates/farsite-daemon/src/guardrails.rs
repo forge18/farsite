@@ -65,7 +65,9 @@ pub(crate) fn check_request_guardrail(req: &farsite_proto::IpcRequest) -> Option
         | IpcCommand::SessionList { .. } | IpcCommand::DaemonStatus | IpcCommand::DaemonLogs { .. }
         | IpcCommand::InstallList | IpcCommand::Doctor => true,
         IpcCommand::Extract { out, .. } => out.is_none(),
-        IpcCommand::Collect { out, .. } => out.is_none(),
+        IpcCommand::Collect { out, scroll_all, next_ref, .. } => {
+            out.is_none() && !*scroll_all && next_ref.is_none()
+        }
         IpcCommand::Cassette { op } => matches!(op, CassetteOp::Status),
         IpcCommand::Extension { op } => matches!(op, farsite_proto::ExtensionOp::List),
         IpcCommand::Find(query) => query.adaptive_key.is_none(),
@@ -93,7 +95,10 @@ pub(crate) fn check_request_guardrail(req: &farsite_proto::IpcRequest) -> Option
         IpcCommand::Env { op } => matches!(op, EnvOp::List | EnvOp::Get { .. }),
         IpcCommand::Memory { set_baseline, .. } => !set_baseline,
         IpcCommand::Window { op } => matches!(op, WindowOp::Get),
-        IpcCommand::Shot(opts) => opts.out.is_none() && (opts.base64 || opts.stdout) && !opts.disable_animations,
+        IpcCommand::Shot(opts) => opts.out.is_none()
+            && (opts.base64 || opts.stdout)
+            && !opts.disable_animations
+            && !opts.omit_background,
         IpcCommand::DiffShot { out, .. } => out.is_none(),
         IpcCommand::Probe(ProbeOp::Refs { out, base64, .. }) => out.is_none() && *base64,
         IpcCommand::Probe(_) => true,
@@ -296,6 +301,29 @@ mod tests {
                 let req = IpcRequest { command: command.clone(), options };
                 assert_eq!(check_request_guardrail(&req).unwrap().code, DiagnosticCode::BlockedByGuardrail);
             }
+        }
+    }
+
+    #[test]
+    fn collect_pagination_and_background_omission_are_guarded() {
+        let options = [
+            RequestOptions { dry_run: true, ..Default::default() },
+            RequestOptions { confirm_writes: true, ..Default::default() },
+        ];
+        let collect = |scroll_all, next_ref| IpcCommand::Collect {
+            list: farsite_proto::RegionId(1), limit: None, out: None, format: None, schema: None,
+            scroll_all, next_ref, max_pages: None,
+        };
+        for options in options {
+            for command in [
+                collect(false, Some(farsite_proto::SnapshotRef::new(1, 2))),
+                collect(true, None),
+                IpcCommand::Shot(farsite_proto::ShotOptions { base64: true, omit_background: true, ..Default::default() }),
+            ] {
+                assert!(check_request_guardrail(&IpcRequest { command, options: options.clone() }).is_some());
+            }
+            assert!(check_request_guardrail(&IpcRequest { command: collect(false, None), options: options.clone() }).is_none());
+            assert!(check_request_guardrail(&IpcRequest { command: IpcCommand::Shot(farsite_proto::ShotOptions { base64: true, ..Default::default() }), options }).is_none());
         }
     }
 }

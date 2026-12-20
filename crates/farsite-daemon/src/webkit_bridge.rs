@@ -4,7 +4,7 @@
 use crate::external_bridge::{
     check_open_preconditions, check_tab_capacity, finish_origin_bootstrap, load_optional_storage_state_checked, origin_bootstrap, register_webkit_tab, resolve_open_profile, tab_list_entries,
 };
-use crate::mtls_proxy::MtlsProxyGuard;
+use crate::mtls_proxy::{MtlsProxyGuard, start_browser_mtls_proxy};
 use crate::session_state::Session;
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, EmulateConfig, IpcCommand, IpcRequest, IpcResponse, TabOp,
@@ -54,6 +54,15 @@ impl WebKitHost {
             session.webkit_external = None;
         }
         let client_certificates = session.net.transport_config().client_certificates;
+        if proxy.is_some() && !client_certificates.is_empty() {
+            start_browser_mtls_proxy(
+                proxy,
+                &client_certificates,
+                ignore_https_errors,
+            )
+            .await
+            .map(|_| ())?;
+        }
         let needs_mtls_proxy = proxy.is_none() && !client_certificates.is_empty();
         let proxy_matches = needs_mtls_proxy
             && self.mtls_proxy.as_ref().is_some_and(|guard| guard.certs() == client_certificates)
@@ -77,11 +86,12 @@ impl WebKitHost {
             return Ok(isolated);
         }
         if needs_mtls_proxy && self.mtls_proxy.is_none() {
-            self.mtls_proxy = Some(
-                MtlsProxyGuard::start(&client_certificates, ignore_https_errors)
-                    .await
-                    .map_err(|error| diag_err(DiagnosticCode::Detached, error))?,
-            );
+            self.mtls_proxy = start_browser_mtls_proxy(
+                proxy,
+                &client_certificates,
+                ignore_https_errors,
+            )
+            .await?;
             self.mtls_ignore_https_errors = Some(ignore_https_errors);
         }
         let proxy = proxy.map(ToString::to_string).or_else(|| {

@@ -6,7 +6,7 @@ use crate::external_bridge::{
     check_open_preconditions, check_tab_capacity, finish_origin_bootstrap, load_optional_storage_state_checked, origin_bootstrap, register_chrome_tab, resolve_open_profile, tab_list_entries,
 };
 use crate::har::merged_tab_extra_headers;
-use crate::mtls_proxy::MtlsProxyGuard;
+use crate::mtls_proxy::{MtlsProxyGuard, start_browser_mtls_proxy};
 use crate::session_state::Session;
 use farsite_cdp::{
     CdpConnection, ChromeLaunchOptions, ChromeProcess, ChromeStorageState, ChromeTab,
@@ -79,18 +79,13 @@ impl ChromeHost {
             self.shutdown().await;
         }
         if self.process.is_none() {
-            if self.mtls_proxy.is_none()
-                && self.config.proxy.is_none()
-                && !self.config.client_certificates.is_empty()
-            {
-                self.mtls_proxy = Some(
-                    MtlsProxyGuard::start(
-                        &self.config.client_certificates,
-                        self.config.ignore_https_errors,
-                    )
-                    .await
-                    .map_err(|error| diag_err(DiagnosticCode::Detached, error))?,
-                );
+            if self.mtls_proxy.is_none() {
+                self.mtls_proxy = start_browser_mtls_proxy(
+                    self.config.proxy.as_deref(),
+                    &self.config.client_certificates,
+                    self.config.ignore_https_errors,
+                )
+                .await?;
             }
             let config = &self.config;
             let launch_opts = ChromeLaunchOptions {

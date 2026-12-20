@@ -1,8 +1,9 @@
 //! Local loopback proxy that routes HTTP requests through origin-pinned client identities.
 
 use farsite_net::{NetClient, NetTransportConfig};
-use farsite_proto::ClientCertificate;
+use farsite_proto::{ActionDiagnostic, ClientCertificate, DiagnosticCode};
 use std::collections::HashSet;
+use std::sync::Arc;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy_bidirectional,
 };
@@ -36,6 +37,8 @@ impl MtlsProxyGuard {
         let addr = listener
             .local_addr()
             .map_err(|error| format!("read mTLS proxy address: {error}"))?;
+        let guard_certs = certs.to_vec();
+        let certs = Arc::new(guard_certs.clone());
         let (stop, mut stopped) = oneshot::channel();
         tokio::spawn(async move {
             let mut connections = JoinSet::new();
@@ -45,7 +48,8 @@ impl MtlsProxyGuard {
                     accepted = listener.accept() => match accepted {
                         Ok((stream, _)) => {
                             let net = net.clone();
-                            connections.spawn(async move { let _ = handle_connection(stream, net).await; });
+                            let certs = Arc::clone(&certs);
+                            connections.spawn(async move { let _ = handle_connection(stream, net, certs).await; });
                         }
                         Err(_) => break,
                     },
@@ -57,7 +61,7 @@ impl MtlsProxyGuard {
         });
         Ok(Self {
             proxy_url: format!("http://{addr}"),
-            certs: certs.to_vec(),
+            certs: guard_certs,
             stop: Some(stop),
         })
     }
@@ -79,6 +83,35 @@ impl Drop for MtlsProxyGuard {
     }
 }
 
+pub async fn start_browser_mtls_proxy(
+    explicit_proxy: Option<&str>,
+    certs: &[ClientCertificate],
+    ignore_https_errors: bool,
+) -> Result<Option<MtlsProxyGuard>, ActionDiagnostic> {
+    if certs.is_empty() {
+        return Ok(None);
+    }
+    if explicit_proxy.is_some() {
+        return Err(ActionDiagnostic {
+            code: DiagnosticCode::InvalidQuery,
+            message: "browser sessions cannot currently combine --proxy and --client-cert; use farsite req or omit --proxy".into(),
+            target: None,
+            blocking_ref: None,
+            suggested_ref: None,
+        });
+    }
+    MtlsProxyGuard::start(certs, ignore_https_errors)
+        .await
+        .map(Some)
+        .map_err(|error| ActionDiagnostic {
+            code: DiagnosticCode::Detached,
+            message: error,
+            target: None,
+            blocking_ref: None,
+            suggested_ref: None,
+        })
+}
+
 pub fn origin_matches_cert(origin: &str, cert: &ClientCertificate) -> bool {
     let Ok(origin) = Url::parse(origin) else {
         return false;
@@ -92,7 +125,33 @@ pub fn origin_matches_cert(origin: &str, cert: &ClientCertificate) -> bool {
         && origin.port_or_known_default() == cert_origin.port_or_known_default()
 }
 
-async fn handle_connection(stream: TcpStream, net: NetClient) -> Result<(), String> {
+pub fn connect_target_matches_cert(target: &str, cert: &ClientCertificate) -> bool {
+    let Ok(target_url) = Url::parse(&format!("https://{target}")) else {
+        return false;
+    };
+    if !target_url.username().is_empty()
+        || target_url.password().is_some()
+        || target_url.path() != "/"
+        || target_url.query().is_some()
+        || target_url.fragment().is_some()
+    {
+        return false;
+    }
+    let Ok(cert_origin) = Url::parse(&cert.origin) else {
+        return false;
+    };
+    cert_origin.scheme() == "https"
+        && target_url.host_str().zip(cert_origin.host_str()).is_some_and(|(target, origin)| {
+            target.eq_ignore_ascii_case(origin)
+                && target_url.port_or_known_default() == cert_origin.port_or_known_default()
+        })
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    net: NetClient,
+    certs: Arc<Vec<ClientCertificate>>,
+) -> Result<(), String> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     reader
@@ -123,6 +182,10 @@ async fn handle_connection(stream: TcpStream, net: NetClient) -> Result<(), Stri
     }
 
     if method.eq_ignore_ascii_case("CONNECT") {
+        if certs.iter().any(|cert| connect_target_matches_cert(target, cert)) {
+            reader.get_mut().write_all(b"HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nclient certificate injection over browser HTTPS CONNECT tunnels requires native browser TLS integration; use farsite req for direct mTLS requests\r\n").await.map_err(|e| e.to_string())?;
+            return Ok(());
+        }
         // CONNECT tunnels pass through raw TCP; direct origin requests and NetClient use the pinned PEM client identity.
         let mut upstream = TcpStream::connect(target)
             .await
@@ -249,11 +312,18 @@ fn is_hop_header(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MtlsProxyGuard, origin_matches_cert};
-    use farsite_proto::ClientCertificate;
+    use super::{MtlsProxyGuard, connect_target_matches_cert, origin_matches_cert, start_browser_mtls_proxy};
+    use farsite_net::NetClient;
+    use farsite_proto::{ClientCertificate, DiagnosticCode};
     use farsite_testkit::{RouteResponse, TestSandbox, start_route_server};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn serve_one(listener: TcpListener, certs: Arc<Vec<ClientCertificate>>) {
+        let (stream, _) = listener.accept().await.unwrap();
+        super::handle_connection(stream, NetClient::new().unwrap(), certs).await.unwrap();
+    }
 
     #[test]
     fn origin_matches_only_the_same_https_origin() {
@@ -265,6 +335,68 @@ mod tests {
         assert!(!origin_matches_cert("http://example.com", &cert));
         assert!(!origin_matches_cert("https://other.example", &cert));
         assert!(!origin_matches_cert("https://example.com:444", &cert));
+    }
+
+    #[test]
+    fn connect_target_matches_certificate_host_and_port_case_insensitively() {
+        let cert = ClientCertificate { origin: "https://Example.COM".into(), ..Default::default() };
+        assert!(connect_target_matches_cert("example.com:443", &cert));
+        assert!(!connect_target_matches_cert("example.com:444", &cert));
+        assert!(!connect_target_matches_cert("other.example:443", &cert));
+    }
+
+    #[tokio::test]
+    async fn browser_proxy_rejects_explicit_proxy_with_client_certificates() {
+        let cert = ClientCertificate { origin: "https://example.test".into(), ..Default::default() };
+        let error = match start_browser_mtls_proxy(Some("http://proxy.test:8080"), &[cert], false).await {
+            Err(error) => error,
+            Ok(_) => panic!("proxy and client certificate were accepted together"),
+        };
+        assert_eq!(error.code, DiagnosticCode::InvalidQuery);
+        assert!(error.message.contains("--proxy") && error.message.contains("--client-cert"));
+    }
+
+    #[tokio::test]
+    async fn cert_pinned_connect_returns_not_implemented() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let certs = Arc::new(vec![ClientCertificate { origin: "https://example.test".into(), ..Default::default() }]);
+        let server = tokio::spawn(serve_one(listener, certs));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"CONNECT EXAMPLE.TEST:443 HTTP/1.1\r\nHost: EXAMPLE.TEST:443\r\n\r\n").await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 501 Not Implemented"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unrelated_connect_still_tunnels() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let mut input = [0; 4];
+            socket.read_exact(&mut input).await.unwrap();
+            socket.write_all(b"pong").await.unwrap();
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let certs = Arc::new(vec![ClientCertificate { origin: "https://pinned.example".into(), ..Default::default() }]);
+        let server = tokio::spawn(serve_one(listener, certs));
+        let mut client = BufReader::new(TcpStream::connect(addr).await.unwrap());
+        client.get_mut().write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 200"));
+        while !line.trim().is_empty() { line.clear(); client.read_line(&mut line).await.unwrap(); }
+        client.get_mut().write_all(b"ping").await.unwrap();
+        let mut response = [0; 4];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"pong");
+        client.get_mut().shutdown().await.unwrap();
+        upstream_task.await.unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]
