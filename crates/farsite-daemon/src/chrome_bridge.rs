@@ -43,6 +43,12 @@ impl ChromeHost {
         viewport: (u32, u32),
     ) -> Result<CdpConnection, ActionDiagnostic> {
         if let Some(endpoint) = self.config.connect.as_deref() {
+            if !self.config.client_certificates.is_empty() {
+                return Err(diag_err(
+                    DiagnosticCode::InvalidQuery,
+                    "--connect cannot be combined with --client-cert",
+                ));
+            }
             if let Some((saved, connection)) = &session.chrome_external
                 && saved == endpoint
                 && connection
@@ -78,12 +84,16 @@ impl ChromeHost {
         {
             self.shutdown().await;
         }
+        if let Some(guard) = &self.mtls_proxy {
+            guard.set_policy(session.net.policy());
+        }
         if self.process.is_none() {
             if self.mtls_proxy.is_none() {
                 self.mtls_proxy = start_browser_mtls_proxy(
                     self.config.proxy.as_deref(),
                     &self.config.client_certificates,
                     self.config.ignore_https_errors,
+                    &session.net.policy(),
                 )
                 .await?;
             }

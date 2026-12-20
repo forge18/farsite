@@ -233,48 +233,80 @@ fn find_snapshot_mutating_form_info(
     let tag = node.tag.to_ascii_lowercase();
     let input_type = raw_attr(node, "type").unwrap_or("").to_ascii_lowercase();
     let is_submit = (tag == "button" && input_type != "button" && input_type != "reset")
-        || (tag == "input" && input_type == "submit");
+        || (tag == "input" && matches!(input_type.as_str(), "submit" | "image"));
     if !is_submit {
         return None;
     }
 
-    let mut cur = node.parent_id;
-    while let Some(id) = cur {
-        let Some(anc) = by_id.get(&id).copied() else {
-            break;
-        };
-        if anc.tag.eq_ignore_ascii_case("form") {
-            let mut method = raw_attr(anc, "method")
-                .unwrap_or("GET")
-                .to_ascii_uppercase();
-            // Respect hidden `_method` overrides inside the form subtree in O(N).
-            let mut children_by_parent: HashMap<u64, Vec<&RawNode>> = HashMap::new();
-            for n in &snapshot.nodes {
-                if let Some(pid) = n.parent_id {
-                    children_by_parent.entry(pid).or_default().push(n);
+    let form_override = raw_attr(node, "formmethod").map(str::to_ascii_uppercase);
+    let form_node = if let Some(form_id) = raw_attr(node, "form") {
+        match snapshot.nodes.iter().find(|n| {
+            n.frame_id == node.frame_id
+                && n.tag.eq_ignore_ascii_case("form")
+                && raw_attr(n, "id") == Some(form_id)
+        }) {
+            Some(form) => Some(form),
+            None => {
+                let method = form_override.unwrap_or_else(|| "POST".to_string());
+                if matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+                    let action = raw_attr(node, "formaction")
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("#{form_id}"));
+                    return Some((method, action));
                 }
+                return None;
             }
-            let mut stack = vec![anc.id];
-            while let Some(fid) = stack.pop() {
-                if let Some(children) = children_by_parent.get(&fid) {
-                    for child in children {
-                        if child.tag.eq_ignore_ascii_case("input")
-                            && raw_attr(child, "name") == Some("_method")
-                            && let Some(val) = raw_attr(child, "value")
-                        {
-                            method = val.to_ascii_uppercase();
-                        }
-                        stack.push(child.id);
-                    }
-                }
-            }
-            if matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
-                let action = raw_attr(anc, "action").unwrap_or("(self)").to_string();
-                return Some((method, action));
-            }
-            return None;
         }
-        cur = anc.parent_id;
+    } else {
+        let mut cur = node.parent_id;
+        let mut found = None;
+        while let Some(id) = cur {
+            let Some(anc) = by_id.get(&id).copied() else {
+                break;
+            };
+            if anc.tag.eq_ignore_ascii_case("form") {
+                found = Some(anc);
+                break;
+            }
+            cur = anc.parent_id;
+        }
+        found
+    };
+
+    let form = form_node?;
+    let mut method = raw_attr(form, "method")
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    // Respect hidden `_method` overrides inside the form subtree in O(N).
+    let mut children_by_parent: HashMap<u64, Vec<&RawNode>> = HashMap::new();
+    for n in &snapshot.nodes {
+        if let Some(pid) = n.parent_id {
+            children_by_parent.entry(pid).or_default().push(n);
+        }
+    }
+    let mut stack = vec![form.id];
+    while let Some(fid) = stack.pop() {
+        if let Some(children) = children_by_parent.get(&fid) {
+            for child in children {
+                if child.tag.eq_ignore_ascii_case("input")
+                    && raw_attr(child, "name") == Some("_method")
+                    && let Some(val) = raw_attr(child, "value")
+                {
+                    method = val.to_ascii_uppercase();
+                }
+                stack.push(child.id);
+            }
+        }
+    }
+    if let Some(override_method) = form_override {
+        method = override_method;
+    }
+    if matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+        let action = raw_attr(node, "formaction")
+            .or_else(|| raw_attr(form, "action"))
+            .unwrap_or("(self)")
+            .to_string();
+        return Some((method, action));
     }
     None
 }
@@ -324,6 +356,32 @@ mod tests {
             }
             assert!(check_request_guardrail(&IpcRequest { command: collect(false, None), options: options.clone() }).is_none());
             assert!(check_request_guardrail(&IpcRequest { command: IpcCommand::Shot(farsite_proto::ShotOptions { base64: true, ..Default::default() }), options }).is_none());
+        }
+    }
+
+    #[test]
+    fn confirm_writes_blocks_image_external_form_and_formmethod_submits() {
+        let mk = |id: u64, parent: Option<u64>, tag: &str, attrs: &[(&str, &str)]| serde_json::json!({
+            "id": id, "parent_id": parent, "frame_id": 0, "tag": tag, "role": "button",
+            "name": null, "value": null, "attrs": attrs, "text": "", "states": [], "rect": null,
+            "occluded_by": null, "listeners": [], "opacity": 1.0, "offscreen": false, "untrusted_content": false
+        });
+        let snap: PageSnapshot = serde_json::from_value(serde_json::json!({
+            "url": "https://example.test/", "title": "", "generation": 1, "tab_id": 1, "doc_epoch": 1,
+            "engine": "chrome", "viewport": [800, 600], "nodes": [
+                mk(1, None, "form", &[("id", "f1"), ("method", "POST"), ("action", "/pay")]),
+                mk(2, Some(1), "input", &[("type", "image")]),
+                mk(3, None, "button", &[("form", "f1")]),
+                mk(4, None, "button", &[("form", "absent")]),
+                mk(5, None, "form", &[("method", "GET")]),
+                mk(6, Some(5), "button", &[("formmethod", "POST")]),
+            ]
+        })).unwrap();
+        let opts = RequestOptions { confirm_writes: true, ..RequestOptions::default() };
+        let click = ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None };
+        for id in [2, 3, 4, 6] {
+            let diag = check_snapshot_action_guardrail(&snap, SnapshotRef::new(1, id), &click, &opts);
+            assert_eq!(diag.expect("mutating submit blocked").code, DiagnosticCode::BlockedByGuardrail);
         }
     }
 }

@@ -608,7 +608,8 @@ pub(super) async fn dispatch_interact_cmd(
                     Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
                 };
                 if !scroll_all && next_ref.is_none() {
-                    execute_collect_detailed(&mut tab, *list, *limit, settle_timeout, sem_opts, &mut popups).await
+                    let allow_mutate = !req.options.dry_run && !req.options.confirm_writes;
+                    execute_collect_detailed(&mut tab, *list, *limit, settle_timeout, sem_opts, allow_mutate, &mut popups).await
                 } else {
                     async {
                         let initial = tab.snapshot();

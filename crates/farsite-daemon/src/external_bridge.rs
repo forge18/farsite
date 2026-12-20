@@ -34,7 +34,10 @@ pub async fn apply_session_policy_and_transport(
         farsite_proto::EngineKind::Webkit => !session.webkit_tabs.is_empty(),
     };
     if has_existing_tabs
-        && (opts.proxy.is_some() || !opts.proxy_bypass.is_empty() || opts.ignore_https_errors)
+        && (opts.proxy.is_some()
+            || !opts.proxy_bypass.is_empty()
+            || opts.ignore_https_errors
+            || !opts.client_certificates.is_empty())
         && (!matches!(req.command, farsite_proto::IpcCommand::Open { .. }
             | farsite_proto::IpcCommand::Tab { op: farsite_proto::TabOp::New { .. } })
             || opts.engine == farsite_proto::EngineKind::Webkit)
@@ -43,18 +46,8 @@ pub async fn apply_session_policy_and_transport(
             "proxy and TLS settings require opening a tab on a new browser host"));
     }
     let mut policy = session.net.policy();
-    for origin in &opts.http_policy.allow_origins {
-        if !policy.allow_origins.contains(origin) {
-            policy.allow_origins.push(origin.clone());
-        }
-    }
-    for origin in &opts.http_policy.block_origins {
-        if !policy.block_origins.contains(origin) {
-            policy.block_origins.push(origin.clone());
-        }
-    }
-    policy.read_only_http |= opts.http_policy.read_only_http;
-    policy.gate_mutations |= opts.http_policy.gate_mutations || opts.confirm_writes;
+    policy.restrict_with(&opts.http_policy);
+    policy.gate_mutations |= opts.confirm_writes;
     session.net.set_policy(policy.clone());
     if !policy.is_empty() {
         for tab in session.chrome_tabs.values() {

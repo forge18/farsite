@@ -6,12 +6,9 @@ use crate::transport::{BidiConnection, BidiError};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-
-static FF_LAUNCH_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct FirefoxLaunchOptions {
@@ -140,13 +137,8 @@ impl FirefoxProcess {
                 .map_err(BidiError::Launch)?;
             (pdir.clone(), true)
         } else {
-            let seq = FF_LAUNCH_COUNTER.fetch_add(1, Ordering::SeqCst);
-            let dir = std::env::temp_dir().join(format!(
-                "farsite-firefox-{}-{seq}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| BidiError::Launch(format!("create Firefox profile dir: {e}")))?;
+            let dir = farsite_runtime::create_private_temp_dir("farsite-firefox")
+                .map_err(BidiError::Launch)?;
             (dir, false)
         };
 

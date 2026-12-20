@@ -1015,6 +1015,7 @@ dependencies = [
 name = "farsite-runtime"
 version = "0.1.0"
 dependencies = [
+ "farsite-core",
  "farsite-proto",
  "farsite-testkit",
  "futures-util",

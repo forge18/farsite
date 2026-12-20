@@ -213,9 +213,7 @@ pub fn prepare_batch_step(
             options.state_path = step.options.state_path.or(options.state_path);
             options.proxy = step.options.proxy.or(options.proxy);
             options.mask_untrusted |= step.options.mask_untrusted;
-            if step.options.http_policy != farsite_proto::HttpPolicy::default() {
-                options.http_policy = step.options.http_policy;
-            }
+            options.http_policy.restrict_with(&step.options.http_policy);
             options.engine = step.options.engine.unwrap_or(options.engine);
             options.dry_run |= step.options.dry_run;
             options.confirm_writes |= step.options.confirm_writes;

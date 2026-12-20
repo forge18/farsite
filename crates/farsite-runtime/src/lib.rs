@@ -54,7 +54,7 @@ pub enum KeyDispatchMode {
     Up,
 }
 
-fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
+pub fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
     for component in path.ancestors().filter(|c| !c.as_os_str().is_empty()) {
         match std::fs::symlink_metadata(component) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -63,16 +63,74 @@ fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
                     continue;
                 }
                 return Err(format!(
-                    "refusing symlinked persistent profile path '{}'",
+                    "refusing symlinked path '{}'",
                     component.display()
                 ));
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("inspect persistent profile path: {e}")),
+            Err(e) => return Err(format!("inspect path '{}': {e}", component.display())),
         }
     }
     Ok(())
+}
+
+/// Create an unpredictable owner-only directory inside `parent` without following symlinks.
+pub fn create_private_staging_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+    reject_symlink_ancestors(parent)?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("create staging parent '{}': {e}", parent.display()))?;
+    for _ in 0..4 {
+        let nonce = farsite_core::fs_private::random_bytes::<16>()?;
+        let candidate = parent.join(format!("{prefix}-{}", farsite_core::fs_private::hex_encode(&nonce)));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                #[cfg(windows)]
+                if let Err(error) = restrict_profile_owner_acl(&candidate) {
+                    let _ = std::fs::remove_dir_all(&candidate);
+                    return Err(format!("secure private dir: {error}"));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create private dir '{}': {e}", candidate.display())),
+        }
+    }
+    Err(format!("failed to allocate unique private directory for '{prefix}'"))
+}
+
+/// Create an unpredictable owner-only ephemeral directory in the system temporary directory.
+pub fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    for _ in 0..4 {
+        let nonce = farsite_core::fs_private::random_bytes::<16>()?;
+        let candidate = base.join(format!("{prefix}-{}", farsite_core::fs_private::hex_encode(&nonce)));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                #[cfg(windows)]
+                if let Err(error) = restrict_profile_owner_acl(&candidate) {
+                    let _ = std::fs::remove_dir_all(&candidate);
+                    return Err(format!("secure ephemeral profile dir: {error}"));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create ephemeral profile dir '{}': {e}", candidate.display())),
+        }
+    }
+    Err(format!("failed to allocate unique ephemeral directory for '{prefix}'"))
 }
 
 /// Acquire an exclusive advisory lock file inside a persistent browser profile directory.

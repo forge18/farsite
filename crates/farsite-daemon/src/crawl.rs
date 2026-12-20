@@ -561,6 +561,9 @@ pub(crate) async fn enrich_links_report_with_cookies(
         let mut seen = HashSet::new();
         for sm_url in candidates.into_iter().take(5) {
             let resolved = resolve_url(&orig, &sm_url);
+            if url_origin(&resolved).as_deref() != Some(orig.as_str()) {
+                continue;
+            }
             if let Ok(resp) = net.get(&resolved).await
                 && resp.status < 400
             {

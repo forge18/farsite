@@ -24,6 +24,46 @@ impl HttpPolicy {
             && !self.gate_mutations
     }
 
+    /// Monotonically merge `other` into `self` so restrictions can only tighten, never weaken.
+    pub fn restrict_with(&mut self, other: &Self) {
+        self.read_only_http |= other.read_only_http;
+        self.gate_mutations |= other.gate_mutations;
+        for origin in &other.block_origins {
+            if !self.block_origins.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
+                self.block_origins.push(origin.clone());
+            }
+        }
+        if other.allow_origins.is_empty() {
+            return;
+        }
+        if self.allow_origins.is_empty() {
+            self.allow_origins = other.allow_origins.clone();
+            return;
+        }
+        let mut intersection = Vec::new();
+        for a in &self.allow_origins {
+            let a_host = Url::parse(a).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_else(|| a.clone());
+            if other.allow_origins.iter().any(|b| origin_matches(b, a, &a_host))
+                && !intersection.iter().any(|o: &String| o.eq_ignore_ascii_case(a))
+            {
+                intersection.push(a.clone());
+            }
+        }
+        for b in &other.allow_origins {
+            let b_host = Url::parse(b).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_else(|| b.clone());
+            if self.allow_origins.iter().any(|a| origin_matches(a, b, &b_host))
+                && !intersection.iter().any(|o: &String| o.eq_ignore_ascii_case(b))
+            {
+                intersection.push(b.clone());
+            }
+        }
+        if intersection.is_empty() {
+            // Two disjoint non-empty allowlists fail closed instead of reverting to allow-all.
+            intersection.push("https://disjoint-policy.invalid".to_string());
+        }
+        self.allow_origins = intersection;
+    }
+
     /// Deterministically validate an outbound HTTP request against this capability policy.
     pub fn check(&self, method: &str, raw_url: &str) -> Result<(), String> {
         let upper_method = method.to_ascii_uppercase();
@@ -206,5 +246,30 @@ pub enum WindowOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height: Option<u32>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HttpPolicy;
+
+    #[test]
+    fn http_policy_restrict_with_is_monotonic_and_fails_closed_on_disjoint_allowlists() {
+        let mut p = HttpPolicy {
+            allow_origins: vec!["https://a.test".into()],
+            block_origins: vec!["https://bad.test".into()],
+            read_only_http: true,
+            gate_mutations: false,
+        };
+        p.restrict_with(&HttpPolicy {
+            allow_origins: vec!["https://b.test".into()],
+            block_origins: vec!["https://worse.test".into()],
+            read_only_http: false,
+            gate_mutations: true,
+        });
+        assert!(p.read_only_http && p.gate_mutations);
+        assert!(p.check("GET", "https://a.test/").is_err());
+        assert!(p.check("GET", "https://b.test/").is_err());
+        assert!(p.check("GET", "https://worse.test/").is_err());
+    }
 }
 
