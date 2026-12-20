@@ -1112,17 +1112,49 @@ fn discover_unreal_binary() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let p = dir.join("UnrealEditor");
-        if p.is_file() {
-            return Some(p);
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join("UnrealEditor");
+            if p.is_file() {
+                return Some(p);
+            }
+            #[cfg(windows)]
+            {
+                let exe = dir.join("UnrealEditor.exe");
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
         }
-        #[cfg(windows)]
-        {
-            let exe = dir.join("UnrealEditor.exe");
-            if exe.is_file() {
-                return Some(exe);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/Users/Shared/Epic Games") {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| {
+                    e.path()
+                        .join("Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor")
+                })
+                .filter(|p| p.is_file())
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                return Some(latest);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\Epic Games") {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join(r"Engine\Binaries\Win64\UnrealEditor.exe"))
+                .filter(|p| p.is_file())
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                return Some(latest);
             }
         }
     }

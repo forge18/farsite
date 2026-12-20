@@ -902,17 +902,55 @@ fn discover_unity_binary() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let p = dir.join("Unity");
-        if p.is_file() {
-            return Some(p);
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/Applications/Unity/Hub/Editor") {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("Unity.app/Contents/MacOS/Unity"))
+                .filter(|p| p.is_file())
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                return Some(latest);
+            }
         }
-        #[cfg(windows)]
-        {
-            let exe = dir.join("Unity.exe");
-            if exe.is_file() {
-                return Some(exe);
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\Unity\Hub\Editor") {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join(r"Editor\Unity.exe"))
+                .filter(|p| p.is_file())
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                return Some(latest);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join("Unity");
+            // On case-insensitive macOS filesystems, avoid mistaking Homebrew's `unity` CLI for Unity Editor.
+            #[cfg(target_os = "macos")]
+            if p.canonicalize()
+                .ok()
+                .and_then(|c| c.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .is_some_and(|n| n.starts_with("unity-darwin") || n == "unity")
+            {
+                continue;
+            }
+            if p.is_file() {
+                return Some(p);
+            }
+            #[cfg(windows)]
+            {
+                let exe = dir.join("Unity.exe");
+                if exe.is_file() {
+                    return Some(exe);
+                }
             }
         }
     }
