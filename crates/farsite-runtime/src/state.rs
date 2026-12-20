@@ -98,7 +98,18 @@ pub struct BrowserCheckpoint {
 }
 
 /// Normalized network exchange used to render a HAR 1.2 log across any browser adapter.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
+pub struct HarTimings {
+    pub blocked: Option<f64>,
+    pub dns: Option<f64>,
+    pub connect: Option<f64>,
+    pub send: Option<f64>,
+    pub wait: Option<f64>,
+    pub receive: Option<f64>,
+    pub ssl: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct HarNetEntry {
     pub method: String,
     pub url: String,
@@ -110,6 +121,9 @@ pub struct HarNetEntry {
     pub body_text: Option<String>,
     pub body_base64: Option<String>,
     pub duration_ms: Option<u64>,
+    pub started_date_time: Option<String>,
+    pub request_post_data: Option<String>,
+    pub timings: Option<HarTimings>,
 }
 
 /// Build a HAR 1.2 JSON object from normalized browser network entries.
@@ -145,6 +159,15 @@ pub fn build_har_json(creator_name: &str, entries: &[HarNetEntry]) -> Value {
             });
             if let Some(ms) = e.duration_ms {
                 item["time"] = json!(ms);
+            }
+            if let Some(started) = &e.started_date_time {
+                item["startedDateTime"] = json!(started);
+            }
+            if let Some(post_data) = &e.request_post_data {
+                item["request"]["postData"] = json!({ "mimeType": e.mime_type.as_deref().unwrap_or(""), "text": post_data });
+            }
+            if let Some(timings) = &e.timings {
+                item["timings"] = json!({ "blocked": timings.blocked, "dns": timings.dns, "connect": timings.connect, "send": timings.send, "wait": timings.wait, "receive": timings.receive, "ssl": timings.ssl });
             }
             item
         })
@@ -213,6 +236,7 @@ mod har_tests {
                 body_text: None,
                 body_base64: Some("AP8=".into()),
                 duration_ms: None,
+                ..HarNetEntry::default()
             }],
         );
         let content = &har["log"]["entries"][0]["response"]["content"];

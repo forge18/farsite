@@ -123,6 +123,7 @@ mod tests {
             body_text: Some("{}".into()),
             body_base64: None,
             duration_ms: Some(12),
+            ..HarNetEntry::default()
         }]);
         assert_eq!(har["log"]["entries"].as_array().unwrap().len(), 1);
     }
@@ -162,7 +163,7 @@ mod tests {
         assert!(PRELOAD_SCRIPT.contains("clkPerfNow = origPerfNow()"));
         assert!(PRELOAD_SCRIPT.contains("globalThis.performance.now = () => clkPerfNow"));
         assert!(PRELOAD_SCRIPT.contains("fn(clkPerfNow)"));
-        assert!(PRELOAD_SCRIPT.contains("globalThis.performance.now = origPerfNow"));
+        assert!(PRELOAD_SCRIPT.contains("origPerfNow() + perfOffset"));
         assert!(PRELOAD_SCRIPT.contains("Object.setPrototypeOf(VirtualDate, OrigDate)"));
         assert!(PRELOAD_SCRIPT.contains("VirtualDate.prototype = OrigDate.prototype"));
     }
