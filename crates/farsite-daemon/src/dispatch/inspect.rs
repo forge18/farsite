@@ -621,9 +621,106 @@ pub(super) async fn dispatch_inspect_cmd(
                 value: tab.perf_metrics(&sid, est_mem),
             })
         }
-        IpcCommand::Tail { .. } => Some(IpcResponse::Json {
-            value: serde_json::json!({ "events": [], "count": 0 }),
-        }),
+        IpcCommand::Tail {
+            console,
+            network,
+            errors,
+            duration_ms,
+            limit,
+        } => {
+            let (console, network, errors) = if !console && !network && !errors {
+                (true, true, true)
+            } else {
+                (*console, *network, *errors)
+            };
+            let duration = duration_ms.unwrap_or(1_000).min(15_000);
+            let mut tab = match EngineTab::from_session(session, engine) {
+                Ok(tab) => tab,
+                Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }),
+            };
+            let baseline = tab.diagnostics().await;
+            let baseline_network = tab.network_history_json(false).await;
+            let mut console_seen = if duration == 0 {
+                0
+            } else {
+                baseline["console"].as_array().map_or(0, Vec::len)
+            };
+            let mut errors_seen = if duration == 0 {
+                0
+            } else {
+                baseline["js_errors"].as_array().map_or(0, Vec::len)
+            };
+            let mut network_seen = if duration == 0 {
+                0
+            } else {
+                baseline_network.len()
+            };
+            let mut events = Vec::new();
+            let errors_only = errors && !console && !network;
+            let mut collect = |diagnostics: Value, requests: Vec<Value>| {
+                let logs = diagnostics["console"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let js_errors = diagnostics["js_errors"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let requests_start = network_seen.min(requests.len());
+                for entry in logs.iter().skip(console_seen) {
+                    if (console || errors_only) && (!errors_only || entry["level"] == "error") {
+                        events.push(json!({"type": "console", "event": entry}));
+                    }
+                }
+                for entry in js_errors.iter().skip(errors_seen) {
+                    if errors {
+                        events.push(json!({"type": "js_error", "event": entry}));
+                    }
+                }
+                for entry in requests.iter().skip(requests_start) {
+                    let failed = entry["failed"] == true
+                        || entry["status"].as_u64().is_some_and(|status| status >= 400);
+                    if (network || errors_only) && (!errors_only || failed) {
+                        events.push(json!({"type": "network", "event": entry}));
+                    }
+                }
+                console_seen = logs.len();
+                errors_seen = js_errors.len();
+                network_seen = requests.len();
+            };
+            if duration == 0 {
+                let mut diagnostics = baseline;
+                if let Some(logs) = diagnostics["console"].as_array_mut() {
+                    logs.reverse();
+                }
+                if let Some(errors) = diagnostics["js_errors"].as_array_mut() {
+                    errors.reverse();
+                }
+                let mut requests = baseline_network;
+                requests.reverse();
+                collect(diagnostics, requests);
+            } else {
+                let deadline = Instant::now() + Duration::from_millis(duration);
+                loop {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    collect(
+                        tab.diagnostics().await,
+                        tab.network_history_json(false).await,
+                    );
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+            }
+            let filters = json!({"console": console, "network": network, "errors": errors});
+            events.truncate(limit.unwrap_or(100));
+            let count = events.len();
+            Some(IpcResponse::Json {
+                value: json!({
+                    "events": events, "count": count, "duration_ms": duration, "filters": filters,
+                }),
+            })
+        }
         IpcCommand::Diag => {
             let net = session.net.clone();
             match EngineTab::from_session(session, engine) {
