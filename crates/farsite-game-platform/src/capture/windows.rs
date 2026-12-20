@@ -243,7 +243,12 @@ pub fn read_gpu_handle_rgba(handle: &GpuFrameHandle) -> Result<RenderedFrame, Ga
             for y in 0..height {
                 let row = std::slice::from_raw_parts(base.add(y * pitch), width * 4);
                 let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
-                for (dst, src) in dst_row.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+                for (dst, src) in dst_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(row.as_chunks::<4>().0.iter())
+                {
                     dst[0] = src[2];
                     dst[1] = src[1];
                     dst[2] = src[0];
@@ -334,7 +339,12 @@ fn capture_window_print_window(pid: u32) -> Result<RenderedFrame, GameDiagnostic
     if copied && !bits_ptr.is_null() {
         // SAFETY: `bits_ptr` points to `byte_len` bytes of 32-bit BGRA DIB pixels until `DeleteObject`.
         let bgra = unsafe { std::slice::from_raw_parts(bits_ptr.cast::<u8>(), byte_len) };
-        for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+        for (dst, src) in rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(bgra.as_chunks::<4>().0.iter())
+        {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];

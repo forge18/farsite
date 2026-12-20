@@ -156,8 +156,10 @@ impl X11Conn {
             .map_err(|e| cap_err(DiagnosticCode::TransportError, e.to_string()))?;
         let (_, extra) = self.read_reply()?;
         Ok(extra
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect())
     }
 
@@ -227,7 +229,12 @@ impl X11Conn {
             return Err(cap_err(DiagnosticCode::EngineError, "truncated X11 GetImage payload"));
         }
         let mut rgba = vec![0u8; expected];
-        for (dst, src) in rgba.chunks_exact_mut(4).zip(extra[..expected].chunks_exact(4)) {
+        for (dst, src) in rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(extra[..expected].as_chunks::<4>().0.iter())
+        {
             dst[0] = src[2];
             dst[1] = src[1];
             dst[2] = src[0];

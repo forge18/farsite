@@ -350,12 +350,16 @@ pub fn decode_wav_to_f32(wav: &[u8]) -> Option<(u32, u16, Vec<f32>)> {
             let slice = &wav[pos..end];
             let samples = match (fmt_code, bits_per_sample) {
                 (1, 16) => slice
-                    .chunks_exact(2)
-                    .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from(i16::from_le_bytes(*c)) / 32768.0)
                     .collect(),
                 (3, 32) => slice
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
                     .collect(),
                 _ => return None,
             };
