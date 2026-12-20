@@ -6,6 +6,7 @@ use crate::external_bridge::{
     check_open_preconditions, check_tab_capacity, finish_origin_bootstrap, load_optional_storage_state_checked, origin_bootstrap, register_chrome_tab, resolve_open_profile, tab_list_entries,
 };
 use crate::har::merged_tab_extra_headers;
+use crate::mtls_proxy::MtlsProxyGuard;
 use crate::session_state::Session;
 use farsite_cdp::{
     CdpConnection, ChromeLaunchOptions, ChromeProcess, ChromeStorageState, ChromeTab,
@@ -22,6 +23,7 @@ use tokio::sync::Mutex;
 #[derive(Default)]
 pub struct ChromeHost {
     process: Option<ChromeProcess>,
+    mtls_proxy: Option<MtlsProxyGuard>,
     pub(crate) config: LaunchConfig,
     pub disk_cache_dir: Option<PathBuf>,
 }
@@ -77,6 +79,19 @@ impl ChromeHost {
             self.shutdown().await;
         }
         if self.process.is_none() {
+            if self.mtls_proxy.is_none()
+                && self.config.proxy.is_none()
+                && !self.config.client_certificates.is_empty()
+            {
+                self.mtls_proxy = Some(
+                    MtlsProxyGuard::start(
+                        &self.config.client_certificates,
+                        self.config.ignore_https_errors,
+                    )
+                    .await
+                    .map_err(|error| diag_err(DiagnosticCode::Detached, error))?,
+                );
+            }
             let config = &self.config;
             let launch_opts = ChromeLaunchOptions {
                 headed: config.headed,
@@ -94,7 +109,9 @@ impl ChromeHost {
                     .disk_cache_dir
                     .clone()
                     .or_else(|| ChromeLaunchOptions::default().disk_cache_dir),
-                proxy_server: config.proxy.clone(),
+                proxy_server: config.proxy.clone().or_else(|| {
+                    self.mtls_proxy.as_ref().map(|guard| guard.proxy_url().to_string())
+                }),
                 proxy_bypass: config.proxy_bypass.clone(),
                 ignore_https_errors: config.ignore_https_errors,
                 profile_dir: config.profile_dir.clone(),
@@ -157,11 +174,12 @@ impl ChromeHost {
     }
 
     pub async fn shutdown(&mut self) -> bool {
+        let proxy = self.mtls_proxy.take().is_some();
         if let Some(proc) = self.process.take() {
             proc.close().await;
             return true;
         }
-        false
+        proxy
     }
 }
 
