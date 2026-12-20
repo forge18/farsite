@@ -115,7 +115,7 @@ async fn speech_mimic_works_on_chrome_with_wav_synthesis() {
             RequestOptions::default(),
             IpcCommand::Act {
                 target: mic_ref,
-                action: ActionOp::Click,
+                action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None },
                 adaptive_key: None,
             },
         ))
@@ -216,7 +216,7 @@ async fn speech_mimic_works_on_live_chrome_with_fake_audio_wav() {
             chrome_opts.clone(),
             IpcCommand::Act {
                 target: mic_c,
-                action: ActionOp::Click,
+                action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None },
                 adaptive_key: None,
             },
         ))

@@ -146,7 +146,7 @@ async fn vault_uses_random_nonces_owner_perms_and_redacts_dry_run() {
         engine: EngineKind::Chrome,
         url: "https://app.test".into(),
         title: "Login".into(),
-        generation: 1,
+        generation: 1, tab_id: 0, doc_epoch: 0,
         viewport: (800, 600),
         frames: vec![],
         nodes: vec![RawNode {
@@ -166,6 +166,9 @@ async fn vault_uses_random_nonces_owner_perms_and_redacts_dry_run() {
             opacity: 1.0,
             offscreen: false,
             untrusted_content: false,
+            aria_level: None, aria_controls: None, aria_owns: None, aria_activedescendant: None,
+            aria_describedby: None, aria_errormessage: None, is_modal_top_layer: false,
+            is_popover_open: false, is_content_editable: false,
         }],
         dirty_ids: vec![],
         removed_refs: vec![],

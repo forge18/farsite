@@ -207,7 +207,7 @@ async fn chrome_wait_any_races_and_diagnoses_timeout() {
 
     let err_ref = find_first_ref(&mut daemon, &opts, "Break Async").await;
     let _ = daemon
-        .handle_request(req(IpcCommand::Act { target: err_ref, action: ActionOp::Click, adaptive_key: None, }, opts.clone()))
+        .handle_request(req(IpcCommand::Act { target: err_ref, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None, }, opts.clone()))
         .await;
 
     let IpcResponse::Error { diagnostic } = daemon

@@ -100,7 +100,7 @@ async fn chrome_tabs_and_auto_popup_capture() {
 
     let sso = find_first_ref(&mut daemon, &opts, "Sign in with SSO").await;
     let IpcResponse::Diff { diff, .. } = daemon
-        .handle_request(req(IpcCommand::Act { target: sso, action: ActionOp::Click, adaptive_key: None, }, opts.clone()))
+        .handle_request(req(IpcCommand::Act { target: sso, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None, }, opts.clone()))
         .await
     else {
         panic!("expected Diff from popup click");
@@ -286,7 +286,7 @@ async fn chrome_phase9_inputs_wait_popups_clipboard_and_download() {
 
     let sso = find_first_ref(&mut daemon, &opts, "Sign in with SSO").await;
     let IpcResponse::Diff { diff, .. } = daemon
-        .handle_request(req(IpcCommand::Act { target: sso, action: ActionOp::Click, adaptive_key: None, }, opts))
+        .handle_request(req(IpcCommand::Act { target: sso, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None, }, opts))
         .await
     else {
         panic!("expected Chrome popup click diff");

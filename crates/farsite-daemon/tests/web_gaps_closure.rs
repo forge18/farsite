@@ -104,7 +104,7 @@ async fn chrome_link_navigation_respects_prevent_default_and_history() {
         .handle_request(req(
             IpcCommand::Act {
                 target: blocked_ref,
-                action: ActionOp::Click,
+                action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None },
                 adaptive_key: None,
             },
             opts.clone(),
@@ -118,7 +118,7 @@ async fn chrome_link_navigation_respects_prevent_default_and_history() {
         .handle_request(req(
             IpcCommand::Act {
                 target: details_ref,
-                action: ActionOp::Click,
+                action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None },
                 adaptive_key: None,
             },
             opts.clone(),

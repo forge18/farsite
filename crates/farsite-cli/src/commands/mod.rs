@@ -151,7 +151,7 @@ pub struct Cli {
     #[arg(long = "storage-state", global = true)]
     pub state_path: Option<String>,
 
-    /// Grant browser permissions on session start (repeatable, e.g. `--grant geolocation`)
+    /// Grant browser permissions on open or emulate (repeatable, e.g. `--grant geolocation`)
     #[arg(long = "grant", global = true)]
     pub grant_permissions: Vec<String>,
 
@@ -279,11 +279,23 @@ pub enum Commands {
         #[command(subcommand)]
         op: IsSubcommand,
     },
-    /// Low-level ref-less mouse control (`mouse move|down|up|wheel`)
+    /// Low-level ref-less mouse control (`mouse move|down|up|wheel|click|dblclick`)
     Mouse {
         #[command(subcommand)]
         op: MouseSubcommand,
     },
+    /// Dispatch viewport-relative touch gestures
+    Touch {
+        #[command(subcommand)]
+        op: TouchSubcommand,
+    },
+    /// Configure the next file chooser selection
+    FileChooser {
+        #[command(subcommand)]
+        op: FileChooserSubcommand,
+    },
+    /// Inspect the live DOM tree
+    Tree,
     /// Scroll the viewport (`scroll down|up|left|right [px]`)
     Scroll {
         direction: String,

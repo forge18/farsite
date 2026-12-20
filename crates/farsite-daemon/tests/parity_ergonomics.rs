@@ -35,6 +35,9 @@ fn node(id: u64, parent: Option<u64>, tag: &str, role: &str, name: Option<&str>,
         opacity: 1.0,
         offscreen: false,
         untrusted_content: false,
+            aria_level: None, aria_controls: None, aria_owns: None, aria_activedescendant: None,
+            aria_describedby: None, aria_errormessage: None, is_modal_top_layer: false,
+            is_popover_open: false, is_content_editable: false,
     }
 }
 
@@ -44,16 +47,20 @@ fn snapshot_widget_helpers_find_overlay_option_date_and_list_items() {
         engine: EngineKind::Firefox,
         url: "https://app.test/widgets".into(),
         title: "Widgets".into(),
-        generation: 3,
+        generation: 3, tab_id: 0, doc_epoch: 0,
         viewport: (1280, 720),
         frames: Vec::new(),
         nodes: vec![
             node(1, None, "main", "main", None, "", &[]),
             node(2, Some(1), "div", "dialog", Some("Cookie Consent"), "", &[("role", "dialog")]),
             node(3, Some(2), "button", "button", Some("Accept All"), "Accept All", &[]),
-            node(4, Some(1), "div", "option", Some("Chicago"), "Chicago (ORD)", &[("role", "option")]),
+            node(4, Some(11), "div", "option", Some("Chicago"), "Chicago (ORD)", &[("role", "option")]),
+            node(11, Some(1), "div", "listbox", None, "", &[("id", "cities")]),
+            node(12, Some(1), "input", "combobox", None, "", &[("aria-controls", "cities")]),
+            node(13, Some(1), "div", "dialog", None, "", &[("id", "calendar")]),
+            node(14, Some(1), "input", "textbox", None, "", &[("aria-controls", "calendar")]),
             node(5, Some(1), "input", "textbox", Some("Start"), "", &[("type", "date")]),
-            node(6, Some(1), "button", "button", Some("Dec 25"), "25", &[("data-date", "2026-12-25")]),
+            node(6, Some(13), "button", "button", Some("Dec 25"), "25", &[("data-date", "2026-12-25")]),
             node(7, Some(1), "ul", "list", None, "", &[]),
             node(8, Some(7), "li", "listitem", None, "Item Alpha", &[]),
             node(9, Some(7), "li", "listitem", None, "Item Beta", &[]),
@@ -66,13 +73,13 @@ fn snapshot_widget_helpers_find_overlay_option_date_and_list_items() {
     let graph = SemanticGraph::from_snapshot(&snap, SemanticOptions::default());
 
     assert_eq!(find_overlay_dismiss_ref(&graph), Some(SnapshotRef::new(3, 3)));
-    assert_eq!(find_option_ref(&snap, "chicago"), Some(SnapshotRef::new(3, 4)));
+    assert_eq!(find_option_ref(&snap, 12, "chicago"), Some(SnapshotRef::new(3, 4)));
     assert!(matches!(
         find_date_target(&snap, SnapshotRef::new(3, 5), "2026-12-25").unwrap(),
         DateTarget::NativeDateInput
     ));
     assert!(matches!(
-        find_date_target(&snap, SnapshotRef::new(3, 1), "2026-12-25").unwrap(),
+        find_date_target(&snap, SnapshotRef::new(3, 14), "2026-12-25").unwrap(),
         DateTarget::CalendarCell(r) if r == SnapshotRef::new(3, 6)
     ));
     let main_region = graph
@@ -83,7 +90,7 @@ fn snapshot_widget_helpers_find_overlay_option_date_and_list_items() {
         .unwrap_or(RegionId(0));
     let items = collect_list_items_from_snapshot(&snap, &graph, main_region).unwrap();
     assert_eq!(items, vec!["Item Alpha", "Item Beta"]);
-    assert_eq!(find_pagination_trigger_ref(&snap), Some(SnapshotRef::new(3, 10)));
+    assert_eq!(find_pagination_trigger_ref(&snap, 1), Some(SnapshotRef::new(3, 10)));
 }
 
 #[test]
@@ -155,8 +162,8 @@ const PARITY_HTML: &str = r#"<!doctype html>
     <button id="dismiss-cookie">Accept Cookies</button>
   </div>
   <main>
-    <input id="city" type="text" placeholder="City" />
-    <div id="opts"></div>
+    <input id="city" type="text" placeholder="City" role="combobox" aria-controls="opts" />
+    <div id="opts" role="listbox"></div>
     <input id="trip-date" type="date" aria-label="Trip Date" />
     <ul id="items"><li>One</li><li>Two</li></ul>
     <button id="load-more">Load More</button>
@@ -312,7 +319,7 @@ async fn chrome_parity_overlays_widgets_shadow_api_and_recipe_replay() {
     let btn_ref = find_ref(&value);
     let _ = daemon
         .handle_request(IpcRequest {
-            command: IpcCommand::Act { target: btn_ref, action: ActionOp::Click, adaptive_key: None, },
+            command: IpcCommand::Act { target: btn_ref, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None, },
             options: opts.clone(),
         })
         .await;

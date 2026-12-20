@@ -285,7 +285,7 @@ pub fn resolve_target_frame_url(
     if node.frame_id != target_frame_id {
         return None;
     }
-    if target.generation != snap.generation
+    if !target.matches_snapshot(snap)
         || frame_override.is_some_and(|frame| frame != target_frame_id)
     {
         return None;
@@ -534,7 +534,7 @@ mod tests {
         let mut snap = PageSnapshot {
             url: "https://app.example.com/login".into(),
             title: "Login".into(),
-            generation: 1,
+            generation: 1, tab_id: 0, doc_epoch: 0,
             engine: EngineKind::Chrome,
             viewport: (1280, 720),
             frames: vec![FrameInfo {
@@ -549,6 +549,9 @@ mod tests {
                 role: "textbox".into(), name: None, value: None, attrs: vec![], text: String::new(),
                 states: vec![], rect: None, occluded_by: None, listeners: vec![],
                 opacity: 1.0, offscreen: false, untrusted_content: false,
+            aria_level: None, aria_controls: None, aria_owns: None, aria_activedescendant: None,
+            aria_describedby: None, aria_errormessage: None, is_modal_top_layer: false,
+            is_popover_open: false, is_content_editable: false,
             }],
             dirty_ids: vec![], removed_refs: vec![], active_dialog: None,
         };

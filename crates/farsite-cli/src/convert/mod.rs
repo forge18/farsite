@@ -10,7 +10,7 @@ use farsite_proto::{
     A11yOptions, ClipboardOp, CoverageOp, DownloadOp, EnvOp, FrameOp, GetProp, HttpPolicy,
     InitScriptOp, InlineCaptureOptions, IpcCommand, IpcRequest, IsState, ListenOptions, MouseOp,
     PdfOptions, RequestOptions, ShotOptions, SwOp, TabOp, TraceOp, WaitSpec, WindowOp,
-    normalize_os_path,
+    FileChooserOp, TouchOp, normalize_os_path,
 };
 
 impl Cli {
@@ -102,7 +102,7 @@ impl Cli {
             Commands::Detach { tab } => IpcCommand::Detach { tab: *tab },
             Commands::Map => IpcCommand::Map,
             Commands::Zoom { region } => IpcCommand::Zoom { region: *region },
-            Commands::Find(args) => interact::convert_find(args),
+            Commands::Find(args) => interact::convert_find(args, self.frame),
             Commands::Frames => IpcCommand::Frames,
             Commands::Frame { op } => IpcCommand::Frame {
                 op: match op {
@@ -129,12 +129,37 @@ impl Cli {
             },
             Commands::Mouse { op } => IpcCommand::Mouse {
                 op: match op {
+                    MouseSubcommand::Click { x, y, button, count, modifiers } => MouseOp::Click {
+                        x: *x, y: *y, button: button.clone(), click_count: *count, modifiers: modifiers.clone(),
+                    },
+                    MouseSubcommand::Dblclick { x, y, button } => MouseOp::DoubleClick {
+                        x: *x, y: *y, button: button.clone(),
+                    },
                     MouseSubcommand::Move { x, y } => MouseOp::Move { x: *x, y: *y },
                     MouseSubcommand::Down { button } => MouseOp::Down { button: button.clone() },
                     MouseSubcommand::Up { button } => MouseOp::Up { button: button.clone() },
                     MouseSubcommand::Wheel { dx, dy } => MouseOp::Wheel { dx: *dx, dy: *dy },
                 },
             },
+            Commands::Touch { op } => IpcCommand::Touch {
+                op: match op {
+                    TouchSubcommand::Tap { x, y } => TouchOp::Tap { x: *x, y: *y },
+                    TouchSubcommand::Pinch { x, y, start_distance, end_distance, steps, angle_deg } => TouchOp::Pinch {
+                        x: *x, y: *y, start_distance: *start_distance, end_distance: *end_distance,
+                        steps: *steps, angle_deg: *angle_deg,
+                    },
+                },
+            },
+            Commands::FileChooser { op } => IpcCommand::FileChooser {
+                op: match op {
+                    FileChooserSubcommand::Set { paths } => FileChooserOp::Set {
+                        paths: paths.iter().map(|p| norm_path(p)).collect(),
+                    },
+                    FileChooserSubcommand::Clear => FileChooserOp::Clear,
+                    FileChooserSubcommand::Status => FileChooserOp::Status,
+                },
+            },
+            Commands::Tree => IpcCommand::Query { include: vec!["tree".into()] },
             Commands::Scroll {
                 direction,
                 amount,
@@ -144,7 +169,8 @@ impl Cli {
                     "up" => (0, -*amount),
                     "left" => (-*amount, 0),
                     "right" => (*amount, 0),
-                    _ => (0, *amount),
+                    "down" => (0, *amount),
+                    _ => return Err(CliError::InvalidArgument(format!("invalid scroll direction '{direction}': expected up, down, left or right"))),
                 };
                 IpcCommand::ScrollPage {
                     dx,
@@ -219,7 +245,7 @@ impl Cli {
             Commands::Query { include } => IpcCommand::Query {
                 include: include.clone(),
             },
-            Commands::Act { target, adaptive, op } => interact::convert_act(*target, adaptive.as_deref(), op),
+            Commands::Act { target, adaptive, op } => interact::convert_act(*target, adaptive.as_deref(), op)?,
             Commands::Press { key } => IpcCommand::Press { key: key.clone() },
             Commands::Keydown { key } => IpcCommand::KeyDown { key: key.clone() },
             Commands::Keyup { key } => IpcCommand::KeyUp { key: key.clone() },
@@ -388,7 +414,7 @@ impl Cli {
                     }
                 }
             },
-            Commands::Emulate(args) => interact::convert_emulate(args)?,
+            Commands::Emulate(args) => interact::convert_emulate(args, &self.grant_permissions)?,
             Commands::Dialog { action, prompt } => IpcCommand::Dialog {
                 action: (*action).into(),
                 prompt: prompt.clone(),

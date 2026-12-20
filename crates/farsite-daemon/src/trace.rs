@@ -45,7 +45,8 @@ pub fn record_step_from_graph(
 
     let target = found_fp?;
     let (action_str, param_slot) = match action {
-        ActionOp::Click | ActionOp::ClickAt { .. } => ("click".to_string(), None),
+        ActionOp::Click { trial: true, .. } | ActionOp::ClickAt { trial: true, .. } => return None,
+        ActionOp::Click { .. } | ActionOp::ClickAt { .. } => ("click".to_string(), None),
         ActionOp::DoubleClick => ("dblclick".to_string(), None),
         ActionOp::RightClick => ("rightclick".to_string(), None),
         ActionOp::Hover => ("hover".to_string(), None),
@@ -60,7 +61,7 @@ pub fn record_step_from_graph(
         ActionOp::Tap => ("tap".to_string(), None),
         ActionOp::Swipe { .. } => ("swipe".to_string(), None),
         ActionOp::Type { .. } => ("type".to_string(), Some("input_value".to_string())),
-        ActionOp::Select { .. } => ("select".to_string(), Some("option_value".to_string())),
+        ActionOp::Select { .. } | ActionOp::SelectMultiple { .. } => ("select".to_string(), Some("option_value".to_string())),
         ActionOp::Scroll { .. } => ("scroll".to_string(), None),
         ActionOp::Upload { .. } | ActionOp::UploadFiles { .. } => {
             ("upload".to_string(), Some("file_path".to_string()))
@@ -160,7 +161,7 @@ pub fn load_recipe_from_path(path: &Path) -> Result<Recipe, ActionDiagnostic> {
 /// Convert a recorded recipe action string back into a concrete [`ActionOp`].
 pub fn step_action_to_op(action: &str) -> Option<ActionOp> {
     match action {
-        "click" => Some(ActionOp::Click),
+        "click" => Some(ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }),
         "dblclick" => Some(ActionOp::DoubleClick),
         "rightclick" => Some(ActionOp::RightClick),
         "hover" => Some(ActionOp::Hover),

@@ -163,7 +163,9 @@ pub fn run_find_with_adaptive(
                 let _ = store.save(&store_path);
                 adaptive_saved = true;
             }
-        } else if let Some(healed) = store.heal(&snapshot.url, key, snapshot, &pairs) {
+        } else if let Some(healed) = store.heal(&snapshot.url, key, snapshot, &pairs)
+            && query.frame_id.is_none_or(|frame| snapshot.nodes.iter().any(|node| node.id == healed.r#ref.node_id && node.frame_id == frame))
+        {
             hits.push(healed);
             adaptive_healed = true;
         }
@@ -539,7 +541,6 @@ pub fn append_pixel_contrast_violations(
         WcagLevel::Aa => 4.5_f64,
         WcagLevel::Aaa => 7.0_f64,
     };
-    let generation = snapshot.generation;
     let w = frame.width as usize;
     let h = frame.height as usize;
     if w == 0 || h == 0 || frame.rgba.len() < w * h * 4 {
@@ -610,7 +611,7 @@ pub fn append_pixel_contrast_violations(
                     WcagLevel::Aa => "1.4.3 AA".into(),
                     WcagLevel::Aaa => "1.4.6 AAA".into(),
                 },
-                target: Some(SnapshotRef::new(generation, node.id)),
+                target: Some(snapshot.node_ref(node.id)),
                 tag: Some(node.tag.clone()),
                 message: format!(
                     "rendered pixel contrast ratio is {ratio:.2}:1 (minimum {min_ratio:.1}:1)"

@@ -56,7 +56,7 @@ async fn trusted_input_types_email_and_submits_login_form() {
         .handle_request(session_req(
             "login",
             Default::default(),
-            IpcCommand::Act { target: submit_ref, action: ActionOp::Click, adaptive_key: None },
+            IpcCommand::Act { target: submit_ref, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None },
         ))
         .await
     else { panic!("expected Diff on submit"); };
@@ -91,7 +91,7 @@ async fn occluded_cta_fails_closed_with_suggested_dismiss_ref() {
         .handle_request(session_req(
             "cookie",
             Default::default(),
-            IpcCommand::Act { target: dl_ref, action: ActionOp::Click, adaptive_key: None },
+            IpcCommand::Act { target: dl_ref, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None },
         ))
         .await
     else { panic!("expected OCCLUDED error"); };
@@ -102,7 +102,7 @@ async fn occluded_cta_fails_closed_with_suggested_dismiss_ref() {
         .handle_request(session_req(
             "cookie",
             Default::default(),
-            IpcCommand::Act { target: accept_ref, action: ActionOp::Click, adaptive_key: None },
+            IpcCommand::Act { target: accept_ref, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None },
         ))
         .await
     else { panic!("expected Diff after dismiss"); };
@@ -140,7 +140,7 @@ async fn dry_run_and_confirm_writes_gate_destructive_actions() {
         .handle_request(session_req(
             "guard",
             RequestOptions { confirm_writes: true, ..Default::default() },
-            IpcCommand::Act { target: delete_ref, action: ActionOp::Click, adaptive_key: None },
+            IpcCommand::Act { target: delete_ref, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None },
         ))
         .await
     else { panic!("expected BLOCKED_BY_GUARDRAIL under --confirm-writes"); };
@@ -152,7 +152,7 @@ async fn dry_run_and_confirm_writes_gate_destructive_actions() {
         .handle_request(session_req(
             "guard",
             RequestOptions { dry_run: true, ..Default::default() },
-            IpcCommand::Act { target: delete_ref, action: ActionOp::Click, adaptive_key: None },
+            IpcCommand::Act { target: delete_ref, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None },
         ))
         .await
     else { panic!("expected BLOCKED_BY_GUARDRAIL under --dry-run"); };
@@ -170,7 +170,7 @@ async fn dry_run_and_confirm_writes_gate_destructive_actions() {
         .handle_request(session_req(
             "guard",
             Default::default(),
-            IpcCommand::Act { target: delete_ref, action: ActionOp::Click, adaptive_key: None },
+            IpcCommand::Act { target: delete_ref, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None },
         ))
         .await
     else { panic!("expected Diff when committed"); };

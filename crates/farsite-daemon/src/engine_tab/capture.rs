@@ -458,7 +458,7 @@ impl<'a> EngineTab<'a> {
                         Some((
                             area,
                             json!({
-                                "ref": SnapshotRef::new(generation, n.id),
+                                "ref": snap.node_ref(n.id),
                                 "id": n.id,
                                 "tag": n.tag,
                                 "role": n.role,
@@ -490,7 +490,7 @@ fn resolve_mask_rects(
         .map(|target| {
             snap.nodes
                 .iter()
-                .find(|node| target.is_fresh(snap.generation) && node.id == target.node_id)
+                .find(|node| target.matches_snapshot(snap) && node.id == target.node_id)
                 .and_then(|node| node.rect)
                 .filter(|rect| {
                     [rect.x, rect.y, rect.width, rect.height]

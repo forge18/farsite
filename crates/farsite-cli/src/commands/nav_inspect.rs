@@ -48,6 +48,22 @@ pub enum IsSubcommand {
 
 #[derive(Debug, Subcommand)]
 pub enum MouseSubcommand {
+    Click {
+        x: f32,
+        y: f32,
+        #[arg(long, default_value = "left", value_parser = ["left", "right", "middle"])]
+        button: String,
+        #[arg(long = "count", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..))]
+        count: u8,
+        #[arg(long, value_delimiter = ',')]
+        modifiers: Vec<String>,
+    },
+    Dblclick {
+        x: f32,
+        y: f32,
+        #[arg(long, default_value = "left", value_parser = ["left", "right", "middle"])]
+        button: String,
+    },
     Move { x: f32, y: f32 },
     Down {
         #[arg(default_value = "left")]
@@ -63,6 +79,33 @@ pub enum MouseSubcommand {
         #[arg(default_value_t = 300)]
         dy: i32,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TouchSubcommand {
+    Tap { x: f32, y: f32 },
+    Pinch {
+        x: f32,
+        y: f32,
+        #[arg(long)]
+        start_distance: f32,
+        #[arg(long)]
+        end_distance: f32,
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u8).range(1..))]
+        steps: u8,
+        #[arg(long = "angle", default_value_t = 0.0, allow_negative_numbers = true)]
+        angle_deg: f32,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FileChooserSubcommand {
+    Set {
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    Clear,
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -396,6 +439,16 @@ pub enum ActSubcommand {
         x: Option<f32>,
         #[arg(long)]
         y: Option<f32>,
+        #[arg(long, value_delimiter = ',')]
+        modifiers: Vec<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        trial: bool,
+        #[arg(long, value_parser = ["left", "right", "middle"])]
+        button: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..))]
+        click_count: Option<u8>,
     },
     /// Double-click an element
     Dblclick,
@@ -449,7 +502,8 @@ pub enum ActSubcommand {
     /// Focus element and release a key
     Keyup { key: String },
     Select {
-        value: String,
+        #[arg(required = true, value_name = "VALUE")]
+        values: Vec<String>,
     },
     Scroll {
         #[arg(long, default_value_t = 0)]

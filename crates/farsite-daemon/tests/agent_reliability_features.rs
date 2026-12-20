@@ -230,7 +230,7 @@ async fn inline_expect_verifies_pass_and_flags_failure() {
         },
         command: IpcCommand::Act {
             target: save_ref,
-            action: ActionOp::Click,
+            action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None },
             adaptive_key: None,
         },
     };
@@ -258,7 +258,7 @@ async fn inline_expect_verifies_pass_and_flags_failure() {
         },
         command: IpcCommand::Act {
             target: del_ref,
-            action: ActionOp::Click,
+            action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None },
             adaptive_key: None,
         },
     };

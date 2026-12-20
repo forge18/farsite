@@ -155,7 +155,7 @@ async fn listen_captures_speech_audio_and_stt_on_chrome() {
             },
             command: IpcCommand::Act {
                 target: speak_ref,
-                action: ActionOp::Click,
+                action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None },
                 adaptive_key: None,
             },
         })
@@ -287,7 +287,7 @@ async fn listen_captures_webaudio_pcm_speech_and_stt_on_live_chrome() {
             },
             command: IpcCommand::Act {
                 target: tone_ref,
-                action: ActionOp::Click,
+                action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None },
                 adaptive_key: None,
             },
         })

@@ -85,7 +85,7 @@ pub(super) async fn dispatch_capture_cmd(
             let layout_nodes: Vec<(SnapshotRef, Rect)> = snap
                 .nodes
                 .iter()
-                .filter_map(|n| n.rect.map(|r| (SnapshotRef::new(snap.generation, n.id), r)))
+                .filter_map(|n| n.rect.map(|r| (snap.node_ref(n.id), r)))
                 .collect();
             let (report, diff_img) =
                 match diff_frames(&base_frame, &cur_frame, *threshold, &layout_nodes) {
@@ -260,22 +260,34 @@ pub(super) async fn dispatch_query(
     let est_mem = session.estimated_mem_bytes();
     if let Ok(mut tab) = EngineTab::from_session(session, engine) {
         let eng = tab.engine_name();
+        if slices.iter().any(|slice| matches!(slice.trim().to_ascii_lowercase().as_str(), "map" | "health" | "tree"))
+            && let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await
+        {
+            return IpcResponse::Error { diagnostic };
+        }
         for slice in slices {
             let s = slice.trim().to_ascii_lowercase();
             match s.as_str() {
                 "map" => {
-                    tab.refresh_snapshot(sem_opts).await;
                     result.insert(
                         "map".into(),
                         serde_json::to_value(tab.graph().region_map()).unwrap_or_default(),
                     );
                 }
                 "health" => {
-                    tab.refresh_snapshot(sem_opts).await;
                     result.insert(
                         "health".into(),
                         serde_json::to_value(tab.graph().page_health()).unwrap_or_default(),
                     );
+                }
+                "tree" => {
+                    let snap = tab.snapshot();
+                    let snap = if sem_opts.mask_untrusted {
+                        super::inspect::masked_snapshot(snap, sem_opts)
+                    } else {
+                        snap
+                    };
+                    result.insert("tree".into(), serde_json::to_value(snap).unwrap_or_default());
                 }
                 "net" | "net:failed" => {
                     let entries = tab.network_history_json(s == "net:failed").await;

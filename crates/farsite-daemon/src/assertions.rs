@@ -398,7 +398,7 @@ pub fn evaluate_get_prop(
                 graph,
                 &FindQuery {
                     query: query.clone(),
-                    limit: 500,
+                    limit: usize::MAX,
                     ..FindQuery::default()
                 },
             );
@@ -665,9 +665,12 @@ mod tests {
             text: "Saved draft".into(), states: Vec::new(),
             rect: Some(Rect { x: 0.0, y: 0.0, width: 80.0, height: 20.0 }),
             occluded_by: None, listeners: Vec::new(), opacity: 1.0, offscreen: false, untrusted_content: false,
+            aria_level: None, aria_controls: None, aria_owns: None, aria_activedescendant: None,
+            aria_describedby: None, aria_errormessage: None, is_modal_top_layer: false,
+            is_popover_open: false, is_content_editable: false,
         };
         let snap = PageSnapshot {
-            url: "https://app.test/items/42".into(), title: "Item 42".into(), generation: 1,
+            url: "https://app.test/items/42".into(), title: "Item 42".into(), generation: 1, tab_id: 0, doc_epoch: 0,
             engine: EngineKind::Chrome, viewport: (800, 600), frames: Vec::new(),
             nodes: vec![node], dirty_ids: Vec::new(), removed_refs: Vec::new(), active_dialog: None,
         };

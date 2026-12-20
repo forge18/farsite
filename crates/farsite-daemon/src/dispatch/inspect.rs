@@ -32,8 +32,8 @@ pub(super) async fn dispatch_inspect_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            if sem_opts.mask_untrusted {
-                tab.refresh_snapshot(sem_opts).await;
+            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+                return Some(IpcResponse::Error { diagnostic });
             }
             let map = tab.graph().region_map();
             let pairs: Vec<_> = tab
@@ -50,8 +50,8 @@ pub(super) async fn dispatch_inspect_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            if sem_opts.mask_untrusted {
-                tab.refresh_snapshot(sem_opts).await;
+            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+                return Some(IpcResponse::Error { diagnostic });
             }
             Some(match tab.graph().zoom(*region) {
                 Some(view) => IpcResponse::Zoom(view),
@@ -68,11 +68,13 @@ pub(super) async fn dispatch_inspect_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            if sem_opts.mask_untrusted {
-                tab.refresh_snapshot(sem_opts).await;
+            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+                return Some(IpcResponse::Error { diagnostic });
             }
             let snap = tab.snapshot();
-            let value = run_find_with_adaptive(&snap, tab.graph(), query);
+            let mut query = query.clone();
+            query.frame_id = req.options.frame.or(query.frame_id);
+            let value = run_find_with_adaptive(&snap, tab.graph(), &query);
             Some(IpcResponse::Json { value })
         }
         IpcCommand::FindSelector {
@@ -85,28 +87,26 @@ pub(super) async fn dispatch_inspect_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            let masked = if sem_opts.mask_untrusted {
-                if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
-                    return Some(IpcResponse::Error { diagnostic });
-                }
-                Some(masked_snapshot(tab.snapshot(), sem_opts))
-            } else {
-                None
-            };
+            if engine == EngineKind::Webkit
+                && let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await
+            {
+                return Some(IpcResponse::Error { diagnostic });
+            }
             Some(
                 match tab
                     .find_by_selector(selector, *xpath, *limit, req.options.frame, *pierce_shadow)
                     .await
                 {
                     Ok(mut value) => {
-                        if let Some(snap) = &masked
+                        if sem_opts.mask_untrusted
                             && let Some(hits) = value["hits"].as_array_mut()
                         {
+                            let snap = masked_snapshot(tab.snapshot(), sem_opts);
                             for hit in hits {
                                 let target = hit["ref"]
                                     .as_str()
                                     .and_then(|r| r.parse::<SnapshotRef>().ok());
-                                if target.is_none_or(|r| target_masked(snap, r)) {
+                                if target.is_none_or(|r| target_masked(&snap, r)) {
                                     hit["text"] = json!(MASKED_PLACEHOLDER);
                                     hit["name"] = json!(MASKED_PLACEHOLDER);
                                 }
@@ -191,25 +191,26 @@ pub(super) async fn dispatch_inspect_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            if sem_opts.mask_untrusted && target.is_some_and(|r| !r.is_fresh(tab.generation())) {
+            let before = tab.snapshot();
+            if target.is_some_and(|r| !r.matches_snapshot(&before)) {
                 return Some(IpcResponse::Error {
-                    diagnostic: diag(DiagnosticCode::StaleRef, "stale masked get target"),
+                    diagnostic: diag(DiagnosticCode::StaleRef, "stale get target"),
                 });
             }
-            if sem_opts.mask_untrusted
-                && let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await
-            {
+            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
                 return Some(IpcResponse::Error { diagnostic });
             }
+            let snap = tab.snapshot();
+            if target.is_some() && (before.tab_id != snap.tab_id || before.doc_epoch != snap.doc_epoch) {
+                return Some(IpcResponse::Error {
+                    diagnostic: diag(DiagnosticCode::StaleRef, "get target document changed"),
+                });
+            }
+            let target = target.map(|r| snap.node_ref(r.node_id));
             let snap = if sem_opts.mask_untrusted {
-                masked_snapshot(tab.snapshot(), sem_opts)
+                masked_snapshot(snap, sem_opts)
             } else {
-                tab.snapshot()
-            };
-            let target = if sem_opts.mask_untrusted {
-                target.map(|r| SnapshotRef::new(snap.generation, r.node_id))
-            } else {
-                *target
+                snap
             };
             if sem_opts.mask_untrusted
                 && !matches!(prop, GetProp::Box)
@@ -452,7 +453,8 @@ pub(super) async fn dispatch_inspect_cmd(
             };
             let mut target = *target;
             if sem_opts.mask_untrusted {
-                if !target.is_fresh(tab.generation()) {
+                let before = tab.snapshot();
+                if !target.matches_snapshot(&before) {
                     return Some(IpcResponse::Error {
                         diagnostic: diag(
                             DiagnosticCode::StaleRef,
@@ -464,7 +466,12 @@ pub(super) async fn dispatch_inspect_cmd(
                     return Some(IpcResponse::Error { diagnostic });
                 }
                 let snap = masked_snapshot(tab.snapshot(), sem_opts);
-                target = SnapshotRef::new(snap.generation, target.node_id);
+                if snap.tab_id != before.tab_id || snap.doc_epoch != before.doc_epoch {
+                    return Some(IpcResponse::Error {
+                        diagnostic: diag(DiagnosticCode::StaleRef, "inspection target document changed"),
+                    });
+                }
+                target = snap.node_ref(target.node_id);
                 if target_masked(&snap, target) {
                     return Some(IpcResponse::Json {
                         value: json!({ "ref": target, "text": MASKED_PLACEHOLDER,
@@ -584,7 +591,7 @@ pub(super) async fn dispatch_inspect_cmd(
 
 /// Redact both untrusted nodes and aggregate text on their ancestors. The semantic graph
 /// also detects suspicious accessible labels, which need the same treatment in raw views.
-fn masked_snapshot(mut snap: PageSnapshot, options: SemanticOptions) -> PageSnapshot {
+pub(super) fn masked_snapshot(mut snap: PageSnapshot, options: SemanticOptions) -> PageSnapshot {
     let graph = SemanticGraph::from_snapshot(&snap, options);
     let mut masked: HashSet<u64> = snap
         .nodes
@@ -615,6 +622,14 @@ fn masked_snapshot(mut snap: PageSnapshot, options: SemanticOptions) -> PageSnap
             node.text = MASKED_PLACEHOLDER.into();
             node.name = Some(MASKED_PLACEHOLDER.into());
             node.value = node.value.as_ref().map(|_| MASKED_PLACEHOLDER.into());
+            for aria in [
+                &mut node.aria_controls, &mut node.aria_owns, &mut node.aria_activedescendant,
+                &mut node.aria_describedby, &mut node.aria_errormessage,
+            ] {
+                if aria.is_some() {
+                    *aria = Some(MASKED_PLACEHOLDER.into());
+                }
+            }
             for (key, value) in &mut node.attrs {
                 if !matches!(
                     key.as_str(),
