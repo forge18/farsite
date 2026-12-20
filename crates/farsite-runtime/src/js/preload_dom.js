@@ -243,6 +243,13 @@
   let nextId = 1;
   let lastPruneTs = OrigDate.now();
   let lastMutationTs = OrigDate.now();
+  let loadCompleteTs = document.readyState === "complete" ? OrigDate.now() : 0;
+  let mutatedAfterLoad = false;
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("load", () => {
+      loadCompleteTs = OrigDate.now();
+    }, { once: true, capture: true });
+  }
   const consoleLogs = [];
   const jsErrors = [];
 
@@ -435,6 +442,9 @@
     try {
       const mo = new MutationObserver((records) => {
         lastMutationTs = OrigDate.now();
+        if (loadCompleteTs > 0 || document.readyState === "complete") {
+          mutatedAfterLoad = true;
+        }
         for (const rec of records) {
           if (rec.target && rec.target.nodeType === 1) {
             dirtyIds.add(ensureId(rec.target));
@@ -1050,6 +1060,9 @@
       const start = OrigDate.now();
       function check() {
         const ready = document.readyState === "complete";
+        if (ready && !mutatedAfterLoad) {
+          return resolve(JSON.stringify({ ready: true, installed: true, quiet }));
+        }
         const age = OrigDate.now() - lastMutationTs;
         if (ready && age >= quiet) {
           return resolve(JSON.stringify({ ready: true, installed: true, quiet: age }));
@@ -1127,12 +1140,22 @@
     const result = { ok: false, x: null, y: null, left: null, top: null, width: null, height: null, occluded_by: null, reason: null };
     const fail = (reason) => ({ ...result, reason });
     if (!el || !el.isConnected) return fail("detached");
+    const beforeScroll = el.getBoundingClientRect();
     try {
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     } catch (_) {
       return fail("scroll_failed");
     }
-    if (!opts.force && !clkActive && origRAF && !(await waitForStableBox(el))) {
+    const afterScroll = el.getBoundingClientRect();
+    const scrollShifted = ["left", "top", "width", "height"].some(
+      (key) => Math.abs(afterScroll[key] - beforeScroll[key]) >= 0.25,
+    );
+    const hasRunningAnimations =
+      typeof document.getAnimations === "function" &&
+      document.getAnimations().some((anim) => anim.playState === "running");
+    const needsStabilityCheck =
+      scrollShifted || hasRunningAnimations || OrigDate.now() - lastMutationTs < 50;
+    if (!opts.force && !clkActive && origRAF && needsStabilityCheck && !(await waitForStableBox(el))) {
       return fail(el.isConnected ? "unstable" : "detached");
     }
     if (!el.isConnected) return fail("detached");
