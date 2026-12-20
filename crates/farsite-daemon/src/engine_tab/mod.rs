@@ -17,7 +17,7 @@ use farsite_bidi::{BidiConnection, FirefoxTab};
 use farsite_cdp::{CdpConnection, ChromeTab};
 use farsite_paint::RenderedFrame;
 use farsite_proto::{
-    ActionDiagnostic, DiagnosticCode, EngineKind, PageSnapshot, Rect, RegionMap, SemanticDiff,
+    ActionDiagnostic, DiagnosticCode, EmulateConfig, EngineKind, PageSnapshot, Rect, RegionMap, SemanticDiff,
 };
 use farsite_semantic::{SemanticGraph, SemanticOptions};
 use farsite_webkit::WebKitTab;
@@ -239,6 +239,73 @@ impl<'a> EngineTab<'a> {
         }
     }
 
+    /// Classify requested fields according to the active adapter's implementation.
+    /// JS overrides affect observable page APIs; they do not emulate the rendering
+    /// engine, CPU or network transport.
+    pub fn emulation_status(&self, cfg: &EmulateConfig) -> serde_json::Value {
+        let inspector = matches!(self, Self::WebKit(t) if t.client().base_url().starts_with("inspector-pipe://"));
+        Self::emulation_status_for(self.engine_kind(), inspector, cfg)
+    }
+
+    fn emulation_status_for(
+        engine: EngineKind,
+        inspector: bool,
+        cfg: &EmulateConfig,
+    ) -> serde_json::Value {
+        let (native, shimmed): (&[&str], &[&str]) = match engine {
+            EngineKind::Chrome => (
+                &["viewport", "dpr", "is_mobile", "has_touch", "user_agent", "locale",
+                  "timezone", "geolocation", "offline", "landscape", "color_scheme",
+                  "reduced_motion", "throttle", "grant_permissions", "clear_permissions",
+                  "prefers_contrast", "forced_colors", "media", "cpu_throttle"],
+                &[],
+            ),
+            EngineKind::Firefox => (
+                &["viewport", "dpr", "landscape", "user_agent", "locale", "timezone",
+                  "geolocation", "offline", "throttle", "grant_permissions", "clear_permissions"],
+                &["is_mobile", "has_touch", "color_scheme", "reduced_motion",
+                  "prefers_contrast", "forced_colors", "media"],
+            ),
+            EngineKind::Webkit if inspector => (
+                &["viewport", "dpr", "is_mobile", "has_touch", "user_agent", "locale",
+                  "timezone", "geolocation", "offline", "landscape", "color_scheme",
+                  "reduced_motion", "grant_permissions", "clear_permissions", "media"],
+                &[],
+            ),
+            EngineKind::Webkit => (
+                &["viewport"],
+                &["is_mobile", "has_touch", "offline", "color_scheme", "reduced_motion",
+                  "prefers_contrast", "forced_colors", "media", "grant_permissions",
+                  "clear_permissions"],
+            ),
+        };
+        let mut applied = Vec::new();
+        let mut js_shimmed = Vec::new();
+        let mut unsupported = Vec::new();
+        let fields = serde_json::to_value(cfg).expect("emulation serializes");
+        if let Some(fields) = fields.as_object() {
+            for (name, value) in fields {
+                if value.is_null() || (name == "clear_permissions" && value == false) {
+                    continue;
+                }
+                if native.contains(&name.as_str()) {
+                    applied.push(name);
+                } else if shimmed.contains(&name.as_str()) {
+                    js_shimmed.push(name);
+                } else {
+                    unsupported.push(name);
+                }
+            }
+        }
+        serde_json::json!({
+            "emulated": !applied.is_empty() || !js_shimmed.is_empty(),
+            "engine": engine,
+            "applied": applied,
+            "js_shimmed": js_shimmed,
+            "unsupported": unsupported,
+        })
+    }
+
     pub fn url(&self) -> String {
         match self {
             Self::Chrome(t) => t.url().to_string(),
@@ -442,5 +509,34 @@ fn diag(code: DiagnosticCode, message: impl Into<String>) -> ActionDiagnostic {
         target: None,
         blocking_ref: None,
         suggested_ref: None,
+    }
+}
+
+
+#[cfg(test)]
+mod emulation_tests {
+    //! Capability reports must not claim actual CPU or CSS emulation for JS-only overrides.
+    use super::*;
+
+    #[test]
+    fn emulation_status_reports_native_shimmed_and_unsupported_fields() {
+        let cfg = EmulateConfig {
+            viewport: Some((800, 600)),
+            color_scheme: Some("dark".into()),
+            cpu_throttle: Some(4.0),
+            ..Default::default()
+        };
+        let firefox = EngineTab::emulation_status_for(EngineKind::Firefox, false, &cfg);
+        assert_eq!(firefox["applied"], serde_json::json!(["viewport"]));
+        assert_eq!(firefox["js_shimmed"], serde_json::json!(["color_scheme"]));
+        assert_eq!(firefox["unsupported"], serde_json::json!(["cpu_throttle"]));
+        let webkit = EngineTab::emulation_status_for(EngineKind::Webkit, true, &cfg);
+        assert_eq!(webkit["applied"].as_array().unwrap().len(), 2);
+        assert!(webkit["applied"].as_array().unwrap().contains(&serde_json::json!("viewport")));
+        assert_eq!(webkit["unsupported"], serde_json::json!(["cpu_throttle"]));
+        let chrome = EngineTab::emulation_status_for(EngineKind::Chrome, false, &cfg);
+        assert_eq!(chrome["unsupported"], serde_json::json!([]));
+        assert_eq!(chrome["applied"].as_array().unwrap().len(), 3);
+        assert!(chrome["applied"].as_array().unwrap().contains(&serde_json::json!("cpu_throttle")));
     }
 }
