@@ -23,6 +23,7 @@ use farsite_proto::{
 use farsite_semantic::SemanticOptions;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -106,6 +107,7 @@ impl SessionRegistry {
             session.id.clone(),
             serde_json::json!({
                 "session": session.id,
+                "owner": session.owner,
                 "chrome_tabs": session.chrome_tabs.len(),
                 "firefox_tabs": session.firefox_tabs.len(),
                 "webkit_tabs": session.webkit_tabs.len(),
@@ -124,6 +126,7 @@ pub struct DaemonState {
     started_at: Instant,
     last_activity: SyncMutex<Instant>,
     vault_lock: SyncMutex<()>,
+    draining: AtomicBool,
 }
 
 impl DaemonState {
@@ -138,6 +141,7 @@ impl DaemonState {
             started_at: now,
             last_activity: SyncMutex::new(now),
             vault_lock: SyncMutex::new(()),
+            draining: AtomicBool::new(false),
         }
     }
 
@@ -221,7 +225,12 @@ impl DaemonState {
         })
     }
 
-    fn get_session(&self, id: &str, create: bool) -> Result<Option<SessionSlot>, ActionDiagnostic> {
+    fn get_session(
+        &self,
+        id: &str,
+        create: bool,
+        owner: Option<String>,
+    ) -> Result<Option<SessionSlot>, ActionDiagnostic> {
         let mut registry = self.sessions.write().unwrap();
         if let Some(slot) = registry.sessions.get(id) {
             return Ok(Some(slot.clone()));
@@ -229,14 +238,24 @@ impl DaemonState {
         if !create {
             return Ok(None);
         }
+        if self.draining.load(Ordering::Acquire) {
+            return Err(diag_err(
+                DiagnosticCode::Detached,
+                "daemon is draining; refusing new sessions",
+            ));
+        }
         if registry.sessions.len() >= self.config.max_sessions {
             return Err(diag_err(
                 DiagnosticCode::BlockedByGuardrail,
                 format!("max_sessions limit ({}) reached", self.config.max_sessions),
             ));
         }
-        let session =
-            Session::new(id.to_owned()).map_err(|msg| diag_err(DiagnosticCode::Detached, msg))?;
+        let mut session = Session::new(id.to_owned()).map_err(|msg| {
+            crate::daemon_log::log_event("ERROR", &format!("session create failed: {msg}"));
+            diag_err(DiagnosticCode::Detached, msg)
+        })?;
+        session.owner = owner;
+        crate::daemon_log::log_event("INFO", &format!("session created: {}", session.id));
         registry.update_summary(&session);
         let slot = Arc::new(Mutex::new(session));
         registry.sessions.insert(id.to_owned(), slot.clone());
@@ -283,6 +302,7 @@ impl DaemonState {
             if now.saturating_duration_since(session.last_active) >= self.config.session_ttl
                 && self.remove_session(&id, &slot)
             {
+                crate::daemon_log::log_event("INFO", &format!("session reaped: {id}"));
                 close_tabs(&mut session).await;
                 reaped += 1;
             }
@@ -336,7 +356,7 @@ impl DaemonState {
     }
 
     async fn end_session(&self, id: &str, detach: bool) -> (bool, bool) {
-        let Some(slot) = self.get_session(id, false).ok().flatten() else {
+        let Some(slot) = self.get_session(id, false, None).ok().flatten() else {
             return (false, false);
         };
         let mut session = slot.lock().await;
@@ -370,6 +390,7 @@ impl DaemonState {
             }
         }
         self.reap_unused_hosts().await;
+        crate::daemon_log::log_event("INFO", &format!("session closed: {id}"));
         (true, external)
     }
 
@@ -378,6 +399,7 @@ impl DaemonState {
     }
 
     pub async fn shutdown(&self) {
+        crate::daemon_log::log_event("INFO", "daemon shutdown starting");
         for (id, _) in self.session_slots() {
             self.close_session(&id).await;
         }
@@ -392,6 +414,13 @@ impl DaemonState {
             .values()
             .cloned()
             .collect()
+    }
+
+    pub(crate) fn begin_drain(&self) {
+        let _registry = self.sessions.write().unwrap();
+        if !self.draining.swap(true, Ordering::AcqRel) {
+            crate::daemon_log::log_event("INFO", "daemon drain started");
+        }
     }
 
     pub fn status_json(&self) -> serde_json::Value {
@@ -428,6 +457,7 @@ impl DaemonState {
             "firefox_pids": firefox_pids,
             "webkit_running": self.webkit_host.try_lock().is_ok_and(|h| h.is_running()),
             "max_sessions": self.config.max_sessions,
+            "draining": self.draining.load(Ordering::Acquire),
             "max_tabs_per_session": self.config.max_tabs_per_session,
             "session_ttl_secs": self.config.session_ttl.as_secs(),
             "daemon_idle_timeout_secs": self.config.daemon_idle_timeout.map(|d| d.as_secs()),
@@ -481,7 +511,7 @@ impl DaemonState {
                 | IpcCommand::Vault { .. }
         );
         loop {
-            let slot = match self.get_session(&session_id, create) {
+            let slot = match self.get_session(&session_id, create, req.options.owner.clone()) {
                 Ok(Some(slot)) => slot,
                 Ok(None) => {
                     if let IpcCommand::Vault { ref op } = req.command {
@@ -533,6 +563,7 @@ impl DaemonState {
                 });
             }
             IpcCommand::DaemonStop => {
+                crate::daemon_log::log_event("INFO", "daemon stop requested");
                 self.shutdown().await;
                 return Some(IpcResponse::Text {
                     content: "farsite daemon stopped cleanly".into(),
@@ -544,8 +575,14 @@ impl DaemonState {
                 });
             }
             IpcCommand::DaemonDrain { .. } => {
+                self.begin_drain();
+                let active_sessions = self.session_count();
                 return Some(IpcResponse::Json {
-                    value: serde_json::json!({ "draining": true, "active_sessions": self.session_count() }),
+                    value: serde_json::json!({
+                        "draining": true,
+                        "drained": active_sessions == 0,
+                        "active_sessions": active_sessions,
+                    }),
                 });
             }
             IpcCommand::Doctor => {
@@ -554,8 +591,15 @@ impl DaemonState {
                 });
             }
             IpcCommand::SessionList { owner } => {
-                let _ = owner;
-                let sessions = self.session_list();
+                let sessions = self
+                    .session_list()
+                    .into_iter()
+                    .filter(|session| {
+                        owner
+                            .as_ref()
+                            .is_none_or(|owner| session["owner"].as_str() == Some(owner.as_str()))
+                    })
+                    .collect::<Vec<_>>();
                 return Some(IpcResponse::Json {
                     value: serde_json::json!({"count": sessions.len(), "sessions": sessions}),
                 });
@@ -1655,6 +1699,30 @@ fn diag_err(code: DiagnosticCode, message: impl Into<String>) -> ActionDiagnosti
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn requests_for_different_sessions_do_not_wait_on_one_session_lock() {
+        tokio::task::LocalSet::new().run_until(async {
+            let state = Arc::new(DaemonState::new(DaemonConfig::default()));
+            let held = state.get_session("slow", true, None).unwrap().unwrap().lock_owned().await;
+            let request = |id: &str| IpcRequest {
+                options: farsite_proto::RequestOptions { session: Some(id.into()), ..Default::default() },
+                command: IpcCommand::Net { op: farsite_proto::NetOp::RouteList },
+            };
+            let first_state = Arc::clone(&state);
+            let first = tokio::task::spawn_local(async move {
+                first_state.dispatch_request(request("slow")).await
+            });
+            tokio::task::yield_now().await;
+            let second = tokio::time::timeout(
+                Duration::from_secs(1),
+                state.dispatch_request(request("fast")),
+            ).await.unwrap();
+            assert!(matches!(second, IpcResponse::Json { .. }));
+            drop(held);
+            assert!(matches!(first.await.unwrap(), IpcResponse::Json { .. }));
+        }).await;
+    }
 
     #[test]
     fn declarative_upload_paths_resolve_without_consuming_reference_placeholders() {
