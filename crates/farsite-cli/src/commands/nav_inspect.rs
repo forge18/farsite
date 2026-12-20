@@ -198,6 +198,9 @@ pub struct FindArgs {
 
 #[derive(Debug, Args)]
 pub struct EmulateArgs {
+    /// Named device preset (e.g. `iPhone 15`, `Pixel 8`, `iPad Air`, `Desktop Safari`)
+    #[arg(long)]
+    pub device: Option<String>,
     #[arg(long)]
     pub viewport: Option<String>,
     #[arg(long)]
@@ -234,6 +237,29 @@ pub struct EmulateArgs {
     pub media: Option<String>,
     #[arg(long = "cpu-throttle")]
     pub cpu_throttle: Option<f32>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ExtensionSubcommand {
+    /// List loaded browser extension service workers and background pages
+    List,
+    /// Evaluate JavaScript inside a Chrome MV3 extension service worker / background page
+    Eval {
+        /// Expression to evaluate
+        expr: String,
+        /// Optional extension ID or target ID prefix (defaults to first extension target)
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Open a Chrome extension popup page (`chrome-extension://<id>/<path>`) in the active session
+    #[command(name = "open-popup")]
+    OpenPopup {
+        /// Extension ID (32-char Chrome extension ID)
+        extension_id: String,
+        /// Popup HTML path inside the extension (default `popup.html`)
+        #[arg(long)]
+        path: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

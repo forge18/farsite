@@ -133,6 +133,9 @@ pub(super) async fn dispatch_net_cmd(
                     .unwrap_or_else(|diagnostic| IpcResponse::Error { diagnostic }),
             )
         }
+        IpcCommand::Extension { .. } => Some(IpcResponse::Json {
+            value: json!({ "targets": [] }),
+        }),
         IpcCommand::WorkerEval { worker_id, expr } => {
             let result = match EngineTab::from_session(session, engine) {
                 Ok(tab) => tab.worker_eval(worker_id, expr).await,

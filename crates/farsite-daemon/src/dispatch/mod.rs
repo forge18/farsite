@@ -76,6 +76,7 @@ async fn dispatch_unified(
         | IpcCommand::Bidi { .. }
         | IpcCommand::Workers
         | IpcCommand::WorkerEval { .. }
+        | IpcCommand::Extension { .. }
         | IpcCommand::Env { .. }
         | IpcCommand::Cassette { .. } => net::dispatch_net_cmd(session, engine, req).await,
         IpcCommand::Map

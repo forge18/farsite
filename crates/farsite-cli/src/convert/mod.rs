@@ -536,6 +536,21 @@ impl Cli {
                 worker_id: worker_id.clone(),
                 expr: expr.clone(),
             },
+            Commands::Extension { op } => IpcCommand::Extension {
+                op: match op {
+                    ExtensionSubcommand::List => farsite_proto::ExtensionOp::List,
+                    ExtensionSubcommand::Eval { expr, target } => farsite_proto::ExtensionOp::Eval {
+                        target: target.clone(),
+                        expr: expr.clone(),
+                    },
+                    ExtensionSubcommand::OpenPopup { extension_id, path } => {
+                        farsite_proto::ExtensionOp::OpenPopup {
+                            extension_id: extension_id.clone(),
+                            path: path.clone(),
+                        }
+                    }
+                },
+            },
             Commands::Storage { scope, op } => net_assert::convert_storage(*scope, op)?,
             Commands::StorageState { op } => match op {
                 StorageStateSubcommand::Save { path, encrypt } => {
@@ -732,6 +747,14 @@ impl Cli {
             Commands::Har { path, scrub_pii } => IpcCommand::Har {
                 path: norm_path(path),
                 scrub_pii: *scrub_pii,
+            },
+            Commands::HarReplay(args) => IpcCommand::Net {
+                op: farsite_proto::NetOp::ReplayHar {
+                    path: norm_path(&args.path),
+                    ignore_params: args.ignore_params.clone(),
+                    scrub_pii: args.scrub_pii,
+                    strict: args.strict,
+                },
             },
             Commands::Clock { op } => net_assert::convert_clock(op)?,
             Commands::Ws { op } => net_assert::convert_ws(op, self.timeout),

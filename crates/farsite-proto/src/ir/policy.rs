@@ -120,6 +120,8 @@ pub struct ApiAction {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EmulateConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewport: Option<(u32, u32)>,
     #[serde(skip_serializing_if = "Option::is_none")]
