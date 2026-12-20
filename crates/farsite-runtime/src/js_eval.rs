@@ -101,23 +101,94 @@ pub fn build_browser_emulation_js(cfg: &EmulateConfig) -> String {
         let contrast_json = serde_json::to_string(contrast).unwrap_or_else(|_| "\"\"".into());
         let fc_json = serde_json::to_string(fc).unwrap_or_else(|_| "\"\"".into());
         let media_json = serde_json::to_string(media).unwrap_or_else(|_| "\"\"".into());
-        parts.push(format!(
-            "(function(){{\
-              const cs = {cs_json}; const rm = {rm}; const touch = {touch}; const contrast = {contrast_json}; const fc = {fc_json}; const media = {media_json};\
-              const orig = window.matchMedia ? window.matchMedia.bind(window) : null;\
-              window.matchMedia = function(q) {{\
-                const s = String(q || '').toLowerCase().trim();\
-                let matched = orig ? orig(q).matches : false;\
-                if (media && (s === 'print' || s === 'screen')) matched = s === media.toLowerCase();\
-                else if (cs && s.includes('prefers-color-scheme')) matched = s.includes(cs.toLowerCase());\
-                else if (s.includes('prefers-reduced-motion')) matched = rm ? s.includes('reduce') : s.includes('no-preference');\
-                else if (contrast && s.includes('prefers-contrast')) matched = s.includes(contrast.toLowerCase());\
-                else if (fc && s.includes('forced-colors')) matched = s.includes(fc.toLowerCase());\
-                else if (s.includes('pointer: coarse') || s.includes('hover: none')) matched = touch;\
-                return {{ matches: matched, media: q, addEventListener(){{}}, removeEventListener(){{}}, addListener(){{}}, removeListener(){{}} }};\
-              }};\
-            }})();"
-        ));
+        let settings_json = format!(
+            "{{\"colorScheme\":{cs_json},\"reducedMotion\":{rm},\"touch\":{touch},\"contrast\":{contrast_json},\"forcedColors\":{fc_json},\"media\":{media_json}}}"
+        );
+        let script = r#"(function() {
+          const state = globalThis.__farsiteMediaQueryState || {
+            nativeMatchMedia: window.matchMedia ? window.matchMedia.bind(window) : null,
+            queries: new Set(),
+          };
+          globalThis.__farsiteMediaQueryState = state;
+          state.settings = __FARSITE_MEDIA_SETTINGS__;
+          state.matches = function(query) {
+            const s = String(query || '').toLowerCase().trim();
+            const settings = state.settings;
+            let matched = state.nativeMatchMedia ? state.nativeMatchMedia(query).matches : false;
+            if (settings.media && (s === 'print' || s === 'screen')) matched = s === settings.media.toLowerCase();
+            else if (settings.colorScheme && s.includes('prefers-color-scheme')) matched = s.includes(settings.colorScheme.toLowerCase());
+            else if (s.includes('prefers-reduced-motion')) matched = settings.reducedMotion ? s.includes('reduce') : s.includes('no-preference');
+            else if (settings.contrast && s.includes('prefers-contrast')) matched = s.includes(settings.contrast.toLowerCase());
+            else if (settings.forcedColors && s.includes('forced-colors')) matched = s.includes(settings.forcedColors.toLowerCase());
+            else if (s.includes('pointer: coarse') || s.includes('hover: none')) matched = settings.touch;
+            return matched;
+          };
+          state.refresh = function() {
+            for (const ref of Array.from(state.queries)) {
+              const query = ref.deref();
+              if (!query) { state.queries.delete(ref); continue; }
+              const matches = state.matches(query.media);
+              if (matches === query.matches) continue;
+              query.matches = matches;
+              const event = { type: 'change', matches, media: query.media, target: query, currentTarget: query };
+              for (const [listener, captures] of Array.from(query._listeners)) {
+                for (const [capture, record] of Array.from(captures)) {
+                  if (record.signal && record.signal.aborted) {
+                    query.removeEventListener('change', listener, capture);
+                    continue;
+                  }
+                  if (record.once) query.removeEventListener('change', listener, capture);
+                  try {
+                    if (typeof listener === 'function') listener.call(query, event);
+                    else listener.handleEvent.call(listener, event);
+                  } catch (_) {}
+                }
+              }
+              try { if (typeof query.onchange === 'function') query.onchange.call(query, event); } catch (_) {}
+            }
+          };
+          window.matchMedia = function(query) {
+            const media = String(query || '');
+            const mql = {
+              media,
+              matches: state.matches(media),
+              onchange: null,
+              _listeners: new Map(),
+              addEventListener(type, listener, options) {
+                if (String(type).toLowerCase() !== 'change' || !listener) return;
+                const capture = typeof options === 'boolean' ? options : Boolean(options && options.capture);
+                const once = Boolean(options && typeof options === 'object' && options.once);
+                const signal = options && typeof options === 'object' ? options.signal : null;
+                if (signal && signal.aborted) return;
+                let captures = this._listeners.get(listener);
+                if (!captures) { captures = new Map(); this._listeners.set(listener, captures); }
+                if (captures.has(capture)) return;
+                const record = { capture, once, signal, abort: null };
+                captures.set(capture, record);
+                if (signal) {
+                  record.abort = () => this.removeEventListener('change', listener, capture);
+                  signal.addEventListener('abort', record.abort, { once: true });
+                }
+              },
+              removeEventListener(type, listener, options) {
+                if (String(type).toLowerCase() !== 'change') return;
+                const capture = typeof options === 'boolean' ? options : Boolean(options && options.capture);
+                const captures = this._listeners.get(listener);
+                const record = captures && captures.get(capture);
+                if (!record) return;
+                captures.delete(capture);
+                if (!captures.size) this._listeners.delete(listener);
+                if (record.signal && record.abort) record.signal.removeEventListener('abort', record.abort);
+              },
+              addListener(listener) { this.addEventListener('change', listener); },
+              removeListener(listener) { this.removeEventListener('change', listener); },
+            };
+            state.queries.add(new WeakRef(mql));
+            return mql;
+          };
+          state.refresh();
+        })();"#;
+        parts.push(script.replace("__FARSITE_MEDIA_SETTINGS__", &settings_json));
     }
     if cfg.clear_permissions || !cfg.grant_permissions.is_empty() {
         let perms = if cfg.clear_permissions {

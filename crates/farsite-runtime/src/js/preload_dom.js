@@ -318,55 +318,92 @@
 
   if (typeof origAdd === "function") {
     EventTarget.prototype.addEventListener = function (type, listener, options) {
-      const result = origAdd.call(this, type, listener, options);
+      let capture;
+      let once;
+      let signal;
       try {
-        if (listener && !options?.signal?.aborted) {
-          let types = listenerMap.get(this);
-          if (!types) {
-            types = new Map();
-            listenerMap.set(this, types);
-          }
-          const key = String(type);
-          if (!types.has(key)) types.set(key, new Map());
-          const listeners = types.get(key);
-          if (!listeners.has(listener)) listeners.set(listener, new Set());
-          listeners.get(listener).add(listenerCapture(options));
-          const captures = listenerCapture(options);
-          if (options && typeof options === "object" && options.once) {
-            const wrapped = function (...args) {
-              try { origRemove.call(this, type, listener, options); } catch (_) {}
-              const current = listenerMap.get(this)?.get(String(type))?.get(listener);
-              if (current) { current.delete(captures); if (!current.size) listenerMap.get(this).get(String(type)).delete(listener); }
-              return typeof listener === "function" ? listener.apply(this, args) : listener.handleEvent.apply(listener, args);
-            };
-            origRemove.call(this, type, listener, options);
-            origAdd.call(this, type, wrapped, options);
-            listeners.get(listener).delete(captures);
-            listeners.get(wrapped).add(captures);
-          }
-          if (options?.signal) options.signal.addEventListener("abort", () => {
-            const current = listenerMap.get(this)?.get(String(type))?.get(listener);
-            if (current) { current.delete(listenerCapture(options)); if (!current.size) listenerMap.get(this).get(String(type)).delete(listener); }
-          }, { once: true });
+        capture = listenerCapture(options);
+        once = typeof options === "object" && options !== null && Boolean(options.once);
+        signal = typeof options === "object" && options !== null ? options.signal : null;
+      } catch (_) {
+        return origAdd.call(this, type, listener, options);
+      }
+      const key = String(type);
+      const types = listenerMap.get(this);
+      const listeners = types && types.get(key);
+      const captures = listeners && listeners.get(listener);
+      const existing = captures && captures.get(capture);
+      if (existing) return origAdd.call(this, type, existing.actual, options);
+
+      const target = this;
+      const validListener = typeof listener === "function" ||
+        (listener && typeof listener === "object");
+      if (!listener || !validListener) return origAdd.call(target, type, listener, options);
+      if (signal?.aborted) return origAdd.call(target, type, listener, options);
+
+      let record;
+      const actual = once ? function (...args) {
+        cleanupListener(target, key, listener, capture, record);
+        return typeof listener === "function"
+          ? listener.apply(this, args)
+          : typeof listener.handleEvent === "function" ? listener.handleEvent.apply(listener, args) : undefined;
+      } : listener;
+      const result = origAdd.call(target, type, actual, options);
+      try {
+        let targetTypes = listenerMap.get(target);
+        if (!targetTypes) {
+          targetTypes = new Map();
+          listenerMap.set(target, targetTypes);
+        }
+        let targetListeners = targetTypes.get(key);
+        if (!targetListeners) {
+          targetListeners = new Map();
+          targetTypes.set(key, targetListeners);
+        }
+        let targetCaptures = targetListeners.get(listener);
+        if (!targetCaptures) {
+          targetCaptures = new Map();
+          targetListeners.set(listener, targetCaptures);
+        }
+        record = { actual, signal, abort: null };
+        targetCaptures.set(capture, record);
+        if (signal) {
+          record.abort = () => {
+            try { origRemove.call(target, type, actual, capture); } catch (_) {}
+            cleanupListener(target, key, listener, capture, record);
+          };
+          origAdd.call(signal, "abort", record.abort, { once: true });
         }
       } catch (_) {}
       return result;
     };
   }
+
+  function cleanupListener(target, type, listener, capture, record) {
+    const types = listenerMap.get(target);
+    const listeners = types && types.get(type);
+    const captures = listeners && listeners.get(listener);
+    if (!captures || captures.get(capture) !== record) return;
+    captures.delete(capture);
+    if (!captures.size) listeners.delete(listener);
+    if (!listeners.size) types.delete(type);
+    if (record.signal && record.abort) {
+      try { origRemove.call(record.signal, "abort", record.abort); } catch (_) {}
+    }
+  }
+
   if (typeof origRemove === "function") {
     EventTarget.prototype.removeEventListener = function (type, listener, options) {
-      const result = origRemove.call(this, type, listener, options);
+      let capture;
       try {
-        const types = listenerMap.get(this);
-        const key = String(type);
-        const listeners = types && types.get(key);
-        const captures = listeners && listeners.get(listener);
-        if (captures) {
-          captures.delete(listenerCapture(options));
-          if (!captures.size) listeners.delete(listener);
-          if (!listeners.size) types.delete(key);
-        }
-      } catch (_) {}
+        capture = listenerCapture(options);
+      } catch (_) {
+        return origRemove.call(this, type, listener, options);
+      }
+      const key = String(type);
+      const record = listenerMap.get(this)?.get(key)?.get(listener)?.get(capture);
+      const result = origRemove.call(this, type, record ? record.actual : listener, options);
+      if (record) cleanupListener(this, key, listener, capture, record);
       return result;
     };
   }
@@ -1549,6 +1586,12 @@
   const sceneInstanceRefs = [];
   const sceneInstances = new WeakSet();
   const threeRenderStates = new WeakMap();
+  const webgpuTelemetry = {
+    supported: Boolean(globalThis.navigator?.gpu), context_count: 0, adapter_requests: 0,
+    devices: 0, lost_devices: 0, last_loss: null,
+  };
+  const trackedGpuDevices = new WeakSet();
+  const hookedGpuPrototypes = new WeakSet();
   let sceneFrame = null;
 
   function rememberSceneRef(refs, value) {
@@ -1564,8 +1607,45 @@
       record = { kind, calls: 0, frame: null, frameCalls: 0, elements: 0, bounds: null, viewport: null };
       sceneCanvasRecords.set(canvas, record);
       rememberSceneRef(sceneCanvasRefs, canvas);
+      if (kind === "webgpu") webgpuTelemetry.context_count++;
     }
     return record;
+  }
+
+  function trackGpuDevice(device) {
+    if (!device || (typeof device !== "object" && typeof device !== "function") || trackedGpuDevices.has(device)) return;
+    trackedGpuDevices.add(device);
+    webgpuTelemetry.devices++;
+    try {
+      device.lost.then(info => {
+        webgpuTelemetry.lost_devices++;
+        webgpuTelemetry.last_loss = {
+          reason: String(info?.reason || "unknown"),
+          message: String(info?.message || ""),
+        };
+      }, () => {});
+    } catch (_) {}
+  }
+
+  function hookGpuAdapter(adapter) {
+    const proto = adapter && Object.getPrototypeOf(adapter);
+    if (!proto || hookedGpuPrototypes.has(proto)) return;
+    hookedGpuPrototypes.add(proto);
+    wrapSceneMethod(proto, "requestDevice", (_adapter, _args, result) => {
+      if (result && typeof result.then === "function") {
+        result.then(trackGpuDevice, () => {});
+      }
+    });
+  }
+
+  const gpu = globalThis.navigator?.gpu;
+  const gpuProto = gpu && Object.getPrototypeOf(gpu);
+  if (gpuProto && !hookedGpuPrototypes.has(gpuProto)) {
+    hookedGpuPrototypes.add(gpuProto);
+    wrapSceneMethod(gpuProto, "requestAdapter", (_gpu, _args, result) => {
+      webgpuTelemetry.adapter_requests++;
+      if (result && typeof result.then === "function") result.then(hookGpuAdapter, () => {});
+    });
   }
 
   function sceneRect(points) {
@@ -1735,7 +1815,8 @@
   wrapSceneMethod(globalThis.HTMLCanvasElement?.prototype, "getContext", (canvas, args, ctx) => {
     if (!ctx) return;
     const kind = String(args[0]).toLowerCase();
-    if (["2d", "webgl", "webgl2", "experimental-webgl"].includes(kind)) {
+    if (["2d", "webgl", "webgl2", "experimental-webgl", "webgpu"].includes(kind)) {
+      if (kind === "webgpu") webgpuTelemetry.supported = true;
       canvasRecord(ctx, kind === "experimental-webgl" ? "webgl" : kind);
       for (const [name, constructors] of sceneNamespaces) hookSceneNamespace(globalThis[name], constructors);
     }
@@ -2357,43 +2438,55 @@
   };
 
   // Core Web Vitals observer (LCP, CLS, INP, FCP, TTFB) shared across Chrome, Firefox, WebKit.
-  const vitalsState = { lcp_ms: null, cls: 0, inp_ms: null, fcp_ms: null };
+  const vitalsState = {
+    lcp_ms: null, cls: 0, cls_session_start: null, cls_last_shift: null, cls_session_value: 0,
+    inp_ms: null, fcp_ms: null, supported: { lcp: false, cls: false, inp: false, fcp: false },
+  };
   if (typeof PerformanceObserver === "function") {
-    try {
-      new PerformanceObserver((list) => {
+    const supportedTypes = PerformanceObserver.supportedEntryTypes;
+    const observeVital = (metric, type, callback, options) => {
+      if (Array.isArray(supportedTypes) && !supportedTypes.includes(type)) return;
+      try {
+        new PerformanceObserver(callback).observe(options);
+        vitalsState.supported[metric] = true;
+      } catch (_) {}
+    };
+    observeVital("lcp", "largest-contentful-paint", (list) => {
         for (const e of list.getEntries()) {
           const t = e.renderTime || e.loadTime || e.startTime;
           if (typeof t === "number" && t >= 0) vitalsState.lcp_ms = t;
         }
-      }).observe({ type: "largest-contentful-paint", buffered: true });
-    } catch (_) {}
-    try {
-      new PerformanceObserver((list) => {
+      }, { type: "largest-contentful-paint", buffered: true });
+    observeVital("cls", "layout-shift", (list) => {
         for (const e of list.getEntries()) {
           if (!e.hadRecentInput && typeof e.value === "number") {
-            vitalsState.cls += e.value;
+            const startTime = Number(e.startTime) || 0;
+            if (vitalsState.cls_session_start === null ||
+                startTime - vitalsState.cls_last_shift >= 1000 ||
+                startTime - vitalsState.cls_session_start >= 5000) {
+              vitalsState.cls_session_start = startTime;
+              vitalsState.cls_session_value = 0;
+            }
+            vitalsState.cls_session_value += e.value;
+            vitalsState.cls_last_shift = startTime;
+            vitalsState.cls = Math.max(vitalsState.cls, vitalsState.cls_session_value);
           }
         }
-      }).observe({ type: "layout-shift", buffered: true });
-    } catch (_) {}
-    try {
-      new PerformanceObserver((list) => {
+      }, { type: "layout-shift", buffered: true });
+    observeVital("inp", "event", (list) => {
         for (const e of list.getEntries()) {
           if (typeof e.duration === "number") {
             vitalsState.inp_ms = vitalsState.inp_ms === null ? e.duration : Math.max(vitalsState.inp_ms, e.duration);
           }
         }
-      }).observe({ type: "event", buffered: true, durationThreshold: 16 });
-    } catch (_) {}
-    try {
-      new PerformanceObserver((list) => {
+      }, { type: "event", buffered: true, durationThreshold: 16 });
+    observeVital("fcp", "paint", (list) => {
         for (const e of list.getEntries()) {
           if (e.name === "first-contentful-paint" && typeof e.startTime === "number") {
             vitalsState.fcp_ms = e.startTime;
           }
         }
-      }).observe({ type: "paint", buffered: true });
-    } catch (_) {}
+      }, { type: "paint", buffered: true });
   }
   globalThis.__farsiteVitals = function () {
     let ttfb = null;
@@ -2422,6 +2515,7 @@
       ttfb_ms: ttfb,
       dom_content_loaded_ms: dcl,
       load_ms: load,
+      supported: vitalsState.supported,
     });
   };
 
@@ -2512,6 +2606,17 @@
   };
 
   // Unified web canvas/WebGL/SVG scene introspection (`farsite scene`).
+  function sceneWebGpuTelemetry() {
+    return {
+      supported: webgpuTelemetry.supported,
+      context_count: webgpuTelemetry.context_count,
+      adapter_requests: webgpuTelemetry.adapter_requests,
+      devices: webgpuTelemetry.devices,
+      lost_devices: webgpuTelemetry.lost_devices,
+      last_loss: webgpuTelemetry.last_loss,
+    };
+  }
+
   function safeSceneData(v) {
     if (v === undefined || v === null) return null;
     if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return v;
@@ -3011,21 +3116,23 @@
     const maxNodes = Math.max(1, Math.min(200, Number(limit) || 64));
     const targetEl = targetLocalId ? byId.get(Number(targetLocalId))?.deref() : null;
     if (targetLocalId && (!targetEl || !targetEl.isConnected)) {
-      return JSON.stringify({ adapter: "none", count: 0, nodes: [] });
+      return JSON.stringify({ adapter: "none", count: 0, nodes: [], webgpu: sceneWebGpuTelemetry() });
     }
     if (typeof globalThis.__farsiteScene === "function") {
       try {
         const res = globalThis.__farsiteScene(targetEl || null);
         if (res && Array.isArray(res.nodes)) {
-          return JSON.stringify({ adapter: res.engine || res.adapter || "custom", count: res.nodes.length, nodes: res.nodes.slice(0, maxNodes) });
+          return JSON.stringify({ adapter: res.engine || res.adapter || "custom", count: res.nodes.length,
+            nodes: res.nodes.slice(0, maxNodes), webgpu: sceneWebGpuTelemetry() });
         }
       } catch (e) {
-        return JSON.stringify({ adapter: "custom", error: String(e), count: 0, nodes: [] });
+        return JSON.stringify({ adapter: "custom", error: String(e), count: 0, nodes: [], webgpu: sceneWebGpuTelemetry() });
       }
     }
     const canvases = sceneCanvasList(targetEl);
     const telemetry = sceneTelemetry(canvases);
     const sources = discoverSceneSources(canvases, targetEl);
+    const adapterErrors = [];
     for (const adapter of ["custom", "phaser", "threejs", "pixijs", "babylonjs", "konva", "fabric"]) {
       const nodes = [];
       for (const source of sources.filter(s => s.adapter === adapter)) {
@@ -3036,7 +3143,8 @@
           switch (adapter) {
             case "custom":
               return JSON.stringify({ adapter: source.value.adapter || source.value.engine, count: source.value.nodes.length,
-                nodes: source.value.nodes.slice(0, maxNodes), telemetry: telemetry.slice(0, maxNodes) });
+                nodes: source.value.nodes.slice(0, maxNodes), telemetry: telemetry.slice(0, maxNodes),
+                webgpu: sceneWebGpuTelemetry() });
             case "phaser": found = inspectPhaser(source.value, source.canvas, remaining); break;
             case "threejs": found = inspectThree(source, remaining); break;
             case "pixijs": found = inspectPixi(source.value, source.canvas, remaining); break;
@@ -3045,15 +3153,19 @@
             case "fabric": found = inspectFabric(source.value, source.canvas, remaining); break;
           }
           nodes.push(...found);
-        } catch (_) {}
+        } catch (error) {
+          adapterErrors.push({ adapter, error: String(error) });
+        }
       }
-      if (nodes.length > 0) return JSON.stringify({ adapter, count: nodes.length, nodes, telemetry: telemetry.slice(0, maxNodes) });
+      if (nodes.length > 0) return JSON.stringify({ adapter, count: nodes.length, nodes,
+        telemetry: telemetry.slice(0, maxNodes), errors: adapterErrors, webgpu: sceneWebGpuTelemetry() });
     }
 
     if (telemetry.length) {
       const kind = telemetry[0].kind;
       const adapter = telemetry.every(node => node.kind === kind) ? (kind === "2d" ? "canvas2d" : kind) : "canvas";
-      return JSON.stringify({ adapter, count: telemetry.length, nodes: telemetry.slice(0, maxNodes) });
+      return JSON.stringify({ adapter, count: telemetry.length, nodes: telemetry.slice(0, maxNodes),
+        errors: adapterErrors, webgpu: sceneWebGpuTelemetry() });
     }
 
     // D3 / SVG chart primitive + `__data__` auto-adapter
@@ -3068,33 +3180,55 @@
         for (const el of items) {
           if (nodes.length >= maxNodes) break;
           const r = el.getBoundingClientRect();
-          if (!r || r.width <= 0 || r.height <= 0) continue;
+          if (!r) continue;
+          let left = r.left, top = r.top, width = r.width, height = r.height;
+          let strokeBounds = false;
+          const tag = el.tagName.toLowerCase();
+          if ((tag === "line" || tag === "path") && (width <= 0 || height <= 0)) {
+            let strokeStyle;
+            try { strokeStyle = getComputedStyle(el); } catch (_) {}
+            const strokeWidth = Number.parseFloat(strokeStyle?.strokeWidth || el.getAttribute("stroke-width") || "0");
+            if (strokeWidth > 0 && strokeStyle?.stroke !== "none") {
+              if (width <= 0) { left -= strokeWidth / 2; width = strokeWidth; }
+              if (height <= 0) { top -= strokeWidth / 2; height = strokeWidth; }
+              strokeBounds = true;
+            }
+          }
+          if (width <= 0 || height <= 0) continue;
           const datum = "__data__" in el ? safeSceneData(el.__data__) : null;
           if (datum !== null) hasD3 = true;
           const titleEl = el.querySelector && el.querySelector(":scope > title");
           const label =
             el.getAttribute("aria-label") ||
             (titleEl ? titleEl.textContent.trim() : "") ||
-            (el.tagName.toLowerCase() === "text" ? (el.textContent || "").trim() : "") ||
+            (tag === "text" ? (el.textContent || "").trim() : "") ||
             el.getAttribute("id") ||
             el.getAttribute("class") ||
             el.tagName.toLowerCase();
           nodes.push({
             id: ensureId(el),
             name: label || el.tagName.toLowerCase(),
-            kind: el.tagName.toLowerCase(),
-            rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
+            kind: tag,
+            rect: { x: Math.round(left), y: Math.round(top),
+              width: strokeBounds ? Math.max(1, Math.round(width)) : Math.round(width),
+              height: strokeBounds ? Math.max(1, Math.round(height)) : Math.round(height) },
             interactive: Boolean(datum !== null || el.getAttribute("role") || getListeners(el).length > 0),
             data: datum,
           });
         }
       }
       if (nodes.length > 0) {
-        return JSON.stringify({ adapter: hasD3 ? "d3-svg" : "svg", count: nodes.length, nodes });
+        return JSON.stringify({ adapter: hasD3 ? "d3-svg" : "svg", count: nodes.length, nodes,
+          errors: adapterErrors, webgpu: sceneWebGpuTelemetry() });
       }
     }
 
-    return JSON.stringify({ adapter: "none", count: 0, nodes: [] });
+    if (adapterErrors.length) {
+      return JSON.stringify({ adapter: adapterErrors[0].adapter, error: adapterErrors[0].error,
+        errors: adapterErrors, count: 0, nodes: [], webgpu: sceneWebGpuTelemetry() });
+    }
+
+    return JSON.stringify({ adapter: "none", count: 0, nodes: [], webgpu: sceneWebGpuTelemetry() });
   };
 
   // HTML media uses the same weak local element IDs as DOM snapshots.
