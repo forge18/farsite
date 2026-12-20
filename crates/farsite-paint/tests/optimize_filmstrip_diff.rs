@@ -156,7 +156,7 @@ fn annotated_shot_stamps_bounding_boxes_and_ref_badges() {
     let mut annotated = baseline.clone();
     annotate_frame(&mut annotated, &targets);
     assert_ne!(baseline.rgba, annotated.rgba);
-    assert!(annotated.rgba.chunks_exact(4).any(|p| p == [37, 99, 235, 255]));
-    assert!(annotated.rgba.chunks_exact(4).any(|p| p == [220, 38, 38, 255]));
+    assert!(annotated.rgba.as_chunks::<4>().0.iter().any(|p| p == &[37, 99, 235, 255]));
+    assert!(annotated.rgba.as_chunks::<4>().0.iter().any(|p| p == &[220, 38, 38, 255]));
     assert!(encode_png(&annotated).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
 }
