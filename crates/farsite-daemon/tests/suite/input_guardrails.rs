@@ -129,7 +129,6 @@ async fn dry_run_and_confirm_writes_gate_destructive_actions() {
         .await
     else { panic!("expected Zoom"); };
     let delete_ref = zoom.nodes.iter().find(|n| n.name.as_deref() == Some("Delete Workspace")).unwrap().r#ref;
-
     // 1. `--confirm-writes` blocks DELETE submit before touching backend.
     let IpcResponse::Error { diagnostic } = state
         .handle_request(session_req(
