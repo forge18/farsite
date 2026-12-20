@@ -1,12 +1,14 @@
-//! W3C WebDriver pointer/keyboard input actions, uploads, and scrolling for WebKit.
+//! WebKit pointer and keyboard input, uploads, and scrolling.
 
 use super::{WebKitTab, diag_err, wd_key_value};
 use crate::transport::WebKitError;
 use farsite_proto::{
-    ActionDiagnostic, ActionOp, DiagnosticCode, MouseOp, Rect, RegionId, RegionKind,
-    RegionSummary, SemanticDiff, SnapshotRef,
+    ActionDiagnostic, ActionOp, DiagnosticCode, MouseOp, Rect, RegionId, RegionKind, RegionSummary,
+    SemanticDiff, SnapshotRef, TouchOp,
 };
-use farsite_semantic::{SemanticOptions, compute_diff_from_snapshot, validate_target_in_snapshot};
+use farsite_semantic::{
+    SemanticOptions, compute_diff_from_snapshot, validate_action_target_in_snapshot,
+};
 use serde_json::json;
 use std::time::Duration;
 
@@ -18,10 +20,30 @@ impl WebKitTab {
         _settle_timeout: Duration,
         sem_opts: SemanticOptions,
     ) -> Result<SemanticDiff, ActionDiagnostic> {
-        let node = validate_target_in_snapshot(&self.snapshot, target)?;
+        if let Some(page) = &self.page
+            && page.state.lock().unwrap().epoch != self.snapshot.doc_epoch
+        {
+            return Err(diag_err(
+                DiagnosticCode::StaleRef,
+                format!("ref {target} belongs to an earlier WebKit document"),
+            ));
+        }
+        let node = validate_action_target_in_snapshot(&self.snapshot, target, action)?;
         let before_graph = self.graph.clone();
         let before_url = self.url.clone();
         let nid = node.id;
+        let (frame, local) = farsite_runtime::split_frame_node_id(nid);
+        let offset = self
+            .snapshot
+            .frames
+            .iter()
+            .find(|f| f.frame_id == frame)
+            .map(|f| (f.offset_x, f.offset_y))
+            .unwrap_or_default();
+        if let Some(page) = &self.page {
+            page.state.lock().unwrap().last_dialog = None;
+        }
+        *self.last_dialog.lock().unwrap() = None;
         let rect = node.rect.unwrap_or(Rect {
             x: 10.0,
             y: 10.0,
@@ -32,9 +54,9 @@ impl WebKitTab {
         let mut cy = (rect.y + rect.height * 0.5).round() as i32;
         let mut base_x = rect.x;
         let mut base_y = rect.y;
-        if matches!(
+        let pointer_action = matches!(
             action,
-            ActionOp::Click
+            ActionOp::Click { .. }
                 | ActionOp::ClickAt { .. }
                 | ActionOp::Tap
                 | ActionOp::DoubleClick
@@ -42,21 +64,106 @@ impl WebKitTab {
                 | ActionOp::Hover
                 | ActionOp::DragTo { .. }
                 | ActionOp::Swipe { .. }
-        ) && let Ok(raw_loc) = self.eval(&farsite_runtime::locate_node_js(nid)).await
-            && let Ok(loc) = serde_json::from_str::<serde_json::Value>(&raw_loc)
-            && let (Some(lx), Some(ly)) = (loc["x"].as_f64(), loc["y"].as_f64())
-        {
-            cx = lx.round() as i32;
-            cy = ly.round() as i32;
-            base_x = loc["left"].as_f64().unwrap_or(rect.x as f64) as f32;
-            base_y = loc["top"].as_f64().unwrap_or(rect.y as f64) as f32;
+                | ActionOp::Check
+                | ActionOp::Uncheck
+        );
+        if pointer_action {
+            let location = self
+                .eval_node(nid, &farsite_runtime::locate_node_js(local))
+                .await
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+            if let Some(loc) = location
+                && let (Some(lx), Some(ly)) = (loc["x"].as_f64(), loc["y"].as_f64())
+            {
+                cx = (lx + f64::from(offset.0)).round() as i32;
+                cy = (ly + f64::from(offset.1)).round() as i32;
+                base_x = loc["left"]
+                    .as_f64()
+                    .map(|v| v as f32 + offset.0)
+                    .unwrap_or(rect.x);
+                base_y = loc["top"]
+                    .as_f64()
+                    .map(|v| v as f32 + offset.1)
+                    .unwrap_or(rect.y);
+            } else if self.page.is_some() {
+                return Err(diag_err(
+                    DiagnosticCode::Detached,
+                    format!("ref {target} no longer has a live layout rectangle"),
+                ));
+            }
+            let forced = matches!(
+                action,
+                ActionOp::Click { force: true, .. } | ActionOp::ClickAt { force: true, .. }
+            );
+            if self.page.is_some() && !forced {
+                let (x, y) = match action {
+                    ActionOp::ClickAt { x, y, .. } => {
+                        (base_x + *x - offset.0, base_y + *y - offset.1)
+                    }
+                    _ => (cx as f32 - offset.0, cy as f32 - offset.1),
+                };
+                let hit=self.eval_node(nid,&format!("(()=>{{const e=globalThis.__farsiteNodeById({local});if(!e||!e.isConnected)return false;const roots=[];for(let r=e.getRootNode();r.host;r=r.host.getRootNode())roots.unshift(r);let hit=document.elementFromPoint({x},{y});for(const r of roots){{if(hit!==r.host)return false;hit=r.elementFromPoint({x},{y});}}return hit===e||e.contains(hit);}})()")).await;
+                if !hit.is_ok_and(|value| value == "true") {
+                    return Err(diag_err(
+                        DiagnosticCode::Occluded,
+                        format!("ref {target} is no longer the hit target"),
+                    ));
+                }
+            }
         }
 
+        if matches!(
+            action,
+            ActionOp::Click { trial: true, .. } | ActionOp::ClickAt { trial: true, .. }
+        ) {
+            return Ok(compute_diff_from_snapshot(
+                &self.snapshot,
+                &before_graph,
+                &self.graph,
+                &before_url,
+            ));
+        }
         let res: Result<(), WebKitError> = match action {
-            ActionOp::Click | ActionOp::Tap => self.wd_click_element(nid, cx, cy).await,
-            ActionOp::ClickAt { x, y } => {
-                self.wd_click((base_x + *x).round() as i32, (base_y + *y).round() as i32, 0, 1)
-                    .await
+            ActionOp::Click {
+                button,
+                click_count,
+                modifiers,
+                ..
+            } => {
+                self.mouse(&MouseOp::Click {
+                    x: cx as f32,
+                    y: cy as f32,
+                    button: button.clone().unwrap_or_else(|| "left".into()),
+                    click_count: click_count.unwrap_or(1),
+                    modifiers: modifiers.clone(),
+                })
+                .await
+            }
+            ActionOp::Tap if self.page.is_none() => self.wd_click(cx, cy, 0, 1).await,
+            ActionOp::Tap => self
+                .touch(&TouchOp::Tap {
+                    x: cx as f32,
+                    y: cy as f32,
+                })
+                .await
+                .map(|_| ()),
+            ActionOp::ClickAt {
+                x,
+                y,
+                button,
+                click_count,
+                modifiers,
+                ..
+            } => {
+                self.mouse(&MouseOp::Click {
+                    x: base_x + *x,
+                    y: base_y + *y,
+                    button: button.clone().unwrap_or_else(|| "left".into()),
+                    click_count: click_count.unwrap_or(1),
+                    modifiers: modifiers.clone(),
+                })
+                .await
             }
             ActionOp::DoubleClick => self.wd_click(cx, cy, 0, 2).await,
             ActionOp::RightClick => self.wd_click(cx, cy, 2, 1).await,
@@ -67,45 +174,42 @@ impl WebKitTab {
                 })
                 .await
             }
-            ActionOp::Focus => self
-                .eval(&format!("(globalThis.__farsiteNodeById({nid})||{{focus(){{}}}}).focus()"))
-                .await
-                .map(|_| ()),
-            ActionOp::Blur => self
-                .eval(&format!("(globalThis.__farsiteNodeById({nid})||{{blur(){{}}}}).blur()"))
-                .await
-                .map(|_| ()),
-            ActionOp::Check => self
-                .eval(&format!(
-                    "(() => {{ const el = globalThis.__farsiteNodeById({nid}); if (el && !el.checked) el.click(); }})()"
-                ))
-                .await
-                .map(|_| ()),
-            ActionOp::Uncheck => self
-                .eval(&format!(
-                    "(() => {{ const el = globalThis.__farsiteNodeById({nid}); if (el && el.checked) el.click(); }})()"
-                ))
-                .await
-                .map(|_| ()),
-            ActionOp::Type { text, clear } => {
-                let enc = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
-                self.eval(&format!(
-                    "(() => {{ const el = globalThis.__farsiteNodeById({nid}); if (!el) return false; el.focus(); el.value = {clear} ? {enc} : String(el.value || '') + {enc}; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()"
-                ))
+            ActionOp::Focus | ActionOp::Blur => {
+                let verb = if matches!(action, ActionOp::Focus) {
+                    "focus"
+                } else {
+                    "blur"
+                };
+                self.eval_node(
+                    nid,
+                    &format!("globalThis.__farsiteNodeById({local}).{verb}()"),
+                )
                 .await
                 .map(|_| ())
             }
+            ActionOp::Check | ActionOp::Uncheck => {
+                let expected = matches!(action, ActionOp::Check);
+                match self
+                    .eval_node(
+                        nid,
+                        &format!("String(globalThis.__farsiteNodeById({local}).checked)"),
+                    )
+                    .await
+                {
+                    Ok(value) if value == expected.to_string() => Ok(()),
+                    Ok(_) => self.wd_click(cx, cy, 0, 1).await,
+                    Err(e) => Err(e),
+                }
+            }
+            ActionOp::Type { text, clear } => self.type_node(nid, local, text, *clear).await,
             ActionOp::Press { key } => self.press_key(key).await,
             ActionOp::KeyDown { key } => self.key_event("keyDown", key).await,
             ActionOp::KeyUp { key } => self.key_event("keyUp", key).await,
             ActionOp::Select { value } => {
-                let enc = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
-                self.eval(&format!(
-                    "(() => {{ const el = globalThis.__farsiteNodeById({nid}); if (!el) return false; el.value = {enc}; el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()"
-                ))
-                .await
-                .map(|_| ())
+                self.select_values(nid, local, std::slice::from_ref(value))
+                    .await
             }
+            ActionOp::SelectMultiple { values } => self.select_values(nid, local, values).await,
             ActionOp::Scroll { dx, dy } => self.scroll_page(*dx, *dy).await,
             ActionOp::Drag {
                 from_x,
@@ -143,15 +247,18 @@ impl WebKitTab {
             ActionOp::UploadFiles { paths } => self.upload_files(nid, paths).await,
         };
         let mut dialog_msg = self.handle_pending_alert().await;
-        if let Err(e) = res
-            && dialog_msg.is_none()
-        {
+        if let Err(e) = res {
             return Err(diag_err(DiagnosticCode::Detached, e.to_string()));
         }
-        if dialog_msg.is_none()
+        if self.page.is_some() {
+            self.wait_for_navigation(None)
+                .await
+                .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+            dialog_msg = self.handle_pending_alert().await;
+        } else if dialog_msg.is_none()
             && matches!(
                 action,
-                ActionOp::Click
+                ActionOp::Click { .. }
                     | ActionOp::ClickAt { .. }
                     | ActionOp::Tap
                     | ActionOp::DoubleClick
@@ -159,7 +266,8 @@ impl WebKitTab {
             )
         {
             tokio::time::sleep(Duration::from_millis(60)).await;
-            let deadline = tokio::time::Instant::now() + _settle_timeout.min(Duration::from_secs(8));
+            let deadline =
+                tokio::time::Instant::now() + _settle_timeout.min(Duration::from_secs(8));
             while tokio::time::Instant::now() < deadline {
                 if let Some(m) = self.handle_pending_alert().await {
                     dialog_msg = Some(m);
@@ -199,7 +307,60 @@ impl WebKitTab {
         Ok(diff)
     }
 
+    async fn type_node(
+        &mut self,
+        nid: u64,
+        local: u64,
+        text: &str,
+        clear: bool,
+    ) -> Result<(), WebKitError> {
+        self.eval_node(
+            nid,
+            &format!("globalThis.__farsiteNodeById({local}).focus()"),
+        )
+        .await?;
+        if clear {
+            // Select the editable text through DOM selection, then use native keyboard input.
+            self.eval_node(nid,&format!("(()=>{{const el=globalThis.__farsiteNodeById({local}); if(el.isContentEditable){{const r=document.createRange();r.selectNodeContents(el);const s=getSelection();s.removeAllRanges();s.addRange(r);}}else if(el.select)el.select();}})()")).await?;
+            if self.page.is_none() || text.is_empty() {
+                self.press_key("Backspace").await?;
+            }
+        }
+        self.type_focused(text).await
+    }
+
+    async fn select_values(
+        &mut self,
+        nid: u64,
+        local: u64,
+        values: &[String],
+    ) -> Result<(), WebKitError> {
+        let values = json!(values);
+        self.eval_node(nid,&format!("(()=>{{const el=globalThis.__farsiteNodeById({local});for(const o of el.options)o.selected={values}.includes(o.value);el.dispatchEvent(new Event('input',{{bubbles:true}}));el.dispatchEvent(new Event('change',{{bubbles:true}}));}})()")).await?;
+        Ok(())
+    }
+
     async fn upload_files(&mut self, nid: u64, paths: &[String]) -> Result<(), WebKitError> {
+        let (frame, local) = farsite_runtime::split_frame_node_id(nid);
+        if let Some(page) = &self.page {
+            let context = if frame == 0 {
+                None
+            } else {
+                Some(self.frame_context(frame).await?)
+            };
+            let obj = page
+                .evaluate(
+                    &format!("globalThis.__farsiteNodeById({local})"),
+                    context,
+                    false,
+                )
+                .await?;
+            let target = page.state.lock().unwrap().target.clone();
+            let object = obj["objectId"]
+                .as_str()
+                .ok_or_else(|| crate::pipe::transport("file input detached"))?;
+            return page.set_files(&target, object, paths).await;
+        }
         use base64::Engine as _;
         let mut files_meta = Vec::with_capacity(paths.len());
         for p in paths {
@@ -207,86 +368,34 @@ impl WebKitTab {
             let name = norm
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("file.bin")
-                .to_string();
-            let bytes = std::fs::read(&norm).unwrap_or_default();
+                .unwrap_or("file.bin");
+            let bytes =
+                std::fs::read(&norm).map_err(|e| crate::pipe::transport(format!("{p}: {e}")))?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
             files_meta.push(json!({ "name": name, "b64": b64 }));
         }
-        let meta_json = serde_json::to_string(&files_meta).unwrap_or_else(|_| "[]".into());
-        let _ = self
-            .eval(&format!(
-                "(() => {{ const el = globalThis.__farsiteNodeById({nid}); if (!el) return false; const dt = new DataTransfer(); for (const f of {meta_json}) {{ const raw = atob(f.b64); const u8 = new Uint8Array(raw.length); for (let i = 0; i < raw.length; i++) u8[i] = raw.charCodeAt(i); dt.items.add(new File([u8], f.name)); }} el.files = dt.files; el.dispatchEvent(new Event('change', {{ bubbles: true }})); return true; }})()"
-            ))
-            .await?;
+        let meta_json = json!(files_meta);
+        self.eval_node(nid,&format!(
+            "(() => {{ const el = globalThis.__farsiteNodeById({local}); const dt = new DataTransfer(); for (const f of {meta_json}) {{ const raw = atob(f.b64); const u8 = new Uint8Array(raw.length); for (let i = 0; i < raw.length; i++) u8[i] = raw.charCodeAt(i); dt.items.add(new File([u8], f.name)); }} el.files = dt.files; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }})()"
+        )).await?;
         Ok(())
     }
 
-    async fn wd_click_element(&self, nid: u64, cx: i32, cy: i32) -> Result<(), WebKitError> {
-        if let Ok(val) = self
-            .execute_sync(&format!(
-                "const el = globalThis.__farsiteNodeById ? globalThis.__farsiteNodeById({nid}) : null; \
-                 if (el) {{ \
-                   globalThis.__farsiteNavToken = 1; \
-                   globalThis.__farsiteNavPending = false; \
-                   globalThis.__farsiteWkClicked = false; \
-                   const __h = () => {{ globalThis.__farsiteWkClicked = true; }}; \
-                   const __sub = (e) => {{ if (!e.defaultPrevented) globalThis.__farsiteNavPending = true; }}; \
-                   const __clk = (e) => {{ \
-                     if (e.defaultPrevented) return; \
-                     const a = el.closest ? el.closest('a[href]') : null; \
-                     if (a) {{ const hr = a.getAttribute('href') || ''; if (hr && !hr.startsWith('#') && !hr.startsWith('javascript:')) globalThis.__farsiteNavPending = true; }} \
-                   }}; \
-                   el.addEventListener('click', __h, {{ capture: true, once: true }}); \
-                   document.addEventListener('submit', __sub, {{ once: true }}); \
-                   el.addEventListener('click', __clk, {{ once: true }}); \
-                   globalThis.__farsiteWkClickCleanup = () => {{ el.removeEventListener('click', __h, {{ capture: true }}); }}; \
-                 }} \
-                 return el;"
-            ))
-            .await
-            && let Some(elem_id) = val
-                .get("element-6066-11e4-a52e-4f735466cecf")
-                .or_else(|| val.get("ELEMENT"))
-                .and_then(|v| v.as_str())
-        {
-            let click_res = self
-                .client
-                .post(&self.session_id, &format!("/element/{elem_id}/click"), json!({}))
-                .await;
-            let not_interactable = matches!(
-                &click_res,
-                Err(WebKitError::Protocol { error, .. })
-                    if error.contains("not interactable") || error.contains("intercepted")
-            );
-            if !not_interactable {
-                click_res?;
-            }
-            // On macOS background sessions, safaridriver's NSEvent click can return 200 OK while
-            // macOS silently drops the event without dispatching `click`; on Linux WebKitGTK,
-            // inline image-wrapping anchors can return `element not interactable`. Verify whether
-            // the native click fired; if not, dispatch DOM `el.click()`.
-            let fired = self
-                .execute_sync(
-                    "if (globalThis.__farsiteWkClickCleanup) { try { globalThis.__farsiteWkClickCleanup(); } catch (_) {} } \
-                     return Boolean(globalThis.__farsiteWkClicked);",
+    async fn wd_click(&self, x: i32, y: i32, button: u8, count: u8) -> Result<(), WebKitError> {
+        if self.page.is_some() {
+            return self
+                .native_click(
+                    x,
+                    y,
+                    ["left", "middle", "right"]
+                        .get(button as usize)
+                        .copied()
+                        .unwrap_or("left"),
+                    count,
+                    &[],
                 )
                 .await;
-            if not_interactable || matches!(fired, Ok(serde_json::Value::Bool(false))) {
-                let _ = self
-                    .execute_sync(&format!(
-                        "const el = globalThis.__farsiteNodeById ? globalThis.__farsiteNodeById({nid}) : null; \
-                         if (el && typeof el.click === 'function') {{ el.click(); return true; }} \
-                         return false;"
-                    ))
-                    .await;
-            }
-            return Ok(());
         }
-        self.wd_click(cx, cy, 0, 1).await
-    }
-
-    async fn wd_click(&self, x: i32, y: i32, button: u8, count: u8) -> Result<(), WebKitError> {
         let mut seq = vec![json!({
             "type": "pointerMove",
             "origin": "viewport",
@@ -317,6 +426,29 @@ impl WebKitTab {
     }
 
     async fn wd_drag(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> Result<(), WebKitError> {
+        if self.page.is_some() {
+            self.mouse(&MouseOp::Move {
+                x: x0 as f32,
+                y: y0 as f32,
+            })
+            .await?;
+            self.mouse(&MouseOp::Down {
+                button: "left".into(),
+            })
+            .await?;
+            let result = self
+                .mouse(&MouseOp::Move {
+                    x: x1 as f32,
+                    y: y1 as f32,
+                })
+                .await;
+            let release = self
+                .mouse(&MouseOp::Up {
+                    button: "left".into(),
+                })
+                .await;
+            return result.and(release);
+        }
         let _ = self
             .client
             .post(
@@ -341,6 +473,9 @@ impl WebKitTab {
     }
 
     pub async fn mouse(&self, op: &MouseOp) -> Result<(), WebKitError> {
+        if self.page.is_some() {
+            return self.native_mouse(op).await;
+        }
         let btn_code = |b: &str| match b.to_ascii_lowercase().as_str() {
             "right" => 2,
             "middle" => 1,
@@ -365,6 +500,37 @@ impl WebKitTab {
                 "parameters": { "pointerType": "mouse" },
                 "actions": [{ "type": "pointerUp", "button": btn_code(button) }]
             }]),
+            MouseOp::Click {
+                x,
+                y,
+                button,
+                click_count,
+                modifiers,
+            } => {
+                let mut keys = Vec::new();
+                for key in modifiers {
+                    keys.push(json!({"type":"keyDown","value":wd_key_value(key)}));
+                }
+                let mut pointer = vec![
+                    json!({"type":"pointerMove","origin":"viewport","x":x.round() as i32,"y":y.round() as i32,"duration":0}),
+                ];
+                for _ in 0..*click_count {
+                    pointer.push(json!({"type":"pointerDown","button":btn_code(button)}));
+                    pointer.push(json!({"type":"pointerUp","button":btn_code(button)}));
+                }
+                let mut actions = vec![
+                    json!({"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":pointer}),
+                ];
+                if !keys.is_empty() {
+                    actions.push(json!({"type":"key","id":"kbd","actions":keys}));
+                }
+                json!(actions)
+            }
+            MouseOp::DoubleClick { x, y, button } => {
+                return self
+                    .wd_click(x.round() as i32, y.round() as i32, btn_code(button), 2)
+                    .await;
+            }
             MouseOp::Wheel { dx, dy } => json!([{
                 "type": "wheel",
                 "id": "wheel",
@@ -379,6 +545,10 @@ impl WebKitTab {
     }
 
     pub async fn press_key(&self, key: &str) -> Result<(), WebKitError> {
+        if self.page.is_some() {
+            self.key_event("keyDown", key).await?;
+            return self.key_event("keyUp", key).await;
+        }
         let val = wd_key_value(key);
         let _ = self
             .client
@@ -401,6 +571,9 @@ impl WebKitTab {
     }
 
     pub async fn key_event(&self, kind: &str, key: &str) -> Result<(), WebKitError> {
+        if self.page.is_some() {
+            return self.native_key(kind, key).await;
+        }
         let val = wd_key_value(key);
         let _ = self
             .client
@@ -420,6 +593,10 @@ impl WebKitTab {
     }
 
     pub async fn type_focused(&self, text: &str) -> Result<(), WebKitError> {
+        if let Some(page) = &self.page {
+            page.target("Page.insertText", json!({"text":text})).await?;
+            return Ok(());
+        }
         let mut acts = Vec::new();
         for ch in text.chars() {
             let s = ch.to_string();
@@ -444,9 +621,10 @@ impl WebKitTab {
 
     pub async fn scroll_into_view(&mut self, target: SnapshotRef) -> Result<(), WebKitError> {
         let nid = target.node_id;
+        let (_, local) = farsite_runtime::split_frame_node_id(nid);
         let _ = self
-            .eval(&format!(
-                "(() => {{ const el = globalThis.__farsiteNodeById && globalThis.__farsiteNodeById({nid}); if (el && el.scrollIntoView) el.scrollIntoView({{ block: 'center' }}); return Boolean(el); }})()"
+            .eval_node(nid,&format!(
+                "(() => {{ const el = globalThis.__farsiteNodeById && globalThis.__farsiteNodeById({local}); if (el && el.scrollIntoView) el.scrollIntoView({{ block: 'center' }}); return Boolean(el); }})()"
             ))
             .await?;
         Ok(())

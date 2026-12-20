@@ -1,11 +1,28 @@
-//! Pure-Rust W3C WebDriver backend for real WebKit / Safari (`--engine webkit`).
-//! Speaks standard W3C WebDriver HTTP JSON directly to `safaridriver` (macOS),
-//! `WebKitWebDriver` (Linux/Windows), or any remote WebDriver URL (`--connect`).
+//! Pure-Rust WebKit inspector-pipe backend with an explicit W3C WebDriver fallback.
 
+#[cfg_attr(
+    not(unix),
+    allow(
+        dead_code,
+        reason = "Windows uses the explicitly selected WebDriver fallback"
+    )
+)]
+mod inspector;
 pub mod launcher;
+#[cfg_attr(
+    not(unix),
+    allow(
+        dead_code,
+        reason = "Windows uses the explicitly selected WebDriver fallback"
+    )
+)]
+mod pipe;
 pub mod session;
 pub mod transport;
 
-pub use launcher::{WebKitLaunchOptions, WebKitProcess, find_webkit_driver};
+pub use launcher::{
+    WebKitLaunchOptions, WebKitProcess, find_webkit_binary, find_webkit_driver,
+    install_webkit_binary,
+};
 pub use session::{WebKitCheckpoint, WebKitNetworkEntry, WebKitStorageState, WebKitTab};
 pub use transport::{WebDriverClient, WebKitError};
