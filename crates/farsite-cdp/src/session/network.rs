@@ -1,8 +1,8 @@
 //! CDP networking, cookies, storage, emulation, coverage, screenshots, PDF, and WebAuthn.
 
-use super::{CdpNetworkEntry, ChromeStorageState, ChromeTab, diag_err};
+use super::{CdpDownload, CdpNetworkEntry, ChromeTab, diag_err};
 use crate::snapshot::split_frame_node_id;
-use crate::transport::{CdpConnection, CdpError};
+use crate::transport::{CdpConnection, CdpError, DownloadDirectory};
 use base64::Engine as _;
 use farsite_net::MockRule;
 use farsite_paint::{RenderedFrame, decode_image_to_frame};
@@ -175,6 +175,23 @@ impl ChromeTab {
         Ok(res["cookies"].as_array().cloned().unwrap_or_default())
     }
 
+    pub async fn cookies_for_url(&self, url: &str) -> Result<Vec<(String, String)>, CdpError> {
+        let res = self
+            .raw_cdp("Network.getCookies", json!({"urls": [url]}))
+            .await?;
+        Ok(res["cookies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|cookie| {
+                Some((
+                    cookie["name"].as_str()?.to_owned(),
+                    cookie["value"].as_str()?.to_owned(),
+                ))
+            })
+            .collect())
+    }
+
     pub async fn clear_cookies(&self) -> Result<(), CdpError> {
         let _ = self
             .cdp
@@ -212,9 +229,9 @@ impl ChromeTab {
             let hist = self.shared.network_history.lock().await;
             hist.iter()
                 .find(|e| e.id == id)
-                .map(|e| e.request_id.clone())
+                .map(|e| (e.session_id.clone(), e.request_id.clone()))
         };
-        let Some(request_id) = req_id else {
+        let Some((session_id, request_id)) = req_id else {
             return Err(CdpError::Protocol {
                 code: -1,
                 message: format!("request id {id} not found"),
@@ -223,7 +240,7 @@ impl ChromeTab {
         let res = self
             .cdp
             .send(
-                Some(&self.session_id),
+                Some(&session_id),
                 "Network.getResponseBody",
                 json!({ "requestId": request_id }),
             )
@@ -247,9 +264,11 @@ impl ChromeTab {
         name: &str,
         value: &str,
         partition_key: &str,
+        has_cross_site_ancestor: bool,
     ) -> Result<(), CdpError> {
         let url = self.last_snapshot.url.clone();
-        self.cdp
+        let result = self
+            .cdp
             .send(
                 Some(&self.session_id),
                 "Network.setCookie",
@@ -261,11 +280,17 @@ impl ChromeTab {
                     "sameSite": "None",
                     "partitionKey": {
                         "topLevelSite": partition_key,
-                        "hasCrossSiteAncestor": false
+                        "hasCrossSiteAncestor": has_cross_site_ancestor
                     }
                 }),
             )
             .await?;
+        if result["success"].as_bool() == Some(false) {
+            return Err(CdpError::Protocol {
+                code: -1,
+                message: "Network.setCookie rejected partitioned cookie".into(),
+            });
+        }
         Ok(())
     }
 
@@ -640,6 +665,14 @@ impl ChromeTab {
         Ok(())
     }
 
+    pub async fn set_strict_unmatched_abort(&self, enabled: bool) -> Result<(), CdpError> {
+        self.shared.interceptor.lock().await.strict_unmatched_abort = enabled;
+        if enabled {
+            self.ensure_fetch_enabled(false).await?;
+        }
+        Ok(())
+    }
+
     pub async fn add_mock(&self, rule: MockRule) -> Result<(), CdpError> {
         let needs_resp = rule.stage == InterceptStage::Response;
         self.shared.interceptor.lock().await.add_rule(rule);
@@ -952,6 +985,9 @@ impl ChromeTab {
             for child in children {
                 enable_fetch_for_session(&self.cdp, &child.session_id, need_resp).await?;
             }
+            for worker in self.list_workers().await {
+                enable_fetch_for_session(&self.cdp, &worker.session_id, need_resp).await?;
+            }
             *enabled = true;
             *resp_enabled = need_resp;
         }
@@ -1050,50 +1086,6 @@ impl ChromeTab {
             })
     }
 
-    pub async fn export_storage_state(&self) -> Result<ChromeStorageState, CdpError> {
-        let cookies = self.get_cookies().await.unwrap_or_default();
-
-        let storage_json = self
-            .cdp
-            .send(
-                Some(&self.session_id),
-                "Runtime.evaluate",
-                json!({
-                    "expression": "JSON.stringify({ origin: location.origin, local: Object.assign({}, localStorage), session: Object.assign({}, sessionStorage) })",
-                    "returnByValue": true
-                }),
-            )
-            .await
-            .ok()
-            .and_then(|v| v["result"]["value"].as_str().map(ToString::to_string))
-            .unwrap_or_else(|| "{}".into());
-
-        let parsed: Value = serde_json::from_str(&storage_json).unwrap_or_else(|_| json!({}));
-        let local_storage = parsed["local"]
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let session_storage = parsed["session"]
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(ChromeStorageState {
-            origin: parsed["origin"].as_str().unwrap_or("").to_string(),
-            cookies,
-            local_storage,
-            session_storage,
-        })
-    }
-
     pub async fn diagnostics(&self) -> Value {
         let diag_str = self
             .cdp
@@ -1119,6 +1111,18 @@ impl ChromeTab {
             .filter(|e| e.failed || e.status >= 400)
             .map(|e| json!({ "id": e.id, "url": e.url, "status": e.status }))
             .collect();
+        if !val.is_object() {
+            val = json!({});
+        }
+        for (key, entries) in [
+            ("console", self.shared.worker_console.lock().await.clone()),
+            ("js_errors", self.shared.worker_errors.lock().await.clone()),
+        ] {
+            if !val[key].is_array() {
+                val[key] = json!([]);
+            }
+            val[key].as_array_mut().unwrap().extend(entries);
+        }
         val["failed_requests"] = Value::Array(failed);
         val
     }
@@ -1146,11 +1150,38 @@ impl ChromeTab {
     }
 
     pub async fn har_json(&self) -> Value {
-        let entries: Vec<farsite_runtime::HarNetEntry> = self
-            .network_history()
-            .await
-            .into_iter()
-            .map(|e| farsite_runtime::HarNetEntry {
+        self.export_har().await
+    }
+
+    pub async fn export_har(&self) -> Value {
+        const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+        let mut entries = Vec::new();
+        for e in self.network_history().await {
+            let mut body_text = None;
+            let mut body_base64 = None;
+            if e.completed
+                && let Ok(res) = self
+                    .cdp
+                    .send(
+                        Some(&e.session_id),
+                        "Network.getResponseBody",
+                        json!({"requestId": e.request_id}),
+                    )
+                    .await
+                && let Some(body) = res["body"].as_str()
+            {
+                if res["base64Encoded"].as_bool() == Some(true) {
+                    if body.len() <= MAX_BODY_BYTES.div_ceil(3) * 4
+                        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(body)
+                        && bytes.len() <= MAX_BODY_BYTES
+                    {
+                        body_base64 = Some(body.to_owned());
+                    }
+                } else if body.len() <= MAX_BODY_BYTES {
+                    body_text = Some(body.to_owned());
+                }
+            }
+            entries.push(farsite_runtime::HarNetEntry {
                 method: e.method,
                 url: e.url,
                 status: e.status,
@@ -1158,10 +1189,64 @@ impl ChromeTab {
                 mime_type: e.mime_type,
                 request_headers: redact_headers(&e.request_headers),
                 response_headers: redact_headers(&e.response_headers),
-                body_text: None,
+                body_text,
+                body_base64,
                 duration_ms: None,
-            })
-            .collect();
+            });
+        }
         farsite_runtime::build_har_json("farsite-cdp", &entries)
+    }
+
+    pub(super) async fn enable_downloads(&mut self) -> Result<(), CdpError> {
+        let dir = DownloadDirectory::create()?;
+        let context_dir = self
+            .cdp
+            .context_download_directory(&self.browser_context_id, &dir)
+            .await?;
+        *self.shared.download_dir.lock().await = Some(dir.0.clone());
+        *self.shared.context_download_dir.lock().await = Some(context_dir.0.clone());
+        self.download_dir = Some(dir);
+        self.context_download_dir = Some(context_dir);
+        Ok(())
+    }
+
+    pub(super) async fn cancel_pending_downloads(&self) {
+        let pending = std::mem::take(&mut *self.shared.pending_downloads.lock().await);
+        for (guid, _) in pending {
+            let mut params = json!({"guid": guid});
+            if !self.browser_context_id.is_empty() {
+                params["browserContextId"] = json!(self.browser_context_id);
+            }
+            let _ = self
+                .cdp
+                .send_with_timeout(
+                    None,
+                    "Browser.cancelDownload",
+                    params,
+                    std::time::Duration::from_secs(2),
+                )
+                .await;
+        }
+    }
+
+    pub(super) async fn cleanup_download_files(&mut self) {
+        if let Some(dir) = self.context_download_dir.take() {
+            for guid in self.shared.download_guids.lock().await.iter() {
+                let _ = std::fs::remove_file(dir.0.join(guid));
+                let _ = std::fs::remove_file(dir.0.join(format!("{guid}.crdownload")));
+            }
+            drop(self.download_dir.take());
+            if !self.owns_context {
+                self.cdp.release_context_download_directory(&self.browser_context_id, dir).await;
+            }
+        }
+    }
+
+    pub async fn list_downloads(&self) -> Vec<CdpDownload> {
+        self.shared.downloads.lock().await.clone()
+    }
+
+    pub async fn drain_downloads(&self) -> Vec<CdpDownload> {
+        std::mem::take(&mut *self.shared.downloads.lock().await)
     }
 }

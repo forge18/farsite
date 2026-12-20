@@ -1,11 +1,13 @@
 //! CDP background event watcher for dialogs, OOPIF child frames, popups, and Fetch/Network.
 
-use super::{CdpNetworkEntry, SharedTabState, network::enable_fetch_for_session};
+use super::{
+    CdpDownload, CdpNetworkEntry, CdpWorker, SharedTabState, network::enable_fetch_for_session,
+};
 use crate::snapshot::{ChildFrameSession, PRELOAD_SCRIPT, ensure_preload_installed};
 use crate::transport::{CdpConnection, CdpEvent};
 use base64::Engine as _;
 use farsite_net::RouteInterceptor;
-use farsite_proto::{DialogAction, InterceptAction};
+use farsite_proto::{DialogAction, InterceptAction, InterceptStage};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -25,9 +27,21 @@ pub(super) fn spawn_event_watcher(
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             };
-            if ev.method == "Target.targetCreated" {
+            if ev.method.starts_with("Browser.download") {
+                handle_download_event(&shared, &ev).await;
+                continue;
+            }
+            if matches!(
+                ev.method.as_str(),
+                "Target.targetCreated" | "Target.targetInfoChanged"
+            ) {
                 let info = &ev.params["targetInfo"];
-                if info["type"].as_str() == Some("page")
+                if info["type"].as_str() == Some("shared_worker") {
+                    attach_shared_worker(&cdp, &shared, info).await;
+                    continue;
+                }
+                if ev.method == "Target.targetCreated"
+                    && info["type"].as_str() == Some("page")
                     && info["openerId"].as_str() == Some(shared.target_id.as_str())
                     && let Some(tid) = info["targetId"].as_str()
                 {
@@ -45,6 +59,12 @@ pub(super) fn spawn_event_watcher(
                         .lock()
                         .await
                         .retain(|c| c.session_id != child_sid);
+                    shared
+                        .workers
+                        .lock()
+                        .await
+                        .retain(|w| w.session_id != child_sid);
+                    super::storage::detach_restore_scripts(&shared, child_sid).await;
                     shared
                         .in_flight
                         .lock()
@@ -64,7 +84,15 @@ pub(super) fn spawn_event_watcher(
                     .await
                     .iter()
                     .any(|c| &c.session_id == sid);
-            if !is_main && !is_child {
+            let is_worker = !is_main
+                && !is_child
+                && shared
+                    .workers
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|w| &w.session_id == sid);
+            if !is_main && !is_child && !is_worker {
                 continue;
             }
 
@@ -76,7 +104,12 @@ pub(super) fn spawn_event_watcher(
                         .as_str()
                         .unwrap_or("")
                         .to_string();
-                    if !child_sid.is_empty() && target_type == "iframe" {
+                    if !child_sid.is_empty() && matches!(target_type, "worker" | "shared_worker") {
+                        track_worker(&cdp, &shared, child_sid, &ev.params["targetInfo"]).await;
+                    } else if !child_sid.is_empty() && target_type == "iframe" {
+                        if let Some(id) = ev.params["targetInfo"]["targetId"].as_str() {
+                            shared.frame_ids.lock().await.insert(id.to_owned());
+                        }
                         let fidx = shared.next_frame_idx.fetch_add(1, Ordering::SeqCst);
                         shared.child_frames.lock().await.push(ChildFrameSession {
                             frame_idx: fidx,
@@ -139,8 +172,59 @@ pub(super) fn spawn_event_watcher(
                                 )
                                 .await;
                             let _ = ensure_preload_installed(&cdp_c, &child_sid).await;
+                            super::storage::install_child_restore_scripts(
+                                &cdp_c, &state, &child_sid,
+                            )
+                            .await;
                         });
                     }
+                }
+                "Page.frameAttached" | "Page.frameNavigated" => {
+                    if is_main
+                        && ev.method == "Page.frameNavigated"
+                        && ev.params["frame"].get("parentId").is_none()
+                        && let Some(url) = ev.params["frame"]["url"].as_str()
+                    {
+                        *shared.worker_origin.lock().await = farsite_runtime::url_origin(url);
+                    }
+                    if let Some(id) = ev.params["frameId"]
+                        .as_str()
+                        .or_else(|| ev.params["frame"]["id"].as_str())
+                    {
+                        shared.frame_ids.lock().await.insert(id.to_owned());
+                    }
+                }
+                "Page.frameDetached" => {
+                    if let Some(id) = ev.params["frameId"].as_str() {
+                        shared.frame_ids.lock().await.remove(id);
+                    }
+                }
+                "Runtime.consoleAPICalled" if is_worker => {
+                    let level = ev.params["type"].as_str().unwrap_or("log");
+                    let message = ev.params["args"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|arg| match arg.get("value") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(value) => value.to_string(),
+                            None => arg["description"].as_str().unwrap_or("").to_owned(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    push_log(
+                        &mut *shared.worker_console.lock().await,
+                        json!({"level": if level == "warning" { "warn" } else {level}, "message": message}),
+                        200,
+                    );
+                }
+                "Runtime.exceptionThrown" if is_worker => {
+                    let details = &ev.params["exceptionDetails"];
+                    let message = details["exception"]["description"]
+                        .as_str()
+                        .or_else(|| details["text"].as_str())
+                        .unwrap_or("worker exception");
+                    push_log(&mut *shared.worker_errors.lock().await, json!(message), 100);
                 }
                 "Network.requestWillBeSent" => {
                     let req_id = ev.params["requestId"].as_str().unwrap_or("").to_string();
@@ -170,6 +254,8 @@ pub(super) fn spawn_event_watcher(
                     hist.push(CdpNetworkEntry {
                         id,
                         request_id: req_id,
+                        session_id: sid.clone(),
+                        completed: false,
                         method,
                         url,
                         status: 0,
@@ -194,7 +280,11 @@ pub(super) fn spawn_event_watcher(
                         .map(ToString::to_string);
                     let resp_headers = extract_headers_map(&ev.params["response"]["headers"]);
                     let mut hist = shared.network_history.lock().await;
-                    if let Some(entry) = hist.iter_mut().rev().find(|e| e.request_id == req_id) {
+                    if let Some(entry) = hist
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.request_id == req_id && e.session_id == *sid)
+                    {
                         entry.status = status;
                         entry.http_version = proto;
                         entry.mime_type = mime;
@@ -211,6 +301,16 @@ pub(super) fn spawn_event_watcher(
                         .lock()
                         .unwrap()
                         .remove(&(sid.clone(), req_id.to_string()));
+                    if let Some(entry) = shared
+                        .network_history
+                        .lock()
+                        .await
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.request_id == req_id && e.session_id == *sid)
+                    {
+                        entry.completed = true;
+                    }
                 }
                 "Network.loadingFailed" => {
                     let req_id = ev.params["requestId"].as_str().unwrap_or("");
@@ -220,8 +320,14 @@ pub(super) fn spawn_event_watcher(
                         .unwrap()
                         .remove(&(sid.clone(), req_id.to_string()));
                     let mut hist = shared.network_history.lock().await;
-                    if let Some(entry) = hist.iter_mut().rev().find(|e| e.request_id == req_id) {
+                    if let Some(entry) = hist
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.request_id == req_id && e.session_id == *sid)
+                    {
                         entry.failed = true;
+                        entry.status = 0;
+                        entry.completed = false;
                     }
                 }
                 "Page.fileChooserOpened" => {
@@ -260,215 +366,7 @@ pub(super) fn spawn_event_watcher(
                     });
                 }
                 "Fetch.requestPaused" => {
-                    let fetch_req_id = ev.params["requestId"].as_str().unwrap_or("").to_string();
-                    let method = ev.params["request"]["method"]
-                        .as_str()
-                        .unwrap_or("GET")
-                        .to_string();
-                    let url = ev.params["request"]["url"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string();
-                    let is_response_stage = ev.params.get("responseStatusCode").is_some();
-                    let orig_status = ev.params["responseStatusCode"].as_u64().unwrap_or(200) as u16;
-                    let orig_resp_headers = ev.params["responseHeaders"].as_array().cloned().unwrap_or_default();
-
-                    if is_response_stage {
-                        let matched_resp = shared
-                            .interceptor
-                            .lock()
-                            .await
-                            .match_response(&method, &url, None);
-                        let cdp_c = cdp.clone();
-                        let sid_c = sid.clone();
-                        tokio::spawn(async move {
-                            if let Some(rule) = matched_resp {
-                                if rule.delay_ms > 0 {
-                                    tokio::time::sleep(Duration::from_millis(rule.delay_ms)).await;
-                                }
-                                let body_res = cdp_c
-                                    .send(
-                                        Some(&sid_c),
-                                        "Fetch.getResponseBody",
-                                        json!({ "requestId": fetch_req_id }),
-                                    )
-                                    .await
-                                    .unwrap_or_else(|_| json!({}));
-                                let raw_body = body_res["body"].as_str().unwrap_or("");
-                                let body_bytes = if body_res["base64Encoded"].as_bool() == Some(true) {
-                                    base64::engine::general_purpose::STANDARD
-                                        .decode(raw_body)
-                                        .unwrap_or_default()
-                                } else {
-                                    raw_body.as_bytes().to_vec()
-                                };
-                                let orig_pairs: Vec<(String, String)> = orig_resp_headers
-                                    .into_iter()
-                                    .map(|h| {
-                                        (
-                                            h["name"].as_str().unwrap_or("").to_string(),
-                                            h["value"].as_str().unwrap_or("").to_string(),
-                                        )
-                                    })
-                                    .collect();
-                                let mutated = RouteInterceptor::apply_response_mutation(
-                                    &rule,
-                                    orig_status,
-                                    orig_pairs,
-                                    body_bytes,
-                                );
-                                let hdrs: Vec<Value> = mutated
-                                    .headers
-                                    .into_iter()
-                                    .map(|(k, v)| json!({ "name": k, "value": v }))
-                                    .collect();
-                                let b64 = base64::engine::general_purpose::STANDARD.encode(&mutated.body);
-                                let _ = cdp_c
-                                    .send(
-                                        Some(&sid_c),
-                                        "Fetch.fulfillRequest",
-                                        json!({
-                                            "requestId": fetch_req_id,
-                                            "responseCode": mutated.status,
-                                            "responseHeaders": hdrs,
-                                            "body": b64
-                                        }),
-                                    )
-                                    .await;
-                            } else {
-                                let _ = cdp_c
-                                    .send(
-                                        Some(&sid_c),
-                                        "Fetch.continueResponse",
-                                        json!({ "requestId": fetch_req_id }),
-                                    )
-                                    .await;
-                            }
-                        });
-                        continue;
-                    }
-
-                    let policy_err = shared.http_policy.lock().await.check(&method, &url).err();
-                    let scoped_auth = {
-                        let auth = shared.scoped_auth_header.lock().await.clone();
-                        let auth_orig = shared.auth_origin.lock().await.clone();
-                        auth.filter(|_| {
-                            !auth_orig.is_empty()
-                                && farsite_runtime::url_origin(&url).eq_ignore_ascii_case(&auth_orig)
-                        })
-                    };
-                    let req_hdrs_orig = extract_headers_map(&ev.params["request"]["headers"]);
-                    let matched_mock = if policy_err.is_none() {
-                        shared
-                            .interceptor
-                            .lock()
-                            .await
-                            .match_request(&method, &url)
-                    } else {
-                        None
-                    };
-
-                    let cdp_c = cdp.clone();
-                    let sid_c = sid.clone();
-                    tokio::spawn(async move {
-                        if policy_err.is_some() {
-                            let _ = cdp_c
-                                .send(
-                                    Some(&sid_c),
-                                    "Fetch.failRequest",
-                                    json!({
-                                        "requestId": fetch_req_id,
-                                        "errorReason": "BlockedByClient"
-                                    }),
-                                )
-                                .await;
-                        } else if let Some(mock) = matched_mock {
-                            if mock.delay_ms > 0 {
-                                tokio::time::sleep(Duration::from_millis(mock.delay_ms)).await;
-                            }
-                            match mock.action {
-                                InterceptAction::Abort => {
-                                    let _ = cdp_c
-                                        .send(
-                                            Some(&sid_c),
-                                            "Fetch.failRequest",
-                                            json!({
-                                                "requestId": fetch_req_id,
-                                                "errorReason": "Aborted"
-                                            }),
-                                        )
-                                        .await;
-                                }
-                                InterceptAction::Continue => {
-                                    let mut params = json!({ "requestId": fetch_req_id });
-                                    let mut merged = req_hdrs_orig;
-                                    if let Some(ref auth) = scoped_auth
-                                        && !merged
-                                            .iter()
-                                            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                                    {
-                                        merged.push(("Authorization".into(), auth.clone()));
-                                    }
-                                    for (k, v) in &mock.extra_headers {
-                                        merged.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
-                                        merged.push((k.clone(), v.clone()));
-                                    }
-                                    if !mock.extra_headers.is_empty() || scoped_auth.is_some() {
-                                        let hdrs: Vec<Value> = merged
-                                            .iter()
-                                            .map(|(k, v)| json!({ "name": k, "value": v }))
-                                            .collect();
-                                        params["headers"] = Value::Array(hdrs);
-                                    }
-                                    let _ = cdp_c
-                                        .send(Some(&sid_c), "Fetch.continueRequest", params)
-                                        .await;
-                                }
-                                InterceptAction::Fulfill => {
-                                    let b64 = base64::engine::general_purpose::STANDARD
-                                        .encode(&mock.body);
-                                    let mut hdrs = vec![
-                                        json!({ "name": "Content-Type", "value": mock.content_type }),
-                                        json!({ "name": "Access-Control-Allow-Origin", "value": "*" }),
-                                    ];
-                                    for (k, v) in &mock.extra_headers {
-                                        hdrs.push(json!({ "name": k, "value": v }));
-                                    }
-                                    let _ = cdp_c
-                                        .send(
-                                            Some(&sid_c),
-                                            "Fetch.fulfillRequest",
-                                            json!({
-                                                "requestId": fetch_req_id,
-                                                "responseCode": mock.status,
-                                                "responseHeaders": hdrs,
-                                                "body": b64
-                                            }),
-                                        )
-                                        .await;
-                                }
-                            }
-                        } else {
-                            let mut params = json!({ "requestId": fetch_req_id });
-                            if let Some(ref auth) = scoped_auth {
-                                let mut merged = req_hdrs_orig;
-                                if !merged
-                                    .iter()
-                                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                                {
-                                    merged.push(("Authorization".into(), auth.clone()));
-                                }
-                                let hdrs: Vec<Value> = merged
-                                    .iter()
-                                    .map(|(k, v)| json!({ "name": k, "value": v }))
-                                    .collect();
-                                params["headers"] = Value::Array(hdrs);
-                            }
-                            let _ = cdp_c
-                                .send(Some(&sid_c), "Fetch.continueRequest", params)
-                                .await;
-                        }
-                    });
+                    handle_request_paused(&cdp, &shared, sid, ev.params).await;
                 }
                 _ => {}
             }
@@ -489,4 +387,450 @@ fn extract_headers_map(val: &Value) -> Vec<(String, String)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+// Shared workers are discovered at browser scope, unlike dedicated page workers.
+// Match the browser context before attaching, and in the default context also
+// restrict to the tab's origin.
+async fn attach_shared_worker(cdp: &CdpConnection, shared: &SharedTabState, info: &Value) {
+    let Some(target_id) = info["targetId"].as_str() else {
+        return;
+    };
+    let url = info["url"].as_str().unwrap_or("");
+    if shared.worker_context_id.is_empty()
+        || info["browserContextId"].as_str() != Some(shared.worker_context_id.as_str())
+    {
+        return;
+    }
+    if shared.default_context
+        && (url.is_empty()
+            || farsite_runtime::url_origin(url) != *shared.worker_origin.lock().await)
+    {
+        return;
+    }
+    {
+        let mut workers = shared.workers.lock().await;
+        if let Some(worker) = workers.iter_mut().find(|w| w.worker_id == target_id) {
+            worker.url = url.to_owned();
+            return;
+        }
+    }
+    if let Ok(result) = cdp
+        .send(
+            None,
+            "Target.attachToTarget",
+            json!({"targetId": target_id, "flatten": true}),
+        )
+        .await
+        && let Some(sid) = result["sessionId"].as_str()
+    {
+        track_worker(cdp, shared, sid.to_owned(), info).await;
+    }
+}
+
+async fn track_worker(cdp: &CdpConnection, shared: &SharedTabState, sid: String, info: &Value) {
+    let worker = CdpWorker {
+        worker_id: info["targetId"].as_str().unwrap_or(&sid).to_owned(),
+        session_id: sid.clone(),
+        url: info["url"].as_str().unwrap_or("").to_owned(),
+        kind: info["type"].as_str().unwrap_or("").to_owned(),
+    };
+    let enabled = shared.fetch_enabled.lock().await;
+    let response_enabled = shared.fetch_response_enabled.lock().await;
+    let mut workers = shared.workers.lock().await;
+    if workers.iter().any(|w| w.session_id == sid) {
+        return;
+    }
+    let _ = cdp.send(Some(&sid), "Runtime.enable", json!({})).await;
+    let _ = cdp.send(Some(&sid), "Network.enable", json!({})).await;
+    if *enabled {
+        let _ = enable_fetch_for_session(cdp, &sid, *response_enabled).await;
+    }
+    let _ = cdp
+        .send(
+            Some(&sid),
+            "Target.setAutoAttach",
+            json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+        )
+        .await;
+    workers.push(worker);
+}
+
+fn push_log(entries: &mut Vec<Value>, value: Value, max: usize) {
+    if entries.len() >= max {
+        entries.remove(0);
+    }
+    entries.push(value);
+}
+
+async fn handle_download_event(shared: &SharedTabState, ev: &CdpEvent) {
+    let Some(guid) = ev.params["guid"].as_str() else {
+        return;
+    };
+    let mut pending = shared.pending_downloads.lock().await;
+    match ev.method.as_str() {
+        "Browser.downloadWillBegin" => {
+            let Some(frame_id) = ev.params["frameId"].as_str() else {
+                return;
+            };
+            if !shared.frame_ids.lock().await.contains(frame_id) {
+                return;
+            }
+            // Chrome generates the guid, but keep the managed path confined to this directory.
+            if guid.is_empty() || !guid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return;
+            }
+            let Some(dir) = shared.download_dir.lock().await.clone() else {
+                return;
+            };
+            shared.download_guids.lock().await.insert(guid.to_owned());
+            pending.insert(
+                guid.to_owned(),
+                CdpDownload {
+                    guid: guid.to_owned(),
+                    url: ev.params["url"].as_str().unwrap_or("").to_owned(),
+                    suggested_filename: ev.params["suggestedFilename"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                    path: dir.join(guid),
+                    total_bytes: 0,
+                    received_bytes: 0,
+                },
+            );
+        }
+        "Browser.downloadProgress" => {
+            let Some(mut download) = pending.remove(guid) else {
+                return;
+            };
+            download.total_bytes = ev.params["totalBytes"].as_f64().unwrap_or(0.0) as u64;
+            download.received_bytes = ev.params["receivedBytes"].as_f64().unwrap_or(0.0) as u64;
+            match ev.params["state"].as_str() {
+                Some("completed") => {
+                    if let Some(dir) = shared.context_download_dir.lock().await.as_ref() {
+                        let source = dir.join(guid);
+                        if source != download.path {
+                            // A popup shares the opener's download configuration but owns its files.
+                            if std::fs::rename(&source, &download.path).is_err() {
+                                download.path = source;
+                            }
+                        }
+                    }
+                    shared.downloads.lock().await.push(download);
+                }
+                Some("canceled") => {}
+                _ => {
+                    pending.insert(guid.to_owned(), download);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn handle_request_paused(
+    cdp: &CdpConnection,
+    shared: &SharedTabState,
+    sid: &str,
+    event: Value,
+) {
+    let method = event["request"]["method"].as_str().unwrap_or("GET");
+    let url = event["request"]["url"].as_str().unwrap_or("");
+    let request_id = event["requestId"].as_str().unwrap_or("").to_owned();
+    let mut body = event["request"]["postData"]
+        .as_str()
+        .map(|s| s.as_bytes().to_vec());
+    if let Some(entries) = event["request"]["postDataEntries"].as_array() {
+        let decoded: Option<Vec<Vec<u8>>> = entries
+            .iter()
+            .map(|entry| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(entry["bytes"].as_str()?)
+                    .ok()
+            })
+            .collect();
+        if let Some(decoded) = decoded {
+            body = Some(decoded.concat());
+        }
+    }
+    if body.is_none()
+        && event["request"]["hasPostData"].as_bool() == Some(true)
+        && let Some(network_id) = event["networkId"].as_str()
+        && let Ok(result) = cdp
+            .send(
+                Some(sid),
+                "Network.getRequestPostData",
+                json!({"requestId": network_id}),
+            )
+            .await
+    {
+        body = result["postData"].as_str().map(|s| s.as_bytes().to_vec());
+    }
+    let cdp = cdp.clone();
+    let sid = sid.to_owned();
+    if event.get("responseStatusCode").is_some() || event.get("responseErrorReason").is_some() {
+        let original = {
+            let history = shared.network_history.lock().await;
+            history
+                .iter()
+                .find(|e| {
+                    e.session_id == sid
+                        && Some(e.request_id.as_str()) == event["networkId"].as_str()
+                })
+                .map(|e| (e.url.clone(), e.request_body.clone()))
+        };
+        let original_url = original.as_ref().map(|(url, _)| url.as_str());
+        let original_body = original
+            .as_ref()
+            .and_then(|(_, body)| body.as_deref())
+            .map(str::as_bytes);
+        let rule = shared.interceptor.lock().await.match_response_with_body(
+            method,
+            url,
+            original_url,
+            body.as_deref().or(original_body),
+        );
+        tokio::spawn(async move {
+            let (command, params) = response_command(&cdp, &sid, &request_id, &event, rule).await;
+            let _ = cdp.send(Some(&sid), command, params).await;
+        });
+        return;
+    }
+
+    let policy = shared.http_policy.lock().await.clone();
+    let mut blocked = policy.check(method, url).is_err();
+    let rule = if blocked {
+        None
+    } else {
+        let mut interceptor = shared.interceptor.lock().await;
+        let strict = interceptor.strict_unmatched_abort
+            || interceptor
+                .rules()
+                .iter()
+                .any(|r| r.stage == InterceptStage::Request && r.strict_unmatched_abort);
+        // The shared interceptor synthesizes an Abort on a strict miss. Distinguish that
+        // from an explicit abort before matching consumes the remaining hit count.
+        blocked = strict
+            && !interceptor.rules().iter().any(|r| {
+                r.stage == InterceptStage::Request
+                    && !r.fallback
+                    && r.remaining_times != Some(0)
+                    && r.matches_request_with_body(method, url, body.as_deref())
+            });
+        interceptor.match_request_with_body(method, url, body.as_deref())
+    };
+    let mut headers = extract_headers_map(&event["request"]["headers"]);
+    let auth = shared.scoped_auth_header.lock().await.clone();
+    let auth_origin = shared.auth_origin.lock().await.clone();
+    let mut params = json!({"requestId": request_id});
+    let mut command = "Fetch.continueRequest";
+    let mut delay_ms = 0;
+    if blocked {
+        command = "Fetch.failRequest";
+        params["errorReason"] = json!("BlockedByClient");
+    } else {
+        let mut headers_changed = false;
+        let mut effective_origin = farsite_runtime::url_origin(url);
+        if let Some(rule) = rule.as_ref() {
+            delay_ms = rule.delay_ms;
+            match rule.action {
+                InterceptAction::Abort => {
+                    command = "Fetch.failRequest";
+                    params["errorReason"] = json!("Aborted");
+                }
+                InterceptAction::Fulfill => {
+                    command = "Fetch.fulfillRequest";
+                    let mut response_headers = vec![
+                        ("Content-Type".to_owned(), rule.content_type.clone()),
+                        ("Access-Control-Allow-Origin".to_owned(), "*".to_owned()),
+                    ];
+                    merge_headers(&mut response_headers, &rule.extra_headers);
+                    params["responseCode"] = json!(rule.status_override.unwrap_or(rule.status));
+                    params["responseHeaders"] = header_values(&response_headers);
+                    params["body"] =
+                        json!(base64::engine::general_purpose::STANDARD.encode(&rule.body));
+                }
+                InterceptAction::Continue => {
+                    let effective_url = rule
+                        .rewrite_url
+                        .as_ref()
+                        .map(|rewrite| {
+                            url::Url::parse(url)
+                                .and_then(|base| base.join(rewrite))
+                                .map(|u| u.to_string())
+                        })
+                        .transpose();
+                    if let Ok(rewritten) = effective_url {
+                        let final_url = rewritten.as_deref().unwrap_or(url);
+                        let final_method = rule.rewrite_method.as_deref().unwrap_or(method);
+                        if policy.check(final_method, final_url).is_err() {
+                            command = "Fetch.failRequest";
+                            params["errorReason"] = json!("BlockedByClient");
+                        } else {
+                            if rewritten.is_some() {
+                                params["url"] = json!(final_url);
+                                let new_origin = farsite_runtime::url_origin(final_url);
+                                if effective_origin != new_origin {
+                                    // Keep the same cross-origin header boundary as NetClient.
+                                    headers.retain(|(k, _)| {
+                                        matches!(
+                                            k.to_ascii_lowercase().as_str(),
+                                            "accept"
+                                                | "accept-language"
+                                                | "accept-encoding"
+                                                | "user-agent"
+                                                | "content-type"
+                                                | "content-length"
+                                                | "content-encoding"
+                                                | "transfer-encoding"
+                                        )
+                                    });
+                                    headers_changed = true;
+                                    effective_origin = new_origin;
+                                }
+                            }
+                            if rule.rewrite_method.is_some() {
+                                params["method"] = json!(final_method);
+                            }
+                            if let Some(data) = &rule.rewrite_post_data {
+                                params["postData"] =
+                                    json!(base64::engine::general_purpose::STANDARD.encode(data));
+                                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+                                headers_changed = true;
+                            }
+                            merge_headers(&mut headers, &rule.extra_headers);
+                            headers_changed |= !rule.extra_headers.is_empty();
+                        }
+                    } else {
+                        command = "Fetch.failRequest";
+                        params["errorReason"] = json!("BlockedByClient");
+                    }
+                }
+            }
+        }
+        if command == "Fetch.continueRequest" {
+            if let Some(auth) = auth
+                && !auth_origin.is_empty()
+                && effective_origin.eq_ignore_ascii_case(&auth_origin)
+                && !headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            {
+                headers.push(("Authorization".into(), auth));
+                headers_changed = true;
+            }
+            if headers_changed {
+                params["headers"] = header_values(&headers);
+            }
+        }
+    }
+    if rule.is_some()
+        && !blocked
+        && let Some(network_id) = event["networkId"].as_str()
+        && let Some(entry) = shared
+            .network_history
+            .lock()
+            .await
+            .iter_mut()
+            .rev()
+            .find(|e| e.session_id == sid && e.request_id == network_id)
+    {
+        entry.mocked = true;
+    }
+    tokio::spawn(async move {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        let _ = cdp.send(Some(&sid), command, params).await;
+    });
+}
+
+async fn response_command(
+    cdp: &CdpConnection,
+    sid: &str,
+    request_id: &str,
+    event: &Value,
+    rule: Option<farsite_net::MockRule>,
+) -> (&'static str, Value) {
+    let mut params = json!({"requestId": request_id});
+    let Some(rule) = rule else {
+        return ("Fetch.continueResponse", params);
+    };
+    if rule.delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(rule.delay_ms)).await;
+    }
+    if rule.action == InterceptAction::Abort {
+        params["errorReason"] = json!("Aborted");
+        return ("Fetch.failRequest", params);
+    }
+    let status = event["responseStatusCode"].as_u64().unwrap_or(200) as u16;
+    let mut headers: Vec<(String, String)> = event["responseHeaders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|h| {
+            Some((
+                h["name"].as_str()?.to_owned(),
+                h["value"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    if rule.action == InterceptAction::Continue
+        || (rule.body.is_empty() && rule.replace_body.is_none() && rule.patch_json.is_none())
+    {
+        if rule.status_override.is_some() || !rule.extra_headers.is_empty() {
+            merge_headers(&mut headers, &rule.extra_headers);
+            params["responseCode"] = json!(rule.status_override.unwrap_or(status));
+            params["responseHeaders"] = header_values(&headers);
+        }
+        return ("Fetch.continueResponse", params);
+    }
+    let body = if rule.patch_json.is_some() {
+        let Ok(res) = cdp
+            .send(
+                Some(sid),
+                "Fetch.getResponseBody",
+                json!({"requestId":request_id}),
+            )
+            .await
+        else {
+            return ("Fetch.continueResponse", params);
+        };
+        let raw = res["body"].as_str().unwrap_or("");
+        if res["base64Encoded"].as_bool() == Some(true) {
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw) else {
+                return ("Fetch.continueResponse", params);
+            };
+            bytes
+        } else {
+            raw.as_bytes().to_vec()
+        }
+    } else {
+        Vec::new()
+    };
+    headers.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case("content-encoding")
+            && !name.eq_ignore_ascii_case("transfer-encoding")
+    });
+    let mutated = RouteInterceptor::apply_response_mutation(&rule, status, headers, body);
+    params["responseCode"] = json!(mutated.status);
+    params["responseHeaders"] = header_values(&mutated.headers);
+    params["body"] = json!(base64::engine::general_purpose::STANDARD.encode(&mutated.body));
+    ("Fetch.fulfillRequest", params)
+}
+
+fn merge_headers(headers: &mut Vec<(String, String)>, extras: &[(String, String)]) {
+    for (k, v) in extras {
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case(k));
+        headers.push((k.clone(), v.clone()));
+    }
+}
+
+fn header_values(headers: &[(String, String)]) -> Value {
+    json!(
+        headers
+            .iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect::<Vec<_>>()
+    )
 }

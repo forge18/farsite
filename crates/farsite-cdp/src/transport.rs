@@ -3,8 +3,12 @@
 
 use farsite_runtime::{JsonRpcEvent, JsonRpcWsClient, JsonRpcWsError, RpcDialect};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Mutex;
 use tokio::sync::broadcast;
 
 #[derive(Debug, Error)]
@@ -42,12 +46,98 @@ pub type CdpEvent = JsonRpcEvent;
 #[derive(Clone)]
 pub struct CdpConnection {
     inner: JsonRpcWsClient,
+    download_dirs: Arc<Mutex<HashMap<String, Weak<DownloadDirectory>>>>,
+}
+
+pub(crate) struct DownloadDirectory(pub PathBuf);
+
+impl DownloadDirectory {
+    pub fn create() -> Result<Arc<Self>, CdpError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("farsite-downloads-{}-{seq}", std::process::id()));
+            #[cfg(unix)]
+            let created = {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new().mode(0o700).create(&dir)
+            };
+            #[cfg(not(unix))]
+            let created = std::fs::create_dir(&dir);
+            match created {
+                Ok(()) => return Ok(Arc::new(Self(dir))),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(CdpError::Launch(format!(
+                        "create download directory: {err}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DownloadDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl CdpConnection {
     pub async fn connect(ws_url: &str) -> Result<Self, CdpError> {
         let inner = JsonRpcWsClient::connect(ws_url, RpcDialect::Cdp).await?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            download_dirs: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    // CDP sets download behavior per browser context. Popups and borrowed tabs
+    // must share the configured directory without overwriting one another's paths.
+    pub(crate) async fn context_download_directory(
+        &self,
+        context: &str,
+        directory: &Arc<DownloadDirectory>,
+    ) -> Result<Arc<DownloadDirectory>, CdpError> {
+        let mut dirs = self.download_dirs.lock().await;
+        dirs.retain(|_, dir| dir.strong_count() > 0);
+        if let Some(dir) = dirs.get(context).and_then(Weak::upgrade) {
+            return Ok(dir);
+        }
+        let mut params = serde_json::json!({
+            "behavior": "allowAndName",
+            "downloadPath": farsite_proto::format_display_path(&directory.0),
+            "eventsEnabled": true,
+        });
+        if !context.is_empty() {
+            params["browserContextId"] = serde_json::json!(context);
+        }
+        self.send(None, "Browser.setDownloadBehavior", params)
+            .await?;
+        dirs.insert(context.to_owned(), Arc::downgrade(directory));
+        Ok(directory.clone())
+    }
+
+    pub(crate) async fn release_context_download_directory(
+        &self,
+        context: &str,
+        directory: Arc<DownloadDirectory>,
+    ) {
+        let mut dirs = self.download_dirs.lock().await;
+        if Arc::strong_count(&directory) == 1 {
+            let mut params = serde_json::json!({"behavior": "default", "eventsEnabled": false});
+            if !context.is_empty() {
+                params["browserContextId"] = serde_json::json!(context);
+            }
+            let _ = self
+                .send_with_timeout(None, "Browser.setDownloadBehavior", params, Duration::from_secs(2))
+                .await;
+            dirs.remove(context);
+        }
+        // Release this tab's reference before another tab can close concurrently.
+        drop(directory);
     }
 
     pub fn ws_url(&self) -> &str {

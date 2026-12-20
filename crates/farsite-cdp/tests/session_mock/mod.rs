@@ -26,6 +26,7 @@ impl MockCdp {
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = accept_async(stream).await.unwrap();
+            let mut current_url = "https://example.test/".to_owned();
             while let Some(Ok(Message::Text(text))) = ws.next().await {
                 let req: Value = serde_json::from_str(&text).unwrap();
                 recorded.lock().await.push(req.clone());
@@ -37,7 +38,11 @@ impl MockCdp {
                             .unwrap();
                     }
                 }
-                let mut response = json!({ "id": req["id"], "result": mock_result(&req) });
+                if req["method"] == "Page.navigate" {
+                    current_url = req["params"]["url"].as_str().unwrap().to_owned();
+                }
+                let mut response =
+                    json!({ "id": req["id"], "result": mock_result(&req, &current_url) });
                 if req["method"].as_str() == fail_method {
                     response = json!({ "id": req["id"], "error": {"code": -32000, "message": "mock failure"} });
                 }
@@ -132,7 +137,7 @@ impl MockCdp {
     }
 }
 
-fn mock_result(req: &Value) -> Value {
+fn mock_result(req: &Value, current_url: &str) -> Value {
     match req["method"].as_str().unwrap() {
         "Target.createBrowserContext" => json!({ "browserContextId": "owned-context" }),
         "Target.createTarget" => json!({ "targetId": "target" }),
@@ -141,14 +146,34 @@ fn mock_result(req: &Value) -> Value {
             json!({ "identifier": format!("script-{}", req["id"]) })
         }
         "Page.navigate" => json!({ "frameId": "frame", "loaderId": "loader" }),
+        "Network.getResponseBody" => {
+            if req["params"]["requestId"] == "binary" {
+                json!({"body": "AP+A", "base64Encoded": true})
+            } else {
+                json!({"body": "hello", "base64Encoded": false})
+            }
+        }
+        "Network.setCookie" => json!({"success": false}),
+        "Network.getCookies" => {
+            json!({"cookies": [{"name":"synthetic", "value":"value", "httpOnly":true}]})
+        }
+        "Test.raw" => json!({"ok": req["params"]}),
         "Runtime.evaluate" => {
             let expression = req["params"]["expression"].as_str().unwrap();
             let value = if expression == "document.readyState" {
                 "complete".into()
             } else if expression.starts_with("JSON.stringify({ready:") {
                 json!({ "ready": true, "quiet": 100 }).to_string()
+            } else if expression.contains("await globalThis.__farsiteStorageRestorePromise") {
+                farsite_runtime::url_origin(current_url)
+            } else if expression.contains("const out = { origin: location.origin") {
+                json!({"origin": farsite_runtime::url_origin(current_url), "local_storage":{"key":"saved"}, "session_storage":{}, "indexed_db":[]}).to_string()
+            } else if req["sessionId"] == "worker" {
+                "worker-result".into()
+            } else if expression == farsite_runtime::DIAGNOSTICS_EVAL_JS {
+                json!({"console":[], "js_errors":[]}).to_string()
             } else {
-                json!({ "url": "https://example.test/", "title": "Example", "viewport": [800, 600], "nodes": [] }).to_string()
+                json!({ "url": current_url, "title": "Example", "viewport": [800, 600], "nodes": [] }).to_string()
             };
             json!({ "result": { "value": value } })
         }
