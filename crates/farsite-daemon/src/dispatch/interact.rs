@@ -39,6 +39,9 @@ pub(super) async fn dispatch_interact_cmd(
             "keyboard input"
         }
         IpcCommand::TypeFocused { .. } => "focused typing",
+        IpcCommand::Mouse { op: farsite_proto::MouseOp::Click { .. } | farsite_proto::MouseOp::DoubleClick { .. } } => "mouse input",
+        IpcCommand::Touch { .. } => "touch input",
+        IpcCommand::FileChooser { op: farsite_proto::FileChooserOp::Set { .. } } => "file chooser",
         IpcCommand::Pick { .. } => "pick",
         IpcCommand::SetDate { .. } => "set-date",
         IpcCommand::Collect { .. } => "collect",
@@ -62,12 +65,38 @@ pub(super) async fn dispatch_interact_cmd(
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
         }
-        IpcCommand::Mouse { op } => {
+        IpcCommand::Mouse { .. } | IpcCommand::Touch { .. } => {
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            Some(match tab.mouse(op).await {
+            let result = match &req.command {
+                IpcCommand::Mouse { op } => tab.mouse(op).await,
+                IpcCommand::Touch { op } => tab.touch(op).await,
+                _ => unreachable!(),
+            };
+            if result.is_ok() {
+                let _ = tab.settle(settle_timeout).await;
+                tab.refresh_snapshot(sem_opts).await;
+            }
+            let popups = tab.drain_popups().await;
+            let popup = EngineTab::open_popup_targets(session, popups, max_tabs, default_viewport).await;
+            Some(match result {
+                Ok(mut value) => {
+                    if let Some(id) = popup {
+                        value["popup_opened"] = json!(id);
+                    }
+                    IpcResponse::Json { value }
+                }
+                Err(d) => IpcResponse::Error { diagnostic: d },
+            })
+        }
+        IpcCommand::FileChooser { op } => {
+            let mut tab = match EngineTab::from_session(session, engine) {
+                Ok(t) => t,
+                Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
+            };
+            Some(match tab.file_chooser(op).await {
                 Ok(value) => IpcResponse::Json { value },
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
@@ -311,18 +340,16 @@ pub(super) async fn dispatch_interact_cmd(
                 Ok(t) => t,
                 Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
             };
-            Some(
-                match tab
-                    .eval_js(expression, req.options.frame, settle_timeout)
-                    .await
-                {
-                    Ok(content) => {
-                        tab.refresh_snapshot(sem_opts).await;
-                        IpcResponse::Text { content }
-                    }
-                    Err(d) => IpcResponse::Error { diagnostic: d },
-                },
-            )
+            let result = tab.eval_js(expression, req.options.frame, settle_timeout).await;
+            if result.is_ok() {
+                tab.refresh_snapshot(sem_opts).await;
+            }
+            let popups = tab.drain_popups().await;
+            EngineTab::open_popup_targets(session, popups, max_tabs, default_viewport).await;
+            Some(match result {
+                Ok(content) => IpcResponse::Text { content },
+                Err(d) => IpcResponse::Error { diagnostic: d },
+            })
         }
         IpcCommand::InitScript { op } => Some(match op {
             InitScriptOp::Add { script } => {
@@ -393,16 +420,18 @@ pub(super) async fn dispatch_interact_cmd(
                 IpcCommand::KeyDown { .. } => KeyDispatchMode::Down,
                 _ => KeyDispatchMode::Up,
             };
-            let res = {
+            let (res, popups) = {
                 let mut tab = match EngineTab::from_session(session, engine) {
                     Ok(t) => t,
                     Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
                 };
-                tab.press_page_key(key, mode, settle_timeout, sem_opts)
-                    .await
+                let res = tab.press_page_key(key, mode, settle_timeout, sem_opts).await;
+                (res, tab.drain_popups().await)
             };
+            let popup = EngineTab::open_popup_targets(session, popups, max_tabs, default_viewport).await;
             Some(match res {
-                Ok((diff, diagnostic)) => {
+                Ok((mut diff, diagnostic)) => {
+                    diff.popup_opened = popup;
                     attach_expectations(session, engine, &req.options.expect, diff, diagnostic)
                         .await
                 }
@@ -583,7 +612,7 @@ pub(crate) async fn dispatch_act(
             }
             if let Some(key) = adaptive_key {
                 let exists = snap.nodes.iter().any(|n| n.id == target.node_id);
-                if exists && target.generation == tab.generation() {
+                if exists && target.matches_snapshot(&snap) {
                     record_adaptive_target(key, target, &snap, tab.graph());
                 } else if let Some(healed) = heal_adaptive_target(key, &snap, tab.graph()) {
                     target = healed;
@@ -597,8 +626,42 @@ pub(crate) async fn dispatch_act(
                 };
             }
         }
-        if req.options.clear_overlays && !req.options.confirm_writes && !req.options.dry_run {
+        if req.options.clear_overlays && !req.options.confirm_writes && !req.options.dry_run
+            && !matches!(action, farsite_proto::ActionOp::Click { trial: true, .. } | farsite_proto::ActionOp::ClickAt { trial: true, .. })
+        {
+            let before = tab.snapshot();
+            if !target.matches_snapshot(&before) {
+                return IpcResponse::Error {
+                    diagnostic: diag(DiagnosticCode::StaleRef, format!("stale ref {target}")),
+                };
+            }
+            let Some(original) = before.nodes.iter().find(|n| n.id == target.node_id) else {
+                return IpcResponse::Error {
+                    diagnostic: diag(DiagnosticCode::Detached, format!("detached ref {target}")),
+                };
+            };
+            if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
+                return IpcResponse::Error { diagnostic };
+            }
+            let refreshed = tab.snapshot();
+            if refreshed.tab_id != before.tab_id || refreshed.doc_epoch != before.doc_epoch {
+                return IpcResponse::Error {
+                    diagnostic: diag(DiagnosticCode::StaleRef, "document changed before clearing overlays"),
+                };
+            }
             clear_blocking_overlays(&mut tab, settle_timeout, sem_opts).await;
+            let after = tab.snapshot();
+            if before.tab_id == after.tab_id && before.doc_epoch == after.doc_epoch
+                && after.nodes.iter().any(|n| n.id == original.id && n.frame_id == original.frame_id)
+            {
+                target = after.node_ref(original.id);
+            } else if let Some(healed) = adaptive_key.and_then(|key| heal_adaptive_target(key, &after, tab.graph())) {
+                target = healed;
+            } else {
+                return IpcResponse::Error {
+                    diagnostic: diag(DiagnosticCode::Detached, format!("target {target} disappeared while clearing overlays")),
+                };
+            }
         }
         let rec = record_step_from_graph(&tab.url(), tab.graph(), target, action);
         match tab.act(target, action, settle_timeout, sem_opts).await {

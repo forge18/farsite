@@ -310,6 +310,9 @@ pub async fn handle_chrome_request(
                         .await;
                     }
                     let map = tab.graph().region_map();
+                    if sem_opts.mask_untrusted {
+                        session.masked_tabs.insert(tab_id);
+                    }
                     session.chrome_tabs.insert(tab_id, tab);
                     session.active_chrome_tab = Some(tab_id);
                     IpcResponse::Map(map)
@@ -479,6 +482,7 @@ pub async fn handle_chrome_request(
                 if !session.borrowed_chrome_tabs.remove(&tid) {
                     removed.close().await;
                 }
+                session.masked_tabs.remove(&tid);
                 if session.active_chrome_tab == Some(tid) {
                     session.active_chrome_tab = session.chrome_tabs.keys().next_back().copied();
                 }

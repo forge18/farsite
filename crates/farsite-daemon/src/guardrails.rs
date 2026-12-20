@@ -100,7 +100,7 @@ pub fn check_snapshot_action_guardrail(
     let node = node?;
     if matches!(
         action,
-        ActionOp::Click
+        ActionOp::Click { .. }
             | ActionOp::ClickAt { .. }
             | ActionOp::DoubleClick
             | ActionOp::RightClick

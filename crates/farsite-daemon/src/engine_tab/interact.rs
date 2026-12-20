@@ -6,7 +6,7 @@ use farsite_bidi::FirefoxTab;
 use farsite_cdp::ChromeTab;
 use farsite_proto::{
     ActionDiagnostic, ActionOp, DiagnosticCode, IpcResponse, MouseOp, SemanticDiff, SnapshotRef,
-    WindowOp,
+    FileChooserOp, TouchOp, WindowOp,
 };
 use farsite_runtime::KeyDispatchMode;
 use farsite_semantic::{SemanticOptions, compute_diff_from_snapshot};
@@ -21,59 +21,43 @@ impl<'a> EngineTab<'a> {
         settle_timeout: Duration,
         sem_opts: SemanticOptions,
     ) -> Result<ActOutcome, ActionDiagnostic> {
+        let diff = match self {
+            Self::Chrome(t) => t.act(target, action, settle_timeout, sem_opts).await?,
+            Self::Firefox(t) => t.act(target, action, settle_timeout, sem_opts).await?,
+            Self::WebKit(t) => t.act(target, action, settle_timeout, sem_opts).await?,
+        };
+        Ok(ActOutcome {
+            diff,
+            diagnostic: None,
+            popups: self.drain_popups().await,
+        })
+    }
+
+    pub async fn drain_popups(&self) -> Vec<PopupTarget> {
         match self {
-            Self::Chrome(t) => {
-                let diff = t.act(target, action, settle_timeout, sem_opts).await?;
-                let cdp = t.cdp_connection();
-                let ctx_id = t.browser_context_id().to_string();
-                let attached = t.attached;
-                let popups = t
-                    .drain_popups()
-                    .await
-                    .into_iter()
-                    .map(|target_id| PopupTarget::Chrome {
-                        cdp: cdp.clone(),
-                        ctx_id: ctx_id.clone(),
-                        target_id,
-                        attached,
-                    })
-                    .collect();
-                Ok(ActOutcome {
-                    diff,
-                    diagnostic: None,
-                    popups,
+            Self::Chrome(t) => t
+                .drain_popups()
+                .await
+                .into_iter()
+                .map(|target_id| PopupTarget::Chrome {
+                    cdp: t.cdp_connection(),
+                    ctx_id: t.browser_context_id().to_string(),
+                    target_id,
+                    attached: t.attached,
                 })
-            }
-            Self::Firefox(t) => {
-                let diff = t.act(target, action, settle_timeout, sem_opts).await?;
-                let bidi = t.bidi_connection();
-                let user_context = t.user_context().to_string();
-                let attached = t.attached;
-                let popups = t
-                    .drain_popups()
-                    .await
-                    .into_iter()
-                    .map(|ctx_id| PopupTarget::Firefox {
-                        bidi: bidi.clone(),
-                        user_context: user_context.clone(),
-                        ctx_id,
-                        attached,
-                    })
-                    .collect();
-                Ok(ActOutcome {
-                    diff,
-                    diagnostic: None,
-                    popups,
+                .collect(),
+            Self::Firefox(t) => t
+                .drain_popups()
+                .await
+                .into_iter()
+                .map(|ctx_id| PopupTarget::Firefox {
+                    bidi: t.bidi_connection(),
+                    user_context: t.user_context().to_string(),
+                    ctx_id,
+                    attached: t.attached,
                 })
-            }
-            Self::WebKit(t) => {
-                let diff = t.act(target, action, settle_timeout, sem_opts).await?;
-                Ok(ActOutcome {
-                    diff,
-                    diagnostic: None,
-                    popups: Vec::new(),
-                })
-            }
+                .collect(),
+            Self::WebKit(_) => Vec::new(),
         }
     }
 
@@ -108,6 +92,9 @@ impl<'a> EngineTab<'a> {
                     )
                     .await
                     {
+                        if session.active_chrome_tab.is_some_and(|id| session.masked_tabs.contains(&id)) {
+                            session.masked_tabs.insert(new_id);
+                        }
                         session.chrome_tabs.insert(new_id, ptab);
                         session.active_chrome_tab = Some(new_id);
                         last_id = Some(new_id);
@@ -132,12 +119,18 @@ impl<'a> EngineTab<'a> {
                     )
                     .await
                     {
+                        if session.active_firefox_tab.is_some_and(|id| session.masked_tabs.contains(&id)) {
+                            session.masked_tabs.insert(new_id);
+                        }
                         session.firefox_tabs.insert(new_id, ptab);
                         session.active_firefox_tab = Some(new_id);
                         last_id = Some(new_id);
                     }
                 }
             }
+        }
+        if last_id.is_some() {
+            session.active_frame = None;
         }
         last_id
     }
@@ -230,6 +223,22 @@ impl<'a> EngineTab<'a> {
                 .await
                 .map(|()| json!({ "ok": true, "op": op, "engine": "webkit" }))
                 .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+        }
+    }
+
+    pub async fn touch(&mut self, op: &TouchOp) -> Result<Value, ActionDiagnostic> {
+        match self {
+            Self::Chrome(t) => t.touch(op).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::Firefox(t) => t.touch(op).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::WebKit(_) => Err(diag(DiagnosticCode::Detached, "touch is not supported on WebKit yet")),
+        }
+    }
+
+    pub async fn file_chooser(&mut self, op: &FileChooserOp) -> Result<Value, ActionDiagnostic> {
+        match self {
+            Self::Chrome(t) => t.file_chooser(op).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::Firefox(t) => t.file_chooser(op).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::WebKit(_) => Err(diag(DiagnosticCode::Detached, "file chooser is not supported on WebKit yet")),
         }
     }
 

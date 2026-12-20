@@ -123,7 +123,7 @@ async fn settling_waits_for_async_fetch_and_reports_timeout_when_stuck() {
         panic!("expected Zoom");
     };
     let fail_btn = zoom.nodes.iter().find(|n| n.name.as_deref() == Some("Trigger Failed Fetch")).unwrap().r#ref;
-    let _ = state.handle_request(req("diag", IpcCommand::Act { target: fail_btn, action: ActionOp::Click, adaptive_key: None })).await;
+    let _ = state.handle_request(req("diag", IpcCommand::Act { target: fail_btn, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None })).await;
 
     let IpcResponse::Json { value: diag } = state.handle_request(req("diag", IpcCommand::Diag)).await else {
         panic!("expected Diag JSON");

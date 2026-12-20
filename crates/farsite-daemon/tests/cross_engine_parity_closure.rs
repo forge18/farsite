@@ -366,10 +366,12 @@ fn snapshot_guardrail_and_http_auth_header_parity() {
         opacity: 1.0,
         offscreen: false,
         untrusted_content: false,
+        aria_level: None, aria_controls: None, aria_owns: None, aria_activedescendant: None, aria_describedby: None,
+        aria_errormessage: None, is_modal_top_layer: false, is_popover_open: false, is_content_editable: false,
     };
     let snap = PageSnapshot {
         engine: EngineKind::Chrome,
-        generation: 1,
+        generation: 1, tab_id: 0, doc_epoch: 0,
         url: "https://example.test/".into(),
         title: "Guard".into(),
         viewport: (1280, 720),
@@ -383,8 +385,8 @@ fn snapshot_guardrail_and_http_auth_header_parity() {
         active_dialog: None,
     };
     let cw = RequestOptions { confirm_writes: true, ..RequestOptions::default() };
-    assert!(farsite_daemon::guardrails::check_snapshot_action_guardrail(&snap, SnapshotRef::new(1, 10), &ActionOp::Click, &cw).is_some_and(|d| d.code == DiagnosticCode::BlockedByGuardrail));
-    assert!(farsite_daemon::guardrails::check_snapshot_action_guardrail(&snap, SnapshotRef::new(1, 11), &ActionOp::Click, &cw).is_none());
+    assert!(farsite_daemon::guardrails::check_snapshot_action_guardrail(&snap, SnapshotRef::new(1, 10), &ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, &cw).is_some_and(|d| d.code == DiagnosticCode::BlockedByGuardrail));
+    assert!(farsite_daemon::guardrails::check_snapshot_action_guardrail(&snap, SnapshotRef::new(1, 11), &ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, &cw).is_none());
 
     let net = farsite_net::NetClient::new().expect("net client");
     net.reconfigure(farsite_net::NetTransportConfig {

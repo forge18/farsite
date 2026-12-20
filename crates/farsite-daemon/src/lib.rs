@@ -1,5 +1,9 @@
 //! Multi-session local daemon, settling engine, composite widgets, guardrails,
 //! checkpoints/forking, trace replay, and IPC server for farsite.
+#![allow(
+    clippy::result_large_err,
+    reason = "Preserve the shared ActionDiagnostic API with three fully qualified refs."
+)]
 
 pub mod api_tools;
 pub mod assertions;

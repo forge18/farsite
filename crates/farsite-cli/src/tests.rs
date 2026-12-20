@@ -10,7 +10,7 @@ impl DaemonTransport for MockTransport {
         Ok(IpcResponse::Map(RegionMap {
             url: "https://example.com".into(),
             title: "Example".into(),
-            generation: 1,
+            generation: 1, tab_id: 0, doc_epoch: 0,
             regions: vec![RegionSummary {
                 id: RegionId(1),
                 kind: RegionKind::Main,
@@ -42,7 +42,7 @@ fn parse_act_click_with_global_flags() {
     assert_eq!(req.options.session.as_deref(), Some("s1"));
     assert!(req.options.confirm_writes && req.options.mask_untrusted && req.options.http_policy.read_only_http);
     assert_eq!(req.options.http_policy.allow_origins, vec!["https://example.com".to_string()]);
-    assert_eq!(req.command, IpcCommand::Act { target: SnapshotRef::new(4, 12), action: ActionOp::Click, adaptive_key: None, });
+    assert_eq!(req.command, IpcCommand::Act { target: SnapshotRef::new(4, 12), action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None, });
 }
 
 #[test]
@@ -313,4 +313,100 @@ fn parse_web_gap_closure_commands() {
     assert!(matches!(parse_req(&["scroll", "down", "180", "--ref", "@g1:e4"]).command, IpcCommand::ScrollPage { dx: 0, dy: 180, target: Some(_) }));
     assert!(matches!(parse_req(&["storage", "indexeddb", "list"]).command, IpcCommand::Storage { scope: StorageScope::IndexedDb, op: StorageOp::List }));
     assert!(matches!(parse_req(&["storage", "cache", "clear"]).command, IpcCommand::Storage { scope: StorageScope::CacheStorage, op: StorageOp::Clear }));
+}
+
+#[test]
+fn parse_touch_gestures() {
+    assert_eq!(
+        parse_req(&["touch", "tap", "20", "30"]).command,
+        IpcCommand::Touch { op: TouchOp::Tap { x: 20.0, y: 30.0 } }
+    );
+    assert_eq!(
+        parse_req(&["touch", "pinch", "100", "200", "--start-distance", "80",
+            "--end-distance", "160", "--steps", "12", "--angle", "-30"]).command,
+        IpcCommand::Touch { op: TouchOp::Pinch { x: 100.0, y: 200.0, start_distance: 80.0,
+            end_distance: 160.0, steps: 12, angle_deg: -30.0 } }
+    );
+}
+
+#[test]
+fn parse_file_chooser_commands() {
+    let paths = ["alpha.txt", "beta.txt"];
+    assert_eq!(
+        parse_req(&["file-chooser", "set", paths[0], paths[1]]).command,
+        IpcCommand::FileChooser { op: FileChooserOp::Set {
+            paths: paths.iter().map(|p| crate::batch::norm_path(p)).collect(),
+        } }
+    );
+    assert_eq!(parse_req(&["file-chooser", "clear"]).command, IpcCommand::FileChooser { op: FileChooserOp::Clear });
+    assert_eq!(parse_req(&["file-chooser", "status"]).command, IpcCommand::FileChooser { op: FileChooserOp::Status });
+}
+
+#[test]
+fn parse_mouse_click_options() {
+    assert_eq!(
+        parse_req(&["mouse", "click", "10", "20", "--button", "right", "--count", "2", "--modifiers", "Shift,Meta"]).command,
+        IpcCommand::Mouse { op: MouseOp::Click { x: 10.0, y: 20.0, button: "right".into(),
+            click_count: 2, modifiers: vec!["Shift".into(), "Meta".into()] } }
+    );
+    assert_eq!(
+        parse_req(&["mouse", "dblclick", "15", "25"]).command,
+        IpcCommand::Mouse { op: MouseOp::DoubleClick { x: 15.0, y: 25.0, button: "left".into() } }
+    );
+}
+
+#[test]
+fn parse_act_click_options() {
+    let target = SnapshotRef::new(4, 12);
+    assert_eq!(
+        parse_req(&["act", "@g4:e12", "click", "--force", "--trial", "--modifiers", "Shift,Meta",
+            "--button", "middle", "--click-count", "3"]).command,
+        IpcCommand::Act { target, adaptive_key: None, action: ActionOp::Click {
+            modifiers: vec!["Shift".into(), "Meta".into()], force: true, trial: true,
+            button: Some("middle".into()), click_count: Some(3),
+        } }
+    );
+    assert_eq!(
+        parse_req(&["act", "@g4:e12", "click", "--x", "3", "--y", "4", "--trial"]).command,
+        IpcCommand::Act { target, adaptive_key: None, action: ActionOp::ClickAt {
+            x: 3.0, y: 4.0, modifiers: vec![], force: false, trial: true, button: None, click_count: None,
+        } }
+    );
+}
+
+#[test]
+fn reject_half_coordinate_click() {
+    for flag in ["--x", "--y"] {
+        let error = Cli::try_parse_from(["farsite", "act", "@g4:e12", "click", flag, "10"])
+            .unwrap().to_ipc_request().unwrap_err();
+        assert!(error.to_string().contains("--x and --y must be supplied together"));
+    }
+}
+
+#[test]
+fn parse_single_and_multiple_select_values() {
+    let target = SnapshotRef::new(4, 12);
+    assert_eq!(
+        parse_req(&["act", "@g4:e12", "select", "a"]).command,
+        IpcCommand::Act { target, adaptive_key: None, action: ActionOp::Select { value: "a".into() } }
+    );
+    assert_eq!(
+        parse_req(&["act", "@g4:e12", "select", "a", "b"]).command,
+        IpcCommand::Act { target, adaptive_key: None, action: ActionOp::SelectMultiple { values: vec!["a".into(), "b".into()] } }
+    );
+}
+
+#[test]
+fn parse_emulate_grants() {
+    let request = parse_req(&["emulate", "--grant", "geolocation", "--grant", "notifications"]);
+    let IpcCommand::Emulate(config) = request.command else { panic!("expected emulate"); };
+    assert_eq!(config.grant_permissions, ["geolocation", "notifications"]);
+}
+
+#[test]
+fn reject_invalid_scroll_direction_and_scope_find() {
+    let error = Cli::try_parse_from(["farsite", "scroll", "sideways"]).unwrap().to_ipc_request().unwrap_err();
+    assert!(error.to_string().contains("invalid scroll direction"));
+    let request = parse_req(&["--frame", "7", "find", "checkout"]);
+    assert!(matches!(request.command, IpcCommand::Find(FindQuery { frame_id: Some(7), .. })));
 }

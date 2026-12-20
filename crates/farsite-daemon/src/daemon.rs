@@ -733,8 +733,25 @@ impl DaemonState {
             }
         }
 
+        // Live inspection must preserve the masking selected when the active tab was opened.
+        let retain_mask = matches!(
+            req.command,
+            IpcCommand::Map | IpcCommand::Zoom { .. } | IpcCommand::Find(_)
+                | IpcCommand::FindSelector { .. } | IpcCommand::Get { .. }
+                | IpcCommand::Query { .. }
+        );
+        let session = self.sessions.get_mut(&session_id).expect("session exists");
+        let active_id = match resolved_engine {
+            EngineKind::Chrome => session.active_chrome_tab,
+            EngineKind::Firefox => session.active_firefox_tab,
+            EngineKind::Webkit => session.active_webkit_tab,
+        };
+        if retain_mask && req.options.mask_untrusted && let Some(id) = active_id {
+            session.masked_tabs.insert(id);
+        }
         let unified_sem_opts = SemanticOptions {
-            mask_untrusted: req.options.mask_untrusted,
+            mask_untrusted: req.options.mask_untrusted
+                || (retain_mask && active_id.is_some_and(|id| session.masked_tabs.contains(&id))),
             scope_active_modal: false,
             collapse_repeating: false,
         };

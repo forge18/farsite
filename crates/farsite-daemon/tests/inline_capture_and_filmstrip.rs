@@ -149,7 +149,7 @@ async fn chrome_act_inline_filmstrip_captures_pre_action_and_animated_ticks() {
         ..Default::default()
     };
     let IpcResponse::Json { value: av } = state
-        .handle_request(ipc_req_with("s2", opts, IpcCommand::Act { target: btn_ref, action: ActionOp::Click, adaptive_key: None, }))
+        .handle_request(ipc_req_with("s2", opts, IpcCommand::Act { target: btn_ref, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None, }))
         .await
     else {
         panic!("expected Json act response with filmstrip");
@@ -283,7 +283,7 @@ async fn inline_shot_query_shot_and_timed_filmstrip_work_on_live_chrome() {
             },
             command: IpcCommand::Act {
                 target: chr_btn,
-                action: ActionOp::Click,
+                action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None },
                 adaptive_key: None,
             },
         })

@@ -7,7 +7,7 @@ use farsite_proto::{
     ActionOp, EmulateConfig, FindQuery, IpcCommand, ProbeOp, SnapshotRef, VaultOp,
 };
 
-pub(super) fn convert_find(args: &FindArgs) -> IpcCommand {
+pub(super) fn convert_find(args: &FindArgs, frame: Option<u64>) -> IpcCommand {
     let FindArgs {
         query, role, region, label, placeholder, testid, alt, title, above, below, left_of,
         right_of, near, near_px, adaptive, css, no_pierce_shadow, xpath, limit,
@@ -31,6 +31,7 @@ pub(super) fn convert_find(args: &FindArgs) -> IpcCommand {
             query: query.clone().unwrap_or_default(),
             role: role.clone(),
             region: *region,
+            frame_id: frame,
             limit: *limit,
             label: label.clone(),
             placeholder: placeholder.clone(),
@@ -48,10 +49,19 @@ pub(super) fn convert_find(args: &FindArgs) -> IpcCommand {
     }
 }
 
-pub(super) fn convert_act(target: SnapshotRef, adaptive: Option<&str>, op: &ActSubcommand) -> IpcCommand {
+pub(super) fn convert_act(target: SnapshotRef, adaptive: Option<&str>, op: &ActSubcommand) -> Result<IpcCommand, CliError> {
     let action = match op {
-        ActSubcommand::Click { x: Some(x), y: Some(y) } => ActionOp::ClickAt { x: *x, y: *y },
-        ActSubcommand::Click { .. } => ActionOp::Click,
+        ActSubcommand::Click { x, y, modifiers, force, trial, button, click_count } => match (x, y) {
+            (Some(x), Some(y)) => ActionOp::ClickAt {
+                x: *x, y: *y, modifiers: modifiers.clone(), force: *force, trial: *trial,
+                button: button.clone(), click_count: *click_count,
+            },
+            (None, None) => ActionOp::Click {
+                modifiers: modifiers.clone(), force: *force, trial: *trial,
+                button: button.clone(), click_count: *click_count,
+            },
+            _ => return Err(CliError::InvalidArgument("--x and --y must be supplied together".into())),
+        },
         ActSubcommand::Dblclick => ActionOp::DoubleClick,
         ActSubcommand::Rightclick => ActionOp::RightClick,
         ActSubcommand::Hover => ActionOp::Hover,
@@ -69,7 +79,8 @@ pub(super) fn convert_act(target: SnapshotRef, adaptive: Option<&str>, op: &ActS
         ActSubcommand::Press { key } => ActionOp::Press { key: key.clone() },
         ActSubcommand::Keydown { key } => ActionOp::KeyDown { key: key.clone() },
         ActSubcommand::Keyup { key } => ActionOp::KeyUp { key: key.clone() },
-        ActSubcommand::Select { value } => ActionOp::Select { value: value.clone() },
+        ActSubcommand::Select { values } if values.len() == 1 => ActionOp::Select { value: values[0].clone() },
+        ActSubcommand::Select { values } => ActionOp::SelectMultiple { values: values.clone() },
         ActSubcommand::Scroll { dx, dy } => ActionOp::Scroll { dx: *dx, dy: *dy },
         ActSubcommand::Upload { paths } => {
             let norm: Vec<String> = paths.iter().map(|p| norm_path(p)).collect();
@@ -80,7 +91,7 @@ pub(super) fn convert_act(target: SnapshotRef, adaptive: Option<&str>, op: &ActS
             }
         }
     };
-    IpcCommand::Act { target, action, adaptive_key: adaptive.map(ToString::to_string) }
+    Ok(IpcCommand::Act { target, action, adaptive_key: adaptive.map(ToString::to_string) })
 }
 
 pub(super) fn convert_vault(op: &VaultSubcommand) -> IpcCommand {
@@ -100,7 +111,7 @@ pub(super) fn convert_vault(op: &VaultSubcommand) -> IpcCommand {
     }
 }
 
-pub(super) fn convert_emulate(args: &EmulateArgs) -> Result<IpcCommand, CliError> {
+pub(super) fn convert_emulate(args: &EmulateArgs, grant_permissions: &[String]) -> Result<IpcCommand, CliError> {
     let EmulateArgs {
         viewport, dpr, mobile, touch, landscape, color_scheme, reduced_motion, throttle, ua,
         locale, tz, geo, offline, prefers_contrast, forced_colors, clear_permissions, media,
@@ -120,7 +131,7 @@ pub(super) fn convert_emulate(args: &EmulateArgs) -> Result<IpcCommand, CliError
         color_scheme: color_scheme.clone(),
         reduced_motion: *reduced_motion,
         throttle: throttle.clone(),
-        grant_permissions: Vec::new(),
+        grant_permissions: grant_permissions.to_vec(),
         clear_permissions: *clear_permissions,
         prefers_contrast: prefers_contrast.clone(),
         forced_colors: forced_colors.clone(),

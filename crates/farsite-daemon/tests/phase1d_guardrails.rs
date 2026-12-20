@@ -24,7 +24,7 @@ async fn open(state: &mut farsite_daemon::DaemonState, url: &str, options: Reque
 }
 
 fn click(target: SnapshotRef) -> IpcCommand {
-    IpcCommand::Act { target, action: ActionOp::Click, adaptive_key: None }
+    IpcCommand::Act { target, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None }
 }
 
 fn assert_guardrail(response: IpcResponse) {
@@ -40,6 +40,9 @@ fn node(id: u64, frame_id: u64) -> RawNode {
         name: None, value: None, attrs: vec![], text: String::new(), states: vec![],
         rect: None, occluded_by: None, listeners: vec![], opacity: 1.0,
         offscreen: false, untrusted_content: false,
+            aria_level: None, aria_controls: None, aria_owns: None, aria_activedescendant: None,
+            aria_describedby: None, aria_errormessage: None, is_modal_top_layer: false,
+            is_popover_open: false, is_content_editable: false,
     }
 }
 
@@ -51,7 +54,7 @@ fn vault_cannot_substitute_trusted_frame_for_main_target() {
     vault_set_with_origin(&path, "secret", "test-value", Some(trusted)).unwrap();
     let child = farsite_runtime::FRAME_ID_STRIDE + 2;
     let snap = PageSnapshot {
-        url: "https://untrusted.example/".into(), title: "Login".into(), generation: 1,
+        url: "https://untrusted.example/".into(), title: "Login".into(), generation: 1, tab_id: 0, doc_epoch: 0,
         engine: Default::default(), viewport: (800, 600),
         frames: vec![FrameInfo {
             frame_id: 1, parent_frame_id: Some(0), url: trusted.into(),

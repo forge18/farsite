@@ -81,6 +81,8 @@ pub async fn try_dispatch_unified(
         }
         IpcCommand::Window { .. }
         | IpcCommand::Mouse { .. }
+        | IpcCommand::Touch { .. }
+        | IpcCommand::FileChooser { .. }
         | IpcCommand::ScrollPage { .. }
         | IpcCommand::ScrollIntoView { .. }
         | IpcCommand::Highlight { .. }

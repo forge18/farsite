@@ -175,6 +175,9 @@ pub async fn handle_webkit_request(
                     }
                     let _ = tab.refresh_snapshot(sem_opts).await;
                     let map = tab.graph().region_map();
+                    if sem_opts.mask_untrusted {
+                        session.masked_tabs.insert(tid);
+                    }
                     session.webkit_tabs.insert(tid, tab);
                     session.active_webkit_tab = Some(tid);
                     IpcResponse::Map(map)
@@ -296,6 +299,7 @@ pub async fn handle_webkit_request(
                 && let Some(t) = session.webkit_tabs.remove(&id)
             {
                 t.close().await;
+                session.masked_tabs.remove(&id);
                 if session.active_webkit_tab == Some(id) {
                     session.active_webkit_tab = session.webkit_tabs.keys().next().copied();
                 }
