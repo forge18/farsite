@@ -3,6 +3,7 @@
 pub mod asset_cache;
 pub mod client;
 pub mod corpus_server;
+mod digest;
 pub mod intercept;
 
 pub use asset_cache::{CachedAsset, PublicAssetCache, is_cacheable_public_asset};

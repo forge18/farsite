@@ -274,3 +274,39 @@ fn recipe_roundtrip() {
     let decoded: Recipe = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded, recipe);
 }
+
+#[test]
+fn legacy_intercept_and_curl_default_phase_three_fields() {
+    let route: NetOp = serde_json::from_value(serde_json::json!({
+        "cmd": "intercept", "url_pattern": "*/api"
+    }))
+    .unwrap();
+    assert!(matches!(
+        route,
+        NetOp::Intercept {
+            status: 200,
+            status_override: None,
+            times: None,
+            method: None,
+            body_contains: None,
+            body_file: None,
+            rewrite_url: None,
+            rewrite_method: None,
+            rewrite_post_data: None,
+            fallback: false,
+            strict_abort_unmatched: false,
+            ..
+        }
+    ));
+    let curl: NetOp = serde_json::from_value(serde_json::json!({
+        "cmd": "curl", "request_id": 7
+    }))
+    .unwrap();
+    assert!(matches!(
+        curl,
+        NetOp::Curl {
+            request_id: 7,
+            include_auth: false
+        }
+    ));
+}

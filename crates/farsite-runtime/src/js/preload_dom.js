@@ -3,6 +3,349 @@
   globalThis.__farsitePreloadInstalled = true;
   const OrigDate = globalThis.Date;
 
+  // Bound each database operation and reject blocked requests without leaving pending writes.
+  function idbOpen(name, version, deadline, upgrade) {
+    return new Promise((resolve, reject) => {
+      const request = version === undefined ? indexedDB.open(name) : indexedDB.open(name, version);
+      let settled = false;
+      const fail = (error) => {
+        if (settled) return;
+        settled = true;
+        origClearTimeout(timer);
+        reject(error || new Error("IndexedDB open failed"));
+      };
+      const timer = origSetTimeout(() => fail(new Error("IndexedDB open timed out")), Math.max(0, deadline - OrigDate.now()));
+      request.onblocked = () => fail(new Error("IndexedDB open blocked: " + name));
+      request.onerror = () => fail(request.error);
+      request.onupgradeneeded = () => {
+        if (settled || !upgrade) {
+          request.transaction.abort();
+          fail(new Error("IndexedDB database disappeared: " + name));
+          return;
+        }
+        try { upgrade(request.result); }
+        catch (error) {
+          request.transaction.abort();
+          fail(error);
+        }
+      };
+      request.onsuccess = () => {
+        const db = request.result;
+        if (settled) { db.close(); return; }
+        settled = true;
+        origClearTimeout(timer);
+        db.onversionchange = () => db.close();
+        resolve(db);
+      };
+    });
+  }
+
+  function idbTransaction(db, stores, mode, deadline, work) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(stores, mode);
+      const timer = origSetTimeout(() => {
+        try { tx.abort(); } catch (_) {}
+        reject(new Error("IndexedDB transaction timed out"));
+      }, Math.max(0, deadline - OrigDate.now()));
+      tx.oncomplete = () => { origClearTimeout(timer); resolve(); };
+      tx.onabort = () => {
+        origClearTimeout(timer);
+        reject(tx.error || new Error("IndexedDB transaction aborted"));
+      };
+      try { work(tx); }
+      catch (error) {
+        origClearTimeout(timer);
+        tx.abort();
+        reject(error);
+      }
+    });
+  }
+
+  async function idbDatabaseList(deadline) {
+    if (typeof indexedDB.databases !== "function") {
+      throw new Error("IndexedDB database enumeration unavailable");
+    }
+    let timer;
+    try {
+      return await Promise.race([
+        indexedDB.databases(),
+        new Promise((_, reject) => {
+          timer = origSetTimeout(() => reject(new Error("IndexedDB enumeration timed out")), Math.max(0, deadline - OrigDate.now()));
+        }),
+      ]);
+    } finally { origClearTimeout(timer); }
+  }
+
+  globalThis.__farsiteDumpIndexedDb = async function () {
+    const deadline = OrigDate.now() + 10000;
+    const databases = await idbDatabaseList(deadline);
+    if (databases.length > 100) throw new Error("IndexedDB database limit exceeded");
+    const result = [];
+    let records = 0;
+    for (const info of databases) {
+      const db = await idbOpen(info.name, undefined, deadline);
+      try {
+        const names = Array.from(db.objectStoreNames);
+        if (names.length > 100) throw new Error("IndexedDB store limit exceeded");
+        const stores = [];
+        if (names.length) await idbTransaction(db, names, "readonly", deadline, (tx) => {
+          for (const name of names) {
+            const store = tx.objectStore(name);
+            const entries = [];
+            stores.push({ name, key_path: store.keyPath, auto_increment: store.autoIncrement, entries });
+            const request = store.openCursor();
+            request.onsuccess = () => {
+              const cursor = request.result;
+              if (!cursor) return;
+              if (++records > 10000 || OrigDate.now() >= deadline) {
+                tx.abort();
+                return;
+              }
+              entries.push({ key: cursor.key, value: cursor.value });
+              cursor.continue();
+            };
+          }
+        });
+        result.push({ name: db.name, version: db.version, stores });
+      } finally { db.close(); }
+    }
+    return result;
+  };
+
+  globalThis.__farsiteRestoreIndexedDb = async function (dbs) {
+    const deadline = OrigDate.now() + 10000;
+    if (!Array.isArray(dbs) || dbs.length > 100) throw new Error("Invalid IndexedDB state");
+    let records = 0;
+    // Validate limits before changing any databases.
+    for (const saved of dbs) {
+      if (!Array.isArray(saved.stores) || saved.stores.length > 100) throw new Error("Invalid IndexedDB stores");
+      for (const store of saved.stores) {
+        if (!Array.isArray(store.entries)) throw new Error("Invalid IndexedDB entries");
+        records += store.entries.length;
+        if (records > 10000) throw new Error("IndexedDB record limit exceeded");
+      }
+    }
+    for (const saved of dbs) {
+      const db = await idbOpen(saved.name, saved.version, deadline, (db) => {
+        for (const store of saved.stores) {
+          if (!db.objectStoreNames.contains(store.name)) {
+            db.createObjectStore(store.name, { keyPath: store.key_path, autoIncrement: store.auto_increment });
+          }
+        }
+      });
+      try {
+        const names = saved.stores.map((store) => store.name);
+        if (names.length) await idbTransaction(db, names, "readwrite", deadline, (tx) => {
+          for (const savedStore of saved.stores) {
+            const store = tx.objectStore(savedStore.name);
+            if (JSON.stringify(store.keyPath) !== JSON.stringify(savedStore.key_path) ||
+                store.autoIncrement !== savedStore.auto_increment) {
+              throw new Error("IndexedDB store schema mismatch: " + store.name);
+            }
+            store.clear();
+            for (const entry of savedStore.entries) {
+              if (store.keyPath === null) store.put(entry.value, entry.key);
+              else store.put(entry.value);
+            }
+          }
+        });
+      } finally { db.close(); }
+    }
+    return true;
+  };
+
+  // Keep recently created Blob objects available even after the page revokes the URL.
+  if (typeof URL.createObjectURL === "function") {
+    const createObjectURL = URL.createObjectURL;
+    const captured = Object.create(null);
+    const order = [];
+    globalThis.__farsiteBlobs = captured;
+    URL.createObjectURL = function (object) {
+      const url = createObjectURL.call(this, object);
+      if (object instanceof Blob) {
+        captured[url] = object;
+        order.push(url);
+        if (order.length > 64) delete captured[order.shift()];
+      }
+      return url;
+    };
+  }
+
+
+  // Extend the shared socket shim with browser-native event and binary capture.
+  // The shared shim still owns connection IDs, mock registration, and message delivery.
+  const realtime = globalThis.__farsiteWs;
+  if (realtime) {
+    const connections = new Map();
+    const socketRecords = new WeakMap();
+    const messages = [];
+    const seenEvents = new WeakSet();
+    const originalList = realtime.list.bind(realtime);
+    const encodeBytes = (bytes) => {
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 8192) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      }
+      return { encoding: "base64", data: btoa(binary) };
+    };
+    function capture(rec, direction, data, event) {
+      if (event) {
+        if (seenEvents.has(event)) return;
+        seenEvents.add(event);
+      }
+      const row = {
+        id: rec.id, kind: rec.kind, url: rec.url, direction,
+        data: null, decoded: null, is_heartbeat: false, ts_ms: OrigDate.now(),
+      };
+      if (event && rec.kind === "sse") {
+        row.event = event.type;
+        row.lastEventId = event.lastEventId || "";
+      }
+      if (typeof data === "string") {
+        row.data = data;
+        const trimmed = data.trim();
+        row.is_heartbeat = ["", "ping", "pong", "2", "3"].includes(trimmed);
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+          try {
+            row.decoded = JSON.parse(trimmed);
+            if (trimmed.length < 120 && row.decoded) {
+              const type = String(row.decoded.type || row.decoded.op || row.decoded.event || "").toLowerCase();
+              row.is_heartbeat ||= ["ping", "pong", "heartbeat", "keepalive"].includes(type);
+            }
+          } catch (_) {}
+        }
+      } else if (data instanceof ArrayBuffer) {
+        row.data = encodeBytes(new Uint8Array(data));
+      } else if (ArrayBuffer.isView(data)) {
+        row.data = encodeBytes(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+      } else if (data instanceof Blob) {
+        row.data = { encoding: "base64", data: null };
+        data.arrayBuffer().then(
+          (buffer) => { row.data = encodeBytes(new Uint8Array(buffer)); },
+          () => { row.data = { encoding: "base64", data: null, error: "Blob read failed" }; }
+        );
+      } else {
+        row.data = String(data ?? "");
+      }
+      if (row.is_heartbeat) rec.heartbeats_coalesced++;
+      messages.push(row);
+      if (messages.length > 400) messages.shift();
+    }
+
+    function watchEvent(socket, type, addListener) {
+      const rec = socketRecords.get(socket);
+      if (!rec || rec.types.has(type)) return;
+      rec.types.add(type);
+      addListener.call(socket, type, (event) => {
+        if ("data" in event) capture(rec, "in", event.data, event);
+      });
+    }
+
+    function watchConnection(socket, kind) {
+      const entries = JSON.parse(originalList());
+      const entry = entries[entries.length - 1];
+      if (!entry) return socket;
+      const rec = { ...entry, socket, types: new Set(), heartbeats_coalesced: 0, closeCode: null, closeReason: null };
+      connections.set(rec.id, rec);
+      if (connections.size > 200) connections.delete(connections.keys().next().value);
+      socketRecords.set(socket, rec);
+      const addListener = socket.addEventListener;
+      if (Object.prototype.hasOwnProperty.call(socket, "_emit")) {
+        const inject = socket._injectInbound;
+        const beforeOpen = new Map();
+        let opening = true;
+        let replaying = false;
+        addListener.call(socket, "open", () => {
+          opening = false;
+          replaying = true;
+          Promise.resolve().then(() => { replaying = false; beforeOpen.clear(); });
+        });
+        socket._injectInbound = function (message) {
+          const count = beforeOpen.get(message) || 0;
+          if (opening) beforeOpen.set(message, count + 1);
+          else if (replaying && count > 0) {
+            beforeOpen.set(message, count - 1);
+            return;
+          }
+          return inject.call(this, message);
+        };
+      }
+      watchEvent(socket, "message", addListener);
+      if (kind === "ws") {
+        addListener.call(socket, "close", (event) => {
+          rec.closeCode = event.code ?? null;
+          rec.closeReason = event.reason ?? "";
+        });
+        const send = socket.send;
+        socket.send = function (data) {
+          const result = send.call(this, data);
+          capture(rec, "out", data);
+          return result;
+        };
+      } else if (Object.prototype.hasOwnProperty.call(socket, "addEventListener")) {
+        // Mock EventSources have their own listener registry.
+        socket.addEventListener = function (type, listener, options) {
+          watchEvent(this, String(type), addListener);
+          return addListener.call(this, type, listener, options);
+        };
+      }
+      return socket;
+    }
+
+    if (typeof WebSocket === "function") {
+      const Original = WebSocket;
+      globalThis.WebSocket = function (url, protocols) {
+        return watchConnection(protocols === undefined ? new Original(url) : new Original(url, protocols), "ws");
+      };
+      globalThis.WebSocket.prototype = Original.prototype;
+      for (const name of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) {
+        globalThis.WebSocket[name] = Original[name];
+      }
+    }
+    if (typeof EventSource === "function") {
+      const Original = EventSource;
+      const addListener = Original.prototype.addEventListener;
+      if (typeof addListener === "function") {
+        Original.prototype.addEventListener = function (type, listener, options) {
+          watchEvent(this, String(type), addListener);
+          return addListener.call(this, type, listener, options);
+        };
+      }
+      globalThis.EventSource = function (url, options) {
+        return watchConnection(options === undefined ? new Original(url) : new Original(url, options), "sse");
+      };
+      globalThis.EventSource.prototype = Original.prototype;
+      globalThis.EventSource.CONNECTING = 0;
+      globalThis.EventSource.OPEN = 1;
+      globalThis.EventSource.CLOSED = 2;
+    }
+    realtime.list = function () {
+      return JSON.stringify(JSON.parse(originalList()).map((entry) => {
+        const rec = connections.get(entry.id);
+        if (!rec) return entry;
+        const readyState = rec.socket.readyState;
+        const closed = readyState === (rec.kind === "ws" ? 3 : 2);
+        return {
+          ...entry, status: closed ? "closed" : readyState === 0 ? "connecting" : entry.status,
+          heartbeats_coalesced: rec.heartbeats_coalesced,
+          subprotocol: rec.socket.protocol || "",
+          readyState, closeCode: rec.closeCode, closeReason: rec.closeReason,
+        };
+      }));
+    };
+    realtime.messages = function (id, includeHeartbeats, limit) {
+      const rows = messages.filter((m) => !id || m.id === Number(id));
+      const coalesced = rows.filter((m) => m.is_heartbeat).length;
+      const visible = includeHeartbeats ? rows : rows.filter((m) => !m.is_heartbeat);
+      return JSON.stringify({ messages: visible.slice(-Math.max(1, Number(limit) || 50)), heartbeats_coalesced: coalesced });
+    };
+    realtime.hasMatch = function (pattern) {
+      const pat = String(pattern || "");
+      return JSON.stringify(messages.find((m) => !m.is_heartbeat &&
+        (typeof m.data === "string" ? m.data : m.data?.data || "").includes(pat)) || null);
+    };
+  }
+
   // Stealth guard: keep navigator.webdriver false.
   try {
     Object.defineProperty(Navigator.prototype, "webdriver", {

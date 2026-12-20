@@ -532,10 +532,48 @@ pub enum StorageOp {
     },
     Delete { key: String },
     Clear,
+    IndexedDb {
+        operation: IndexedDbOp,
+    },
+    CacheStorage {
+        operation: CacheStorageOp,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum IndexedDbOp {
+    Inspect {
+        database: String,
+        store: String,
+    },
+    Get {
+        database: String,
+        store: String,
+        key: serde_json::Value,
+    },
+    Put {
+        database: String,
+        store: String,
+        key: Option<serde_json::Value>,
+        value: serde_json::Value,
+    },
+    DeleteKey {
+        database: String,
+        store: String,
+        key: serde_json::Value,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum CacheStorageOp {
+    Inspect { cache: String, url: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum NetOp {
     List,
     Inspect { request_id: u64 },
@@ -546,7 +584,11 @@ pub enum NetOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url_pattern: Option<String>,
     },
-    Curl { request_id: u64, include_auth: bool },
+    Curl {
+        request_id: u64,
+        #[serde(default)]
+        include_auth: bool,
+    },
     ReplayHar {
         path: String,
         #[serde(default)]
@@ -577,6 +619,26 @@ pub enum NetOp {
         set_headers: Vec<(String, String)>,
         #[serde(default)]
         delay_ms: u64,
+        #[serde(default)]
+        status_override: Option<u16>,
+        #[serde(default)]
+        times: Option<usize>,
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default)]
+        body_contains: Option<String>,
+        #[serde(default)]
+        body_file: Option<String>,
+        #[serde(default)]
+        rewrite_url: Option<String>,
+        #[serde(default)]
+        rewrite_method: Option<String>,
+        #[serde(default)]
+        rewrite_post_data: Option<String>,
+        #[serde(default)]
+        fallback: bool,
+        #[serde(default)]
+        strict_abort_unmatched: bool,
     },
     RouteHits {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -596,6 +658,31 @@ pub enum EnvOp {
     Set { key: String, value: String },
     Clear,
     Load { path: String },
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientCertificate {
+    pub origin: String,
+    pub cert_path: Option<String>,
+    pub key_path: Option<String>,
+    pub pfx_path: Option<String>,
+    pub passphrase: Option<String>,
+}
+
+impl fmt::Debug for ClientCertificate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientCertificate")
+            .field("origin", &self.origin)
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .field("pfx_path", &self.pfx_path)
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -633,6 +720,8 @@ pub struct RequestOptions {
     pub proxy_bypass: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_auth: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_certificates: Vec<ClientCertificate>,
     #[serde(default)]
     pub ignore_https_errors: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -764,10 +853,32 @@ pub enum IpcCommand {
         html: bool,
         listeners: bool,
     },
-    Eval { expression: String },
-    Storage { scope: StorageScope, op: StorageOp },
-    StorageStateSave { path: String },
-    StorageStateLoad { path: String },
+    Eval {
+        expression: String,
+    },
+    Cdp {
+        method: String,
+        params: serde_json::Value,
+    },
+    Bidi {
+        method: String,
+        params: serde_json::Value,
+    },
+    Workers,
+    WorkerEval {
+        worker_id: String,
+        expr: String,
+    },
+    Storage {
+        scope: StorageScope,
+        op: StorageOp,
+    },
+    StorageStateSave {
+        path: String,
+    },
+    StorageStateLoad {
+        path: String,
+    },
     Emulate(EmulateConfig),
     Dialog {
         action: DialogAction,

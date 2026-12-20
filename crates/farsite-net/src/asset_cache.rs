@@ -129,7 +129,26 @@ impl PublicAssetCache {
 fn request_has_credentials(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(k, _)| {
         let low = k.to_ascii_lowercase();
-        matches!(low.as_str(), "authorization" | "cookie" | "proxy-authorization")
+        // Only known non-credential headers can participate in URL-only caching.
+        !matches!(
+            low.as_str(),
+            "accept"
+                | "accept-encoding"
+                | "accept-language"
+                | "user-agent"
+                | "referer"
+                | "origin"
+                | "connection"
+                | "host"
+                | "upgrade-insecure-requests"
+                | "sec-fetch-dest"
+                | "sec-fetch-mode"
+                | "sec-fetch-site"
+                | "sec-fetch-user"
+                | "sec-ch-ua"
+                | "sec-ch-ua-mobile"
+                | "sec-ch-ua-platform"
+        )
     })
 }
 
@@ -144,7 +163,10 @@ pub fn is_cacheable_public_asset(
     if !method.eq_ignore_ascii_case("GET") || status != 200 || body_len == 0 || body_len > MAX_ENTRY_BYTES {
         return false;
     }
-    if request_has_credentials(req_headers) {
+    if request_has_credentials(req_headers)
+        || url::Url::parse(url)
+            .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+    {
         return false;
     }
 
@@ -154,14 +176,11 @@ pub fn is_cacheable_public_asset(
         if low == "set-cookie" {
             return false;
         }
-        if low == "vary" {
-            let vary_low = v.to_ascii_lowercase();
-            if vary_low.contains('*')
-                || vary_low.contains("cookie")
-                || vary_low.contains("authorization")
-            {
-                return false;
-            }
+        if low == "vary"
+            && v.split(',')
+                .any(|name| !name.trim().eq_ignore_ascii_case("accept-encoding"))
+        {
+            return false;
         }
         if low == "cache-control" {
             cache_control = v.to_ascii_lowercase();
@@ -192,4 +211,36 @@ pub fn is_cacheable_public_asset(
     .any(|ext| path_only.ends_with(ext));
 
     has_max_age && is_static_ext
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_headers_and_response_variants_exclude_assets() {
+        let cache = PublicAssetCache::new();
+        let url = "https://x.test/app.js";
+        let public = vec![("cache-control".into(), "public".into())];
+        for name in ["X-API-Key", "Authorization", "Cookie", "X-Custom-Auth"] {
+            let headers = vec![(name.into(), "example".into())];
+            cache.maybe_store("GET", url, 200, &headers, &public, None, b"private");
+            assert!(cache.get("GET", url, &[]).is_none());
+        }
+        for vary in ["Accept-Language", "*", "Accept-Encoding, X-Custom-Auth"] {
+            let mut headers = public.clone();
+            headers.push(("Vary".into(), vary.into()));
+            cache.maybe_store("GET", url, 200, &[], &headers, None, b"variant");
+            assert!(cache.get("GET", url, &[]).is_none());
+        }
+        let mut headers = public;
+        headers.push(("Vary".into(), "Accept-Encoding".into()));
+        cache.maybe_store("GET", url, 200, &[], &headers, None, b"public");
+        assert_eq!(cache.get("GET", url, &[]).unwrap().body, b"public");
+        assert!(
+            cache
+                .get("GET", url, &[("X-API-Key".into(), "example".into())])
+                .is_none()
+        );
+    }
 }
