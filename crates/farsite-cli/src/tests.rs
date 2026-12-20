@@ -587,3 +587,63 @@ fn inline_capture_errors_keep_json_envelope_with_projected_fields() {
     let out: serde_json::Value = serde_json::from_str(&cli.format_response(&response)).unwrap();
     assert_eq!(out, serde_json::json!({"status": "json", "value": {}}));
 }
+
+#[test]
+fn field_projection_keeps_outcomes_and_drops_unmatched_scalar_arrays() {
+    let response = IpcResponse::Json { value: serde_json::json!({
+        "ok": true, "status": "complete", "noise": [1, "secret"],
+        "hits": [{"ref": "@g1:e2", "text": "noise"}, "unrelated", {"text": "noise"}]
+    }) };
+    let output = format_response_with_fields(&response, false, &["ref".into()]);
+    let value: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(value["status"], "json");
+    assert_eq!(value["value"]["ok"], true);
+    assert_eq!(value["value"]["status"], "complete");
+    assert_eq!(value["value"]["hits"], serde_json::json!([{"ref": "@g1:e2"}]));
+    assert!(value["value"].get("noise").is_none());
+}
+
+#[test]
+fn selector_flags_cannot_silently_drop_semantic_filters() {
+    for args in [
+        vec!["find", "--css", "button", "--role", "button"],
+        vec!["find", "--xpath", "//button", "--strict"],
+        vec!["find", "--css", "button", "--xpath", "//button"],
+        vec!["find", "--css", "button", "--selected=false"],
+    ] {
+        let cli = Cli::try_parse_from(std::iter::once("farsite").chain(args)).unwrap();
+        assert!(matches!(cli.to_ipc_request(), Err(CliError::InvalidArgument(_))));
+    }
+}
+
+#[test]
+fn timestamps_validate_calendar_and_scale_fractional_seconds() {
+    use crate::batch::parse_timestamp_ms;
+    for (raw, ms) in [("1970-01-01T00:00:00.1Z", 100), ("1970-01-01T00:00:00.05Z", 50),
+        ("1970-01-01T00:00:00.1234Z", 123)] {
+        assert_eq!(parse_timestamp_ms(raw).unwrap(), ms);
+    }
+    assert!(parse_timestamp_ms("2000-02-29").is_ok());
+    for raw in ["1900-02-29", "2024-04-31", "2024-00-01", "2024-01-00",
+        "2024-01-01T24:00:00", "2024-01-01T00:60:00", "2024-01-01T00:00:60",
+        "2024-01-01T00:00:abc", "2024-01-01T00:00:00."] {
+        assert!(parse_timestamp_ms(raw).is_err(), "{raw}");
+    }
+}
+
+#[test]
+fn batch_preserves_empty_quoted_values_and_step_options() {
+    let commands = parse_batch_input(r#"--session demo --proxy http://localhost:8080 --mask-untrusted --allow-origin https://app.test --block-origin blocked.test --read-only-http --storage-state "C:\Users\me\auth.json" act @g1:e2 type """#).unwrap();
+    let IpcCommand::BatchStep(step) = &commands[0] else { panic!("batch step") };
+    assert_eq!(step.options.session.as_deref(), Some("demo"));
+    assert_eq!(step.options.proxy.as_deref(), Some("http://localhost:8080"));
+    assert!(step.options.mask_untrusted && step.options.http_policy.read_only_http);
+    assert_eq!(step.options.http_policy.allow_origins, ["https://app.test"]);
+    assert_eq!(step.options.http_policy.block_origins, ["blocked.test"]);
+    assert_eq!(step.options.state_path.as_deref(), Some(&*crate::batch::norm_path(r"C:\Users\me\auth.json")));
+    assert_eq!(step.command["action"]["text"], "");
+    assert!(parse_batch_input("find \"unfinished").is_err());
+    let open = parse_batch_input(r#"open https://app.test --state "C:\Users\me\auth.json""#).unwrap();
+    let IpcCommand::BatchStep(step) = &open[0] else { panic!("open step") };
+    assert_eq!(step.options.state_path.as_deref(), Some(&*crate::batch::norm_path(r"C:\Users\me\auth.json")));
+}

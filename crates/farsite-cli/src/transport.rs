@@ -96,6 +96,9 @@ impl DaemonTransport for SocketTransport {
             .flush()
             .map_err(|e| CliError::Transport(format!("flush request: {e}")))?;
 
+        stream.set_read_timeout(Some(Duration::from_millis(
+            request.options.timeout_ms.unwrap_or(300_000).saturating_add(5_000),
+        ))).map_err(|e| CliError::Transport(format!("set read timeout: {e}")))?;
         let mut reader = BufReader::new(stream);
         let mut resp_line = String::new();
         reader
@@ -130,6 +133,9 @@ impl DaemonTransport for SocketTransport {
             .flush()
             .map_err(|e| CliError::Transport(format!("flush request: {e}")))?;
 
+        stream.set_read_timeout(Some(Duration::from_millis(
+            request.options.timeout_ms.unwrap_or(300_000).saturating_add(5_000),
+        ))).map_err(|e| CliError::Transport(format!("set read timeout: {e}")))?;
         let mut reader = BufReader::new(stream);
         let mut resp_line = String::new();
         reader
@@ -146,7 +152,7 @@ fn encode_request(request: &IpcRequest) -> Result<String, CliError> {
     let wire = WireRequest {
         request: request.clone(),
         caller_cwd: Some(farsite_proto::format_display_path(&cwd)),
-        timeout_ms: None,
+        timeout_ms: request.options.timeout_ms,
     };
     serde_json::to_string(&wire).map_err(|e| CliError::Transport(format!("serialize request: {e}")))
 }
@@ -329,7 +335,8 @@ fn spawn_detached_daemon(exe: &Path, socket_path: &Path) -> Result<(), CliError>
 
 #[cfg(test)]
 mod tests {
-    use super::quote_windows_arg;
+    use super::{encode_request, quote_windows_arg};
+    use farsite_proto::{IpcCommand, IpcRequest, RequestOptions};
 
     #[test]
     fn quote_windows_arg_handles_spaces_quotes_and_trailing_backslashes() {
@@ -344,4 +351,15 @@ mod tests {
         );
         assert_eq!(quote_windows_arg(r#"a "b" c"#), r#""a \"b\" c""#);
     }
+    #[test]
+    fn wire_request_preserves_explicit_timeout() {
+        let request = IpcRequest {
+            command: IpcCommand::Map,
+            options: RequestOptions { timeout_ms: Some(1200), ..Default::default() },
+        };
+        let encoded: serde_json::Value = serde_json::from_str(&encode_request(&request).unwrap()).unwrap();
+        assert_eq!(encoded["timeout_ms"], 1200);
+        assert_eq!(encoded["options"]["timeout_ms"], 1200);
+    }
+
 }

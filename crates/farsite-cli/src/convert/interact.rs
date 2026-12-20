@@ -7,14 +7,29 @@ use farsite_proto::{
     ActionOp, EmulateConfig, FindQuery, IpcCommand, ProbeOp, SnapshotRef, VaultOp,
 };
 
-pub(super) fn convert_find(args: &FindArgs, frame: Option<u64>) -> IpcCommand {
+pub(super) fn convert_find(args: &FindArgs, frame: Option<u64>) -> Result<IpcCommand, CliError> {
     let FindArgs {
         query, role, region, label, placeholder, testid, alt, title, above, below, left_of,
         right_of, near, near_px, adaptive, css, no_pierce_shadow, xpath, limit,
         has_text, has_not_text, visible, exact, strict, nth, first, last,
-        include_non_interactive, level, checked, pressed, expanded, disabled,
+        include_non_interactive, level, checked, pressed, expanded, disabled, selected, name,
     } = args;
-    if let Some(sel) = css {
+    if (css.is_some() || xpath.is_some()) && (
+        (css.is_some() && xpath.is_some()) || query.is_some() || role.is_some() || region.is_some()
+        || label.is_some() || placeholder.is_some() || testid.is_some() || alt.is_some()
+        || title.is_some() || above.is_some() || below.is_some() || left_of.is_some()
+        || right_of.is_some() || near.is_some() || near_px.is_some() || adaptive.is_some()
+        || has_text.is_some() || has_not_text.is_some() || visible.is_some() || *exact
+        || *strict || nth.is_some() || *first || *last || *include_non_interactive
+        || level.is_some() || checked.is_some() || pressed.is_some() || expanded.is_some()
+        || disabled.is_some() || selected.is_some() || name.is_some()
+    ) {
+        return Err(CliError::InvalidArgument("--css and --xpath cannot be combined with each other or semantic locator filters".into()));
+    }
+    if *no_pierce_shadow && css.is_none() && xpath.is_none() {
+        return Err(CliError::InvalidArgument("--no-pierce-shadow requires --css or --xpath".into()));
+    }
+    Ok(if let Some(sel) = css {
         IpcCommand::FindSelector {
             selector: sel.clone(),
             xpath: false,
@@ -59,8 +74,11 @@ pub(super) fn convert_find(args: &FindArgs, frame: Option<u64>) -> IpcCommand {
             pressed: *pressed,
             expanded: *expanded,
             disabled: *disabled,
+            selected: *selected,
+            name: name.clone(),
+            ..FindQuery::default()
         })
-    }
+    })
 }
 
 pub(super) fn convert_act(target: SnapshotRef, adaptive: Option<&str>, op: &ActSubcommand) -> Result<IpcCommand, CliError> {

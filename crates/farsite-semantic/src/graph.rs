@@ -8,6 +8,7 @@ use farsite_proto::{
     RegionKind, RegionMap, RegionSummary, SemanticNode, ZoomView,
 };
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub const MASKED_PLACEHOLDER: &str = "[MASKED_UNTRUSTED_CONTENT]";
 
@@ -66,23 +67,26 @@ pub struct SemanticGraph {
     region_by_id: HashMap<RegionId, usize>,
     page_health: PageHealthReport,
     options: SemanticOptions,
+    pub(crate) parents: HashMap<u64, u64>,
+    pub(crate) causal_nodes: Vec<SemanticNode>,
+    pub(crate) relationships: HashMap<u64, Vec<Option<String>>>,
     pub(crate) aria_tree: crate::schema::AriaTree,
 }
 
 impl SemanticGraph {
     pub fn from_snapshot(snapshot: &PageSnapshot, options: SemanticOptions) -> Self {
         let mut node_by_id: HashMap<u64, &RawNode> = HashMap::with_capacity(snapshot.nodes.len());
+        let parents = semantic_parents(&snapshot.nodes);
         let mut children_by_parent: HashMap<u64, Vec<u64>> = HashMap::new();
         for node in &snapshot.nodes {
             node_by_id.insert(node.id, node);
-            if let Some(pid) = node.parent_id {
+            if let Some(&pid) = parents.get(&node.id) {
                 children_by_parent.entry(pid).or_default().push(node.id);
             }
         }
 
         let mut regions: Vec<RegionEntry> = Vec::new();
         let mut node_to_region: HashMap<u64, usize> = HashMap::new();
-        let mut next_region_num: u64 = 1;
 
         for node in &snapshot.nodes {
             if is_hidden_in_snapshot(node.id, &node_by_id, options.mask_untrusted) {
@@ -100,8 +104,7 @@ impl SemanticGraph {
                 }
                 hint = Some("untrusted content masked; use extract <region>".to_string());
             }
-            let region_id = RegionId(next_region_num);
-            next_region_num += 1;
+            let region_id = stable_region_id(snapshot, node.frame_id, node.id);
             let idx = regions.len();
             regions.push(RegionEntry {
                 summary: RegionSummary {
@@ -130,7 +133,7 @@ impl SemanticGraph {
                 .unwrap_or(0);
             regions.push(RegionEntry {
                 summary: RegionSummary {
-                    id: RegionId(1),
+                    id: stable_region_id(snapshot, node_by_id.get(&root_id).map_or(0, |n| n.frame_id), root_id),
                     kind: RegionKind::Main,
                     label: non_empty(&snapshot.title),
                     interactive_count: 0,
@@ -166,7 +169,7 @@ impl SemanticGraph {
                 continue;
             }
 
-            let region_idx = match find_enclosing_region_raw(node.id, &node_by_id, &node_to_region) {
+            let region_idx = match find_enclosing_region_raw(node.id, &parents, &node_to_region) {
                 Some(idx) => idx,
                 None if options.scope_active_modal && !active_modals.is_empty() => continue,
                 None => 0,
@@ -229,7 +232,7 @@ impl SemanticGraph {
                 if r.summary.kind == RegionKind::Main && r.summary.interactive_count == 0 {
                     let has_nested_region = region_nodes.iter().any(|&other| {
                         other != r.raw_node_id
-                            && is_ancestor_raw(r.raw_node_id, other, &node_by_id)
+                            && is_ancestor_raw(r.raw_node_id, other, &parents)
                     });
                     !has_nested_region
                 } else {
@@ -244,7 +247,7 @@ impl SemanticGraph {
                 r.is_active_modal
                     || active_modals
                         .iter()
-                        .any(|&mid| is_ancestor_raw(mid, r.raw_node_id, &node_by_id))
+                        .any(|&mid| is_ancestor_raw(mid, r.raw_node_id, &parents))
             });
             for r in &mut regions {
                 if r.is_active_modal {
@@ -253,6 +256,15 @@ impl SemanticGraph {
             }
         }
 
+        // Keep uncollapsed, precise geometry for causal comparisons.
+        let causal_nodes = regions.iter().flat_map(|r| &r.nodes).map(|node| {
+            let mut node = node.clone();
+            if let Some(rect) = node_by_id[&node.r#ref.node_id].rect {
+                node.rect = rect;
+            }
+            node
+        }).collect();
+
         // WebOperator repeating-card equivalence collapsing for large homogeneous regions.
         if options.collapse_repeating {
             for r in &mut regions {
@@ -260,16 +272,8 @@ impl SemanticGraph {
             }
         }
 
-        // Re-index region IDs sequentially (r1, r2, ...) and sync node region_ids.
-        let mut region_by_id = HashMap::new();
-        for (idx, entry) in regions.iter_mut().enumerate() {
-            let rid = RegionId((idx + 1) as u64);
-            entry.summary.id = rid;
-            for n in &mut entry.nodes {
-                n.region_id = rid;
-            }
-            region_by_id.insert(rid, idx);
-        }
+        let region_by_id = regions.iter().enumerate()
+            .map(|(idx, entry)| (entry.summary.id, idx)).collect();
 
         let page_health = classify_page_health(snapshot, None);
 
@@ -283,7 +287,20 @@ impl SemanticGraph {
             region_by_id,
             page_health,
             options,
-            aria_tree: crate::schema::AriaTree::from_nodes(&snapshot.nodes, options.mask_untrusted),
+            aria_tree: crate::schema::AriaTree::from_nodes(&snapshot.nodes, &parents, options.mask_untrusted),
+            parents,
+            causal_nodes,
+            relationships: snapshot.nodes.iter().map(|n| (n.id, vec![
+                n.parent_id.map(|id| id.to_string()),
+                Some(n.frame_id.to_string()),
+                n.tree_scope().1.map(str::to_owned),
+                n.aria_controls.clone().or_else(|| n.attr("aria-controls").map(str::to_owned)),
+                n.aria_owns.clone().or_else(|| n.attr("aria-owns").map(str::to_owned)),
+                n.aria_activedescendant.clone().or_else(|| n.attr("aria-activedescendant").map(str::to_owned)),
+                n.aria_describedby.clone().or_else(|| n.attr("aria-describedby").map(str::to_owned)),
+                n.aria_errormessage.clone().or_else(|| n.attr("aria-errormessage").map(str::to_owned)),
+                n.attr("aria-labelledby").map(str::to_owned),
+            ])).collect(),
         }
     }
 
@@ -332,6 +349,35 @@ impl SemanticGraph {
         &self.regions
     }
 
+    pub(crate) fn changed_node(&self, snapshot: &PageSnapshot, raw: &RawNode, previous: &SemanticNode) -> SemanticNode {
+        let (name, value) = if self.options.mask_untrusted {
+            // This node is outside the current exposed graph, so do not surface
+            // its raw content while untrusted-content masking is enabled.
+            (None, None)
+        } else {
+            let (name, value) = safe_name_value(raw, false);
+            (name.map(|name| truncate_str(&name, 80)), value.map(|value| truncate_str(&value, 80)))
+        };
+        let mut states = raw.states.clone();
+        if raw.is_visually_hidden() && !states.contains(&NodeState::Hidden) {
+            states.push(NodeState::Hidden);
+        }
+        let region_id = self.regions.iter().find(|entry| {
+            entry.raw_node_id == raw.id || is_ancestor_raw(entry.raw_node_id, raw.id, &self.parents)
+        }).map_or(previous.region_id, |entry| entry.summary.id);
+        SemanticNode {
+            r#ref: snapshot.node_ref(raw.id),
+            role: effective_role(raw).to_string(),
+            name,
+            value,
+            states,
+            rect: raw.rect.unwrap_or(Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }),
+            occluded_by: raw.occluded_by,
+            listeners: raw.listeners.clone(),
+            region_id,
+        }
+    }
+
     /// Search the uncollapsed DOM within the graph's currently scoped regions.
     pub(crate) fn locator_nodes(
         &self,
@@ -366,7 +412,7 @@ impl SemanticGraph {
             {
                 continue;
             }
-            let region_idx = match find_enclosing_region_raw(raw.id, &by_id, &region_indices) {
+            let region_idx = match find_enclosing_region_raw(raw.id, &self.parents, &region_indices) {
                 Some(idx) => idx,
                 None if scoped => continue,
                 None => 0,
@@ -389,6 +435,41 @@ impl SemanticGraph {
         }
         candidates
     }
+}
+
+fn stable_region_id(snapshot: &PageSnapshot, frame_id: u64, node_id: u64) -> RegionId {
+    let mut hasher = DefaultHasher::new();
+    (snapshot.tab_id, snapshot.doc_epoch, frame_id, node_id).hash(&mut hasher);
+    RegionId(hasher.finish())
+}
+
+/// ARIA ownership re-parents referenced nodes within their original tree scope.
+/// The first valid owner wins, and ownership cannot create a cycle.
+fn semantic_parents(nodes: &[RawNode]) -> HashMap<u64, u64> {
+    let mut parents: HashMap<_, _> = nodes.iter()
+        .filter_map(|n| n.parent_id.map(|p| (n.id, p))).collect();
+    let mut ids = HashMap::new();
+    for node in nodes {
+        if let Some(id) = node.attr("id") {
+            ids.entry((node.tree_scope(), id)).or_insert(node.id);
+        }
+    }
+    let mut owned = HashSet::new();
+    for node in nodes {
+        let Some(owns) = node.aria_owns.as_deref().or_else(|| node.attr("aria-owns")) else {
+            continue;
+        };
+        for id in owns.split_ascii_whitespace() {
+            if let Some(&child) = ids.get(&(node.tree_scope(), id))
+                && !owned.contains(&child)
+                && !is_ancestor_raw(child, node.id, &parents)
+            {
+                parents.insert(child, node.id);
+                owned.insert(child);
+            }
+        }
+    }
+    parents
 }
 
 pub(crate) fn effective_role(node: &RawNode) -> &str {
@@ -508,7 +589,7 @@ fn collapse_repeating_controls(entry: &mut RegionEntry) {
     }
 }
 
-fn is_hidden_in_snapshot(
+pub(crate) fn is_hidden_in_snapshot(
     node_id: u64,
     node_by_id: &HashMap<u64, &RawNode>,
     strict_ucm: bool,
@@ -538,18 +619,17 @@ fn is_hidden_in_snapshot(
     false
 }
 
-fn is_ancestor_raw(ancestor: u64, candidate: u64, node_by_id: &HashMap<u64, &RawNode>) -> bool {
+pub(crate) fn is_ancestor_raw(ancestor: u64, candidate: u64, parents: &HashMap<u64, u64>) -> bool {
     let mut cur = Some(candidate);
-    let mut depth = 0;
+    let mut visited = HashSet::new();
     while let Some(id) = cur {
         if id == ancestor {
             return true;
         }
-        depth += 1;
-        if depth > 512 {
+        if !visited.insert(id) {
             break;
         }
-        cur = node_by_id.get(&id).and_then(|n| n.parent_id);
+        cur = parents.get(&id).copied();
     }
     false
 }
@@ -628,7 +708,7 @@ fn is_active_overlay(node: &RawNode) -> bool {
 
 fn find_enclosing_region_raw(
     node_id: u64,
-    node_by_id: &HashMap<u64, &RawNode>,
+    parents: &HashMap<u64, u64>,
     node_to_region: &HashMap<u64, usize>,
 ) -> Option<usize> {
     let mut cur = Some(node_id);
@@ -641,7 +721,7 @@ fn find_enclosing_region_raw(
         if depth > 512 {
             break;
         }
-        cur = node_by_id.get(&id).and_then(|n| n.parent_id);
+        cur = parents.get(&id).copied();
     }
     None
 }

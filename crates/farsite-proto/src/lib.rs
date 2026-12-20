@@ -29,7 +29,8 @@ pub enum ProtoError {
 
 /// Snapshot-qualified element reference (`@g<generation>:e<node_id>`).
 /// Fully qualified form: `@t<tab>:d<epoch>:g<generation>:e<node_id>`.
-/// Each of the tab and document epoch prefixes is optional.
+/// Parsing retains the historical optional prefixes. Matching a qualified ref
+/// requires both prefixes, while generation-only refs retain legacy behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SnapshotRef {
     pub generation: u64,
@@ -53,11 +54,25 @@ impl SnapshotRef {
         self.generation == current_generation
     }
 
-    /// Check all supplied qualifiers against the snapshot's identity.
+    /// Legacy generation-only references remain accepted for compatibility.
+    /// A qualified reference must carry both identity components.
     pub fn matches_snapshot(&self, snapshot: &PageSnapshot) -> bool {
+        if self.tab_id.is_none() && self.doc_epoch.is_none() {
+            self.is_fresh(snapshot.generation)
+        } else {
+            self.matches_snapshot_strict(snapshot)
+        }
+    }
+
+    /// Check generation and complete document identity. Legacy references match
+    /// only legacy snapshots, which have no tab or document identity.
+    pub fn matches_snapshot_strict(&self, snapshot: &PageSnapshot) -> bool {
         self.is_fresh(snapshot.generation)
-            && self.tab_id.is_none_or(|tab| tab == snapshot.tab_id)
-            && self.doc_epoch.is_none_or(|epoch| epoch == snapshot.doc_epoch)
+            && match (self.tab_id, self.doc_epoch) {
+                (Some(tab), Some(epoch)) => tab == snapshot.tab_id && epoch == snapshot.doc_epoch,
+                (None, None) => snapshot.tab_id == 0 && snapshot.doc_epoch == 0,
+                _ => false,
+            }
     }
 }
 
@@ -776,6 +791,11 @@ pub struct BatchStep {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BatchStepOptions {
+    pub session: Option<String>,
+    pub state_path: Option<String>,
+    pub proxy: Option<String>,
+    pub mask_untrusted: bool,
+    pub http_policy: HttpPolicy,
     pub engine: Option<EngineKind>,
     pub dry_run: bool,
     pub confirm_writes: bool,

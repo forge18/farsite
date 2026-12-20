@@ -75,7 +75,7 @@ fn parse_batch_line(line: &str) -> Result<IpcCommand, CliError> {
     // reference arguments, and restore them in the serialized declarative command.
     let mut argv = vec!["farsite".to_string()];
     let mut replacements = Vec::new();
-    for mut token in split_batch_line(line) {
+    for mut token in split_batch_line(line)? {
         let (prefix, value) = token.split_once('=').map_or(("", token.as_str()), |(key, value)| {
             (key, value)
         });
@@ -91,6 +91,11 @@ fn parse_batch_line(line: &str) -> Result<IpcCommand, CliError> {
         .map_err(|error| CliError::InvalidArgument(error.to_string()))?;
     let request = sub.to_ipc_request()?;
     let options = BatchStepOptions {
+        session: request.options.session,
+        state_path: request.options.state_path,
+        proxy: request.options.proxy,
+        mask_untrusted: request.options.mask_untrusted,
+        http_policy: request.options.http_policy,
         engine: if sub.engine.is_some() || matches!(request.command, IpcCommand::Cdp { .. } | IpcCommand::Bidi { .. }) {
             Some(request.options.engine)
         } else {
@@ -142,41 +147,45 @@ fn restore_variables(value: &mut Value, replacements: &[(String, String)]) {
     }
 }
 
-fn split_batch_line(line: &str) -> Vec<String> {
+fn split_batch_line(line: &str) -> Result<Vec<String>, CliError> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && quote.is_some() {
-            escaped = true;
-            continue;
-        }
+    let mut quote = None;
+    let mut started = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
         if let Some(q) = quote {
             if ch == q {
                 quote = None;
+            // A backslash before an interior quote escapes that quote. A trailing
+            // backslash before a closing quote is kept (e.g. a Windows directory).
+            } else if ch == '\\' && chars.peek() == Some(&q)
+                && chars.clone().nth(1).is_some_and(|next| !next.is_whitespace())
+            {
+                cur.push(chars.next().unwrap());
             } else {
                 cur.push(ch);
             }
         } else if ch == '"' || ch == '\'' {
             quote = Some(ch);
+            started = true;
         } else if ch.is_whitespace() {
-            if !cur.is_empty() {
+            if started {
                 out.push(std::mem::take(&mut cur));
+                started = false;
             }
         } else {
             cur.push(ch);
+            started = true;
         }
     }
-    if !cur.is_empty() {
+    if quote.is_some() {
+        return Err(CliError::InvalidArgument("unterminated quote".into()));
+    }
+    if started {
         out.push(cur);
     }
-    out
+    Ok(out)
 }
 
 /// Parse either an epoch-millisecond integer (e.g. `1700000000000`) or an ISO-8601 UTC timestamp
@@ -186,32 +195,37 @@ pub(crate) fn parse_timestamp_ms(raw: &str) -> Result<i64, CliError> {
     if let Ok(ms) = trimmed.parse::<i64>() {
         return Ok(ms);
     }
-    let clean = trimmed.trim_end_matches('Z').trim_end_matches('z');
+    let invalid = || CliError::InvalidArgument(format!("invalid timestamp '{raw}'"));
+    let clean = trimmed.strip_suffix(['Z', 'z']).unwrap_or(trimmed);
     let (date_part, time_part) = clean.split_once('T').unwrap_or((clean, "00:00:00"));
     let d: Vec<&str> = date_part.split('-').collect();
-    if d.len() != 3 {
-        return Err(CliError::InvalidArgument(format!(
-            "timestamp '{raw}': expected epoch ms or ISO-8601 YYYY-MM-DD[THH:MM:SSZ]"
-        )));
-    }
-    let year: i64 = d[0]
-        .parse()
-        .map_err(|_| CliError::InvalidArgument(format!("year in '{raw}'")))?;
-    let month: u32 = d[1]
-        .parse()
-        .map_err(|_| CliError::InvalidArgument(format!("month in '{raw}'")))?;
-    let day: u32 = d[2]
-        .parse()
-        .map_err(|_| CliError::InvalidArgument(format!("day in '{raw}'")))?;
     let t: Vec<&str> = time_part.split(':').collect();
-    let hour: i64 = t.first().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let min: i64 = t.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let sec_str = t.get(2).copied().unwrap_or("0");
-    let (sec_s, ms_s) = sec_str.split_once('.').unwrap_or((sec_str, "0"));
-    let sec: i64 = sec_s.parse().unwrap_or(0);
-    let ms: i64 = ms_s.get(..3).unwrap_or(ms_s).parse().unwrap_or(0);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return Err(CliError::InvalidArgument(format!("invalid date in '{raw}'")));
+    if d.len() != 3 || t.len() != 3 { return Err(invalid()); }
+    let year: i64 = d[0].parse().map_err(|_| invalid())?;
+    let month: u32 = d[1].parse().map_err(|_| invalid())?;
+    let day: u32 = d[2].parse().map_err(|_| invalid())?;
+    let hour: i64 = t[0].parse().map_err(|_| invalid())?;
+    let min: i64 = t[1].parse().map_err(|_| invalid())?;
+    let (sec_s, frac) = t[2].split_once('.').map_or((t[2], None), |(s, f)| (s, Some(f)));
+    let sec: i64 = sec_s.parse().map_err(|_| invalid())?;
+    let mut ms = 0;
+    if let Some(frac) = frac {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) { return Err(invalid()); }
+        for (digit, scale) in frac.bytes().zip([100, 10, 1]) {
+            ms += i64::from(digit - b'0') * scale;
+        }
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => return Err(invalid()),
+    };
+    if !(0..=9999).contains(&year) || !(1..=month_days).contains(&day)
+        || !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=59).contains(&sec)
+    {
+        return Err(invalid());
     }
     // Howard Hinnant civil-from-days formula (exact UTC days since 1970-01-01).
     let y = year - i64::from(month <= 2);
@@ -223,4 +237,3 @@ pub(crate) fn parse_timestamp_ms(raw: &str) -> Result<i64, CliError> {
     let days = era * 146_097 + doe as i64 - 719_468;
     Ok((days * 86_400 + hour * 3_600 + min * 60 + sec) * 1_000 + ms)
 }
-

@@ -17,13 +17,21 @@ fn project_fields(
     match value {
         serde_json::Value::Array(arr) => serde_json::Value::Array(
             arr.iter()
-                .map(|item| project_fields(item, fields, failed || response_value_failed(item)))
+                .filter_map(|item| {
+                    let projected = project_fields(item, fields, failed || response_value_failed(item));
+                    match &projected {
+                        serde_json::Value::Object(map) if !map.is_empty() => Some(projected),
+                        serde_json::Value::Array(items) if !items.is_empty() => Some(projected),
+                        _ => None,
+                    }
+                })
                 .collect(),
         ),
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
                 let keep_direct = fields.iter().any(|f| f == k)
+                    || matches!(k.as_str(), "status" | "ok" | "error" | "passed" | "replayed" | "diagnostic")
                     || (failed && matches!(k.as_str(),
                         "status" | "code" | "error" | "message" | "diagnostic"
                         | "passed" | "ok" | "replayed" | "detail" | "expectations"));
@@ -43,7 +51,7 @@ fn project_fields(
             }
             serde_json::Value::Object(out)
         }
-        other => other.clone(),
+        _ => serde_json::Value::Null,
     }
 }
 

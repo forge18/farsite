@@ -4,6 +4,7 @@
 //! Firefox, and WebKit all emit identical classifications.
 
 use farsite_proto::{NodeState, PageHealthReport, PageHealthStatus, PageSnapshot, RawNode};
+use std::collections::HashMap;
 
 const IGNORED_TEXT_TAGS: &[&str] = &[
     "script", "style", "head", "meta", "link", "noscript", "title", "template",
@@ -96,21 +97,37 @@ pub fn classify_page_health(
     let mut visible_interactive = 0usize;
     let mut has_visible_password_input = false;
     let mut challenge_evidence = Vec::new();
+    let mut obstruction = false;
+    let mut usable_controls = 0;
+    let mut visible_gate_copy = false;
 
+    let by_id: HashMap<_, _> = snapshot.nodes.iter().map(|node| (node.id, node)).collect();
     for node in &snapshot.nodes {
         let tag_lc = node.tag.to_ascii_lowercase();
-        let is_hidden = node.states.contains(&NodeState::Hidden);
-
-        // Inspect attributes even on iframes/scripts/divs for challenge widgets.
-        collect_challenge_attr_evidence(node, &mut challenge_evidence);
-
-        if is_hidden || IGNORED_TEXT_TAGS.contains(&tag_lc.as_str()) {
+        if crate::graph::is_hidden_in_snapshot(node.id, &by_id, true)
+            || IGNORED_TEXT_TAGS.contains(&tag_lc.as_str())
+        {
             continue;
         }
 
         let has_box = node
             .rect
-            .is_some_and(|r| r.width > 0.0 && r.height > 0.0);
+            .is_some_and(|r| r.width > 0.0 && r.height > 0.0
+                && r.x + r.width > 0.0 && r.y + r.height > 0.0
+                && r.x < snapshot.viewport.0 as f32 && r.y < snapshot.viewport.1 as f32);
+
+        if has_box {
+            let mut markers = Vec::new();
+            collect_challenge_attr_evidence(node, &mut markers);
+            let gate_copy = find_marker(&node.text.to_ascii_lowercase(), CHALLENGE_TEXT_MARKERS).is_some();
+            visible_gate_copy |= gate_copy;
+            if gate_copy || !markers.is_empty() {
+                obstruction |= node.is_modal_top_layer || node.is_popover_open
+                    || node.attr("aria-modal") == Some("true")
+                    || snapshot.nodes.iter().any(|n| n.occluded_by.is_some_and(|r| r.node_id == node.id));
+            }
+            challenge_evidence.extend(markers);
+        }
 
         if matches!(tag_lc.as_str(), "h1" | "h2") {
             let h = node.text.trim().to_ascii_lowercase();
@@ -129,6 +146,10 @@ pub fn classify_page_health(
 
         if has_box && is_interactive_node(node) {
             visible_interactive += 1;
+            if node.occluded_by.is_none() && !node.states.contains(&NodeState::Disabled)
+                && !node.states.contains(&NodeState::Inert) {
+                usable_controls += 1;
+            }
         }
 
         if has_box
@@ -176,7 +197,15 @@ pub fn classify_page_health(
     {
         challenge_evidence.push(format!("text:{m}"));
     }
-    if !challenge_evidence.is_empty() {
+    let visible_widget = challenge_evidence.iter().any(|e| e.starts_with("attr:"));
+    let gate_heading = find_marker(&title_lc, CHALLENGE_TEXT_MARKERS).is_some()
+        || find_marker(&headings_joined, CHALLENGE_TEXT_MARKERS).is_some();
+    if !challenge_evidence.is_empty()
+        && (obstruction || (usable_controls == 0
+            && ((visible_gate_copy && gate_heading && body_lc.len() < 1200)
+                || (visible_widget && (visible_gate_copy || gate_heading
+                    || matches!(http_status, Some(403 | 503)))))))
+    {
         let boosted = matches!(http_status, Some(403 | 503));
         if let Some(st) = http_status
             && boosted
@@ -393,4 +422,16 @@ mod tests {
         let rate = snap("https://app.example/api", "Too Many Requests", vec![]);
         assert_eq!(classify_page_health(&rate, Some(429)).status, PageHealthStatus::RateLimited);
     }
+    #[test]
+    fn challenge_widgets_and_hidden_markers_do_not_turn_content_into_a_gate() {
+        let mut hidden = node(2, "div", "generic", "Verify you are human", vec![("class", "cf-turnstile")]);
+        hidden.opacity = 0.0;
+        let widget = node(3, "iframe", "generic", "", vec![("src", "https://challenges.cloudflare.com/")]);
+        let article = node(4, "p", "paragraph", "A legitimate article with readable content.", vec![]);
+        let mut page = snap("https://app.example/article", "Article", vec![hidden, widget, article]);
+        assert_eq!(classify_page_health(&page, Some(200)).status, PageHealthStatus::Ready);
+        page.nodes[1].is_modal_top_layer = true;
+        assert_eq!(classify_page_health(&page, Some(200)).status, PageHealthStatus::ChallengeGate);
+    }
+
 }

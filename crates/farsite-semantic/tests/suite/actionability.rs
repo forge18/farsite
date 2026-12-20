@@ -36,6 +36,8 @@ fn both_validators_reject_tab_epoch_and_generation_mismatches() {
         "@t7:d3:g2:e1",
         "@t0:g1:e1",
         "@d0:g1:e1",
+        "@t7:g1:e1",
+        "@d3:g1:e1",
     ] {
         let target: SnapshotRef = wire.parse().unwrap();
         assert_eq!(
@@ -49,7 +51,7 @@ fn both_validators_reject_tab_epoch_and_generation_mismatches() {
             DiagnosticCode::StaleRef
         );
     }
-    for wire in ["@g1:e1", "@t7:g1:e1", "@d3:g1:e1", "@t7:d3:g1:e1"] {
+    for wire in ["@g1:e1", "@t7:d3:g1:e1"] {
         let target = wire.parse().unwrap();
         assert!(validate_target_in_snapshot(&snap, target).is_ok());
         assert!(validate_action_target_in_snapshot(&snap, target, &click(false)).is_ok());
@@ -229,4 +231,22 @@ fn dismiss_suggestion_carries_the_snapshot_identity() {
         validate_action_target_in_snapshot(&snap, snap.node_ref(1), &click(false)).unwrap_err();
     assert_eq!(diagnostic.code, DiagnosticCode::Occluded);
     assert_eq!(diagnostic.suggested_ref, None);
+}
+
+#[test]
+fn pointer_actions_require_viewport_and_hit_test_but_keyboard_actions_do_not() {
+    let mut input = node(1, None, "input", "textbox", "Email");
+    input.occluded_by = Some(SnapshotRef::new(1, 2));
+    input.offscreen = true;
+    let snap = snapshot(vec![input, node(2, None, "button", "button", "Cover")]);
+    for action in [ActionOp::Focus, ActionOp::Blur, ActionOp::Press { key: "Tab".into() },
+        ActionOp::KeyDown { key: "Tab".into() }, ActionOp::KeyUp { key: "Tab".into() },
+        ActionOp::Type { text: "hello".into(), clear: true }] {
+        assert!(validate_action_target_in_snapshot(&snap, snap.node_ref(1), &action).is_ok());
+    }
+    for action in [click(false), ActionOp::Hover, ActionOp::DragTo { target: snap.node_ref(2) }] {
+        assert!(validate_action_target_in_snapshot(&snap, snap.node_ref(1), &action).is_err());
+    }
+    assert!(validate_action_target_in_snapshot(&snap, snap.node_ref(2),
+        &ActionOp::Type { text: "hello".into(), clear: false }).is_err());
 }

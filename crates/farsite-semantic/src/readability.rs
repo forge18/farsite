@@ -1,9 +1,14 @@
 //! Mozilla-Readability-style full-page content extraction (`farsite read`) and link inventory (`farsite links`).
 //! Strips navigation/chrome/ads/boilerplate and converts main article content to clean GitHub-Flavored Markdown.
 
-use farsite_proto::{NodeState, PageSnapshot, RawNode, ReadFormat};
+use crate::graph::SemanticGraph;
+use farsite_proto::{
+    ActionDiagnostic, DiagnosticCode, ExtractFormat, IpcResponse, NodeState,
+    PageSnapshot, RawNode, ReadFormat, RegionId, RegionKind,
+};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +56,7 @@ const BOILERPLATE_TOKENS: &[&str] = &[
 /// Extract clean Readability content from a `PageSnapshot` (works identically across all three engines).
 pub fn extract_readability(snapshot: &PageSnapshot, format: ReadFormat) -> ReadabilityReport {
     let by_id: HashMap<u64, &RawNode> = snapshot.nodes.iter().map(|n| (n.id, n)).collect();
+    let base_urls = snapshot_base_urls(snapshot);
     let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut roots: Vec<u64> = Vec::new();
     for node in &snapshot.nodes {
@@ -74,7 +80,7 @@ pub fn extract_readability(snapshot: &PageSnapshot, format: ReadFormat) -> Reada
             root_id,
             &by_id,
             &children,
-            &snapshot.url,
+            &base_urls,
             format,
             &mut blocks,
             &mut seen_text,
@@ -87,7 +93,7 @@ pub fn extract_readability(snapshot: &PageSnapshot, format: ReadFormat) -> Reada
                 r,
                 &by_id,
                 &children,
-                &snapshot.url,
+                &base_urls,
                 format,
                 &mut blocks,
                 &mut seen_text,
@@ -109,12 +115,35 @@ pub fn extract_readability(snapshot: &PageSnapshot, format: ReadFormat) -> Reada
     }
 }
 
-/// Extract all `<a href>` links from a `PageSnapshot`, resolving relative URLs against `snapshot.url`.
+fn snapshot_base_urls(snapshot: &PageSnapshot) -> HashMap<u64, String> {
+    let mut document_urls: HashMap<_, _> = snapshot.frames.iter()
+        .map(|frame| (frame.frame_id, frame.url.as_str())).collect();
+    document_urls.entry(0).or_insert(&snapshot.url);
+    let mut frame_bases = HashMap::new();
+    for node in &snapshot.nodes {
+        if node.tag == "base" && let Some(href) = node.attr("href") {
+            let url = document_urls.get(&node.frame_id).copied().unwrap_or(&snapshot.url);
+            frame_bases.entry(node.frame_id).or_insert_with(|| resolve_url(url, href));
+        }
+    }
+    snapshot.nodes.iter().map(|node| {
+        let document = document_urls.get(&node.frame_id).copied().unwrap_or(&snapshot.url);
+        let base = if let Some(uri) = node.base_uri() {
+            resolve_url(document, uri)
+        } else {
+            frame_bases.get(&node.frame_id).cloned().unwrap_or_else(|| document.to_owned())
+        };
+        (node.id, base)
+    }).collect()
+}
+
+/// Extract all `<a href>` links from a `PageSnapshot`, resolving relative URLs against the node or document base URI.
 pub fn extract_links_from_snapshot(
     snapshot: &PageSnapshot,
     same_origin: bool,
 ) -> Vec<ExtractedLink> {
     let base_origin = url_origin(&snapshot.url);
+    let base_urls = snapshot_base_urls(snapshot);
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for node in &snapshot.nodes {
@@ -132,7 +161,7 @@ pub fn extract_links_from_snapshot(
         {
             continue;
         }
-        let resolved = resolve_url(&snapshot.url, raw_href);
+        let resolved = resolve_url(&base_urls[&node.id], raw_href);
         let external = match (&base_origin, url_origin(&resolved)) {
             (Some(a), Some(b)) => !a.eq_ignore_ascii_case(&b),
             _ => false,
@@ -345,7 +374,7 @@ fn render_snapshot_node(
     id: u64,
     by_id: &HashMap<u64, &RawNode>,
     children: &HashMap<u64, Vec<u64>>,
-    base_url: &str,
+    base_urls: &HashMap<u64, String>,
     format: ReadFormat,
     blocks: &mut Vec<String>,
     seen_text: &mut HashSet<String>,
@@ -427,7 +456,7 @@ fn render_snapshot_node(
             return;
         }
         "p" => {
-            let t = render_snapshot_inline(id, by_id, children, base_url, md);
+            let t = render_snapshot_inline(id, by_id, children, base_urls, md);
             if !t.is_empty() && seen_text.insert(t.clone()) {
                 blocks.push(t);
             }
@@ -439,7 +468,7 @@ fn render_snapshot_node(
                 && seen_text.insert(text.clone())
             {
                 if md {
-                    blocks.push(format!("[{text}]({})", resolve_url(base_url, href)));
+                    blocks.push(format!("[{text}]({})", resolve_url(&base_urls[&id], href)));
                 } else {
                     blocks.push(text);
                 }
@@ -453,7 +482,7 @@ fn render_snapshot_node(
                 && md
                 && seen_text.insert(alt.to_string())
             {
-                blocks.push(format!("![{alt}]({})", resolve_url(base_url, src)));
+                blocks.push(format!("![{alt}]({})", resolve_url(&base_urls[&id], src)));
             }
             return;
         }
@@ -472,7 +501,7 @@ fn render_snapshot_node(
     {
         for &k in kids {
             render_snapshot_node(
-                k, by_id, children, base_url, format, blocks, seen_text, visited,
+                k, by_id, children, base_urls, format, blocks, seen_text, visited,
             );
         }
         return;
@@ -486,7 +515,7 @@ fn render_snapshot_inline(
     id: u64,
     by_id: &HashMap<u64, &RawNode>,
     children: &HashMap<u64, Vec<u64>>,
-    base_url: &str,
+    base_urls: &HashMap<u64, String>,
     md: bool,
 ) -> String {
     let Some(node) = by_id.get(&id) else {
@@ -500,7 +529,7 @@ fn render_snapshot_inline(
             && let Some(href) = node.attr("href")
             && !t.is_empty()
         {
-            return format!("[{t}]({})", resolve_url(base_url, href));
+            return format!("[{t}]({})", resolve_url(&base_urls[&id], href));
         }
         return t;
     }
@@ -511,7 +540,7 @@ fn render_snapshot_inline(
     }
     if let Some(kids) = kids {
         for &k in kids {
-            let piece = render_snapshot_inline(k, by_id, children, base_url, md);
+            let piece = render_snapshot_inline(k, by_id, children, base_urls, md);
             if !piece.is_empty() && !parts.iter().any(|p| p.contains(&piece)) {
                 parts.push(piece);
             }
@@ -621,6 +650,9 @@ pub fn resolve_url(base: &str, href: &str) -> String {
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return trimmed.to_string();
     }
+    if let Some(resolved) = farsite_proto::ir::snapshot::resolve_relative_url(base, trimmed) {
+        return resolved;
+    }
     if trimmed.starts_with("//") {
         let scheme = base.split("://").next().unwrap_or("https");
         return format!("{scheme}:{trimmed}");
@@ -647,4 +679,90 @@ pub fn url_origin(raw: &str) -> Option<String> {
         return None;
     }
     Some(format!("{scheme}://{host}"))
+}
+
+
+/// Extract a semantic region as Markdown or structured table/JSON data.
+pub fn extract_region(
+    snap: &PageSnapshot,
+    graph: &SemanticGraph,
+    region: RegionId,
+    format: ExtractFormat,
+) -> IpcResponse {
+    let Some(entry) = graph.region_entry(region) else {
+        return IpcResponse::Error {
+            diagnostic: ActionDiagnostic {
+                code: DiagnosticCode::Detached,
+                message: format!("unknown region {region}"),
+                target: None,
+                blocking_ref: None,
+                suggested_ref: None,
+            },
+        };
+    };
+    let root_id = entry.raw_node_id;
+    let by_id: std::collections::HashMap<u64, _> = snap.nodes.iter().map(|n| (n.id, n)).collect();
+    let root_text = by_id
+        .get(&root_id)
+        .map(|n| n.text.clone())
+        .unwrap_or_default();
+
+    match format {
+        ExtractFormat::Md => IpcResponse::Text { content: root_text },
+        ExtractFormat::Json | ExtractFormat::Table => {
+            if entry.summary.kind == RegionKind::Table {
+                let mut children: std::collections::HashMap<u64, Vec<u64>> =
+                    std::collections::HashMap::new();
+                for n in &snap.nodes {
+                    if let Some(p) = n.parent_id {
+                        children.entry(p).or_default().push(n.id);
+                    }
+                }
+                let mut headers = Vec::new();
+                let mut rows = Vec::new();
+                let mut stack = vec![root_id];
+                while let Some(id) = stack.pop() {
+                    if let Some(n) = by_id.get(&id)
+                        && n.tag == "tr"
+                    {
+                        let cells: Vec<String> = children
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|cid| by_id.get(&cid))
+                            .filter(|c| c.tag == "td" || c.tag == "th")
+                            .map(|c| c.text.clone())
+                            .collect();
+                        let is_header = children.get(&id).is_some_and(|cs| {
+                            cs.iter()
+                                .all(|c| by_id.get(c).is_some_and(|x| x.tag == "th"))
+                        });
+                        if is_header && headers.is_empty() {
+                            headers = cells;
+                        } else if !cells.is_empty() {
+                            rows.push(cells);
+                        }
+                        continue;
+                    }
+                    if let Some(cs) = children.get(&id) {
+                        for &c in cs.iter().rev() {
+                            stack.push(c);
+                        }
+                    }
+                }
+                IpcResponse::Json {
+                    value: json!({ "headers": headers, "rows": rows }),
+                }
+            } else {
+                IpcResponse::Json {
+                    value: json!({
+                        "region": entry.summary,
+                        "text": root_text,
+                        "nodes": entry.nodes,
+                    }),
+                }
+            }
+        }
+    }
 }

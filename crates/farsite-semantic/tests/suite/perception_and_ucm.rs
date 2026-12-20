@@ -114,8 +114,7 @@ fn ucm_masks_untrusted_ugc_and_strips_zero_opacity_prompt_injection() {
 }
 
 #[test]
-fn weboperator_modal_auto_scoping_and_repeating_card_collapsing() {
-    // 1. Modal auto-scoping
+fn weboperator_modal_auto_scoping() {
     let mut dialog = node(3, None, "div", "dialog", "Sign In");
     dialog.attrs.push(("role".into(), "dialog".into()));
     dialog.attrs.push(("aria-label".into(), "Sign In".into()));
@@ -144,7 +143,18 @@ fn weboperator_modal_auto_scoping_and_repeating_card_collapsing() {
             .contains("scoped")
     );
 
-    // 2. Repeating card collapsing (10 identical cards = 20 interactive controls -> collapsed to 8)
+    let ok_ref = SnapshotRef::new(snap.generation, 4);
+    assert!(validate_target_in_snapshot(&snap, ok_ref).is_ok());
+    let stale = SnapshotRef::new(snap.generation + 1, ok_ref.node_id);
+    assert_eq!(
+        validate_target_in_snapshot(&snap, stale).unwrap_err().code,
+        DiagnosticCode::StaleRef
+    );
+}
+
+#[test]
+fn weboperator_repeating_card_collapsing() {
+    // 10 identical cards = 20 interactive controls, collapsed to 8.
     let mut cards = vec![node(1, None, "ul", "list", "")];
     for i in 1..=10 {
         let id = i * 3;
@@ -175,12 +185,4 @@ fn weboperator_modal_auto_scoping_and_repeating_card_collapsing() {
             .contains("collapsed 6 repeating [link+button] items")
     );
 
-    // 3. Cross-engine validate_target_in_snapshot works purely on PageSnapshot
-    let ok_ref = SnapshotRef::new(snap.generation, 4);
-    assert!(validate_target_in_snapshot(&snap, ok_ref).is_ok());
-    let stale = farsite_proto::SnapshotRef::new(snap.generation + 1, ok_ref.node_id);
-    assert_eq!(
-        validate_target_in_snapshot(&snap, stale).unwrap_err().code,
-        DiagnosticCode::StaleRef
-    );
 }

@@ -201,19 +201,19 @@ Upgrade our existing codebase cleanly so every semantic, security, and API capab
 - **6.1 HTTP/2 + `ceLLMate` HTTP-layer capability policies (`farsite-net`, `farsite-proto`)**
   - Enable `http2`, `charset`, and `system-proxy` on `reqwest` in root `Cargo.toml`; capture `http_version` on `CapturedExchange` and expose in `net list`.
   - Add `HttpPolicy` (`allow_origins`, `block_origins`, `read_only_http`, `gate_mutations`) and enforce it deterministically inside `NetClient::fetch` (blocking unauthorized mutations and cross-origin exfiltration at the HTTP layer).
-  - `verify: cargo test -p farsite-net --test http2_and_policy`
+  - `verify: cargo test -p farsite-net --test net_transport_and_cache http_policy`
 
 - **6.2 Unified `PageSnapshot` IR & `farsite-semantic` refactor**
   - Define `PageSnapshot`, `RawNode`, and `FrameInfo` in `farsite-proto`.
   - Add `to_page_snapshot()` adapter over `SimDocument` + `farsite-layout`.
   - Refactor `SemanticGraph::build`, `compute_causal_diff`, `validate_action_target`, and `extract_region` onto `&PageSnapshot` (keeping thin `&SimDocument` wrappers so all 40 existing tests stay green).
-  - `verify: cargo test -p farsite-semantic && cargo test -p farsite-dom`
+  - `verify: cargo test -p farsite-semantic`
 
 - **6.3 Research perception & security upgrades (*Prune4Web*, *UCM*, *WebOperator*)**
   - **Programmatic DOM pruning (`farsite find`):** Score interactive nodes locally by role, label/text keywords, region, proximity, and visibility to return only the top N `@g:e` refs (25x–50x candidate reduction).
   - **Untrusted Content Masking (`--mask-untrusted`):** Strip invisible/zero-opacity/off-screen hidden prompt-injection text automatically and mask untrusted user-content regions (`article`, comments, user posts, third-party frames) in `map`/`zoom` until explicitly read via `extract`.
   - **Modal auto-scoping & card-equivalence collapsing:** Auto-scope `map`/`zoom` strictly to active `aria-modal="true"` dialogs when open, and collapse repeating equivalent card/row lists into parameterized schemas.
-  - `verify: cargo test -p farsite-semantic --test research_perception_and_ucm`
+  - `verify: cargo test -p farsite-semantic --test semantic_suite perception_and_ucm`
 
 - **6.4 Hybrid UI + Shadow-API synthesizer (`farsite-scan`, `farsite-daemon`, `farsite-cli`)**
   - Synthesize callable `ApiAction`s by merging live `CapturedExchange` traffic (methods, paths, CSRF headers, JSON shapes) with `oxc_parser` static JS scan.
@@ -226,7 +226,7 @@ Upgrade our existing codebase cleanly so every semantic, security, and API capab
     - Profile UA stylesheets via `DocumentConfig::ua_stylesheets` in `farsite-dom`,
     - Profile JS globals (`navigator.*`, `window.chrome`/`webkit`, `matchMedia`) in `farsite-js`,
     - Viewport, DPR, `isMobile`, and `hasTouch` applied to layout and media queries.
-  - `verify: cargo test -p farsite-daemon --test emulation_profiles`
+  - `verify: cargo test -p farsite-daemon --test integration emulation_profiles`
 
 - **6.6 Extract `BrowserBackend` trait in `farsite-daemon` & extend CLI**
   - Define `BrowserBackend` trait (`open`, `back`, `forward`, `reload`, `snapshot`, `act`, `eval`, `set_http_policy`, `emulate`, `handle_dialog`, `screenshot`, `pdf`, `har`, `settle`, `storage_state`, `attach`/`detach`) and wrap existing `Tab` as `NativeBackend`.
@@ -244,28 +244,28 @@ Drive real Chrome/Chromium natively from Rust over CDP WebSockets with built-in 
   - Create `crates/farsite-cdp` using `tokio-tungstenite 0.30.0` with multiplexed CDP `sessionId` routing (for OOPIFs).
   - Launch Chrome/Chromium cleanly without `--enable-automation` and avoid `Runtime.enable` detection leaks (isolated execution worlds).
   - Implement `farsite install chrome` downloading pinned **Chrome for Testing** builds (plus auto-detecting existing Chrome).
-  - `verify: cargo test -p farsite-cdp --test cdp_protocol_and_launch`
+  - `verify: cargo test -p farsite-cdp --test cdp_mock mock_suite::protocol_and_launch`
 
 - **7.2 Shared preload observer, OOPIF stitching & `PageSnapshot` IR adapter**
   - Inject shared preload script via `Page.addScriptToEvaluateOnNewDocument` wrapping `addEventListener`, `attachShadow` (closed shadow roots), and `MutationObserver` dirty IDs.
   - Fuse `Accessibility.getFullAXTree` + `DOMSnapshot.captureSnapshot` + `Target.attachToTarget` (stitched OOPIFs with parent-viewport coordinate transforms) into `PageSnapshot` IR.
-  - `verify: cargo test -p farsite-cdp --test cdp_snapshot_and_oopif`
+  - `verify: cargo test -p farsite-cdp --test cdp_mock mock_suite::snapshot_and_oopif`
 
 - **7.3 Full Playwright Chromium parity**
   - Contexts & auth: `Target.createBrowserContext`, per-context proxy/auth/headers, `Network.emulateNetworkConditions` (offline/throttling), `storageState` save/load, popups/tabs, `back`/`forward`/`reload`.
   - Input & dialogs: Trusted `Input` (`click`, `dblclick`, `hover`, `drag`, keyboard chords, touch, wheel), `Page.setInterceptFileChooserDialog` (uploads), `Browser.setDownloadBehavior` (downloads), `Page.handleJavaScriptDialog` (`alert`/`confirm`/`prompt`/`beforeunload`).
   - Network & security: `Fetch` request/response interception (`net mock` + `ceLLMate` `HttpPolicy` enforcement at HTTP layer), WebSocket frame capture, HAR export, native HTTP/2 & HTTP/3.
   - Emulation & artifacts: `Emulation` (device/viewport/DPR/touch/UA/locale/tz/geo/color-scheme/reduced-motion), `Browser.grantPermissions`, `Page.printToPDF`, full-page/element `shot --annotate` (reusing `farsite-paint::annotate_frame`), and `Page.startScreencast` / trace capture.
-  - `verify: cargo test -p farsite-cdp --test chrome_playwright_parity`
+  - `verify: cargo test --features live-chrome -p farsite-cdp --test cdp_live`
 
 - **7.4 Event-driven settling & `storageState` checkpoints/forks on Chrome**
   - Drive `settle()` from CDP `Network` + `Page` + preload `MutationObserver` events (no blind sleeps).
   - Implement `checkpoint`/`fork`/`rewind` via `storageState` + cached route mocks spun into isolated `BrowserContext`s.
-  - `verify: cargo test -p farsite-cdp --test chrome_settling_and_forks`
+  - `verify: cargo test --features live-chrome -p farsite-cdp --test cdp_live live_suite::settling_and_forks`
 
 - **7.5 End-to-end `--engine chrome` CLI suite**
   - Wire `ChromeCdpBackend` into `farsite-daemon` and run the full CLI (`open`, `map`, `zoom`, `find`, `act`, `fill`, `pick`, `api`, `--mask-untrusted`, `--confirm-writes`, `shot --annotate`, `pdf`, `har`, `replay`) against real Chrome.
-  - `verify: cargo test -p farsite-cli --test chrome_e2e`
+  - `verify: cargo test -p farsite-cli --test cli_e2e`
 
 ---
 
@@ -275,29 +275,29 @@ Drive real Firefox natively from Rust over official W3C **WebDriver BiDi** with 
 - **8.1 Native Rust WebDriver BiDi client, profile launcher & `farsite install firefox`**
   - Create `crates/farsite-bidi` using `tokio-tungstenite 0.30.0` speaking W3C WebDriver BiDi (`session.new`, `session.subscribe`, multiplexed event routing).
   - Launch Firefox with clean temporary/persistent profile (`prefs.js` configuring downloads, telemetry off, remote BiDi port) and implement `farsite install firefox`.
-  - `verify: cargo test -p farsite-bidi --test bidi_protocol_and_launch`
+  - `verify: cargo test -p farsite-bidi --test bidi_suite suite::protocol_and_launch`
 
 - **8.2 Shared preload observer, multi-frame stitching & `PageSnapshot` IR adapter**
   - Inject the exact same preload script (`addEventListener`, `attachShadow`, `MutationObserver`) via `script.addPreloadScript` across all realms.
   - Traverse `browsingContext.getTree` + computed layout/occlusion/ARIA extraction across cross-origin frames to produce our unified `PageSnapshot` IR.
-  - `verify: cargo test -p farsite-bidi --test bidi_snapshot_and_frames`
+  - `verify: cargo test -p farsite-bidi --test bidi_suite suite::snapshot_and_frames`
 
 - **8.3 Full Playwright Firefox parity**
   - Contexts & auth: `browser.createUserContext`, `storage.getCookies`/`setCookie`, `storageState` save/load, proxy/headers/offline, popups/tabs, `browsingContext.traverseHistory`/`reload`.
   - Input & dialogs: Trusted `input.performActions` (mouse/dblclick/hover/drag/keyboard chords/touch/wheel), `input.setFiles` (uploads), profile-managed downloads, `browsingContext.handleUserPrompt` (`alert`/`confirm`/`prompt`/`beforeunload`).
   - Network & security: `network.addIntercept` (`continueRequest`, `provideResponse`, `failRequest` powering `net mock` + `ceLLMate` `HttpPolicy`), HAR export, native HTTP/2 & HTTP/3.
   - Emulation & artifacts: `browsingContext.setViewport`, `emulation` (UA, locale, timezone, geolocation, permissions, color scheme), `browsingContext.print` (PDF), `browsingContext.captureScreenshot` (+ `shot --annotate`), `log.entryAdded` telemetry, and frame/trace capture.
-  - `verify: cargo test -p farsite-bidi --test firefox_playwright_parity`
+  - `verify: cargo test -p farsite-bidi --test bidi_suite suite::firefox_live`
 
 - **8.4 Event-driven settling & `storageState` checkpoints/forks on Firefox**
   - Drive `settle()` from BiDi `network` + `browsingContext` + preload `MutationObserver` events.
   - Implement `checkpoint`/`fork`/`rewind` via `storageState` + cached route intercepts in isolated `UserContext`s.
-  - `verify: cargo test -p farsite-bidi --test firefox_settling_and_forks`
+  - `verify: cargo test -p farsite-bidi --test bidi_suite suite::firefox_live`
 
 - **8.5 Cross-engine parity, `--engine auto` escalation & 100-site agent benchmark**
   - Implement `--engine auto`: start in `native` for speed and escalate seamlessly to `chrome` (transferring URL, cookies, and storage) when hitting unsupported Web APIs, WebGL/canvas, or anti-bot walls.
   - Run cross-engine parity tests verifying identical CLI semantics across `native`, `chrome`, and `firefox`, plus a 100-site benchmark tracking **task success rate**, **turns/task**, **tokens/task**, **MB/session**, and **latency**.
-  - `verify: cargo test --test cross_engine_parity && cargo run -p bench-runner -- --corpus 100 --report benchmarks/latest.json`
+  - `verify: cargo test -p farsite-cli --test cli_e2e cross_engine && cargo run -p bench-runner -- --corpus 100 --report benchmarks/latest.json`
 
 ---
 
@@ -307,22 +307,22 @@ Drive real Firefox natively from Rust over official W3C **WebDriver BiDi** with 
 - **9.1 Enhanced input primitives with single-turn reveal diffs**
   - Extend `ActionOp` and CLI with `hover`, `dblclick`, `rightclick`, `focus`, `blur`, idempotent `check`/`uncheck`, ref-to-ref `drag-to <dst_ref>`, and keyboard `press <key|combo>` / `keydown` / `keyup` (both element-scoped and page-level).
   - Return causal semantic diffs inline so `hover` / `rightclick` immediately expose newly revealed menus/tooltips with fresh `@g:e` refs, and `press Tab` / `focus` reports the newly focused element's `@g:e` ref, role, and name.
-  - `verify: cargo test -p farsite-daemon --test phase9_ergonomics`
+  - `verify: cargo test -p farsite-daemon --test integration forms_and_wait`
 
 - **9.2 Multi-condition racing `wait` with automatic root-cause timeout diagnosis**
   - Implement `farsite wait` supporting `--ref <ref> --state visible|hidden|detached`, `--url <glob>`, `--text <str>`, `--fn <js>`, `--network-idle`, `--timeout <ms>`, and `--any` (race success vs. error states in one call).
   - On timeout, automatically return a compact failure diagnosis (last failed HTTP request, uncaught JS errors, current URL, active dialog/modal) so agents never need a follow-up `diag` round-trip.
-  - `verify: cargo test -p farsite-daemon --test phase9_ergonomics`
+  - `verify: cargo test -p farsite-daemon --test integration forms_and_wait`
 
 - **9.3 Full tab lifecycle & zero-setup automatic popup capture**
   - Implement `farsite tab list|new <url>|switch <id>|close [id]` across `native`, `chrome` (CDP `Target.createTarget`/`closeTarget`), and `firefox` (BiDi `browsingContext.create`/`close`).
   - Automatically capture `window.open()` / `<a target="_blank">` popups into the active session without pre-registration and report `popup_opened` directly in the triggering action's diff.
-  - `verify: cargo test -p farsite-daemon --test phase9_ergonomics`
+  - `verify: cargo test -p farsite-daemon --test integration tabs_download_clipboard`
 
 - **9.4 Content-aware file downloads & session-isolated virtual clipboard**
   - Implement `farsite download <ref> --out <path>` and `farsite download list`: enforce *ceLLMate* `HttpPolicy`, save to OS-normalized path, and return SHA-256, MIME, byte size, and a bounded agent-readable preview (CSV headers + sample rows, JSON keys/summary, text snippet).
   - Implement `farsite clipboard read|write|copy|paste` backed by a **per-session isolated virtual clipboard** in memory (never touching or leaking the host OS clipboard across parallel sessions).
-  - `verify: cargo test -p farsite-daemon --test phase9_ergonomics && cargo test --features live-chrome -p farsite-daemon --test phase9_ergonomics`
+  - `verify: cargo test -p farsite-daemon --test integration tabs_download_clipboard && cargo test --features live-chrome -p farsite-daemon --test integration tabs_download_clipboard`
 
 ---
 
@@ -331,15 +331,15 @@ Drive real Firefox natively from Rust over official W3C **WebDriver BiDi** with 
 
 - **9.5.1 Composite widgets & `--clear-overlays` across Chrome and Firefox**
   - Wire `pick`, `set-date`, `collect`, and `--clear-overlays` on `chrome_bridge.rs` and `firefox_bridge.rs` using the same semantic snapshot + action primitives as `native`.
-  - `verify: cargo test -p farsite-daemon --test phase9_5_parity`
+  - `verify: cargo test -p farsite-daemon --test integration action_ergonomics::chrome_parity_overlays_widgets_and_shadow_api`
 
 - **9.5.2 Shadow API & PII-free Recipe `export`/`replay` across Chrome and Firefox**
   - Wire `api list`, `api call`, `export --recipe`, and `replay` on Chrome and Firefox, recording PII-free `RecipeStep`s on every successful `Act` and replaying against fresh semantic fingerprints with fail-closed drift fallback.
-  - `verify: cargo test -p farsite-daemon --test phase9_5_parity`
+  - `verify: cargo test -p farsite-daemon --test integration action_ergonomics::chrome_recipe_record_export_and_replay && cargo test -p farsite-cli --test cli_e2e trace_and_recipe_replay`
 
 - **9.5.3 Firefox emulation parity (`is_mobile`, `has_touch`, `offline`, `color_scheme`, `reduced_motion`, `throttle`, `grant_permissions`)**
   - Implement full `EmulateConfig` coverage on `farsite-bidi` via W3C BiDi `permissions.setPermission` + `network.addIntercept` offline/throttle handling + `matchMedia`/touch/mobile preload overrides.
-  - `verify: cargo test -p farsite-bidi && cargo test -p farsite-daemon --test phase9_5_parity && cargo test --features live-chrome -p farsite-daemon --test phase9_5_parity`
+  - `verify: cargo test -p farsite-bidi && cargo test -p farsite-daemon --test integration emulation_profiles && cargo test --features live-chrome -p farsite-daemon --test integration emulation_profiles`
 
 ---
 
@@ -349,20 +349,20 @@ Drive real Firefox natively from Rust over official W3C **WebDriver BiDi** with 
 - **10.1 Virtual clock control (`clock`) with timer inspection & jump-to-next**
   - Implement `farsite clock freeze|set <iso|ms>|fast-forward <ms>|pending|next|resume` across `native`, `chrome`, and `firefox` (`bootstrap.js` + opt-in `preload.js` controller, zero overhead when unused).
   - `clock pending` lists scheduled timeouts/intervals (`due_in_ms`); `clock next` jumps cleanly to the next due timer without guessing durations.
-  - `verify: cargo test -p farsite-daemon --test phase10_clock_and_har`
+  - `verify: cargo test -p farsite-daemon --test integration clock_and_har`
 
 - **10.2 PII-scrubbed, parameter-resilient HAR replay (`net replay-har`)**
   - Parse HAR 1.2 archives into `MockRule`s wired across `native`, `chrome`, and `firefox`; support `--scrub-pii` on export/replay and `--ignore-params ts,nonce,utm_*` plus explicit unmatched-request diagnostics.
-  - `verify: cargo test -p farsite-daemon --test phase10_clock_and_har`
+  - `verify: cargo test -p farsite-daemon --test integration clock_and_har`
 
 - **10.3 WebSocket & SSE inspection, heartbeat coalescing, mocking & stream wait (`ws`)**
   - Wrap `WebSocket` and `EventSource` in `bootstrap.js` + `preload.js` with bounded frame ring buffers, automatic heartbeat/keepalive filtering, SSE/JSON-RPC decoding, `ws list|messages|mock|send`, and `ws wait --match <pattern>`.
-  - `verify: cargo test -p farsite-daemon --test phase10_ws_and_enterprise`
+  - `verify: cargo test -p farsite-daemon --test integration ws_and_enterprise`
 
 - **10.4 Enterprise proxy, HTTP Basic auth, TLS, `--state`, `--grant`, and Service Workers**
   - Add `--proxy <url>`, `--proxy-bypass`, `--http-auth user:pass`, `--ignore-https-errors`, `--state <auth.json>` on `open`, `--grant <perm>` wired end-to-end, and `sw list|clear|block`.
   - Guarantee proxy/auth credentials are automatically redacted from `net`, `har`, `net curl`, and `trace` outputs.
-  - `verify: cargo test -p farsite-daemon --test phase10_ws_and_enterprise`
+  - `verify: cargo test -p farsite-daemon --test integration ws_and_enterprise`
 
 ---
 
@@ -371,20 +371,20 @@ Drive real Firefox natively from Rust over official W3C **WebDriver BiDi** with 
 
 - **11.1 Zero-JS Rust accessibility audit (`a11y`) with real pixel contrast & diffing**
   - Implement `farsite a11y [--wcag aa|aaa] [--check-pixels] [--diff]` over unified `PageSnapshot` (missing accessible names/alt, duplicate IDs, broken `aria-*` refs, heading order, landmarks, and optional rendered-pixel contrast behind text) mapping every violation to `@g:e` refs.
-  - `verify: cargo test -p farsite-semantic --test a11y_audit`
+  - `verify: cargo test -p farsite-semantic --test semantic_suite a11y_audit`
 
 - **11.2 WebAuthn / Passkey virtual authenticator (`webauthn`)**
   - Implement `farsite webauthn enable|add-credential|list|clear` via CDP `WebAuthn.*` on Chrome with transparent `--engine auto` escalation and checkpoint credential persistence.
-  - `verify: cargo test --features live-chrome -p farsite-daemon --test phase11_webauthn_and_trace`
+  - `verify: cargo test --features live-chrome -p farsite-daemon --test integration webauthn_and_trace`
 
 - **11.3 CLI assertions (`assert`), ARIA snapshot diffing & zero-LLM schema extraction (`extract --schema`)**
   - Implement `farsite assert text|url|visible|count|a11y|snapshot <region> <baseline.yml>` with compact `+`/`-`/`~` diffs and clean exit codes (`0` pass, `1` fail, `2` error).
   - Add `--schema <json>` to `extract` for deterministic zero-LLM JSON Schema mapping + explicit `missing_fields` gap report.
-  - `verify: cargo test -p farsite-cli --test phase11_assertions_and_schema`
+  - `verify: cargo test -p farsite-semantic --test semantic_suite a11y_audit && cargo test -p farsite-daemon --test integration assertions_and_workflows && cargo test -p farsite-cli --lib parse_a11y_webauthn_assert_schema_and_trace`
 
 - **11.4 Agent-readable Trace Bundle & Post-Mortem Digest (`trace`)**
   - Implement `farsite trace start|stop <out.json>` and `farsite trace inspect <file> [--failures]` producing a `<400`-token root-cause summary (steps, causal diffs, failed requests, JS errors, filmstrip thumbnails).
-  - `verify: cargo test -p farsite-daemon --test phase11_webauthn_and_trace`
+  - `verify: cargo test -p farsite-daemon --test integration webauthn_and_trace`
 
 ---
 
@@ -394,17 +394,17 @@ Drive real Firefox natively from Rust over official W3C **WebDriver BiDi** with 
 - **12.1 Attach to existing browser (`--connect`) & persistent profiles (`--profile-dir`)**
   - Support `farsite open --connect <ws-url|http://host:port>` (auto-discovering `/json/version` CDP endpoint) and `farsite session detach` (disconnects cleanly without terminating the external browser).
   - Support `--profile-dir <path>` (OS-normalized persistent Chrome/Firefox user profile with lockfile conflict guard) so IndexedDB, CacheStorage, Service Workers, and device-trust state persist cleanly across runs.
-  - `verify: cargo test -p farsite-daemon --test phase12_connect_and_profiles`
+  - `verify: cargo test -p farsite-daemon --test integration connect_and_profiles`
 
 - **12.2 Custom init scripts (`init-script`), extra HTTP headers (`net headers`) & dynamic interception (`net intercept`)**
   - Implement `farsite init-script add|clear <js|@file>` and `farsite net headers set|clear` (auto-redacted in logs/HAR) across `native`, `chrome`, and `firefox`.
   - Upgrade `MockRule` / `net intercept` to support `abort`, `fulfill`, and `continue` with request/response header patching and latency/chaos injection (`--delay-ms`, `--fail-rate`).
-  - `verify: cargo test -p farsite-daemon --test phase12_network_and_scripts`
+  - `verify: cargo test -p farsite-daemon --test integration init_scripts_and_headers`
 
 - **12.3 Pipelined batch execution (`batch`) & iframe-scoped operations (`frames`, `--frame`)**
   - Implement `farsite batch` (JSONL / line-delimited commands over stdin or file) running in a single IPC round-trip with fail-closed short-circuiting and merged causal diff output.
   - Add `farsite frames` listing stitched frame IDs/URLs and `--frame <id|url>` scoping for `eval`, `wait --fn`, and `extract`.
-  - `verify: cargo test -p farsite-daemon --test phase12_batch_and_frames`
+  - `verify: cargo test -p farsite-daemon --test integration batch_and_frames`
 
 - **12.4 Playwright 1.50–1.55 ergonomics & `farsite` CLI Agent Skill (`SKILL.md`)**
   - Add `find --css <sel>` / `--xpath <expr>` escape hatch returning fresh `@g:e` refs, multi-file upload (`ActionOp::Upload { paths: Vec<String> }`), `prefers-contrast` / `forced-colors` emulation, partitioned cookies (`partitionKey` / CHIPS), and `farsite install --list`.
@@ -415,6 +415,7 @@ Drive real Firefox natively from Rust over official W3C **WebDriver BiDi** with 
 
 ### Future Extension (Post-v1)
 - **`--engine webkit` (`farsite-webkit`):** Optional Safari/WebKit parity behind the same `BrowserBackend` trait (`WKWebView` on macOS, `WPE WebKit` on Linux, WebKit Win on Windows).
+  - `verify: cargo test -p farsite-webkit --test webkit_suite`
 
 ---
 

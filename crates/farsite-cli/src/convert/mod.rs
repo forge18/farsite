@@ -134,7 +134,7 @@ impl Cli {
             Commands::Detach { tab } => IpcCommand::Detach { tab: *tab },
             Commands::Map => IpcCommand::Map,
             Commands::Zoom { region } => IpcCommand::Zoom { region: *region },
-            Commands::Find(args) => interact::convert_find(args, self.frame),
+            Commands::Find(args) => interact::convert_find(args, self.frame)?,
             Commands::Frames => IpcCommand::Frames,
             Commands::Frame { op } => IpcCommand::Frame {
                 op: match op {
