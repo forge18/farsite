@@ -11,14 +11,17 @@ use crate::session_state::Session;
 use crate::speech::{build_speech_emit_js, synthesize_speech_wav};
 use crate::trace::{export_recipe_to_path, record_step_from_graph, replay_recipe_from_path};
 use crate::widgets::{
-    clear_blocking_overlays, execute_collect_detailed, execute_fill_with_popups, execute_pick_with_popups, execute_set_date_with_popups,
+    clear_blocking_overlays, collect_list_items_from_snapshot, execute_collect_detailed,
+    execute_fill_with_popups, execute_pick_with_popups, execute_set_date_with_popups, CollectReport,
 };
 use farsite_proto::{
-    DiagnosticCode, EngineKind, InitScriptOp, IpcCommand, IpcRequest, IpcResponse, SnapshotRef,
+    ActionOp, DiagnosticCode, EngineKind, InitScriptOp, IpcCommand, IpcRequest, IpcResponse,
+    NodeState, SnapshotRef,
 };
 use farsite_runtime::KeyDispatchMode;
 use farsite_semantic::{SemanticOptions, compute_diff_from_snapshot};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 #[allow(clippy::too_many_arguments)]
@@ -540,14 +543,92 @@ pub(super) async fn dispatch_interact_cmd(
             })
         }
 
-        IpcCommand::Collect { list, limit, out, format, schema, .. } => {
+        IpcCommand::Collect { list, limit, out, format, schema, scroll_all, next_ref, max_pages } => {
             let mut popups = Vec::new();
             let result = {
                 let mut tab = match EngineTab::from_session(session, engine) {
                     Ok(t) => t,
                     Err(d) => return Some(IpcResponse::Error { diagnostic: d }),
                 };
-                execute_collect_detailed(&mut tab, *list, *limit, settle_timeout, sem_opts, &mut popups).await
+                if !scroll_all && next_ref.is_none() {
+                    execute_collect_detailed(&mut tab, *list, *limit, settle_timeout, sem_opts, &mut popups).await
+                } else {
+                    async {
+                        let initial = tab.snapshot();
+                        let (next_role, next_name) = if let Some(target) = next_ref {
+                            let Some(node) = initial.nodes.iter().find(|node| node.id == target.node_id)
+                                .filter(|_| target.matches_snapshot(&initial)) else {
+                                return Err(diag(DiagnosticCode::StaleRef, format!("stale next ref {target}")));
+                            };
+                            (Some(node.role.clone()), Some(node.name.as_deref().unwrap_or(&node.text).trim().to_string()))
+                        } else { (None, None) };
+                        let max_items = limit.unwrap_or(50);
+                        if max_items == 0 {
+                            return Ok(CollectReport { items: Vec::new(), pages_traversed: 0, complete: false, stop_reason: "item_limit" });
+                        }
+                        let mut items = Vec::new();
+                        let mut seen = HashSet::new();
+                        let mut pages = 0;
+                        let mut complete = false;
+                        let mut stop_reason = "page_limit";
+                        for page in 0..max_pages.unwrap_or(10).clamp(1, 50) {
+                            tab.refresh_snapshot_checked(sem_opts).await?;
+                            let snapshot = tab.snapshot();
+                            let rows = collect_list_items_from_snapshot(&snapshot, tab.graph(), *list)?;
+                            pages = page + 1;
+                            let before = items.len();
+                            for item in rows {
+                                let key = serde_json::to_string(&item).unwrap_or_default();
+                                if seen.insert(key) {
+                                    items.push(item);
+                                    if items.len() == max_items {
+                                        complete = false;
+                                        stop_reason = "item_limit";
+                                        return Ok(CollectReport { items, pages_traversed: pages, complete, stop_reason });
+                                    }
+                                }
+                            }
+                            if items.len() == before {
+                                complete = false;
+                                stop_reason = "no_progress";
+                                break;
+                            }
+                            if *scroll_all {
+                                let Some(root) = tab.graph().region_entry(*list).map(|entry| entry.raw_node_id) else {
+                                    return Err(diag(DiagnosticCode::Detached, format!("list region {list} disappeared")));
+                                };
+                                let (frame, local_id) = farsite_runtime::split_frame_node_id(root);
+                                let expression = format!(r#"(()=>{{const root=globalThis.__farsiteNodeById({local_id});if(!root)return JSON.stringify({{moved:false}});const can=e=>e.clientHeight>0&&e.scrollHeight>e.clientHeight+1&&/auto|scroll|overlay/.test(getComputedStyle(e).overflowY);let el=root;while(el&&el!==document.body&&el!==document.documentElement&&!can(el))el=el.parentElement;if(!el||el===document.body||el===document.documentElement)el=Array.from(root.querySelectorAll('*')).find(can);if(el){{const before=el.scrollTop;el.scrollBy(0,Math.max(el.clientHeight,1));return JSON.stringify({{moved:el.scrollTop>before}})}}const before=window.scrollY;window.scrollBy(0,Math.max(window.innerHeight,1));return JSON.stringify({{moved:window.scrollY>before}})}})()"#);
+                                let raw = tab.eval_js(&expression, Some(frame), settle_timeout).await?;
+                                let moved = serde_json::from_str::<Value>(&raw).ok().and_then(|value| value["moved"].as_bool()).unwrap_or(false);
+                                if !moved {
+                                    complete = true;
+                                    stop_reason = "end_of_list";
+                                    break;
+                                }
+                                tab.settle(settle_timeout).await?;
+                            } else if let (Some(role), Some(name)) = (&next_role, &next_name) {
+                                let next = tab.snapshot().nodes.into_iter().find(|node| {
+                                    node.role == *role
+                                        && node.name.as_deref().unwrap_or(&node.text).trim() == name
+                                        && !node.states.contains(&NodeState::Disabled)
+                                        && node.attr("disabled").is_none()
+                                        && node.attr("aria-disabled").is_none_or(|value| !value.eq_ignore_ascii_case("true"))
+                                });
+                                let Some(next) = next else {
+                                    complete = true;
+                                    stop_reason = "end_of_list";
+                                    break;
+                                };
+                                let action = ActionOp::Click { modifiers: Vec::new(), force: false, trial: false, button: None, click_count: None };
+                                let outcome = tab.act(tab.snapshot().node_ref(next.id), &action, settle_timeout, sem_opts).await?;
+                                popups.extend(outcome.popups);
+                                tab.settle(settle_timeout).await?;
+                            }
+                        }
+                        Ok(CollectReport { items, pages_traversed: pages, complete, stop_reason })
+                    }.await
+                }
             };
             let popup = EngineTab::open_popup_targets(session, popups, max_tabs, default_viewport).await;
             Some(match result {

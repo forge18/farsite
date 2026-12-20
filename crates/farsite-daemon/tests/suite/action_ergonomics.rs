@@ -295,6 +295,21 @@ async fn chrome_parity_collect_list() {
 }
 
 #[tokio::test]
+async fn chrome_collect_traverses_pages_and_virtual_rows() {
+    let _sandbox = TestSandbox::new("collect-traversal");
+    let (mut daemon, opts, map) = open_parity_page().await;
+    let region = map.regions.iter().find(|r| r.kind == farsite_proto::RegionKind::Main).unwrap().id;
+    let request = |next_ref, scroll_all| IpcRequest { command: IpcCommand::Collect { list: region, limit: Some(10), out: None, format: None, schema: None, scroll_all, next_ref, max_pages: Some(4) }, options: opts.clone() };
+    let next = find_first_ref(&mut daemon, &opts, "Load More").await;
+    let IpcResponse::Json { value } = daemon.handle_request(request(Some(next), false)).await else { panic!("expected paginated collect"); };
+    assert_eq!(value["items"], serde_json::json!(["One", "Two", "Three"]));
+    assert_eq!(value["pages_traversed"], 2);
+    let _ = daemon.handle_request(IpcRequest { command: IpcCommand::Eval { expression: "(()=>{const l=document.querySelector('#items');l.style.cssText='height:20px;overflow:auto';l.innerHTML='<li data-index=0>Virtual 1</li><li data-index=1>Virtual 2</li>';let p=0;l.addEventListener('scroll',()=>{if(p++===0)l.innerHTML='<li data-index=2>Virtual 3</li><li data-index=3>Virtual 4</li>'})})()".into() }, options: opts.clone() }).await;
+    let IpcResponse::Json { value } = daemon.handle_request(request(None, true)).await else { panic!("expected virtualized collect"); };
+    assert_eq!(value["items"], serde_json::json!(["Virtual 1", "Virtual 2", "Virtual 3", "Virtual 4"]));
+}
+
+#[tokio::test]
 async fn chrome_parity_shadow_api() {
     let (mut daemon, opts, _) = open_parity_page().await;
 
