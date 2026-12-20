@@ -332,7 +332,10 @@ mod hygiene {
         collect_rs_files_recursive(src_dir, &mut files);
         for path in files {
             let src = std::fs::read_to_string(&path).expect("read src file");
-            let is_test_file = path.file_name().and_then(|n| n.to_str()) == Some("tests.rs");
+            let is_test_file = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name == "tests.rs" || name.ends_with("_tests.rs"));
             let lines: Vec<&str> = src.lines().collect();
             let start = if is_test_file {
                 0
@@ -373,9 +376,9 @@ mod hygiene {
                         }
                         k += 1;
                     }
-                    let len = k.saturating_sub(j) + 1;
+                    let len = k.saturating_sub(i) + 1;
                     if len > 40 {
-                        violations.push(format!("{label}:{}: unit test is {len} lines (>40)", j + 1));
+                        violations.push(format!("{label}:{}: unit test is {len} lines (>40)", i + 1));
                     }
                     i = k + 1;
                     continue;
