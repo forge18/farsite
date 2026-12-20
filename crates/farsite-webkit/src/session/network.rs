@@ -253,6 +253,7 @@ impl WebKitTab {
             cookies,
             local_storage: map_obj(&val["local"]),
             session_storage: map_obj(&val["session"]),
+            origins: Vec::new(),
         })
     }
 
@@ -704,6 +705,7 @@ impl WebKitTab {
                 request_headers: e.request_headers,
                 response_headers: e.response_headers,
                 body_text: e.body,
+                body_base64: None,
                 duration_ms: None,
             })
             .collect();
