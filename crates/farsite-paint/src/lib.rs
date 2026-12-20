@@ -17,7 +17,8 @@ pub use filmstrip::{
 };
 pub use frame::{PaintError, RenderedFrame, crop_frame, decode_image_to_frame, encode_png};
 pub use optimize::{
-    OptimizedImage, encode_frame_as_pdf, encode_frame_as_pdf_with_options, optimize_frame,
+    OptimizedImage, encode_frame_as_pdf, encode_frame_as_pdf_with_margins,
+    encode_frame_as_pdf_with_options, optimize_frame,
 };
 
 pub mod video;

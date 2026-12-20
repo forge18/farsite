@@ -84,6 +84,7 @@ impl FirefoxHost {
                 headed: config.headed,
                 viewport,
                 fake_audio: config.fake_audio.is_some(),
+                fake_video: config.fake_video.is_some(),
                 proxy_server: config.proxy.clone().or_else(|| {
                     self.mtls_proxy.as_ref().map(|guard| guard.proxy_url().to_string())
                 }),

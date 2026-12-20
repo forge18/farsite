@@ -95,6 +95,18 @@ fn user_agent_override(ua: &str, locale: Option<&str>) -> Value {
 }
 
 impl ChromeTab {
+    pub async fn set_default_background_transparent(&self, transparent: bool) -> Result<(), CdpError> {
+        let params = if transparent {
+            json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } })
+        } else {
+            json!({})
+        };
+        self.cdp
+            .send(Some(&self.session_id), "Emulation.setDefaultBackgroundColorOverride", params)
+            .await?;
+        Ok(())
+    }
+
     /// Resolve an anchor/download element's `(href, download_attr)` for content-aware download capture.
     pub async fn href_for_ref(
         &self,
@@ -1143,36 +1155,7 @@ impl ChromeTab {
     }
 
     pub async fn print_pdf_with_options(&self, opts: &PdfOptions) -> Result<Vec<u8>, CdpError> {
-        let mut params = json!({
-            "printBackground": opts.print_background,
-            "landscape": opts.landscape,
-        });
-        if let Some(ref fmt) = opts.format {
-            let (w, h) = match fmt.trim().to_ascii_lowercase().as_str() {
-                "a4" => (8.27, 11.69),
-                "legal" => (8.5, 14.0),
-                "tabloid" => (11.0, 17.0),
-                _ => (8.5, 11.0),
-            };
-            params["paperWidth"] = json!(w);
-            params["paperHeight"] = json!(h);
-        }
-        if let Some(ref m) = opts.margin {
-            let inches = farsite_runtime::parse_margin_inches(m);
-            params["marginTop"] = json!(inches);
-            params["marginBottom"] = json!(inches);
-            params["marginLeft"] = json!(inches);
-            params["marginRight"] = json!(inches);
-        }
-        if opts.header_template.is_some() || opts.footer_template.is_some() {
-            params["displayHeaderFooter"] = json!(true);
-            if let Some(ref ht) = opts.header_template {
-                params["headerTemplate"] = json!(ht);
-            }
-            if let Some(ref ft) = opts.footer_template {
-                params["footerTemplate"] = json!(ft);
-            }
-        }
+        let params = print_pdf_params(opts);
         let res = self
             .cdp
             .send(Some(&self.session_id), "Page.printToPDF", params)
@@ -1366,5 +1349,60 @@ impl ChromeTab {
 
     pub async fn drain_downloads(&self) -> Vec<CdpDownload> {
         std::mem::take(&mut *self.shared.downloads.lock().await)
+    }
+}
+
+fn print_pdf_params(opts: &PdfOptions) -> Value {
+    let mut params = json!({
+        "printBackground": opts.print_background,
+        "landscape": opts.landscape,
+    });
+    if let Some(ref fmt) = opts.format {
+        let (w, h) = match fmt.trim().to_ascii_lowercase().as_str() {
+            "a4" => (8.27, 11.69),
+            "legal" => (8.5, 14.0),
+            "tabloid" => (11.0, 17.0),
+            _ => (8.5, 11.0),
+        };
+        params["paperWidth"] = json!(w);
+        params["paperHeight"] = json!(h);
+    }
+    if let Some(ref margin) = opts.margin {
+        let inches = farsite_runtime::parse_margin_inches(margin);
+        params["marginTop"] = json!(inches);
+        params["marginBottom"] = json!(inches);
+        params["marginLeft"] = json!(inches);
+        params["marginRight"] = json!(inches);
+    }
+    if let Some(ranges) = opts.page_ranges.as_deref().filter(|ranges| !ranges.trim().is_empty()) {
+        params["pageRanges"] = json!(ranges);
+    }
+    if let Some(scale) = opts.scale {
+        params["scale"] = json!(scale);
+    }
+    if opts.header_template.is_some() || opts.footer_template.is_some() {
+        params["displayHeaderFooter"] = json!(true);
+        if let Some(ref template) = opts.header_template {
+            params["headerTemplate"] = json!(template);
+        }
+        if let Some(ref template) = opts.footer_template {
+            params["footerTemplate"] = json!(template);
+        }
+    }
+    params
+}
+
+#[cfg(test)]
+mod pdf_params_tests {
+    use super::*;
+
+    #[test]
+    fn print_pdf_params_include_page_ranges_and_scale() {
+        let mut opts = PdfOptions::from_path("");
+        opts.page_ranges = Some("1-3,5".into());
+        opts.scale = Some(0.75);
+        let params = print_pdf_params(&opts);
+        assert_eq!(params["pageRanges"], "1-3,5");
+        assert_eq!(params["scale"], 0.75);
     }
 }

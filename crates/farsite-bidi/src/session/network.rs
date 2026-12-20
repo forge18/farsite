@@ -795,24 +795,7 @@ impl FirefoxTab {
     }
 
     pub async fn print_pdf_with_options(&self, opts: &PdfOptions) -> Result<Vec<u8>, BidiError> {
-        let mut params = json!({
-            "context": self.context_id,
-            "background": opts.print_background,
-            "orientation": if opts.landscape { "landscape" } else { "portrait" },
-        });
-        if let Some(ref fmt) = opts.format {
-            let (w, h) = match fmt.trim().to_ascii_lowercase().as_str() {
-                "a4" => (21.0, 29.7),
-                "legal" => (21.59, 35.56),
-                "tabloid" => (27.94, 43.18),
-                _ => (21.59, 27.94),
-            };
-            params["page"] = json!({ "width": w, "height": h });
-        }
-        if let Some(ref m) = opts.margin {
-            let cm = farsite_runtime::parse_margin_cm(m);
-            params["margin"] = json!({ "top": cm, "bottom": cm, "left": cm, "right": cm });
-        }
+        let params = print_pdf_params(&self.context_id, opts);
         let res = self.bidi.send("browsingContext.print", params).await?;
         let b64 = res["data"].as_str().ok_or_else(|| BidiError::Protocol {
             error: "missing_data".into(),
@@ -970,4 +953,48 @@ fn origin_from_url(url: &str) -> String {
         return url[..origin_end].to_string();
     }
     url.to_string()
+}
+
+fn print_pdf_params(context_id: &str, opts: &PdfOptions) -> Value {
+    let mut params = json!({
+        "context": context_id,
+        "background": opts.print_background,
+        "orientation": if opts.landscape { "landscape" } else { "portrait" },
+    });
+    if let Some(ref fmt) = opts.format {
+        let (w, h) = match fmt.trim().to_ascii_lowercase().as_str() {
+            "a4" => (21.0, 29.7),
+            "legal" => (21.59, 35.56),
+            "tabloid" => (27.94, 43.18),
+            _ => (21.59, 27.94),
+        };
+        params["page"] = json!({ "width": w, "height": h });
+    }
+    if let Some(ref margin) = opts.margin {
+        let cm = farsite_runtime::parse_margin_cm(margin);
+        params["margin"] = json!({ "top": cm, "bottom": cm, "left": cm, "right": cm });
+    }
+    if let Some(ranges) = opts.page_ranges.as_deref() {
+        let ranges = ranges.split(',').map(str::trim).filter(|range| !range.is_empty()).collect::<Vec<_>>();
+        params["pageRanges"] = json!(ranges);
+    }
+    if let Some(scale) = opts.scale {
+        params["scale"] = json!(scale);
+    }
+    params
+}
+
+#[cfg(test)]
+mod pdf_params_tests {
+    use super::*;
+
+    #[test]
+    fn print_pdf_params_trim_page_ranges_and_include_scale() {
+        let mut opts = PdfOptions::from_path("");
+        opts.page_ranges = Some(" 1-3, , 5 ".into());
+        opts.scale = Some(0.8);
+        let params = print_pdf_params("ctx", &opts);
+        assert_eq!(params["pageRanges"], json!(["1-3", "5"]));
+        assert!((params["scale"].as_f64().unwrap() - 0.8).abs() < 1e-6);
+    }
 }

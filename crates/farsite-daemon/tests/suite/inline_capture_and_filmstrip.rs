@@ -3,10 +3,10 @@ use farsite_daemon::capture::{
     FilmstripSchedule, MAX_FILMSTRIP_DURATION_MS, MAX_FILMSTRIP_FRAMES, MIN_FILMSTRIP_INTERVAL_MS,
 };
 use farsite_proto::{
-    ActionOp, FilmstripStart, FindQuery, InlineCaptureOptions, IpcCommand, IpcResponse,
+    ActionOp, FilmstripStart, FindQuery, InlineCaptureOptions, IpcCommand, IpcResponse, PdfOptions,
     RequestOptions, ShotOptions,
 };
-use farsite_testkit::{TestSandbox, ipc_req, ipc_req_with};
+use farsite_testkit::{TestSandbox, ipc_req, ipc_req_with, start_html_server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -169,4 +169,29 @@ async fn chrome_standalone_delayed_filmstrip_captures_bounded_frames() {
     };
     assert_eq!(dv["filmstrip"], true);
     assert!(dv["frame_count"].as_u64().unwrap() >= 3);
+}
+
+#[tokio::test]
+async fn chrome_shot_clip_preserves_transparency_and_pdf_options_render() {
+    let sandbox = TestSandbox::new("clip-pdf-options");
+    let html = r#"<style>html,body{margin:0;background:transparent}#box{position:absolute;left:10px;top:10px;width:12px;height:12px;background:#e02020}.page{height:3000px}</style><div id="box"></div><div class="page"></div>"#;
+    let base = start_html_server(html).await;
+    let mut daemon = shared_daemon("clip-pdf-options").await;
+    let _ = daemon.handle_request(ipc_req("clip-pdf", IpcCommand::Open { url: base, headed: false })).await;
+    let shot_path = sandbox.file("clipped.png");
+    let IpcResponse::Json { value } = daemon.handle_request(ipc_req("clip-pdf", IpcCommand::Shot(ShotOptions {
+        clip: Some((0, 0, 40, 30)), omit_background: true, out: Some(shot_path.display().to_string()), ..Default::default()
+    }))).await else { panic!("expected clipped screenshot"); };
+    assert_eq!((value["width"].as_u64(), value["height"].as_u64()), (Some(40), Some(30)));
+    let frame = farsite_paint::decode_image_to_frame(&std::fs::read(shot_path).unwrap()).unwrap();
+    assert_eq!(frame.rgba[3], 0);
+    assert!(frame.rgba[(15 * frame.width as usize + 15) * 4 + 3] > 240);
+
+    let pdf_path = sandbox.file("ranged.pdf");
+    let mut pdf = PdfOptions::from_path(pdf_path.display().to_string());
+    pdf.page_ranges = Some("2".into());
+    pdf.scale = Some(0.75);
+    let response = daemon.handle_request(ipc_req("clip-pdf", IpcCommand::Pdf(pdf))).await;
+    assert!(matches!(response, IpcResponse::Json { .. }), "expected ranged PDF, got {response:?}");
+    assert!(std::fs::read(pdf_path).unwrap().starts_with(b"%PDF-"));
 }

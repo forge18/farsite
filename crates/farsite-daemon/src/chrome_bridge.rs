@@ -105,6 +105,10 @@ impl ChromeHost {
                     .fake_audio
                     .as_deref()
                     .map(farsite_proto::normalize_os_path),
+                fake_video: config
+                    .fake_video
+                    .as_deref()
+                    .map(farsite_proto::normalize_os_path),
                 disk_cache_dir: self
                     .disk_cache_dir
                     .clone()
