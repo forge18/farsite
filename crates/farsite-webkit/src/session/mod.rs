@@ -7,8 +7,8 @@
 )]
 
 mod input;
-mod native;
-mod native_input;
+mod inspector;
+mod inspector_input;
 mod network;
 
 use crate::inspector::{Page, PageSettings};

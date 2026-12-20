@@ -2,10 +2,14 @@
 
 #[path = "suite/common.rs"]
 mod common;
-#[path = "suite/agent_reliability_features.rs"]
-mod agent_reliability_features;
+#[path = "suite/action_ergonomics.rs"]
+mod action_ergonomics;
+#[path = "suite/action_recovery.rs"]
+mod action_recovery;
 #[path = "suite/api_workflow_tools.rs"]
 mod api_workflow_tools;
+#[path = "suite/assertions_and_workflows.rs"]
+mod assertions_and_workflows;
 #[path = "suite/batch_and_frames.rs"]
 mod batch_and_frames;
 #[path = "suite/canvas_and_webgl.rs"]
@@ -14,52 +18,48 @@ mod canvas_and_webgl;
 mod checkpoint_fork_rewind;
 #[path = "suite/clock_and_har.rs"]
 mod clock_and_har;
-#[path = "suite/competitor_parity_suite.rs"]
-mod competitor_parity_suite;
 #[path = "suite/composite_widgets.rs"]
 mod composite_widgets;
 #[path = "suite/connect_and_profiles.rs"]
 mod connect_and_profiles;
-#[path = "suite/cross_engine_parity_closure.rs"]
-mod cross_engine_parity_closure;
+#[path = "suite/cross_engine.rs"]
+mod cross_engine;
+#[path = "suite/ecosystem_and_frameworks.rs"]
+mod ecosystem_and_frameworks;
 #[path = "suite/emulation_profiles.rs"]
 mod emulation_profiles;
-#[path = "suite/expanded_ecosystem_parity.rs"]
-mod expanded_ecosystem_parity;
+#[path = "suite/forms_and_wait.rs"]
+mod forms_and_wait;
+#[path = "suite/guardrails_and_vault.rs"]
+mod guardrails_and_vault;
 #[path = "suite/init_scripts_and_headers.rs"]
 mod init_scripts_and_headers;
 #[path = "suite/inline_capture_and_filmstrip.rs"]
 mod inline_capture_and_filmstrip;
-#[path = "suite/input_and_guardrails.rs"]
-mod input_and_guardrails;
-#[path = "suite/inputs_and_wait.rs"]
-mod inputs_and_wait;
+#[path = "suite/input_guardrails.rs"]
+mod input_guardrails;
 #[path = "suite/intercept_and_emulate.rs"]
 mod intercept_and_emulate;
 #[path = "suite/lifecycle_and_settling.rs"]
 mod lifecycle_and_settling;
 #[path = "suite/listen_and_transcribe.rs"]
 mod listen_and_transcribe;
-#[path = "suite/parity_ergonomics.rs"]
-mod parity_ergonomics;
-#[path = "suite/phase1d_guardrails.rs"]
-mod phase1d_guardrails;
-#[path = "suite/phase1d_isolation_and_masking.rs"]
-mod phase1d_isolation_and_masking;
-#[path = "suite/phase2d_live_widgets.rs"]
-mod phase2d_live_widgets;
+#[path = "suite/live_widgets_and_touch.rs"]
+mod live_widgets_and_touch;
+#[path = "suite/modern_web_features.rs"]
+mod modern_web_features;
 #[path = "suite/security_hardening.rs"]
 mod security_hardening;
-#[path = "suite/security_hardening_extra.rs"]
-mod security_hardening_extra;
+#[path = "suite/security_redaction_and_origins.rs"]
+mod security_redaction_and_origins;
+#[path = "suite/session_isolation_and_masking.rs"]
+mod session_isolation_and_masking;
 #[path = "suite/speech_and_voice.rs"]
 mod speech_and_voice;
 #[path = "suite/tablet_and_mobile.rs"]
 mod tablet_and_mobile;
 #[path = "suite/tabs_download_clipboard.rs"]
 mod tabs_download_clipboard;
-#[path = "suite/web_gaps_closure.rs"]
-mod web_gaps_closure;
 #[path = "suite/webauthn_and_trace.rs"]
 mod webauthn_and_trace;
 #[path = "suite/ws_and_enterprise.rs"]

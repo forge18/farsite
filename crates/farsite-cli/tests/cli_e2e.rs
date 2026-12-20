@@ -3,10 +3,10 @@
 use clap::Parser;
 use farsite_cli::{Cli, SocketTransport, run_with_transport};
 
-#[path = "suite/cli_v1_e2e.rs"]
-mod cli_v1_e2e;
-#[path = "suite/cross_engine_parity.rs"]
-mod cross_engine_parity;
+#[path = "suite/core_commands.rs"]
+mod core_commands;
+#[path = "suite/cross_engine.rs"]
+mod cross_engine;
 #[path = "suite/trace_and_recipe_replay.rs"]
 mod trace_and_recipe_replay;
 
