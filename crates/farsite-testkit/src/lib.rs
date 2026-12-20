@@ -287,43 +287,145 @@ mod hygiene {
             return;
         };
         for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                collect_rs_files_recursive(&p, out);
-            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
-                out.push(p);
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files_recursive(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                out.push(path);
             }
         }
     }
 
     fn check_forbidden_patterns(
         label: &str,
-        ln: usize,
+        line_number: usize,
         line: &str,
         scope: &str,
         out: &mut Vec<String>,
     ) {
-        if line.contains("thread::sleep") || line.contains("time::sleep") {
-            out.push(format!("{label}:{ln}: forbidden sleep in {scope}"));
+        if line.contains(concat!("thread::", "sleep")) || line.contains(concat!("time::", "sleep"))
+        {
+            out.push(format!("{label}:{line_number}: forbidden sleep in {scope}"));
         }
-        if line.contains("env::temp_dir(") || line.contains("\"/tmp/") {
+        if line.contains(concat!("env::", "temp_dir(")) || line.contains(concat!("/", "tmp/")) {
             out.push(format!(
-                "{label}:{ln}: use TestSandbox instead of temp_dir/tmp in {scope}"
+                "{label}:{line_number}: use TestSandbox instead of temp_dir/tmp in {scope}"
             ));
         }
-        if line.contains(".elapsed()") {
-            out.push(format!("{label}:{ln}: forbidden wall-clock .elapsed() in {scope}"));
+        if line.contains(concat!(".elapsed", "()")) {
+            out.push(format!(
+                "{label}:{line_number}: forbidden wall-clock elapsed timing in {scope}"
+            ));
         }
-        if line.contains("#[ignore") || line.contains("#[cfg(target_os") {
-            out.push(format!("{label}:{ln}: forbidden OS skip or #[ignore] in {scope}"));
+        if line.contains(concat!("#[", "ignore")) || line.contains(concat!("#[cfg(", "target_os")) {
+            out.push(format!(
+                "{label}:{line_number}: forbidden OS skip attribute in {scope}"
+            ));
         }
-        if scope == "integration test" {
-            if line.contains("Command::new(") {
-                out.push(format!("{label}:{ln}: use in-process seam instead of Command::new"));
+        if line.contains(concat!("Command::", "new(")) {
+            out.push(format!(
+                "{label}:{line_number}: use in-process seam instead of Command::new"
+            ));
+        }
+        if line.contains(concat!("env::", "set_var("))
+            || line.contains(concat!("env::", "remove_var("))
+        {
+            out.push(format!(
+                "{label}:{line_number}: forbidden global env mutation"
+            ));
+        }
+    }
+
+    fn standalone_test_file(path: &Path) -> bool {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        name == "tests.rs"
+            || name.ends_with("_tests.rs")
+            || path.components().any(|part| part.as_os_str() == "tests")
+    }
+
+    fn test_module_ranges(lines: &[&str]) -> Vec<(usize, usize)> {
+        let mut ranges = Vec::new();
+        for (attribute, line) in lines.iter().enumerate() {
+            if line.trim() != "#[cfg(test)]" {
+                continue;
             }
-            if line.contains("env::set_var(") || line.contains("env::remove_var(") {
-                out.push(format!("{label}:{ln}: forbidden global env mutation"));
+            let Some(module) =
+                (attribute + 1..lines.len()).find(|index| !lines[*index].trim().is_empty())
+            else {
+                continue;
+            };
+            if !lines[module].trim().contains("mod ") || !lines[module].contains('{') {
+                continue;
             }
+            let (mut depth, mut end) = (0i32, lines.len());
+            for (index, source_line) in lines.iter().enumerate().skip(module) {
+                for ch in source_line.chars() {
+                    if ch == '{' {
+                        depth += 1;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    }
+                }
+                if depth == 0 {
+                    end = index + 1;
+                    break;
+                }
+            }
+            ranges.push((attribute, end));
+        }
+        ranges
+    }
+
+    fn test_attribute(line: &str) -> bool {
+        let line = line.trim();
+        line == "#[test]" || line == "#[tokio::test]" || line.starts_with("#[tokio::test(")
+    }
+
+    fn audit_test_lengths(
+        label: &str,
+        lines: &[&str],
+        start: usize,
+        end: usize,
+        max_lines: usize,
+        kind: &str,
+        violations: &mut Vec<String>,
+    ) {
+        let mut index = start;
+        while index < end {
+            if !test_attribute(lines[index]) {
+                index += 1;
+                continue;
+            }
+            let mut function = index + 1;
+            while function < end && !lines[function].contains("fn ") {
+                function += 1;
+            }
+            let (mut depth, mut started, mut closing) = (0i32, false, function);
+            while closing < end {
+                for ch in lines[closing].chars() {
+                    if ch == '{' {
+                        depth += 1;
+                        started = true;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    }
+                }
+                if started && depth == 0 {
+                    break;
+                }
+                closing += 1;
+            }
+            let length = closing.saturating_sub(index) + 1;
+            if length > max_lines {
+                violations.push(format!(
+                    "{label}:{}: {kind} is {length} lines (>{max_lines})",
+                    index + 1
+                ));
+            }
+            index = closing + 1;
         }
     }
 
@@ -331,132 +433,93 @@ mod hygiene {
         let mut files = Vec::new();
         collect_rs_files_recursive(src_dir, &mut files);
         for path in files {
-            let src = std::fs::read_to_string(&path).expect("read src file");
-            let is_test_file = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| name == "tests.rs" || name.ends_with("_tests.rs"));
-            let lines: Vec<&str> = src.lines().collect();
-            let start = if is_test_file {
-                0
-            } else if let Some(pos) = lines.iter().position(|l| l.trim() == "mod tests {") {
-                pos
-            } else if let Some(pos) = lines.iter().position(|l| l.trim() == "#[cfg(test)]") {
-                pos
-            } else {
-                continue;
-            };
+            let source = std::fs::read_to_string(&path).expect("read src file");
+            let lines: Vec<&str> = source.lines().collect();
             let label = path
                 .strip_prefix(crates_dir)
                 .unwrap_or(&path)
                 .display()
                 .to_string();
-            for (offset, line) in lines[start..].iter().enumerate() {
-                check_forbidden_patterns(&label, start + offset + 1, line, "unit test", violations);
-            }
-            let mut i = start;
-            while i < lines.len() {
-                if lines[i].trim() == "#[test]" || lines[i].trim() == "#[tokio::test]" {
-                    let mut j = i + 1;
-                    while j < lines.len() && !lines[j].contains("fn ") {
-                        j += 1;
-                    }
-                    let (mut depth, mut started, mut k) = (0i32, false, j);
-                    while k < lines.len() {
-                        for ch in lines[k].chars() {
-                            if ch == '{' {
-                                depth += 1;
-                                started = true;
-                            } else if ch == '}' {
-                                depth -= 1;
-                            }
-                        }
-                        if started && depth == 0 {
-                            break;
-                        }
-                        k += 1;
-                    }
-                    let len = k.saturating_sub(i) + 1;
-                    if len > 40 {
-                        violations.push(format!("{label}:{}: unit test is {len} lines (>40)", i + 1));
-                    }
-                    i = k + 1;
-                    continue;
+            if standalone_test_file(&path) {
+                if lines.len() > 400 {
+                    violations.push(format!(
+                        "{label}: {} lines exceeds 400-line cap",
+                        lines.len()
+                    ));
                 }
-                i += 1;
+                for (index, line) in lines.iter().enumerate() {
+                    check_forbidden_patterns(&label, index + 1, line, "unit test", violations);
+                }
+                audit_test_lengths(&label, &lines, 0, lines.len(), 40, "unit test", violations);
+                continue;
+            }
+            for (start, end) in test_module_ranges(&lines) {
+                for (index, line) in lines[start..end].iter().enumerate() {
+                    check_forbidden_patterns(
+                        &label,
+                        start + index + 1,
+                        line,
+                        "unit test",
+                        violations,
+                    );
+                }
+                audit_test_lengths(&label, &lines, start, end, 40, "unit test", violations);
             }
         }
     }
 
     pub fn collect_workspace_hygiene_violations(crates_dir: &Path) -> Vec<String> {
         let mut violations = Vec::new();
-        for entry in std::fs::read_dir(crates_dir).expect("read crates dir").flatten() {
-            let tests_dir = entry.path().join("tests");
+        for entry in std::fs::read_dir(crates_dir)
+            .expect("read crates dir")
+            .flatten()
+        {
+            let crate_dir = entry.path();
+            let tests_dir = crate_dir.join("tests");
             if tests_dir.is_dir() {
-                let mut tfiles = Vec::new();
-                collect_rs_files_recursive(&tests_dir, &mut tfiles);
-                for path in tfiles {
-                    let src = std::fs::read_to_string(&path).expect("read test file");
+                let mut files = Vec::new();
+                collect_rs_files_recursive(&tests_dir, &mut files);
+                for path in files {
+                    let source = std::fs::read_to_string(&path).expect("read test file");
                     let label = path
                         .strip_prefix(crates_dir)
                         .unwrap_or(&path)
                         .display()
                         .to_string();
-                    let line_count = src.lines().count();
-                    if line_count > 400 {
-                        violations.push(format!("{label}: {line_count} lines exceeds 400-line cap"));
+                    let lines: Vec<&str> = source.lines().collect();
+                    if lines.len() > 400 {
+                        violations.push(format!(
+                            "{label}: {} lines exceeds 400-line cap",
+                            lines.len()
+                        ));
                     }
-                    for (idx, line) in src.lines().enumerate() {
+                    for (index, line) in lines.iter().enumerate() {
                         check_forbidden_patterns(
                             &label,
-                            idx + 1,
+                            index + 1,
                             line,
                             "integration test",
                             &mut violations,
                         );
                     }
-                    let lines: Vec<&str> = src.lines().collect();
-                    let mut i = 0;
-                    while i < lines.len() {
-                        if matches!(lines[i].trim(), "#[test]" | "#[tokio::test]") {
-                            let mut j = i + 1;
-                            while j < lines.len() && !lines[j].contains("fn ") {
-                                j += 1;
-                            }
-                            let (mut depth, mut started, mut k) = (0i32, false, j);
-                            while k < lines.len() {
-                                for ch in lines[k].chars() {
-                                    if ch == '{' {
-                                        depth += 1;
-                                        started = true;
-                                    } else if ch == '}' {
-                                        depth -= 1;
-                                    }
-                                }
-                                if started && depth == 0 {
-                                    break;
-                                }
-                                k += 1;
-                            }
-                            let len = k.saturating_sub(i) + 1;
-                            if len > 60 {
-                                violations.push(format!(
-                                    "{label}:{}: integration test is {len} lines (>60)",
-                                    i + 1
-                                ));
-                            }
-                            i = k + 1;
-                        } else {
-                            i += 1;
-                        }
-                    }
+                    audit_test_lengths(
+                        &label,
+                        &lines,
+                        0,
+                        lines.len(),
+                        60,
+                        "integration test",
+                        &mut violations,
+                    );
                 }
             }
-            let src_dir = entry.path().join("src");
+            let src_dir = crate_dir.join("src");
             if src_dir.is_dir() {
                 audit_src_unit_tests(crates_dir, &src_dir, &mut violations);
             }
         }
+        violations.sort();
+        violations.dedup();
         violations
     }
 }
@@ -486,6 +549,43 @@ mod tests {
             violations.is_empty(),
             "test hygiene violations:\n{}",
             violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn hygiene_scans_early_modules_flavored_tests_and_standalone_files() {
+        let sandbox = TestSandbox::new("hygiene");
+        let crates_dir = sandbox.dir("crates");
+        let src_dir = crates_dir.join("sample/src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let env_call = ["env::", "set_var("].concat();
+        let mut source = format!(
+            "#[cfg(test)]\nmod early_tests {{\n    #[test]\n    fn early() {{\n        {env_call}\"KEY\", \"value\");\n    }}\n}}\nmod tests {{}}\n"
+        );
+        source.push_str(
+            "#[cfg(test)]\nmod configured_tests {\n    #[tokio::test(flavor = \"current_thread\")]\n    async fn lengthy() {\n",
+        );
+        for _ in 0..39 {
+            source.push_str("        let _value = 1;\n");
+        }
+        source.push_str("    }\n}\n");
+        std::fs::write(src_dir.join("lib.rs"), source).unwrap();
+        std::fs::write(src_dir.join("tests.rs"), "// fixture\n".repeat(401)).unwrap();
+        let violations = hygiene::collect_workspace_hygiene_violations(&crates_dir);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("sample/src/lib.rs:5: forbidden global env mutation"))
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("sample/src/lib.rs:11: unit test is 42 lines (>40)"))
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("sample/src/tests.rs: 401 lines exceeds 400-line cap"))
         );
     }
 }
