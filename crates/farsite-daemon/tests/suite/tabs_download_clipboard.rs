@@ -7,7 +7,7 @@ use farsite_proto::{
     ActionOp, ClipboardOp, DiagnosticCode, DownloadOp, HttpPolicy, IpcCommand, IpcResponse,
     RequestOptions, TabOp,
 };
-use farsite_testkit::{TestSandbox, start_html_server};
+use farsite_testkit::{TestSandbox, start_html_server, start_http_server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -234,6 +234,32 @@ async fn chrome_content_aware_download_and_policy_enforcement() {
         panic!("expected BlockedByGuardrail error");
     };
     assert_eq!(diagnostic.code, DiagnosticCode::BlockedByGuardrail);
+}
+
+#[tokio::test]
+async fn chrome_download_wait_collects_eval_triggered_download() {
+    let sandbox = TestSandbox::new("download-wait");
+    let base = start_http_server(|path, _| if path == "/download" {
+        ("application/octet-stream", "waited-download".into())
+    } else {
+        ("text/html; charset=utf-8", r#"<a id="download" href="/download" download="waited.bin">Download</a>"#.into())
+    }).await;
+    let mut daemon = shared_daemon("download-wait").await;
+    let opts = RequestOptions::default();
+    let _ = daemon.handle_request(req(IpcCommand::Open { url: base, headed: false }, opts.clone())).await;
+    let clicked = daemon.handle_request(req(IpcCommand::Eval { expression: "document.querySelector('#download').click()".into() }, opts.clone())).await;
+    assert!(matches!(clicked, IpcResponse::Text { .. }));
+    let out = sandbox.path().join("nested/waited.bin");
+    let IpcResponse::Json { value } = daemon.handle_request(req(IpcCommand::Download {
+        op: DownloadOp::Wait { timeout_ms: 2000, out: Some(out.to_string_lossy().into_owned()) },
+    }, opts)).await else { panic!("expected download wait record"); };
+    assert_eq!(value["filename"], "waited.bin");
+    assert_eq!(std::fs::read(&out).unwrap(), b"waited-download");
+    assert_eq!(value["saved_path"], farsite_proto::format_display_path(&farsite_proto::normalize_os_path(&out.to_string_lossy())));
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 }
 
 #[tokio::test]

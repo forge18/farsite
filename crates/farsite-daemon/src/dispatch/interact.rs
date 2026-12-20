@@ -570,17 +570,48 @@ pub(super) async fn dispatch_interact_cmd(
                 Err(d) => IpcResponse::Error { diagnostic: d },
             })
         }
-        IpcCommand::ExportRecipe { path, .. } => {
+        IpcCommand::ExportRecipe { path, format } => {
             let norm = farsite_proto::normalize_os_path(path);
-            Some(match export_recipe_to_path(&session.trace, &norm) {
-                Ok(recipe) => IpcResponse::Json {
-                    value: json!({
-                        "path": farsite_proto::format_display_path(&norm),
-                        "steps": recipe.steps.len(),
-                        "route_template": recipe.route_template,
-                    }),
-                },
-                Err(d) => IpcResponse::Error { diagnostic: d },
+            let write_error = |message: String| IpcResponse::Error { diagnostic: super::diag(DiagnosticCode::InvalidQuery, message) };
+            if let Some(parent) = norm.parent().filter(|p| !p.as_os_str().is_empty())
+                && let Err(error) = crate::crypto::create_owner_only_dir(parent)
+            {
+                return Some(write_error(format!("create recipe directory: {error}")));
+            }
+            let nonce = match crate::crypto::random_bytes::<16>() {
+                Ok(bytes) => crate::crypto::hex_encode(&bytes),
+                Err(error) => return Some(write_error(format!("prepare recipe export: {error}"))),
+            };
+            let parent = norm.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+            let temp_dir = parent.join(format!(".farsite-recipe-{nonce}"));
+            if let Err(error) = crate::crypto::create_owner_only_dir(&temp_dir) {
+                return Some(write_error(format!("create recipe staging directory: {error}")));
+            }
+            let recipe_result = export_recipe_to_path(&session.trace, &temp_dir.join("recipe.json"));
+            if let Err(error) = std::fs::remove_dir_all(&temp_dir) {
+                return Some(write_error(format!("remove recipe staging directory: {error}")));
+            }
+            let recipe = match recipe_result {
+                Ok(recipe) => recipe,
+                Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }),
+            };
+            let (format_name, bytes) = match format {
+                farsite_proto::RecipeExportFormat::Json => (
+                    "json",
+                    format!("{}\n", serde_json::to_string_pretty(&recipe).unwrap_or_default()).into_bytes(),
+                ),
+                farsite_proto::RecipeExportFormat::Shell => ("shell", crate::recipes::render_recipe_shell(&recipe).into_bytes()),
+                farsite_proto::RecipeExportFormat::Playwright => ("playwright", crate::recipes::render_recipe_playwright(&recipe).into_bytes()),
+            };
+            Some(match crate::crypto::write_owner_only_file(&norm, &bytes, false) {
+                Ok(()) => IpcResponse::Json { value: json!({
+                    "exported": true,
+                    "path": farsite_proto::format_display_path(&norm),
+                    "format": format_name,
+                    "steps": recipe.steps.len(),
+                    "bytes": bytes.len(),
+                }) },
+                Err(error) => write_error(format!("write recipe export: {error}")),
             })
         }
         IpcCommand::Replay { path } => {

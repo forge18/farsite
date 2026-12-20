@@ -1,5 +1,7 @@
 //! Keep the CLI table inspection, diagnostics, attachment, and image output contracts covered.
+use clap::Parser;
 use crate::run_cli;
+use farsite_cli::{Cli, SocketTransport, run_with_transport_status};
 use farsite_daemon::{DaemonConfig, DaemonServer};
 use farsite_net::corpus_server::CorpusServer;
 use farsite_testkit::{TestSandbox, corpus_root};
@@ -106,5 +108,27 @@ async fn attach_detach_and_annotated_screenshot() {
         let shot = fixture.run_json(&["shot", "--annotate", "--out", &shot_str]);
         assert!(shot["value"]["annotated_targets"].as_u64().unwrap() >= 4);
         assert!(std::fs::read(&shot_path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn cli_exit_codes_and_json_envelope_are_stable() {
+    let fixture = TableFixture::start().await;
+    tokio::task::spawn_blocking(move || {
+        let run = |args: &[&str]| {
+            let mut full = vec!["farsite", "--session", "e2e", "--json"];
+            full.extend_from_slice(args);
+            let cli = Cli::try_parse_from(full).unwrap();
+            run_with_transport_status(&cli, &SocketTransport::new(fixture.socket.clone(), false)).unwrap()
+        };
+        let opened = run(&["open", &fixture.url]);
+        assert_eq!(opened.exit_code, 0);
+        assert_eq!(serde_json::from_str::<Value>(&opened.output).unwrap()["status"], "map");
+        for (needle, code) in [("Acme Corp", 0), ("missing text", 1)] {
+            let result = run(&["assert", "text", needle]);
+            assert_eq!(result.exit_code, code, "assert text {needle}: {}", result.output);
+            assert_eq!(serde_json::from_str::<Value>(&result.output).unwrap()["status"], "json");
+        }
+        assert_eq!(Cli::try_parse_from(["farsite", "unknown-command"]).unwrap_err().exit_code(), 2);
     }).await.unwrap();
 }

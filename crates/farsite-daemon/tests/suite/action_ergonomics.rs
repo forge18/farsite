@@ -9,7 +9,7 @@ use farsite_proto::{
 };
 use farsite_scan::{CapturedApiExchange, synthesize_api_actions_from_exchanges};
 use farsite_semantic::{SemanticGraph, SemanticOptions};
-use farsite_testkit::TestSandbox;
+use farsite_testkit::{TestSandbox, start_http_server};
 
 use farsite_proto::{ActionOp, FindQuery, IpcCommand, IpcRequest, IpcResponse, RequestOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -348,4 +348,26 @@ async fn chrome_recipe_record_export_and_replay() {
     else { panic!("replay recipe"); };
     assert!(value["total_steps"].as_u64().unwrap() >= 1);
 
+}
+
+#[tokio::test]
+async fn recipe_shell_and_playwright_exports_write_scripts() {
+    let sandbox = TestSandbox::new("recipe-formats");
+    let base = start_http_server(|_, _| ("text/html; charset=utf-8", "<button>Save draft</button>".into())).await;
+    let mut daemon = shared_daemon("recipe-formats").await;
+    let opts = RequestOptions::default();
+    let _ = daemon.handle_request(IpcRequest { command: IpcCommand::Open { url: base, headed: false }, options: opts.clone() }).await;
+    let target = find_first_ref(&mut daemon, &opts, "Save draft").await;
+    let _ = daemon.handle_request(IpcRequest { command: IpcCommand::Act { target, action: ActionOp::Click { modifiers: vec![], force: false, trial: false, button: None, click_count: None }, adaptive_key: None }, options: opts.clone() }).await;
+    for (format, extension, name, marker) in [(farsite_proto::RecipeExportFormat::Shell, "sh", "shell", "#!/usr/bin/env bash"), (farsite_proto::RecipeExportFormat::Playwright, "ts", "playwright", "@playwright/test")] {
+        let path = sandbox.path().join(format!("recipe.{extension}"));
+        let IpcResponse::Json { value } = daemon.handle_request(IpcRequest { command: IpcCommand::ExportRecipe { path: path.to_string_lossy().into_owned(), format }, options: opts.clone() }).await else { panic!("expected exported script summary"); };
+        assert_eq!(value["format"], name);
+        assert!(value["exported"].as_bool().unwrap());
+        assert!(std::fs::read_to_string(&path).unwrap().contains(marker));
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
 }

@@ -846,7 +846,27 @@ pub(super) async fn dispatch_download(
             trigger_download(session, engine, *target, out.as_deref(), first_new,
                 settle_timeout, sem_opts, max_tabs, default_viewport).await
         }
-        DownloadOp::Wait { .. } => Err(diag(DiagnosticCode::Detached, "download wait not yet wired")),
+        DownloadOp::Wait { timeout_ms, out } => {
+            if *timeout_ms == 0 {
+                Err(diag(DiagnosticCode::InvalidQuery, "download wait timeout must be greater than zero"))
+            } else {
+                let timeout = Duration::from_millis(*timeout_ms);
+                let started = tokio::time::Instant::now();
+                loop {
+                    if session.downloads.len() > first_new {
+                        break copy_captured_download(session, first_new, out.as_deref());
+                    }
+                    let elapsed = started.elapsed();
+                    if elapsed >= timeout {
+                        break Err(diag(DiagnosticCode::SettleTimeout, format!("no download completed within {timeout_ms}ms")));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50).min(timeout - elapsed)).await;
+                    if let Err(diagnostic) = collect_browser_downloads(session, None).await {
+                        break Err(diagnostic);
+                    }
+                }
+            }
+        }
     };
     result
         .map(|record| IpcResponse::Json {

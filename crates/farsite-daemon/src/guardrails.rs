@@ -97,6 +97,11 @@ pub(crate) fn check_request_guardrail(req: &farsite_proto::IpcRequest) -> Option
         IpcCommand::Probe(ProbeOp::Refs { out, base64, .. }) => out.is_none() && *base64,
         IpcCommand::Probe(_) => true,
         IpcCommand::Listen(opts) => opts.out.is_none(),
+        IpcCommand::Download { op } => match op {
+            DownloadOp::List => true,
+            DownloadOp::Wait { out, .. } => out.is_none(),
+            DownloadOp::Trigger { .. } => false,
+        },
         IpcCommand::Media { op } => matches!(op, MediaOp::List),
         IpcCommand::Video { op } => matches!(op, VideoOp::Status),
         IpcCommand::Clock { op } => matches!(op, ClockOp::Pending),
