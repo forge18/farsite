@@ -365,25 +365,26 @@ pub fn parse_scene_tree(data: &[GodotVariant]) -> (String, Vec<WorldEntity>) {
 }
 
 /// Parse `scene:inspect_object` (`[object_id, class_name, props]`) or Godot 4.5+ batched
-/// `scene:inspect_objects` (`[[object_id, class_name, props], ...]` or `[id, class, props, ...]`).
+/// `scene:inspect_objects` (`[[object_id, class_name, props], ...]` or `[[[id, class, props], ...]]`).
 pub fn parse_inspect_objects(data: &[GodotVariant]) -> Vec<(u64, String, BTreeMap<String, Value>)> {
     if let Some(single) = parse_single_inspect(data) {
         return vec![single];
     }
     let mut out = Vec::new();
-    // Godot 4.5+ `scene:inspect_objects` wraps one or more object tuples inside an array.
-    let items: &[GodotVariant] = if data.len() == 1
-        && let Some(inner) = data[0].as_array()
-    {
-        inner
-    } else {
-        data
-    };
-    for item in items {
-        if let Some(arr) = item.as_array()
-            && let Some(parsed) = parse_single_inspect(arr)
-        {
-            out.push(parsed);
+    // Godot 4.5+/4.6 `scene:inspect_objects` sends `[ [id, class_name, props], ... ]`.
+    for item in data {
+        if let Some(arr) = item.as_array() {
+            if let Some(parsed) = parse_single_inspect(arr) {
+                out.push(parsed);
+            } else {
+                for nested in arr {
+                    if let Some(nested_arr) = nested.as_array()
+                        && let Some(parsed) = parse_single_inspect(nested_arr)
+                    {
+                        out.push(parsed);
+                    }
+                }
+            }
         }
     }
     out

@@ -570,7 +570,8 @@ fn decode_inner(c: &mut Cursor<'_>, depth: usize) -> Result<GodotVariant, Varian
             let cap = count.min(c.remaining() / 4);
             let mut out = Vec::with_capacity(cap);
             for _ in 0..count {
-                out.push(GodotVariant::String(String::from_utf8(c.read_padded_bytes()?)?));
+                let s = String::from_utf8(c.read_padded_bytes()?)?;
+                out.push(GodotVariant::String(s.trim_end_matches('\0').to_string()));
             }
             Ok(GodotVariant::Array(out))
         }

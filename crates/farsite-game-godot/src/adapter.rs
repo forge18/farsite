@@ -108,9 +108,22 @@ impl GodotAdapter {
         self.dialect.envelope = msg.envelope;
         match msg.name.as_str() {
             "scene:scene_tree" => {
-                let (scene, ents) = parse_scene_tree(&msg.data);
+                let (scene, mut ents) = parse_scene_tree(&msg.data);
                 if scene != self.scene_name && !self.entities.is_empty() {
                     self.scene_epoch += 1;
+                }
+                // Preserve previously inspected transforms & properties for surviving node IDs so
+                // subsequent `scene:scene_tree` refreshes don't wipe hydrated state into false diffs.
+                if !self.entities.is_empty() {
+                    for ent in &mut ents {
+                        if let Some(prev) = self.entities.iter().find(|p| p.id == ent.id) {
+                            ent.transform = prev.transform;
+                            ent.screen_rect = prev.screen_rect;
+                            for (k, v) in &prev.properties {
+                                ent.properties.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                        }
+                    }
                 }
                 self.scene_name = scene;
                 self.entities = ents;
@@ -138,6 +151,21 @@ impl GodotAdapter {
             }
             "performance:profile_frame" | "servers:memory_usage" => {
                 apply_perf_message(&msg.name, &msg.data, &mut self.perf);
+            }
+            "set_pid" => {
+                if let Some(pid) = msg.data.first().and_then(GodotVariant::as_u64)
+                    && let Some(ref mut t) = self.target
+                    && t.pid.is_none()
+                {
+                    t.pid = Some(pid as u32);
+                }
+            }
+            "window:title" => {
+                if let Some(title) = msg.data.first().and_then(GodotVariant::as_str)
+                    && let Some(ref mut t) = self.target
+                {
+                    t.title = title.to_string();
+                }
             }
             "debug_enter" => {
                 self.clock.paused = true;
@@ -174,7 +202,8 @@ impl GodotAdapter {
         expected_replies: &[&str],
         timeout: Duration,
     ) -> Result<DebuggerMessage, GameDiagnostic> {
-        self.send_cmd(cmd, data).await?;
+        self.send_cmd(cmd, data.clone()).await?;
+        let retry_early_boot = cmd == self.dialect.scene_tree_cmd;
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -187,27 +216,41 @@ impl GodotAdapter {
                     ),
                 ));
             }
+            let read_slice = if retry_early_boot {
+                remaining.min(Duration::from_millis(350))
+            } else {
+                remaining
+            };
             let Some(stream) = self.stream.as_mut() else {
                 return Err(diag(
                     DiagnosticCode::Detached,
                     "GodotAdapter is not attached to a --remote-debug TCP peer",
                 ));
             };
-            let msg = tokio::time::timeout(
-                remaining,
+            match tokio::time::timeout(
+                read_slice,
                 read_debugger_message_buffered(stream, &mut self.rx_buf),
             )
             .await
-            .map_err(|_| {
-                diag(
-                    DiagnosticCode::Timeout,
-                    format!("timed out waiting for Godot reply {:?}", expected_replies),
-                )
-            })?
-            .map_err(|e| diag(DiagnosticCode::TransportError, e))?;
-            self.ingest_unsolicited(&msg);
-            if expected_replies.iter().any(|&r| msg.name == r) {
-                return Ok(msg);
+            {
+                Ok(Ok(msg)) => {
+                    self.ingest_unsolicited(&msg);
+                    if expected_replies.iter().any(|&r| msg.name == r) {
+                        return Ok(msg);
+                    }
+                }
+                Ok(Err(e)) => return Err(diag(DiagnosticCode::TransportError, e)),
+                Err(_) if retry_early_boot && tokio::time::Instant::now() < deadline => {
+                    // Godot connects to `--remote-debug` before `SceneDebugger` registers its
+                    // `"scene"` capture prefix; re-send until the scene tree comes online.
+                    self.send_cmd(cmd, data.clone()).await?;
+                }
+                Err(_) => {
+                    return Err(diag(
+                        DiagnosticCode::Timeout,
+                        format!("timed out waiting for Godot reply {:?}", expected_replies),
+                    ));
+                }
             }
         }
     }
@@ -760,6 +803,18 @@ fn discover_godot_binary() -> Option<PathBuf> {
                 if exe.is_file() {
                     return Some(exe);
                 }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for app_bin in [
+            "/Applications/Godot.app/Contents/MacOS/Godot",
+            "/Applications/Godot_mono.app/Contents/MacOS/Godot",
+        ] {
+            let p = PathBuf::from(app_bin);
+            if p.is_file() {
+                return Some(p);
             }
         }
     }
