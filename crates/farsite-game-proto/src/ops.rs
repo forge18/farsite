@@ -154,6 +154,26 @@ fn default_mouse_button() -> String {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+pub enum AudioOp {
+    Status,
+    Mute,
+    Unmute,
+    Capture {
+        #[serde(default = "default_audio_capture_ms")]
+        duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        out: Option<String>,
+        #[serde(default)]
+        base64: bool,
+    },
+}
+
+fn default_audio_capture_ms() -> u64 {
+    500
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClockOp {
     Pause,
     Resume,
@@ -261,6 +281,7 @@ pub enum GameIpcCommand {
         file: String,
     },
     Clock(ClockOp),
+    Audio(AudioOp),
     Wait(WaitGameSpec),
     Assert {
         op: GameAssertOp,

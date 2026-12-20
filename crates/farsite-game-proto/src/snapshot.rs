@@ -208,12 +208,172 @@ pub struct PerfMetrics {
     pub draw_calls: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioSourceState {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<String>,
+    #[serde(default)]
+    pub playing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus: Option<String>,
+}
+
+/// Real-time audio state & signal metering captured from the engine or OS per-process loopback.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioSnapshot {
+    #[serde(default)]
+    pub active_sources: Vec<AudioSourceState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rms_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_db: Option<f32>,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default)]
+    pub clipping: bool,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl AudioSnapshot {
+    /// Compute RMS dBFS, peak dBFS, silence (`< -60 dBFS`), and clipping (`>= 0.999`) from PCM f32 samples.
+    pub fn from_pcm_f32(samples: &[f32], source: impl Into<String>) -> Self {
+        if samples.is_empty() {
+            return Self {
+                silent: true,
+                source: Some(source.into()),
+                ..Self::default()
+            };
+        }
+        let mut sum_sq = 0.0f64;
+        let mut peak = 0.0f32;
+        for &s in samples {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+            sum_sq += f64::from(s) * f64::from(s);
+        }
+        let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+        let to_db = |v: f32| -> f32 {
+            if v <= 1e-6 {
+                -120.0
+            } else {
+                20.0 * v.log10()
+            }
+        };
+        let rms_db = to_db(rms);
+        let peak_db = to_db(peak);
+        Self {
+            active_sources: Vec::new(),
+            rms_db: Some(rms_db),
+            peak_db: Some(peak_db),
+            silent: rms_db < -60.0,
+            clipping: peak >= 0.999,
+            muted: false,
+            latency_ms: None,
+            source: Some(source.into()),
+        }
+    }
+
+    /// Returns `true` when either an active playing source is reported or signal RMS is non-silent.
+    pub fn is_audible(&self) -> bool {
+        if self.rms_db.is_some() {
+            !self.silent
+        } else {
+            self.active_sources.iter().any(|s| s.playing)
+        }
+    }
+}
+
+/// Encode interleaved f32 PCM samples (`-1.0..=1.0`) as a standard 16-bit PCM WAV file.
+pub fn encode_wav_pcm16(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let ch = channels.max(1);
+    let sr = sample_rate.max(8_000);
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let byte_rate = sr.saturating_mul(u32::from(ch)).saturating_mul(2);
+    let block_align = ch.saturating_mul(2);
+
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format = 1
+    out.extend_from_slice(&ch.to_le_bytes());
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        let q = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
+}
+
+/// Decode a standard PCM WAV (16-bit signed or 32-bit float) into interleaved f32 samples.
+pub fn decode_wav_to_f32(wav: &[u8]) -> Option<(u32, u16, Vec<f32>)> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut fmt_code = 0u16;
+    let mut channels = 1u16;
+    let mut sample_rate = 48_000u32;
+    let mut bits_per_sample = 16u16;
+    while pos + 8 <= wav.len() {
+        let id = &wav[pos..pos + 4];
+        let size = u32::from_le_bytes(wav[pos + 4..pos + 8].try_into().ok()?) as usize;
+        pos += 8;
+        let end = pos.saturating_add(size).min(wav.len());
+        if id == b"fmt " && end - pos >= 16 {
+            fmt_code = u16::from_le_bytes(wav[pos..pos + 2].try_into().ok()?);
+            channels = u16::from_le_bytes(wav[pos + 2..pos + 4].try_into().ok()?);
+            sample_rate = u32::from_le_bytes(wav[pos + 4..pos + 8].try_into().ok()?);
+            bits_per_sample = u16::from_le_bytes(wav[pos + 14..pos + 16].try_into().ok()?);
+        } else if id == b"data" {
+            let slice = &wav[pos..end];
+            let samples = match (fmt_code, bits_per_sample) {
+                (1, 16) => slice
+                    .chunks_exact(2)
+                    .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+                    .collect(),
+                (3, 32) => slice
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+                _ => return None,
+            };
+            return Some((sample_rate, channels.max(1), samples));
+        }
+        pos = end + (size & 1);
+    }
+    None
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySlice {
     #[serde(default)]
     pub logs: Vec<LogEntry>,
     #[serde(default)]
     pub perf: PerfMetrics,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -267,5 +427,48 @@ impl WorldSnapshot {
 
     pub const fn entity_ref(&self, entity_id: u64) -> EntityRef {
         EntityRef::new(self.scene_epoch, self.clock.tick, entity_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_snapshot_meters_silence_tone_and_clipping() {
+        let silent = AudioSnapshot::from_pcm_f32(&[0.0; 256], "test");
+        assert!(silent.silent);
+        assert!(!silent.clipping);
+        assert!(!silent.is_audible());
+        assert_eq!(silent.rms_db, Some(-120.0));
+
+        let sine: Vec<f32> = (0..480)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let tone = AudioSnapshot::from_pcm_f32(&sine, "sine");
+        assert!(!tone.silent);
+        assert!(!tone.clipping);
+        assert!(tone.is_audible());
+        assert!(tone.rms_db.unwrap() > -12.0 && tone.rms_db.unwrap() < -7.0);
+        assert!(tone.peak_db.unwrap() > -7.0 && tone.peak_db.unwrap() < -5.5);
+
+        let clipped = AudioSnapshot::from_pcm_f32(&[0.2, 1.0, -0.5, 0.0], "clip");
+        assert!(clipped.clipping);
+        assert!(clipped.is_audible());
+    }
+
+    #[test]
+    fn wav_pcm16_roundtrip_preserves_rate_channels_and_signal() {
+        let src: Vec<f32> = (0..200)
+            .map(|i| 0.4 * (i as f32 * 0.1).sin())
+            .collect();
+        let wav = encode_wav_pcm16(&src, 44_100, 2);
+        let (sr, ch, decoded) = decode_wav_to_f32(&wav).expect("decode wav");
+        assert_eq!(sr, 44_100);
+        assert_eq!(ch, 2);
+        assert_eq!(decoded.len(), src.len());
+        for (a, b) in src.iter().zip(decoded.iter()) {
+            assert!((a - b).abs() < 1e-3, "sample drift {a} vs {b}");
+        }
     }
 }

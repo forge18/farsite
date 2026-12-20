@@ -5,7 +5,7 @@ use farsite_game_adapter::FrameCapture;
 use farsite_game_cli::{GameCli, GameSocketTransport, run_with_transport};
 use farsite_game_daemon::{CoreProviders, GameDaemonServer, GameDaemonState};
 use farsite_game_platform::{
-    AccessibilityProvider, CompositorCaptureProvider, OsInputProvider,
+    AccessibilityProvider, AudioCaptureProvider, CompositorCaptureProvider, OsInputProvider,
 };
 use farsite_game_proto::{
     GameDiagnostic, InputEvent, PerfMetrics, Rect, Transform3D, UiActionOp, UiNode, UiState, Vec3,
@@ -15,6 +15,28 @@ use farsite_game_testkit::{GameSandbox, MockEngineAdapter, flicker_sequence, sol
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+
+struct FakeAudio;
+impl AudioCaptureProvider for FakeAudio {
+    fn capture_process_audio(
+        &self,
+        _pid: u32,
+        _duration_ms: u64,
+    ) -> Result<farsite_game_adapter::AudioCapture, GameDiagnostic> {
+        let samples: Vec<f32> = (0..480)
+            .map(|i| 0.35 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let snapshot = farsite_game_proto::AudioSnapshot::from_pcm_f32(&samples, "fake_loopback");
+        let wav = farsite_game_proto::encode_wav_pcm16(&samples, 48_000, 1);
+        Ok(farsite_game_adapter::AudioCapture {
+            sample_rate: 48_000,
+            channels: 1,
+            samples,
+            wav_bytes: Some(wav),
+            snapshot,
+        })
+    }
+}
 
 struct FakeA11y {
     nodes: Mutex<Vec<UiNode>>,
@@ -158,6 +180,7 @@ async fn core_default_fallback_routes_ui_and_input_to_platform_providers() {
     });
     let providers = CoreProviders {
         accessibility: Some(a11y.clone()),
+        audio: Some(Arc::new(FakeAudio)),
         os_input: Some(os_input.clone()),
         compositor: Some(comp.clone()),
         telemetry: None,
@@ -180,6 +203,18 @@ async fn core_default_fallback_routes_ui_and_input_to_platform_providers() {
         assert_eq!(c, 0);
         assert!(out.contains("\"flicker\""));
         assert_eq!(run_cmd(&tx, &["shot"]).0, 0);
+        let (c, out) = run_cmd(&tx, &["--json", "audio"]);
+        assert_eq!(c, 0);
+        assert!(out.contains("\"silent\": false"));
+        assert_eq!(run_cmd(&tx, &["assert", "audio", "playing"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["assert", "audio", "no-clipping"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["assert", "audio", "silent"]).0, 1);
+        assert_eq!(run_cmd(&tx, &["wait", "--audio", "--timeout", "200"]).0, 0);
+        let wav_out = std::env::temp_dir().join(format!("farsite_mock_audio_{}.wav", std::process::id()));
+        let (c, _) = run_cmd(&tx, &["audio", "capture", "--duration-ms", "100", "--out", &wav_out.to_string_lossy()]);
+        assert_eq!(c, 0);
+        assert!(std::fs::read(&wav_out).unwrap().starts_with(b"RIFF"));
+        let _ = std::fs::remove_file(&wav_out);
     })
     .await
     .unwrap();

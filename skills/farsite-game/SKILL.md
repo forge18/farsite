@@ -38,16 +38,24 @@ description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot
    farsite-game clock pause
    farsite-game clock step 5
    ```
-4. **Verify deterministically (zero-VLM audits + racing waits + assertions)**:
+4. **Verify deterministically (zero-VLM audits + racing waits + assertions + audio)**:
    ```bash
    farsite-game audit ui
    farsite-game audit wiring
-   farsite-game wait --scene GameOver --ui-text "Retry" --prop @s1:t10:e10.hp<=0 --error --any --timeout 5000
+   farsite-game wait --scene GameOver --ui-text "Retry" --prop @s1:t10:e10.hp<=0 --audio --error --any --timeout 5000
    farsite-game assert prop @s1:t15:e10 hp lt 100
    farsite-game assert diff-shot baseline.png --threshold 0.02
    farsite-game assert ui
    farsite-game assert wiring
    farsite-game assert fps 30
+   farsite-game audio
+   farsite-game audio mute
+   farsite-game audio unmute
+   farsite-game audio capture --duration-ms 500 --out clip.wav
+   farsite-game assert audio playing
+   farsite-game assert audio silent
+   farsite-game assert audio no-clipping
+   farsite-game assert audio source BGM
    farsite-game trace start
    farsite-game trace stop run-trace.json
    farsite-game trace inspect run-trace.json --failures

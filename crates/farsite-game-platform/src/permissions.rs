@@ -297,7 +297,8 @@ fn probe_for_current_os(env: &OsEnvironment) -> Vec<PermissionCheck> {
         vec![
             format!("Open System Settings -> Privacy & Security -> Screen & System Audio Recording (macOS {}).", env.version),
             format!("Toggle ON \"{app}\" (or click '+' to add it)."),
-            "macOS may prompt to quit & reopen the terminal before screen capture takes effect.".into(),
+            "Note: macOS 14.2+ CoreAudio per-process audio taps also use System Audio Recording and silently return zeros when denied.".into(),
+            "macOS may prompt to quit & reopen the terminal before screen/audio capture takes effect.".into(),
         ]
     } else {
         vec![
@@ -353,17 +354,17 @@ fn probe_for_current_os(env: &OsEnvironment) -> Vec<PermissionCheck> {
         },
         PermissionCheck {
             id: "screen_recording".into(),
-            label: "macOS Screen Recording (TCC)".into(),
+            label: "macOS Screen & System Audio Recording (TCC)".into(),
             status: if sr_ok {
                 PermissionStatus::Granted
             } else {
                 PermissionStatus::Denied
             },
-            required_for: "OS compositor shot/filmstrip fallback (not needed for Godot --write-movie or Unreal HighResShot)".into(),
+            required_for: "OS compositor shot/filmstrip fallback & macOS 14.2+ per-process audio loopback (returns silent zeros if denied)".into(),
             detail: if sr_ok {
                 format!("CGPreflightScreenCaptureAccess() == true for {app}")
             } else {
-                format!("CGPreflightScreenCaptureAccess() == false for {app}")
+                format!("CGPreflightScreenCaptureAccess() == false for {app} (audio loopback fallback will read silence until granted)")
             },
             settings_url: Some(sr_url.into()),
             steps: sr_steps,

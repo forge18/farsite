@@ -9,13 +9,14 @@ use crate::dialect::{UnityDialect, UnityVersion};
 use crate::reflection::UnityNativeReflection;
 use farsite_core::image_ops::decode_image_to_frame;
 use farsite_game_adapter::{
-    AdapterDispatch, AdapterFuture, AdapterResult, BufferCapture, EngineAdapter, EntityIdTable,
-    FrameCapture, LogRingBuffer, RaycastHit,
+    AdapterDispatch, AdapterFuture, AdapterResult, AudioCapture, BufferCapture, EngineAdapter,
+    EntityIdTable, FrameCapture, LogRingBuffer, RaycastHit,
 };
 use farsite_game_proto::{
-    BufferKind, CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState, DebugDrawMode,
-    DiagnosticCode, EntityRef, GameDiagnostic, GameEngineKind, InputEvent, LaunchConfig, LogEntry,
-    PerfMetrics, Rect, TargetInfo, Transform3D, UiActionOp, UiNode, UiState, Vec3, WorldEntity,
+    AudioSnapshot, BufferKind, CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState,
+    DebugDrawMode, DiagnosticCode, EntityRef, GameDiagnostic, GameEngineKind, InputEvent,
+    LaunchConfig, LogEntry, PerfMetrics, Rect, TargetInfo, Transform3D, UiActionOp, UiNode,
+    UiState, Vec3, WorldEntity,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -857,6 +858,79 @@ impl EngineAdapter for UnityAdapter {
     fn perf_metrics(&mut self) -> AdapterFuture<'_, AdapterResult<PerfMetrics>> {
         let p = self.perf.clone();
         Box::pin(async move { Ok(AdapterDispatch::Handled(p)) })
+    }
+
+    fn audio_snapshot(&mut self) -> AdapterFuture<'_, AdapterResult<AudioSnapshot>> {
+        Box::pin(async move {
+            let Some(ref sdb) = self.sdb else {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            };
+            if !matches!(sdb.wire_format(), SdbWireFormat::NativeBinary { .. }) {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            }
+            let audio_targets: Vec<(u64, String, String)> = self
+                .entities
+                .iter()
+                .filter(|e| e.components.iter().any(|c| c == "AudioSource"))
+                .filter_map(|e| {
+                    let key = self.ids.resolve(e.id)?.to_string();
+                    Some((e.id, e.name.clone(), key))
+                })
+                .collect();
+            let snap = self
+                .native_refl
+                .read_audio_snapshot(sdb, &audio_targets)
+                .await
+                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            Ok(AdapterDispatch::Handled(snap))
+        })
+    }
+
+    fn audio_capture(
+        &mut self,
+        duration_ms: u64,
+    ) -> AdapterFuture<'_, AdapterResult<AudioCapture>> {
+        Box::pin(async move {
+            let Some(ref sdb) = self.sdb else {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            };
+            if !matches!(sdb.wire_format(), SdbWireFormat::NativeBinary { .. }) {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            }
+            match self
+                .native_refl
+                .capture_audio_clip(sdb, duration_ms)
+                .await
+            {
+                Ok(Some(cap)) => Ok(AdapterDispatch::Handled(cap)),
+                Ok(None) => Ok(AdapterDispatch::UseCoreDefault),
+                Err(e) => Err(diag(DiagnosticCode::EngineError, e)),
+            }
+        })
+    }
+
+    fn audio_set_muted(&mut self, muted: bool) -> AdapterFuture<'_, AdapterResult<()>> {
+        Box::pin(async move {
+            let is_native = matches!(
+                self.require_sdb()?.wire_format(),
+                SdbWireFormat::NativeBinary { .. }
+            );
+            if is_native {
+                let sdb = self.sdb.as_ref().unwrap();
+                self.native_refl
+                    .set_audio_muted(sdb, muted)
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                Ok(AdapterDispatch::Handled(()))
+            } else {
+                let sdb = self.require_sdb()?;
+                let _ = sdb
+                    .invoke_suspended("UnityEngine.AudioListener", "set_pause", &json!([muted]))
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                Ok(AdapterDispatch::Handled(()))
+            }
+        })
     }
 }
 

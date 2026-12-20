@@ -106,6 +106,7 @@ pub enum WaitCondition {
     Prop { target: EntityRef, key: String, op: CompareOp, value: Value },
     ErrorLog,
     Ticks { count: u64 },
+    AudioPlaying,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,6 +120,15 @@ pub struct WaitGameSpec {
 
 fn default_wait_timeout() -> u64 {
     5000
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "check", rename_all = "snake_case")]
+pub enum AudioAssertKind {
+    Playing,
+    Silent,
+    NoClipping,
+    Source { name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -149,6 +159,9 @@ pub enum GameAssertOp {
         crisp_ui: bool,
         #[serde(default = "default_assert_diff_threshold")]
         threshold: f64,
+    },
+    Audio {
+        check: AudioAssertKind,
     },
 }
 
