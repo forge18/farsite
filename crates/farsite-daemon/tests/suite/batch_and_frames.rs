@@ -16,10 +16,11 @@ async fn start_frames_server() -> String {
                   <span>Hidden Needle Inside</span>
                 </section>
                 </body></html>"#,
-            "/inner" => r#"<!doctype html><html><body>
+            "/inner" => r#"<!doctype html><html><body><main>
                 <script>window.__frameSecret = 'inside_iframe_42';</script>
+                <p>Child Frame Body</p>
                 <button class="inner-btn" data-test="pay">Pay Inside Frame</button>
-                </body></html>"#,
+                </main></body></html>"#,
             _ => r#"<!doctype html><html><body>
                 <script>window.__frameSecret = 'top_frame';</script>
                 <h1 id="top-h1">Outer Shell</h1>
@@ -255,4 +256,36 @@ async fn chrome_frames_main_xpath_find() {
     let xhits = value["hits"].as_array().expect("xhits");
     assert_eq!(xhits.len(), 1);
     assert_eq!(xhits[0]["text"], "Outer Shell");
+}
+
+#[tokio::test]
+async fn chrome_frames_scoped_extract() {
+    let (mut daemon, child_id) = open_chrome_frames().await;
+    let IpcResponse::Map(map) = daemon.handle_request(req(
+        IpcCommand::Map,
+        RequestOptions { frame: Some(0), ..RequestOptions::default() },
+    )).await else {
+        panic!("expected map");
+    };
+    let top_region = map.regions.first().expect("top region").id;
+    let child_opts = RequestOptions { frame: Some(child_id), ..RequestOptions::default() };
+    let denied = daemon.handle_request(req(
+        IpcCommand::Extract { region: top_region, format: farsite_proto::ExtractFormat::Md, schema: None },
+        child_opts.clone(),
+    )).await;
+    assert!(matches!(denied, IpcResponse::Error { .. }), "expected top region rejected in child frame: {denied:?}");
+    let IpcResponse::Map(child_map) = daemon.handle_request(req(IpcCommand::Map, child_opts.clone())).await else {
+        panic!("expected child frame map");
+    };
+    let child_region = child_map.regions.first().expect("child region").id;
+    let extracted = daemon.handle_request(req(
+        IpcCommand::Extract { region: child_region, format: farsite_proto::ExtractFormat::Md, schema: None },
+        child_opts,
+    )).await;
+    match extracted {
+        IpcResponse::Text { content } => {
+            assert!(content.contains("Child Frame Body") && !content.contains("Outer Shell"), "{content}");
+        }
+        other => panic!("expected child extract text, got {other:?}"),
+    }
 }

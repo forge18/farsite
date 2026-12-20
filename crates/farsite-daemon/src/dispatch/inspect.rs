@@ -37,9 +37,13 @@ pub(super) async fn dispatch_inspect_cmd(
             if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
                 return Some(IpcResponse::Error { diagnostic });
             }
-            let map = tab.graph().region_map();
-            let pairs: Vec<_> = tab
-                .graph()
+            let scoped = match frame_scoped_graph(tab.snapshot(), sem_opts, req.options.frame) {
+                Ok(g) => g,
+                Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }),
+            };
+            let graph = scoped.as_ref().map(|(_, g)| g).unwrap_or_else(|| tab.graph());
+            let map = graph.region_map();
+            let pairs: Vec<_> = graph
                 .regions()
                 .iter()
                 .map(|r| (r.summary.clone(), r.nodes.clone()))
@@ -55,7 +59,12 @@ pub(super) async fn dispatch_inspect_cmd(
             if let Err(diagnostic) = tab.refresh_snapshot_checked(sem_opts).await {
                 return Some(IpcResponse::Error { diagnostic });
             }
-            Some(match tab.graph().zoom(*region) {
+            let scoped = match frame_scoped_graph(tab.snapshot(), sem_opts, req.options.frame) {
+                Ok(g) => g,
+                Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }),
+            };
+            let graph = scoped.as_ref().map(|(_, g)| g).unwrap_or_else(|| tab.graph());
+            Some(match graph.zoom(*region) {
                 Some(view) => IpcResponse::Zoom(view),
                 None => IpcResponse::Error {
                     diagnostic: diag(
@@ -465,18 +474,25 @@ pub(super) async fn dispatch_inspect_cmd(
             {
                 return Some(IpcResponse::Error { diagnostic });
             }
-            let snap = if sem_opts.mask_untrusted {
+            let base_snap = if sem_opts.mask_untrusted {
                 masked_snapshot(tab.snapshot(), sem_opts)
             } else {
                 tab.snapshot()
             };
-            let masked_graph = sem_opts
-                .mask_untrusted
-                .then(|| SemanticGraph::from_snapshot(&snap, sem_opts));
-            let graph = masked_graph.as_ref().unwrap_or_else(|| tab.graph());
+            let scoped = match frame_scoped_graph(base_snap.clone(), sem_opts, req.options.frame) {
+                Ok(g) => g,
+                Err(diagnostic) => return Some(IpcResponse::Error { diagnostic }),
+            };
+            let masked_graph = (scoped.is_none() && sem_opts.mask_untrusted)
+                .then(|| SemanticGraph::from_snapshot(&base_snap, sem_opts));
+            let (snap, graph) = match (&scoped, &masked_graph) {
+                (Some((s, g)), _) => (s, g),
+                (None, Some(g)) => (&base_snap, g),
+                (None, None) => (&base_snap, tab.graph()),
+            };
             if let Some(schema_json) = schema {
                 return Some(
-                    match extract_with_schema(&snap, graph, *region, schema_json) {
+                    match extract_with_schema(snap, graph, *region, schema_json) {
                         Ok(report) => IpcResponse::Json {
                             value: serde_json::to_value(report).unwrap_or_default(),
                         },
@@ -486,7 +502,7 @@ pub(super) async fn dispatch_inspect_cmd(
                     },
                 );
             }
-            Some(extract_region(&snap, graph, *region, *format))
+            Some(extract_region(snap, graph, *region, *format))
         }
         IpcCommand::DomInspect {
             target,
@@ -886,4 +902,23 @@ pub(super) async fn eval_in_target_frame(
             .map_err(|error| diag(DiagnosticCode::Detached, error.to_string())),
         _ => tab.eval_js(expression, Some(frame), Duration::from_millis(500)).await,
     }
+}
+
+fn frame_scoped_graph(
+    mut snap: PageSnapshot,
+    sem_opts: SemanticOptions,
+    frame: Option<u64>,
+) -> Result<Option<(PageSnapshot, SemanticGraph)>, ActionDiagnostic> {
+    let Some(frame_id) = frame else {
+        return Ok(None);
+    };
+    if frame_id != 0 && !snap.frames.iter().any(|f| f.frame_id == frame_id) {
+        return Err(diag(
+            DiagnosticCode::Detached,
+            format!("frame {frame_id} not found"),
+        ));
+    }
+    snap.nodes.retain(|node| node.frame_id == frame_id);
+    let graph = SemanticGraph::from_snapshot(&snap, sem_opts);
+    Ok(Some((snap, graph)))
 }
