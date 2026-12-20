@@ -35,6 +35,7 @@ fn main() {
             match GameDaemonServer::start(sock, state).await {
                 Ok(server) => {
                     server.wait_shutdown().await;
+                    server.shutdown().await;
                     0
                 }
                 Err(e) => {
@@ -50,7 +51,10 @@ fn main() {
     let auto_start = !matches!(
         cli.command,
         GameCommand::Daemon {
-            op: Some(farsite_game_cli::commands::DaemonSubcommand::Stop)
+            op: Some(
+                farsite_game_cli::commands::DaemonSubcommand::Stop
+                    | farsite_game_cli::commands::DaemonSubcommand::Status
+            )
         }
     );
     let transport = GameSocketTransport::new(sock, auto_start);

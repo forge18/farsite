@@ -143,6 +143,17 @@ pub enum GameAssertOp {
     VramMax {
         max_mb: f32,
     },
+    DiffShot {
+        baseline: String,
+        #[serde(default)]
+        crisp_ui: bool,
+        #[serde(default = "default_assert_diff_threshold")]
+        threshold: f64,
+    },
+}
+
+fn default_assert_diff_threshold() -> f64 {
+    0.02
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

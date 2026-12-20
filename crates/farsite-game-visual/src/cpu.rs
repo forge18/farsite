@@ -142,35 +142,136 @@ pub fn diff_baseline(
         VisualDiffMode::Crisp2dUi => {
             let w = expected.width as usize;
             let h = expected.height as usize;
-            let exp_px: Vec<[u8; 4]> = expected.rgba.as_chunks::<4>().0.to_vec();
-            let act_px: Vec<[u8; 4]> = actual.rgba.as_chunks::<4>().0.to_vec();
-            let exp_ref = rendiff::imgref::Img::new(exp_px.as_slice(), w, h);
-            let act_ref = rendiff::imgref::Img::new(act_px.as_slice(), w, h);
-            let diff = rendiff::diff(exp_ref, act_ref);
-            let thresh = ((max_dissimilarity * 255.0).round() as u8).clamp(1, 255);
-            let exceeded: usize = diff
-                .histogram()
-                .0
-                .iter()
-                .enumerate()
-                .filter(|(delta, _)| *delta >= usize::from(thresh))
-                .map(|(_, count)| *count)
-                .sum();
+            let needed = w
+                .checked_mul(h)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| PaintError::Image("image dimension overflow".into()))?;
+            if expected.rgba.len() != needed || actual.rgba.len() != needed {
+                return Err(PaintError::Image(format!(
+                    "RGBA byte length mismatch for {w}x{h} (expected {needed} bytes)"
+                )));
+            }
+            // Allow minor 4/255 per-channel rounding tolerance across GPUs; derive all Crisp2dUi
+            // metrics, dirty boxes, and highlights directly from `rendiff` so pure-blue/alpha
+            // deltas never disagree with YIQ perceptual delta.
+            const CHANNEL_TOLERANCE: u8 = 4;
             let total = (w * h).max(1);
-            let dissimilarity = exceeded as f64 / total as f64;
-            let matched = exceeded == 0;
+            let mut diff_mask = vec![false; w * h];
+            let exceeded: usize = if w >= 3 && h >= 3 {
+                let exp_px: Vec<[u8; 4]> = expected.rgba.as_chunks::<4>().0.to_vec();
+                let act_px: Vec<[u8; 4]> = actual.rgba.as_chunks::<4>().0.to_vec();
+                let exp_ref = rendiff::imgref::Img::new(exp_px.as_slice(), w, h);
+                let act_ref = rendiff::imgref::Img::new(act_px.as_slice(), w, h);
+                let diff = rendiff::diff(act_ref, exp_ref);
+                let hist = diff.histogram();
+                let max_diff = hist.max_difference();
+                let hist_exceeded: usize = hist.0[usize::from(CHANNEL_TOLERANCE)..].iter().sum();
+                if max_diff >= CHANNEL_TOLERANCE
+                    && let Some(diff_img) = diff.diff_image()
+                {
+                    let min_amp = ((f64::from(CHANNEL_TOLERANCE) / f64::from(max_diff)) * 255.0)
+                        .floor()
+                        .clamp(1.0, 255.0) as u8;
+                    let x_off = usize::from(diff_img.width() + 2 == w);
+                    let y_off = usize::from(diff_img.height() + 2 == h);
+                    for (dy, row) in diff_img.rows().enumerate() {
+                        let fy = dy + y_off;
+                        if fy >= h {
+                            break;
+                        }
+                        for (dx, px) in row.iter().enumerate() {
+                            let fx = dx + x_off;
+                            if fx < w && px[1] >= min_amp {
+                                diff_mask[fy * w + fx] = true;
+                            }
+                        }
+                    }
+                }
+                hist_exceeded
+            } else {
+                let mut count = 0usize;
+                for (i, (ep, ap)) in expected
+                    .rgba
+                    .chunks_exact(4)
+                    .zip(actual.rgba.chunks_exact(4))
+                    .enumerate()
+                {
+                    let delta = ep
+                        .iter()
+                        .zip(ap.iter())
+                        .map(|(&a, &b)| a.abs_diff(b))
+                        .max()
+                        .unwrap_or(0);
+                    if delta >= CHANNEL_TOLERANCE {
+                        diff_mask[i] = true;
+                        count += 1;
+                    }
+                }
+                count
+            };
+            let dissimilarity = (exceeded as f64 / total as f64).clamp(0.0, 1.0);
+            let matched = dissimilarity <= max_dissimilarity;
+            let ui_changed_pct = (dissimilarity * 100.0) as f32;
+
+            // Aggregate exceeded pixels into 64x64 tiles for consistent `diff_boxes`.
+            let tiles_x = expected.width.div_ceil(TILE_SIZE);
+            let tiles_y = expected.height.div_ceil(TILE_SIZE);
+            let mut tiles = vec![TileStat::default(); (tiles_x * tiles_y) as usize];
+            for y in 0..h {
+                let ty = (y as u32) / TILE_SIZE;
+                for x in 0..w {
+                    if diff_mask[y * w + x] {
+                        let tx = (x as u32) / TILE_SIZE;
+                        tiles[(ty * tiles_x + tx) as usize].adjacent_changed += 1;
+                    }
+                }
+            }
+            let ui_summary = TileGridSummary {
+                width: expected.width,
+                height: expected.height,
+                tiles_x,
+                tiles_y,
+                roi_pixels: (w * h) as u64,
+                tiles,
+                used_gpu: false,
+            };
+            let ui_diff_boxes = ui_summary.dirty_boxes(4, false);
+
             let highlight = if matched {
                 None
             } else {
-                Some(build_highlight_frame(expected, actual, 0.04))
+                let mut rgba = vec![0u8; needed];
+                for (i, (&changed, act)) in diff_mask
+                    .iter()
+                    .zip(actual.rgba.chunks_exact(4))
+                    .enumerate()
+                {
+                    let o = i * 4;
+                    if changed {
+                        rgba[o] = 255;
+                        rgba[o + 1] = 48;
+                        rgba[o + 2] = 48;
+                        rgba[o + 3] = 255;
+                    } else {
+                        rgba[o] = act[0] / 3;
+                        rgba[o + 1] = act[1] / 3;
+                        rgba[o + 2] = act[2] / 3;
+                        rgba[o + 3] = 255;
+                    }
+                }
+                Some(RenderedFrame {
+                    width: expected.width,
+                    height: expected.height,
+                    rgba,
+                })
             };
             Ok((
                 BaselineDiffReport {
                     matched,
                     mode,
                     dissimilarity,
-                    changed_pct,
-                    diff_boxes,
+                    changed_pct: ui_changed_pct,
+                    diff_boxes: ui_diff_boxes,
                 },
                 highlight,
             ))
@@ -211,6 +312,49 @@ impl CpuTileDiffEngine {
         }
         let curr_idx = (self.ring_cursor + 2) % 3;
         self.anchor.copy_from_slice(&self.ring[curr_idx]);
+    }
+
+    pub fn readback_current_rgba(&self) -> Result<RenderedFrame, String> {
+        if self.frames_pushed == 0 {
+            return Err("no CPU frame pushed yet".into());
+        }
+        let curr_idx = (self.ring_cursor + 2) % 3;
+        Ok(RenderedFrame {
+            width: self.width,
+            height: self.height,
+            rgba: self.ring[curr_idx].clone(),
+        })
+    }
+
+    pub fn push_strided_rgba_and_diff(
+        &mut self,
+        rgba: &[u8],
+        bytes_per_row: u32,
+        roi: Option<Rect>,
+        delta_threshold: f32,
+        flicker_epsilon: f32,
+    ) -> Result<TileGridSummary, String> {
+        let min_bpr = self.width * 4;
+        if bytes_per_row == min_bpr && rgba.len() == (min_bpr as usize) * (self.height as usize) {
+            return self.push_rgba_and_diff(rgba, roi, delta_threshold, flicker_epsilon);
+        }
+        if bytes_per_row < min_bpr {
+            return Err(format!(
+                "bytes_per_row {bytes_per_row} < minimum row size {min_bpr}"
+            ));
+        }
+        let needed = (bytes_per_row as usize) * (self.height as usize);
+        if rgba.len() < needed {
+            return Err(format!("strided frame too short: {} < {needed}", rgba.len()));
+        }
+        let mut packed = vec![0u8; (min_bpr as usize) * (self.height as usize)];
+        for y in 0..(self.height as usize) {
+            let src = y * (bytes_per_row as usize);
+            let dst = y * (min_bpr as usize);
+            packed[dst..dst + (min_bpr as usize)]
+                .copy_from_slice(&rgba[src..src + (min_bpr as usize)]);
+        }
+        self.push_rgba_and_diff(&packed, roi, delta_threshold, flicker_epsilon)
     }
 
     pub fn push_rgba_and_diff(
@@ -346,29 +490,6 @@ fn diff_two_frames_tiles(
             tiles: Vec::new(),
             used_gpu: false,
         })
-}
-
-fn build_highlight_frame(expected: &RenderedFrame, actual: &RenderedFrame, thresh: f32) -> RenderedFrame {
-    let mut out = actual.rgba.clone();
-    for ((dst, exp), act) in out
-        .chunks_exact_mut(4)
-        .zip(expected.rgba.chunks_exact(4))
-        .zip(actual.rgba.chunks_exact(4))
-    {
-        if perceptual_delta_u8(exp, act) > thresh {
-            dst.copy_from_slice(&[255, 48, 80, 255]);
-        } else {
-            dst[0] /= 3;
-            dst[1] /= 3;
-            dst[2] /= 3;
-            dst[3] = 255;
-        }
-    }
-    RenderedFrame {
-        width: actual.width,
-        height: actual.height,
-        rgba: out,
-    }
 }
 
 #[inline]

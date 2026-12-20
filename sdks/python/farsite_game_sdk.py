@@ -5,10 +5,13 @@ Connect from CLI: `farsite-game --engine sdk attach sdk://127.0.0.1:9911`
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 import threading
 from typing import Any, Callable
+
+MAX_LINE_BYTES = 4 * 1024 * 1024
 
 
 class FarsiteGameSdk:
@@ -16,14 +19,22 @@ class FarsiteGameSdk:
         self.title = title
         self.scene = scene
         self.tick = 1
+        self.sim_time_secs = 0.0
         self.paused = False
         self.time_scale = 1.0
+        self.pending_steps = 0
         self.entities: list[dict[str, Any]] = []
         self.ui: list[dict[str, Any]] = []
         self.logs: list[dict[str, Any]] = []
-        self.perf: dict[str, Any] = {}
+        self.perf: dict[str, Any] = {"fps": 60.0, "frame_time_ms": 16.6}
         self.on_ui_action: Callable[[int, dict[str, Any]], None] | None = None
+        self.on_set_prop: Callable[[int, str, Any], None] | None = None
+        self.on_invoke: Callable[[str, str, list[Any]], Any] | None = None
+        self.on_raycast: Callable[[float, float], list[dict[str, Any]]] | None = None
+        self.on_capture_frame: Callable[[], dict[str, Any] | None] | None = None
         self._lock = threading.Lock()
+        self._clients: list[socket.socket] = []
+        self._running = True
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind(("127.0.0.1", port))
@@ -32,10 +43,37 @@ class FarsiteGameSdk:
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
 
-    def begin_frame(self, scene: str, tick: int) -> None:
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self.paused
+
+    def consume_step(self) -> bool:
+        with self._lock:
+            if self.pending_steps <= 0:
+                return False
+            self.pending_steps -= 1
+            return True
+
+    def close(self) -> None:
+        self._running = False
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        with self._lock:
+            clients = list(self._clients)
+            self._clients.clear()
+        for c in clients:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+    def begin_frame(self, scene: str, tick: int, sim_time_secs: float | None = None) -> None:
         with self._lock:
             self.scene = scene
             self.tick = tick
+            self.sim_time_secs = float(sim_time_secs) if sim_time_secs is not None and math.isfinite(sim_time_secs) else (tick / 60.0)
             self.entities.clear()
             self.ui.clear()
 
@@ -51,23 +89,47 @@ class FarsiteGameSdk:
                 "active": True,
                 "in_frustum": True,
                 "transform": {"position": {"x": x, "y": y, "z": z}},
-                "properties": props or {},
+                "properties": dict(props) if props else {},
             })
 
-    def register_ui(self, ui_id: int, role: str, name: str, rect: tuple[float, float, float, float]) -> None:
+    def register_ui(
+        self,
+        ui_id: int,
+        role: str,
+        name: str,
+        rect: tuple[float, float, float, float],
+        value: str | None = None,
+        visible: bool = True,
+        enabled: bool = True,
+    ) -> None:
         x, y, w, h = rect
+        states = ["visible" if visible else "offscreen"]
+        if enabled:
+            states.append("enabled")
         with self._lock:
             self.ui.append({
                 "id": ui_id,
                 "role": role,
                 "name": name,
+                "value": value,
                 "rect": {"x": x, "y": y, "width": w, "height": h},
-                "states": ["visible", "enabled"],
-                "actions": ["click", "focus"],
+                "states": states,
+                "actions": ["click", "focus", "set_value"],
             })
 
+    def log(self, level: str, message: str) -> None:
+        with self._lock:
+            self.logs.append({"level": level, "message": message})
+
+    def set_perf(self, fps: float, frame_time_ms: float) -> None:
+        with self._lock:
+            if math.isfinite(fps):
+                self.perf["fps"] = float(fps)
+            if math.isfinite(frame_time_ms):
+                self.perf["frame_time_ms"] = float(frame_time_ms)
+
     def _accept_loop(self) -> None:
-        while True:
+        while self._running:
             try:
                 conn, _ = self._sock.accept()
             except OSError:
@@ -75,33 +137,133 @@ class FarsiteGameSdk:
             threading.Thread(target=self._serve_client, args=(conn,), daemon=True).start()
 
     def _serve_client(self, conn: socket.socket) -> None:
-        with conn, conn.makefile("rwb") as f:
-            for raw in f:
-                line = raw.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                req = json.loads(line)
-                resp = self._dispatch(req)
-                f.write((json.dumps(resp) + "\n").encode("utf-8"))
-                f.flush()
+        with self._lock:
+            self._clients.append(conn)
+        try:
+            with conn, conn.makefile("rwb") as f:
+                while self._running:
+                    raw = f.readline(MAX_LINE_BYTES + 1)
+                    if not raw:
+                        break
+                    if len(raw) > MAX_LINE_BYTES and not raw.endswith(b"\n"):
+                        break
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    drain_logs = 0
+                    try:
+                        req = json.loads(line)
+                        if not isinstance(req, dict):
+                            resp: dict[str, Any] = {"id": 0, "error": {"code": -32600, "message": "expected object"}}
+                        else:
+                            resp, drain_logs = self._dispatch(req)
+                    except Exception as exc:
+                        resp = {"id": 0, "error": {"code": -32700, "message": str(exc)}}
+                    try:
+                        encoded = json.dumps(resp, allow_nan=False) + "\n"
+                    except ValueError as exc:
+                        encoded = json.dumps({
+                            "id": resp.get("id", 0),
+                            "error": {"code": -32000, "message": f"non-JSON-safe value: {exc}"},
+                        }) + "\n"
+                        drain_logs = 0
+                    f.write(encoded.encode("utf-8"))
+                    f.flush()
+                    if drain_logs > 0:
+                        with self._lock:
+                            del self.logs[: min(drain_logs, len(self.logs))]
+        except OSError:
+            pass
+        finally:
+            with self._lock:
+                if conn in self._clients:
+                    self._clients.remove(conn)
 
-    def _dispatch(self, req: dict[str, Any]) -> dict[str, Any]:
+    def _dispatch(self, req: dict[str, Any]) -> tuple[dict[str, Any], int]:
         req_id = req.get("id", 0)
-        method = req.get("method", "")
-        params = req.get("params") or {}
+        method = str(req.get("method", ""))
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+
+        # Invoke callbacks outside self._lock to prevent re-entrant deadlocks.
+        if method == "set_prop":
+            eid = int(params.get("id", 0))
+            key = str(params.get("key", ""))
+            val = params.get("value")
+            with self._lock:
+                for ent in self.entities:
+                    if ent.get("id") == eid:
+                        ent.setdefault("properties", {})[key] = val
+                        break
+                cb = self.on_set_prop
+            if cb:
+                cb(eid, key, val)
+            return {"id": req_id, "result": {"ok": True}}, 0
+        if method == "ui_action":
+            uid = int(params.get("id", 0))
+            op = params.get("op") if isinstance(params.get("op"), dict) else {}
+            with self._lock:
+                if op.get("op") == "set_value" and "value" in op:
+                    for node in self.ui:
+                        if node.get("id") == uid:
+                            node["value"] = str(op["value"])
+                            break
+                cb = self.on_ui_action
+            if cb:
+                cb(uid, op)
+            return {"id": req_id, "result": {"ok": True}}, 0
+        if method == "invoke":
+            target = str(params.get("target", ""))
+            imethod = str(params.get("method", ""))
+            args = list(params.get("args") or []) if isinstance(params.get("args"), list) else []
+            with self._lock:
+                cb = self.on_invoke
+            if cb:
+                return {"id": req_id, "result": cb(target, imethod, args)}, 0
+            return {"id": req_id, "result": {"invoked": imethod, "target": target, "args": args}}, 0
+        if method == "raycast":
+            x = float(params.get("x", 0.0))
+            y = float(params.get("y", 0.0))
+            with self._lock:
+                cb = self.on_raycast
+            hits = cb(x, y) if cb else []
+            return {"id": req_id, "result": hits}, 0
+        if method == "capture_frame":
+            with self._lock:
+                cb = self.on_capture_frame
+            payload = cb() if cb else None
+            if payload is not None:
+                return {"id": req_id, "result": payload}, 0
+            return {"id": req_id, "error": {"code": -32000, "message": "capture_frame unsupported"}}, 0
+
         with self._lock:
             if method == "handshake":
-                return {"id": req_id, "result": {"title": self.title, "pid": os.getpid()}}
+                return {
+                    "id": req_id,
+                    "result": {
+                        "title": self.title,
+                        "pid": os.getpid(),
+                        "capabilities": {
+                            "lifecycle": "sdk",
+                            "scene": "sdk",
+                            "ui": "sdk",
+                            "input": "core_default",
+                            "renderer": "sdk" if self.on_capture_frame else "core_default",
+                            "clock": "sdk",
+                            "telemetry": "sdk",
+                            "invoke": True,
+                            "single_step": True,
+                        },
+                    },
+                }, 0
             if method == "snapshot":
                 logs = list(self.logs)
-                self.logs.clear()
                 return {
                     "id": req_id,
                     "result": {
                         "scene": self.scene,
                         "clock": {
                             "tick": self.tick,
-                            "sim_time_secs": self.tick / 60.0,
+                            "sim_time_secs": self.sim_time_secs,
                             "paused": self.paused,
                             "time_scale": self.time_scale,
                         },
@@ -110,25 +272,35 @@ class FarsiteGameSdk:
                         "perf": dict(self.perf),
                         "logs": logs,
                     },
-                }
-            if method == "ui_action" and self.on_ui_action:
-                self.on_ui_action(int(params.get("id", 0)), params.get("op") or {})
-                return {"id": req_id, "result": {"ok": True}}
+                }, len(logs)
+            if method == "get_props":
+                eid = int(params.get("id", 0))
+                for ent in self.entities:
+                    if ent.get("id") == eid:
+                        return {"id": req_id, "result": dict(ent.get("properties") or {})}, 0
+                return {"id": req_id, "result": {}}, 0
             if method == "clock_op":
-                op = (params.get("op") or {}).get("op")
+                op_obj = params.get("op") if isinstance(params.get("op"), dict) else {}
+                op = op_obj.get("op")
                 if op == "pause":
                     self.paused = True
                 elif op == "resume":
                     self.paused = False
                 elif op == "step":
-                    self.tick += int((params.get("op") or {}).get("frames", 1))
+                    frames = max(1, int(op_obj.get("frames", 1)))
+                    self.pending_steps += frames
+                    self.tick += frames
+                elif op == "time_scale" and "scale" in op_obj:
+                    sc = float(op_obj["scale"])
+                    if math.isfinite(sc):
+                        self.time_scale = sc
                 return {
                     "id": req_id,
                     "result": {
                         "tick": self.tick,
-                        "sim_time_secs": self.tick / 60.0,
+                        "sim_time_secs": self.sim_time_secs,
                         "paused": self.paused,
                         "time_scale": self.time_scale,
                     },
-                }
-            return {"id": req_id, "result": {"ok": True}}
+                }, 0
+            return {"id": req_id, "error": {"code": -32601, "message": "method not found"}}, 0

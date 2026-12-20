@@ -6,6 +6,7 @@
 pub mod adapter;
 pub mod client;
 pub mod dialect;
+pub mod reflection;
 
 pub use adapter::UnityAdapter;
 pub use client::{PlayerConnectionClient, SdbClient};

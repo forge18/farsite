@@ -108,18 +108,28 @@ pub fn zoom_snapshot(
                 });
             }
             if let Some(root) = snap.entities.iter().find(|e| e.id == target.entity_id) {
+                let mut queue = std::collections::VecDeque::from([root.id]);
+                let mut seen = std::collections::HashSet::from([root.id]);
                 entities.push((*target, root.clone()));
-                for child in snap
-                    .entities
-                    .iter()
-                    .filter(|e| e.parent_id == Some(root.id))
-                {
-                    entities.push((snap.entity_ref(child.id), child.clone()));
+                while let Some(pid) = queue.pop_front() {
+                    for child in snap.entities.iter().filter(|e| e.parent_id == Some(pid)) {
+                        if seen.insert(child.id) {
+                            entities.push((snap.entity_ref(child.id), child.clone()));
+                            queue.push_back(child.id);
+                        }
+                    }
                 }
             } else if let Some(root_ui) = snap.ui.iter().find(|u| u.id == target.entity_id) {
+                let mut queue = std::collections::VecDeque::from([root_ui.id]);
+                let mut seen = std::collections::HashSet::from([root_ui.id]);
                 ui.push((*target, root_ui.clone()));
-                for child in snap.ui.iter().filter(|u| u.parent_id == Some(root_ui.id)) {
-                    ui.push((snap.entity_ref(child.id), child.clone()));
+                while let Some(pid) = queue.pop_front() {
+                    for child in snap.ui.iter().filter(|u| u.parent_id == Some(pid)) {
+                        if seen.insert(child.id) {
+                            ui.push((snap.entity_ref(child.id), child.clone()));
+                            queue.push_back(child.id);
+                        }
+                    }
                 }
             } else {
                 return Err(GameDiagnostic {

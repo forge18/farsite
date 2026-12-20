@@ -3,13 +3,19 @@
 
 use farsite_game_adapter::LogRingBuffer;
 use farsite_game_proto::{LogLevel, PerfMetrics};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Standard Unreal Engine `UdpMessaging` / `MessageBus` multicast endpoint.
+pub const UE_MESSAGE_BUS_MULTICAST_ADDR: std::net::Ipv4Addr = std::net::Ipv4Addr::new(230, 0, 0, 1);
+pub const UE_MESSAGE_BUS_MULTICAST_PORT: u16 = 6666;
 
 /// Minimal localhost HTTP/1.1 JSON client for Unreal's built-in `RemoteControl` API.
 #[derive(Debug, Clone)]
@@ -72,14 +78,9 @@ impl RemoteControlClient {
             .await
             .map_err(|e| format!("flush UE HTTP request: {e}"))?;
 
-        let mut raw = Vec::new();
-        tokio::time::timeout(HTTP_TIMEOUT, stream.read_to_end(&mut raw))
+        let raw = tokio::time::timeout(HTTP_TIMEOUT, read_http_response_bounded(&mut stream))
             .await
-            .map_err(|_| format!("timeout reading UE RemoteControl reply for {path}"))?
-            .map_err(|e| format!("read UE HTTP response: {e}"))?;
-        if raw.len() > MAX_HTTP_BODY_BYTES {
-            return Err("UE RemoteControl response exceeded 32MB safety cap".into());
-        }
+            .map_err(|_| format!("timeout reading UE RemoteControl reply for {path}"))??;
 
         parse_http_json_response(&raw)
     }
@@ -147,13 +148,147 @@ impl RemoteControlClient {
     }
 
     pub async fn exec_console(&self, call_path: &str, command: &str) -> Result<Value, String> {
+        self.exec_console_with_world(call_path, None, command).await
+    }
+
+    pub async fn exec_console_with_world(
+        &self,
+        call_path: &str,
+        world_context: Option<&str>,
+        command: &str,
+    ) -> Result<Value, String> {
+        let mut params = json!({ "Command": command });
+        if let Some(ctx) = world_context {
+            params["WorldContextObject"] = Value::String(ctx.to_string());
+        }
         self.call_function(
             call_path,
             "/Script/Engine.Default__KismetSystemLibrary",
             "ExecuteConsoleCommand",
-            json!({ "Command": command }),
+            params,
         )
         .await
+    }
+}
+
+async fn read_http_response_bounded(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 8192];
+
+    // Phase 1: read headers up to `\r\n\r\n`.
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() > MAX_HTTP_HEADER_BYTES {
+            return Err("UE RemoteControl HTTP headers exceeded 64KB cap".into());
+        }
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|e| format!("read UE HTTP headers: {e}"))?;
+        if n == 0 {
+            return Err("UE RemoteControl closed connection before HTTP headers completed".into());
+        }
+        raw.extend_from_slice(&tmp[..n]);
+    };
+
+    let header_str = std::str::from_utf8(&raw[..header_end])
+        .map_err(|e| format!("non-UTF8 HTTP headers: {e}"))?;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in header_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                let len = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid Content-Length '{}'", v.trim()))?;
+                if len > MAX_HTTP_BODY_BYTES {
+                    return Err("UE RemoteControl Content-Length exceeded 32MB safety cap".into());
+                }
+                content_length = Some(len);
+            } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let body_start = header_end + 4;
+
+    // Phase 2: read exact body bytes according to Content-Length, chunked framing, or EOF.
+    if let Some(cl) = content_length {
+        let target_len = body_start + cl;
+        while raw.len() < target_len {
+            let need = (target_len - raw.len()).min(tmp.len());
+            let n = stream
+                .read(&mut tmp[..need])
+                .await
+                .map_err(|e| format!("read UE HTTP body: {e}"))?;
+            if n == 0 {
+                return Err(format!(
+                    "truncated UE HTTP body: got {} of {cl} bytes",
+                    raw.len().saturating_sub(body_start)
+                ));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+        raw.truncate(target_len);
+    } else if is_chunked {
+        while !chunked_body_complete(&raw[body_start..]) {
+            if raw.len().saturating_sub(body_start) > MAX_HTTP_BODY_BYTES {
+                return Err("UE RemoteControl chunked body exceeded 32MB safety cap".into());
+            }
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("read UE HTTP chunked body: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+    } else {
+        loop {
+            if raw.len().saturating_sub(body_start) > MAX_HTTP_BODY_BYTES {
+                return Err("UE RemoteControl response exceeded 32MB safety cap".into());
+            }
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("read UE HTTP response: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+    }
+    Ok(raw)
+}
+
+fn chunked_body_complete(mut input: &[u8]) -> bool {
+    loop {
+        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let Ok(size_str) = std::str::from_utf8(&input[..crlf]) else {
+            return true; // let decode_chunked return the parse error
+        };
+        let hex = size_str.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(hex, 16) else {
+            return true;
+        };
+        input = &input[crlf + 2..];
+        if size == 0 {
+            return input.starts_with(b"\r\n")
+                || input.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        if input.len() < size + 2 {
+            return false;
+        }
+        input = &input[size + 2..];
     }
 }
 
@@ -206,6 +341,7 @@ pub fn parse_http_json_response(raw: &[u8]) -> Result<(u16, Value), String> {
 
 fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
+    let mut saw_zero = false;
     while let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&input[..crlf])
             .map_err(|_| "invalid chunk size header".to_string())?
@@ -217,16 +353,23 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
             .map_err(|_| format!("invalid hex chunk size '{size_str}'"))?;
         input = &input[crlf + 2..];
         if size == 0 {
+            if !input.starts_with(b"\r\n") && !input.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Err("missing terminal CRLF after zero HTTP chunk".into());
+            }
+            saw_zero = true;
             break;
         }
-        if input.len() < size {
+        if input.len() < size + 2 {
             return Err("truncated HTTP chunk body".into());
         }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size..];
-        if input.starts_with(b"\r\n") {
-            input = &input[2..];
+        if &input[size..size + 2] != b"\r\n" {
+            return Err("missing trailing CRLF after HTTP chunk body".into());
         }
+        out.extend_from_slice(&input[..size]);
+        input = &input[size + 2..];
+    }
+    if !saw_zero {
+        return Err("incomplete HTTP chunked response (missing zero-length terminator)".into());
     }
     Ok(out)
 }
@@ -250,6 +393,39 @@ impl MessageBusUdpReceiver {
         Ok(Self { socket, local_addr })
     }
 
+    /// Join Unreal Engine's standard UDP MessageBus multicast group (default `230.0.0.1:6666`)
+    /// with `SO_REUSEADDR` (and `SO_REUSEPORT` on Unix) so it coexists with UnrealEditor `-Messaging`.
+    pub async fn bind_multicast(
+        group: std::net::Ipv4Addr,
+        port: u16,
+    ) -> Result<Self, String> {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .map_err(|e| format!("create UE MessageBus multicast socket: {e}"))?;
+        let _ = sock.set_reuse_address(true);
+        #[cfg(all(unix, not(target_os = "solaris")))]
+        let _ = sock.set_reuse_port(true);
+        sock.set_nonblocking(true)
+            .map_err(|e| format!("set nonblocking UE multicast socket: {e}"))?;
+        let bind_sa = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port);
+        sock.bind(&socket2::SockAddr::from(bind_sa))
+            .map_err(|e| format!("bind UE MessageBus multicast 0.0.0.0:{port}: {e}"))?;
+        let std_sock: std::net::UdpSocket = sock.into();
+        let socket = UdpSocket::from_std(std_sock)
+            .map_err(|e| format!("convert UE multicast socket to tokio: {e}"))?;
+        socket
+            .join_multicast_v4(group, std::net::Ipv4Addr::UNSPECIFIED)
+            .map_err(|e| format!("join multicast {group}:{port}: {e}"))?;
+        let local_addr = socket
+            .local_addr()
+            .map_err(|e| format!("UDP local_addr: {e}"))?
+            .to_string();
+        Ok(Self { socket, local_addr })
+    }
+
     pub fn local_addr(&self) -> &str {
         &self.local_addr
     }
@@ -265,14 +441,17 @@ impl MessageBusUdpReceiver {
         self.drain_into(logs, perf);
     }
 
-    /// Drain all currently queued UDP telemetry packets without blocking.
+    /// Drain all currently queued UDP telemetry packets (JSON, UE CBOR, or plaintext) without blocking.
     pub fn drain_into(&self, logs: &mut LogRingBuffer, perf: &mut PerfMetrics) {
         let mut buf = [0u8; 8192];
         while let Ok((n, _)) = self.socket.try_recv_from(&mut buf) {
-            let text = String::from_utf8_lossy(&buf[..n]);
-            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+            let pkt = &buf[..n];
+            if let Ok(val) = serde_json::from_slice::<Value>(pkt) {
+                ingest_udp_json(&val, logs, perf);
+            } else if let Some(val) = decode_cbor_message(pkt) {
                 ingest_udp_json(&val, logs, perf);
             } else {
+                let text = String::from_utf8_lossy(pkt);
                 let line = text.trim();
                 if !line.is_empty() {
                     let level = if line.contains("Error:") {
@@ -286,6 +465,140 @@ impl MessageBusUdpReceiver {
                 }
             }
         }
+    }
+}
+
+/// Minimal CBOR decoder for Unreal Engine 5 `FCborStructDeserializerBackend` MessageBus payloads.
+fn decode_cbor_message(pkt: &[u8]) -> Option<Value> {
+    if pkt.is_empty() || pkt[0] == b'{' || pkt[0] == b'[' {
+        return None;
+    }
+    let mut off = 0usize;
+    let val = decode_cbor_item(pkt, &mut off, 0)?;
+    if val.is_object() { Some(val) } else { None }
+}
+
+fn decode_cbor_item(buf: &[u8], off: &mut usize, depth: usize) -> Option<Value> {
+    if depth > 16 || *off >= buf.len() {
+        return None;
+    }
+    let ib = buf[*off];
+    *off += 1;
+    let major = ib >> 5;
+    let ai = ib & 0x1f;
+
+    let read_arg = |ai: u8, buf: &[u8], off: &mut usize| -> Option<u64> {
+        match ai {
+            0..=23 => Some(u64::from(ai)),
+            24 => {
+                let b = *buf.get(*off)?;
+                *off += 1;
+                Some(u64::from(b))
+            }
+            25 => {
+                let s = buf.get(*off..*off + 2)?;
+                *off += 2;
+                Some(u64::from(u16::from_be_bytes([s[0], s[1]])))
+            }
+            26 => {
+                let s = buf.get(*off..*off + 4)?;
+                *off += 4;
+                Some(u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]])))
+            }
+            27 => {
+                let s = buf.get(*off..*off + 8)?;
+                *off += 8;
+                Some(u64::from_be_bytes([
+                    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                ]))
+            }
+            _ => None,
+        }
+    };
+
+    match major {
+        0 => Some(json!(read_arg(ai, buf, off)?)),
+        1 => {
+            let n = read_arg(ai, buf, off)?;
+            Some(json!(-1i128 - i128::from(n)))
+        }
+        2 => {
+            let len = usize::try_from(read_arg(ai, buf, off)?).ok()?;
+            let s = buf.get(*off..*off + len)?;
+            *off += len;
+            Some(Value::String(String::from_utf8_lossy(s).into_owned()))
+        }
+        3 => {
+            let len = usize::try_from(read_arg(ai, buf, off)?).ok()?;
+            let s = buf.get(*off..*off + len)?;
+            *off += len;
+            Some(Value::String(std::str::from_utf8(s).ok()?.to_string()))
+        }
+        4 => {
+            let mut arr = Vec::new();
+            if ai == 31 {
+                while *off < buf.len() && buf[*off] != 0xff {
+                    arr.push(decode_cbor_item(buf, off, depth + 1)?);
+                }
+                if buf.get(*off) == Some(&0xff) {
+                    *off += 1;
+                }
+            } else {
+                let len = usize::try_from(read_arg(ai, buf, off)?).ok()?.min(4096);
+                for _ in 0..len {
+                    arr.push(decode_cbor_item(buf, off, depth + 1)?);
+                }
+            }
+            Some(Value::Array(arr))
+        }
+        5 => {
+            let mut map = serde_json::Map::new();
+            if ai == 31 {
+                while *off < buf.len() && buf[*off] != 0xff {
+                    let k = decode_cbor_item(buf, off, depth + 1)?;
+                    let v = decode_cbor_item(buf, off, depth + 1)?;
+                    if let Some(ks) = k.as_str() {
+                        map.insert(ks.to_string(), v);
+                    }
+                }
+                if buf.get(*off) == Some(&0xff) {
+                    *off += 1;
+                }
+            } else {
+                let len = usize::try_from(read_arg(ai, buf, off)?).ok()?.min(4096);
+                for _ in 0..len {
+                    let k = decode_cbor_item(buf, off, depth + 1)?;
+                    let v = decode_cbor_item(buf, off, depth + 1)?;
+                    if let Some(ks) = k.as_str() {
+                        map.insert(ks.to_string(), v);
+                    }
+                }
+            }
+            Some(Value::Object(map))
+        }
+        6 => {
+            let _tag = read_arg(ai, buf, off)?;
+            decode_cbor_item(buf, off, depth + 1)
+        }
+        7 => match ai {
+            20 => Some(Value::Bool(false)),
+            21 => Some(Value::Bool(true)),
+            22 | 23 => Some(Value::Null),
+            26 => {
+                let s = buf.get(*off..*off + 4)?;
+                *off += 4;
+                let f = f32::from_be_bytes([s[0], s[1], s[2], s[3]]);
+                Some(json!(f))
+            }
+            27 => {
+                let s = buf.get(*off..*off + 8)?;
+                *off += 8;
+                let f = f64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+                Some(json!(f))
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -311,6 +624,78 @@ fn ingest_udp_json(val: &Value, logs: &mut LogRingBuffer, perf: &mut PerfMetrics
         };
         let stack = val.get("stack").and_then(Value::as_str).map(str::to_string);
         logs.push(lvl, "unreal.messagebus", msg, stack);
+    }
+}
+
+/// Optional WebSocket client for Unreal Engine 5 `RemoteControl` push events (`ws://host:30020`)
+/// and PixelStreaming signaling/frame notifications.
+pub struct RemoteControlWsClient {
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    url: String,
+    latest_frame: Option<Vec<u8>>,
+}
+
+impl RemoteControlWsClient {
+    pub async fn connect(ws_url: &str) -> Result<Self, String> {
+        let (ws, _) = tokio::time::timeout(HTTP_TIMEOUT, connect_async(ws_url))
+            .await
+            .map_err(|_| format!("timeout connecting to UE WebSocket at {ws_url}"))?
+            .map_err(|e| format!("connect UE WebSocket {ws_url}: {e}"))?;
+        Ok(Self {
+            ws,
+            url: ws_url.to_string(),
+            latest_frame: None,
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Take the most recent binary image frame pushed over PixelStreaming / WS (if any).
+    pub fn take_latest_frame(&mut self) -> Option<Vec<u8>> {
+        self.latest_frame.take()
+    }
+
+    pub async fn subscribe_preset(&mut self, preset_name: &str) -> Result<(), String> {
+        let payload = json!({
+            "MessageName": "preset.register",
+            "Parameters": { "PresetName": preset_name }
+        });
+        self.ws
+            .send(Message::Text(payload.to_string().into()))
+            .await
+            .map_err(|e| format!("send UE WS subscribe: {e}"))
+    }
+
+    /// Non-blocking drain of queued RemoteControl / PixelStreaming WebSocket messages.
+    pub async fn drain_events(&mut self, logs: &mut LogRingBuffer, perf: &mut PerfMetrics) {
+        for _ in 0..32 {
+            let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_millis(5), self.ws.next()).await
+            else {
+                break;
+            };
+            match msg {
+                Message::Text(txt) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                        ingest_udp_json(&val, logs, perf);
+                        if let Some(ev_type) = val.get("Type").and_then(Value::as_str) {
+                            logs.push(
+                                LogLevel::Info,
+                                "unreal.ws",
+                                format!("event:{ev_type}"),
+                                None,
+                            );
+                        }
+                    }
+                }
+                Message::Binary(bin) if !bin.is_empty() => {
+                    self.latest_frame = Some(bin.to_vec());
+                }
+                _ => {}
+            }
+        }
     }
 }
 

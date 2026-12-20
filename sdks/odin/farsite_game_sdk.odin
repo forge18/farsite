@@ -7,8 +7,10 @@ package farsite_game_sdk
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:math"
 import "core:net"
 import "core:strings"
+import "core:time"
 
 Rect :: struct {
 	x, y, width, height: f32,
@@ -37,27 +39,37 @@ Log_Entry :: struct {
 	message: string,
 }
 
-Ui_Action_Proc :: #type proc(ui_id: u64, op: string, user_data: rawptr)
+Ui_Action_Proc     :: #type proc(ui_id: u64, op: string, value: string, user_data: rawptr)
+Set_Prop_Proc      :: #type proc(entity_id: u64, key: string, value_json: string, user_data: rawptr)
+Invoke_Proc        :: #type proc(target: string, method: string, args_json: string, user_data: rawptr) -> string
+Raycast_Proc       :: #type proc(x, y: f32, user_data: rawptr) -> string
+Capture_Frame_Proc :: #type proc(user_data: rawptr) -> (string, bool)
 
 Sdk :: struct {
-	title:         string,
-	scene:         string,
-	tick:          u64,
-	sim_time_secs: f64,
-	paused:        bool,
-	time_scale:    f32,
-	pending_steps: u32,
-	fps:           f32,
-	frame_time_ms: f32,
-	listen_sock:   net.TCP_Socket,
-	client_sock:   net.TCP_Socket,
-	has_server:    bool,
-	has_client:    bool,
-	entities:      [dynamic]Entity,
-	ui:            [dynamic]Ui_Node,
-	logs:          [dynamic]Log_Entry,
-	on_ui_action:  Ui_Action_Proc,
-	user_data:     rawptr,
+	title:            string,
+	scene:            string,
+	tick:             u64,
+	sim_time_secs:    f64,
+	paused:           bool,
+	time_scale:       f32,
+	pending_steps:    u32,
+	fps:              f32,
+	frame_time_ms:    f32,
+	listen_sock:      net.TCP_Socket,
+	client_sock:      net.TCP_Socket,
+	has_server:       bool,
+	has_client:       bool,
+	rx_buf:           [dynamic]u8,
+	entities:         [dynamic]Entity,
+	ui:               [dynamic]Ui_Node,
+	owned_ui_values:  [dynamic]string,
+	logs:             [dynamic]Log_Entry,
+	on_ui_action:     Ui_Action_Proc,
+	on_set_prop:      Set_Prop_Proc,
+	on_invoke:        Invoke_Proc,
+	on_raycast:       Raycast_Proc,
+	on_capture_frame: Capture_Frame_Proc,
+	user_data:        rawptr,
 }
 
 init :: proc(sdk: ^Sdk, title: string = "OdinGame", port: int = 9911) -> bool {
@@ -86,6 +98,14 @@ init :: proc(sdk: ^Sdk, title: string = "OdinGame", port: int = 9911) -> bool {
 	}
 }
 
+@(private)
+free_owned_ui_values :: proc(sdk: ^Sdk) {
+	for s in sdk.owned_ui_values {
+		delete(s)
+	}
+	clear(&sdk.owned_ui_values)
+}
+
 destroy :: proc(sdk: ^Sdk) {
 	when ODIN_DEBUG {
 		if sdk.has_client {
@@ -96,6 +116,9 @@ destroy :: proc(sdk: ^Sdk) {
 			net.close(sdk.listen_sock)
 			sdk.has_server = false
 		}
+		free_owned_ui_values(sdk)
+		delete(sdk.owned_ui_values)
+		delete(sdk.rx_buf)
 		delete(sdk.entities)
 		delete(sdk.ui)
 		delete(sdk.logs)
@@ -108,6 +131,7 @@ begin_frame :: proc(sdk: ^Sdk, scene: string, tick: u64, sim_time_secs: f64) {
 	sdk.sim_time_secs = sim_time_secs
 	clear(&sdk.entities)
 	clear(&sdk.ui)
+	free_owned_ui_values(sdk)
 }
 
 register_entity :: proc(sdk: ^Sdk, e: Entity) {
@@ -149,6 +173,29 @@ consume_step :: proc(sdk: ^Sdk) -> bool {
 	return true
 }
 
+@(private)
+send_all_tcp :: proc(sock: net.TCP_Socket, data: []u8) -> bool {
+	sent := 0
+	waits := 0
+	for sent < len(data) {
+		n, err := net.send_tcp(sock, data[sent:])
+		if err != nil {
+			if (err == net.TCP_Send_Error.Would_Block || err == net.TCP_Send_Error.Timeout) && waits < 50 {
+				time.sleep(time.Millisecond)
+				waits += 1
+				continue
+			}
+			return false
+		}
+		if n <= 0 {
+			return false
+		}
+		sent += n
+		waits = 0
+	}
+	return true
+}
+
 poll :: proc(sdk: ^Sdk) {
 	when ODIN_DEBUG {
 		if !sdk.has_server {
@@ -160,94 +207,194 @@ poll :: proc(sdk: ^Sdk) {
 				_ = net.set_blocking(client, false)
 				sdk.client_sock = client
 				sdk.has_client = true
+				clear(&sdk.rx_buf)
 			}
 		}
 		if !sdk.has_client {
 			return
 		}
 		buf: [4096]u8
-		n, err := net.recv_tcp(sdk.client_sock, buf[:])
-		if err != nil {
-			if err != net.TCP_Recv_Error.Would_Block && err != net.TCP_Recv_Error.Timeout {
+		for {
+			n, err := net.recv_tcp(sdk.client_sock, buf[:])
+			if err != nil {
+				if err != net.TCP_Recv_Error.Would_Block && err != net.TCP_Recv_Error.Timeout {
+					net.close(sdk.client_sock)
+					sdk.has_client = false
+					clear(&sdk.rx_buf)
+					return
+				}
+				break
+			}
+			if n == 0 {
 				net.close(sdk.client_sock)
 				sdk.has_client = false
+				clear(&sdk.rx_buf)
+				return
 			}
-			return
-		}
-		if n == 0 {
-			net.close(sdk.client_sock)
-			sdk.has_client = false
-			return
-		}
-		text := string(buf[:n])
-		for line in strings.split_lines_iterator(&text) {
-			trimmed := strings.trim_space(line)
-			if len(trimmed) == 0 {
-				continue
+			append(&sdk.rx_buf, ..buf[:n])
+			if len(sdk.rx_buf) > 1024 * 1024 {
+				net.close(sdk.client_sock)
+				sdk.has_client = false
+				clear(&sdk.rx_buf)
+				return
 			}
-			reply := handle_rpc_line(sdk, trimmed)
-			defer delete(reply)
-			_, _ = net.send_tcp(sdk.client_sock, transmute([]u8)reply)
+		}
+
+		for {
+			nl := -1
+			for i := 0; i < len(sdk.rx_buf); i += 1 {
+				if sdk.rx_buf[i] == '\n' { nl = i; break }
+			}
+			if nl < 0 { break }
+			trimmed := strings.trim_space(string(sdk.rx_buf[:nl]))
+			if len(trimmed) > 0 {
+				reply, drain_logs := handle_rpc_line(sdk, trimmed)
+				ok := send_all_tcp(sdk.client_sock, transmute([]u8)reply)
+				delete(reply)
+				if !ok {
+					net.close(sdk.client_sock)
+					sdk.has_client = false
+					clear(&sdk.rx_buf)
+					return
+				}
+				if drain_logs {
+					clear(&sdk.logs)
+				}
+			}
+			rem := len(sdk.rx_buf) - (nl + 1)
+			if rem > 0 {
+				copy(sdk.rx_buf[:rem], sdk.rx_buf[nl + 1:])
+			}
+			resize(&sdk.rx_buf, rem)
 		}
 	}
 }
 
 @(private)
-handle_rpc_line :: proc(sdk: ^Sdk, line: string) -> string {
+write_json_quoted :: proc(b: ^strings.Builder, s: string) {
+	strings.write_byte(b, '"')
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		switch c {
+		case '"':  strings.write_string(b, "\\\"")
+		case '\\': strings.write_string(b, "\\\\")
+		case '\n': strings.write_string(b, "\\n")
+		case '\r': strings.write_string(b, "\\r")
+		case '\t': strings.write_string(b, "\\t")
+		case:
+			if c >= 0x20 {
+				strings.write_byte(b, c)
+			}
+		}
+	}
+	strings.write_byte(b, '"')
+}
+
+@(private)
+finite_f32 :: proc(v, fallback: f32) -> f32 {
+	if math.is_nan(v) || math.is_inf(v) { return fallback }
+	return v
+}
+
+@(private)
+finite_f64 :: proc(v, fallback: f64) -> f64 {
+	if math.is_nan(v) || math.is_inf(v) { return fallback }
+	return v
+}
+
+@(private)
+json_as_u64 :: proc(v: json.Value) -> u64 {
+	if i, ok := v.(json.Integer); ok && i >= 0 { return u64(i) }
+	if f, ok := v.(json.Float); ok && !math.is_nan(f) && !math.is_inf(f) && f >= 0 && f < 18446744073709551616.0 {
+		return u64(f)
+	}
+	return 0
+}
+
+@(private)
+json_as_f32 :: proc(v: json.Value) -> (f32, bool) {
+	if f, ok := v.(json.Float); ok && !math.is_nan(f) && !math.is_inf(f) { return f32(f), true }
+	if i, ok := v.(json.Integer); ok { return f32(i), true }
+	return 0, false
+}
+
+@(private)
+handle_rpc_line :: proc(sdk: ^Sdk, line: string) -> (string, bool) {
 	val, err := json.parse_string(line)
 	if err != nil {
-		return strings.clone("{\"id\":0,\"error\":{\"code\":-32700,\"message\":\"invalid json\"}}\n")
+		return strings.clone("{\"id\":0,\"error\":{\"code\":-32700,\"message\":\"invalid json\"}}\n"), false
 	}
 	defer json.destroy_value(val)
 
 	obj, ok := val.(json.Object)
 	if !ok {
-		return strings.clone("{\"id\":0,\"result\":{\"ok\":false}}\n")
+		return strings.clone("{\"id\":0,\"error\":{\"code\":-32600,\"message\":\"expected json object\"}}\n"), false
 	}
 	req_id := u64(0)
-	if id_v, has_id := obj["id"]; has_id {
-		if f, is_f := id_v.(json.Float); is_f {
-			req_id = u64(f)
-		} else if i, is_i := id_v.(json.Integer); is_i {
-			req_id = u64(i)
-		}
-	}
+	if id_v, has_id := obj["id"]; has_id { req_id = json_as_u64(id_v) }
 	method := ""
 	if m_v, has_m := obj["method"]; has_m {
-		if s, is_s := m_v.(json.String); is_s {
-			method = s
+		if s, is_s := m_v.(json.String); is_s { method = s }
+	}
+	params_obj: json.Object
+	has_params := false
+	if pv, okp := obj["params"]; okp {
+		if po, is_po := pv.(json.Object); is_po {
+			params_obj = po
+			has_params = true
 		}
 	}
 
 	b := strings.builder_make()
+	drain_logs := false
 	switch method {
 	case "handshake":
+		ren := sdk.on_capture_frame != nil ? "sdk" : "core_default"
+		fmt.sbprintf(&b, "{{\"id\":%d,\"result\":{{\"title\":", req_id)
+		write_json_quoted(&b, sdk.title)
 		fmt.sbprintf(
 			&b,
-			"{{\"id\":%d,\"result\":{{\"title\":\"%s\",\"capabilities\":{{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"core_default\",\"renderer\":\"core_default\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"single_step\":true}}}}}}\n",
-			req_id, sdk.title,
+			",\"capabilities\":{{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"core_default\",\"renderer\":\"%s\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"invoke\":true,\"single_step\":true}}}}}}\n",
+			ren,
 		)
 	case "snapshot":
+		fmt.sbprintf(&b, "{{\"id\":%d,\"result\":{{\"scene\":", req_id)
+		write_json_quoted(&b, sdk.scene)
 		fmt.sbprintf(
 			&b,
-			"{{\"id\":%d,\"result\":{{\"scene\":\"%s\",\"clock\":{{\"tick\":%d,\"sim_time_secs\":%.3f,\"paused\":%v,\"time_scale\":%.3f}},\"perf\":{{\"fps\":%.2f,\"frame_time_ms\":%.2f}},\"entities\":[",
-			req_id, sdk.scene, sdk.tick, sdk.sim_time_secs, sdk.paused, sdk.time_scale, sdk.fps, sdk.frame_time_ms,
+			",\"clock\":{{\"tick\":%d,\"sim_time_secs\":%.3f,\"paused\":%v,\"time_scale\":%.3f}},\"perf\":{{\"fps\":%.2f,\"frame_time_ms\":%.2f}},\"entities\":[",
+			sdk.tick, finite_f64(sdk.sim_time_secs, 0), sdk.paused, finite_f32(sdk.time_scale, 1.0),
+			finite_f32(sdk.fps, 60.0), finite_f32(sdk.frame_time_ms, 16.6),
 		)
 		for e, i in sdk.entities {
 			if i > 0 { strings.write_byte(&b, ',') }
+			fmt.sbprintf(&b, "{{\"id\":%d,\"name\":", e.id)
+			write_json_quoted(&b, e.name)
+			strings.write_string(&b, ",\"kind\":")
+			write_json_quoted(&b, e.kind)
+			strings.write_string(&b, ",\"path\":")
+			path_str := fmt.tprintf("/%s", e.name)
+			write_json_quoted(&b, path_str)
+			props := len(e.props_json) > 0 ? e.props_json : "{}"
 			fmt.sbprintf(
 				&b,
-				"{{\"id\":%d,\"name\":\"%s\",\"kind\":\"%s\",\"path\":\"/%s\",\"active\":true,\"in_frustum\":true,\"transform\":{{\"position\":{{\"x\":%.3f,\"y\":%.3f,\"z\":%.3f}}}},\"properties\":%s}}",
-				e.id, e.name, e.kind, e.name, e.x, e.y, e.z, e.props_json,
+				",\"active\":true,\"in_frustum\":true,\"transform\":{{\"position\":{{\"x\":%.3f,\"y\":%.3f,\"z\":%.3f}}}},\"properties\":%s}}",
+				finite_f32(e.x, 0), finite_f32(e.y, 0), finite_f32(e.z, 0), props,
 			)
 		}
 		strings.write_string(&b, "],\"ui\":[")
 		for u, i in sdk.ui {
 			if i > 0 { strings.write_byte(&b, ',') }
+			fmt.sbprintf(&b, "{{\"id\":%d,\"role\":", u.id)
+			write_json_quoted(&b, u.role)
+			strings.write_string(&b, ",\"name\":")
+			write_json_quoted(&b, u.name)
+			strings.write_string(&b, ",\"value\":")
+			write_json_quoted(&b, u.value)
 			fmt.sbprintf(
 				&b,
-				"{{\"id\":%d,\"role\":\"%s\",\"name\":\"%s\",\"rect\":{{\"x\":%.1f,\"y\":%.1f,\"width\":%.1f,\"height\":%.1f}},\"states\":[\"%s\"%s],\"actions\":[\"click\",\"focus\"]}}",
-				u.id, u.role, u.name, u.rect.x, u.rect.y, u.rect.width, u.rect.height,
+				",\"rect\":{{\"x\":%.1f,\"y\":%.1f,\"width\":%.1f,\"height\":%.1f}},\"states\":[\"%s\"%s],\"actions\":[\"click\",\"focus\",\"set_value\"]}}",
+				finite_f32(u.rect.x, 0), finite_f32(u.rect.y, 0), finite_f32(u.rect.width, 0), finite_f32(u.rect.height, 0),
 				u.visible ? "visible" : "offscreen",
 				u.enabled ? ",\"enabled\"" : "",
 			)
@@ -255,21 +402,161 @@ handle_rpc_line :: proc(sdk: ^Sdk, line: string) -> string {
 		strings.write_string(&b, "],\"logs\":[")
 		for l, i in sdk.logs {
 			if i > 0 { strings.write_byte(&b, ',') }
-			fmt.sbprintf(&b, "{{\"level\":\"%s\",\"message\":\"%s\"}}", l.level, l.message)
+			strings.write_string(&b, "{\"level\":")
+			write_json_quoted(&b, l.level)
+			strings.write_string(&b, ",\"message\":")
+			write_json_quoted(&b, l.message)
+			strings.write_byte(&b, '}')
 		}
-		clear(&sdk.logs)
+		drain_logs = true
 		strings.write_string(&b, "]}}\n")
+	case "get_props":
+		eid := u64(0)
+		if has_params {
+			if v, okv := params_obj["id"]; okv { eid = json_as_u64(v) }
+		}
+		props := "{}"
+		for e in sdk.entities {
+			if e.id == eid {
+				if len(e.props_json) > 0 { props = e.props_json }
+				break
+			}
+		}
+		fmt.sbprintf(&b, "{{\"id\":%d,\"result\":%s}}\n", req_id, props)
+	case "set_prop":
+		if has_params && sdk.on_set_prop != nil {
+			eid := u64(0)
+			key := ""
+			if v, okv := params_obj["id"]; okv { eid = json_as_u64(v) }
+			if v, okv := params_obj["key"]; okv {
+				if ks, okk := v.(json.String); okk { key = ks }
+			}
+			val_bytes, _ := json.marshal(params_obj["value"])
+			defer delete(val_bytes)
+			sdk.on_set_prop(eid, key, string(val_bytes), sdk.user_data)
+		}
+		fmt.sbprintf(&b, "{{\"id\":%d,\"result\":{{\"ok\":true}}}}\n", req_id)
+	case "ui_action":
+		if has_params {
+			uid := u64(0)
+			op_name := "click"
+			val_str := ""
+			if v, okv := params_obj["id"]; okv { uid = json_as_u64(v) }
+			if opv, oko := params_obj["op"]; oko {
+				if opo, is_o := opv.(json.Object); is_o {
+					if ov, has_o := opo["op"]; has_o {
+						if os, is_s := ov.(json.String); is_s { op_name = os }
+					}
+					if vv, has_v := opo["value"]; has_v {
+						if vs, is_s := vv.(json.String); is_s { val_str = vs }
+					}
+				}
+			}
+			if op_name == "set_value" {
+				for &u in sdk.ui {
+					if u.id == uid {
+						cloned := strings.clone(val_str)
+						append(&sdk.owned_ui_values, cloned)
+						u.value = cloned
+						break
+					}
+				}
+			}
+			if sdk.on_ui_action != nil {
+				sdk.on_ui_action(uid, op_name, val_str, sdk.user_data)
+			}
+		}
+		fmt.sbprintf(&b, "{{\"id\":%d,\"result\":{{\"ok\":true}}}}\n", req_id)
 	case "clock_op":
-		if strings.contains(line, "\"pause\"") { sdk.paused = true }
-		else if strings.contains(line, "\"resume\"") { sdk.paused = false }
-		else if strings.contains(line, "\"step\"") { sdk.pending_steps += 1; sdk.tick += 1 }
+		if has_params {
+			if opv, oko := params_obj["op"]; oko {
+				if opo, is_o := opv.(json.Object); is_o {
+					op_name := ""
+					if ov, has_o := opo["op"]; has_o {
+						if os, is_s := ov.(json.String); is_s { op_name = os }
+					}
+					switch op_name {
+					case "pause": sdk.paused = true
+					case "resume": sdk.paused = false
+					case "step":
+						raw_frames := u64(1)
+						if fv, has_f := opo["frames"]; has_f {
+							f := json_as_u64(fv)
+							if f > 0 { raw_frames = f }
+						}
+						frames := raw_frames > u64(max(u32)) ? max(u32) : u32(raw_frames)
+						if max(u32) - sdk.pending_steps < frames {
+							sdk.pending_steps = max(u32)
+						} else {
+							sdk.pending_steps += frames
+						}
+						sdk.tick += u64(frames)
+					case "time_scale":
+						if sv, has_s := opo["scale"]; has_s {
+							if sc, okf := json_as_f32(sv); okf {
+								sdk.time_scale = sc
+							}
+						}
+					}
+				}
+			}
+		}
 		fmt.sbprintf(
 			&b,
 			"{{\"id\":%d,\"result\":{{\"tick\":%d,\"sim_time_secs\":%.3f,\"paused\":%v,\"time_scale\":%.3f}}}}\n",
-			req_id, sdk.tick, sdk.sim_time_secs, sdk.paused, sdk.time_scale,
+			req_id, sdk.tick, finite_f64(sdk.sim_time_secs, 0), sdk.paused, finite_f32(sdk.time_scale, 1.0),
 		)
+	case "invoke":
+		tgt := ""
+		mth := ""
+		args_str := "[]"
+		var_args_owned := false
+		if has_params {
+			if v, okv := params_obj["target"]; okv { if s, ok2 := v.(json.String); ok2 { tgt = s } }
+			if v, okv := params_obj["method"]; okv { if s, ok2 := v.(json.String); ok2 { mth = s } }
+			if av, oka := params_obj["args"]; oka {
+				if ab, merr := json.marshal(av); merr == nil {
+					args_str = string(ab)
+					var_args_owned = true
+				}
+			}
+		}
+		defer if var_args_owned { delete(args_str) }
+		if sdk.on_invoke != nil {
+			res := sdk.on_invoke(tgt, mth, args_str, sdk.user_data)
+			if len(res) == 0 { res = "null" }
+			fmt.sbprintf(&b, "{{\"id\":%d,\"result\":%s}}\n", req_id, res)
+		} else {
+			fmt.sbprintf(&b, "{{\"id\":%d,\"result\":{{\"invoked\":", req_id)
+			write_json_quoted(&b, mth)
+			strings.write_string(&b, ",\"target\":")
+			write_json_quoted(&b, tgt)
+			fmt.sbprintf(&b, ",\"args\":%s}}}}\n", args_str)
+		}
+	case "raycast":
+		if sdk.on_raycast != nil {
+			x := f32(0)
+			y := f32(0)
+			if has_params {
+				if v, okv := params_obj["x"]; okv { if xf, okf := json_as_f32(v); okf { x = xf } }
+				if v, okv := params_obj["y"]; okv { if yf, okf := json_as_f32(v); okf { y = yf } }
+			}
+			res := sdk.on_raycast(x, y, sdk.user_data)
+			if len(res) == 0 { res = "[]" }
+			fmt.sbprintf(&b, "{{\"id\":%d,\"result\":%s}}\n", req_id, res)
+		} else {
+			fmt.sbprintf(&b, "{{\"id\":%d,\"result\":[]}}\n", req_id)
+		}
+	case "capture_frame":
+		if sdk.on_capture_frame != nil {
+			if payload, okc := sdk.on_capture_frame(sdk.user_data); okc && len(payload) > 0 {
+				fmt.sbprintf(&b, "{{\"id\":%d,\"result\":%s}}\n", req_id, payload)
+				return strings.to_string(b), false
+			}
+		}
+		fmt.sbprintf(&b, "{{\"id\":%d,\"error\":{{\"code\":-32000,\"message\":\"capture_frame unsupported\"}}}}\n", req_id)
 	case:
-		fmt.sbprintf(&b, "{{\"id\":%d,\"result\":{{\"ok\":true}}}}\n", req_id)
+		fmt.sbprintf(&b, "{{\"id\":%d,\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}\n", req_id)
 	}
-	return strings.to_string(b)
+	return strings.to_string(b), drain_logs
 }

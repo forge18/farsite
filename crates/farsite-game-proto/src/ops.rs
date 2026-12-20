@@ -250,6 +250,15 @@ pub enum GameIpcCommand {
         event: InputEvent,
         #[serde(default)]
         filmstrip: Option<FilmstripOptions>,
+        #[serde(default)]
+        watch: Vec<String>,
+    },
+    InputRecordStart,
+    InputRecordStop {
+        out: String,
+    },
+    InputReplay {
+        file: String,
     },
     Clock(ClockOp),
     Wait(WaitGameSpec),
@@ -262,6 +271,8 @@ pub enum GameIpcCommand {
     Shot {
         #[serde(default)]
         annotate: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<EntityRef>,
         #[serde(default)]
         format: ShotFormat,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,6 +280,7 @@ pub enum GameIpcCommand {
         #[serde(default)]
         base64: bool,
     },
+    BuffersList,
     Buffers {
         #[serde(default)]
         kinds: Vec<BufferKind>,

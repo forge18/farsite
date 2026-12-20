@@ -276,12 +276,14 @@ fn find_and_act(
     parent_id: Option<u64>,
     sibling_index: usize,
     depth: usize,
+    visited: &mut usize,
     target_id: u64,
     op: &UiActionOp,
 ) -> Option<Result<(), GameDiagnostic>> {
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || *visited >= MAX_NODES {
         return None;
     }
+    *visited += 1;
     let raw_role = copy_attr(elem, "AXRole")
         .and_then(|v| cf_to_string(v.as_ptr()))
         .unwrap_or_else(|| "unknown".into());
@@ -307,7 +309,7 @@ fn find_and_act(
         for idx in 0..count {
             let child = unsafe { CFArrayGetValueAtIndex(children.as_ptr(), idx as isize) };
             if !child.is_null()
-                && let Some(res) = find_and_act(child, Some(id), idx, depth + 1, target_id, op)
+                && let Some(res) = find_and_act(child, Some(id), idx, depth + 1, visited, target_id, op)
             {
                 return Some(res);
             }
@@ -365,7 +367,8 @@ pub fn invoke_ui_action(pid: u32, ui_id: u64, op: &UiActionOp) -> Result<(), Gam
     // SAFETY: `AXUIElementCreateApplication` returns an owned `AXUIElementRef` for `pid`.
     let app = CfGuard::new(unsafe { AXUIElementCreateApplication(pid as i32) })
         .ok_or_else(|| ax_err(format!("AXUIElementCreateApplication failed for pid {pid}")))?;
-    find_and_act(app.as_ptr(), None, 0, 0, ui_id, op).unwrap_or_else(|| {
+    let mut visited = 0usize;
+    find_and_act(app.as_ptr(), None, 0, 0, &mut visited, ui_id, op).unwrap_or_else(|| {
         Err(GameDiagnostic {
             code: DiagnosticCode::Detached,
             message: format!("UI node {ui_id} not found in AX tree for pid {pid}"),

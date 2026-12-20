@@ -79,6 +79,9 @@ pub fn normalize_a11y_role(raw: &str) -> String {
 /// Translate a canonical key name (`"W"`, `"Space"`, `"Enter"`, `"Left"`, `"F1"`, etc.)
 /// into a macOS Carbon virtual key code (`CGKeyCode`).
 pub fn key_to_macos_vk(key: &str) -> Option<u16> {
+    if key == " " {
+        return Some(0x31);
+    }
     let k = key.trim().to_ascii_lowercase();
     let code = match k.as_str() {
         "a" => 0x00,
@@ -164,6 +167,9 @@ pub fn key_to_macos_vk(key: &str) -> Option<u16> {
 
 /// Translate a canonical key name into a Win32 Virtual-Key code (`VK_*`).
 pub fn key_to_windows_vk(key: &str) -> Option<u16> {
+    if key == " " {
+        return Some(0x20);
+    }
     let k = key.trim().to_ascii_lowercase();
     if k.len() == 1 {
         let b = k.as_bytes()[0];
@@ -222,6 +228,9 @@ pub fn key_to_windows_vk(key: &str) -> Option<u16> {
 
 /// Translate a canonical key name into a Linux `input-event-codes.h` `KEY_*` evdev code.
 pub fn key_to_linux_evdev(key: &str) -> Option<u16> {
+    if key == " " {
+        return Some(57);
+    }
     let k = key.trim().to_ascii_lowercase();
     let code = match k.as_str() {
         "esc" | "escape" => 1,

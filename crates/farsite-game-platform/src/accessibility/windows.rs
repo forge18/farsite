@@ -181,18 +181,21 @@ fn walk_uia(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_and_act(
     walker: &IUIAutomationTreeWalker,
     elem: &IUIAutomationElement,
     parent_id: Option<u64>,
     sibling_idx: usize,
     depth: usize,
+    visited: &mut usize,
     target_id: u64,
     op: &UiActionOp,
 ) -> Option<Result<(), GameDiagnostic>> {
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || *visited >= MAX_NODES {
         return None;
     }
+    *visited += 1;
     let (id, _, _) = element_meta(elem, parent_id, sibling_idx);
     if id == target_id {
         return Some(perform_uia_op(elem, op));
@@ -200,7 +203,10 @@ fn find_and_act(
     let mut child = unsafe { walker.GetFirstChildElement(elem) }.ok();
     let mut idx = 0usize;
     while let Some(c) = child {
-        if let Some(res) = find_and_act(walker, &c, Some(id), idx, depth + 1, target_id, op) {
+        if *visited >= MAX_NODES {
+            break;
+        }
+        if let Some(res) = find_and_act(walker, &c, Some(id), idx, depth + 1, visited, target_id, op) {
             return Some(res);
         }
         idx += 1;
@@ -262,7 +268,8 @@ pub fn read_ui_tree(pid: u32) -> Result<Vec<UiNode>, GameDiagnostic> {
 
 pub fn invoke_ui_action(pid: u32, ui_id: u64, op: &UiActionOp) -> Result<(), GameDiagnostic> {
     let (_guard, walker, root) = create_uia_root(pid)?;
-    find_and_act(&walker, &root, None, 0, 0, ui_id, op).unwrap_or_else(|| {
+    let mut visited = 0usize;
+    find_and_act(&walker, &root, None, 0, 0, &mut visited, ui_id, op).unwrap_or_else(|| {
         Err(GameDiagnostic {
             code: DiagnosticCode::Detached,
             message: format!("UI node {ui_id} not found in UIA tree for pid {pid}"),

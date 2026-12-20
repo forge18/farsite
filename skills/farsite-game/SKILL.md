@@ -28,7 +28,11 @@ description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot
    farsite-game inspect @s1:t10:e10
    farsite-game set @s1:t10:e10 hp=1
    farsite-game ui click @s1:t10:e1
-   farsite-game input key W --for-ms 300
+   farsite-game input --filmstrip --watch @s1:t10:e10:pos key W --for-ms 300
+   farsite-game input hold W --for-ms 500
+   farsite-game input record start
+   farsite-game input record stop run-inputs.json
+   farsite-game input replay run-inputs.json
    farsite-game clock pause
    farsite-game clock step 5
    ```
@@ -36,8 +40,9 @@ description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot
    ```bash
    farsite-game audit ui
    farsite-game audit wiring
-   farsite-game wait --scene GameOver --ui-text "Retry" --error --any --timeout 5000
+   farsite-game wait --scene GameOver --ui-text "Retry" --prop @s1:t10:e10.hp<=0 --error --any --timeout 5000
    farsite-game assert prop @s1:t15:e10 hp lt 100
+   farsite-game assert diff-shot baseline.png --threshold 0.02
    farsite-game assert ui
    farsite-game assert wiring
    farsite-game assert fps 30
@@ -47,12 +52,13 @@ description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot
    ```
 5. **Visual verification (engine buffers + `wgpu` filmstrip diffs + annotated shots + probes)**:
    ```bash
-   farsite-game filmstrip --duration-ms 500 --frames 8 --strip-out strip.png
+   farsite-game filmstrip --duration-ms 500 --frames 8 --roi 0,0,640,360 --strip-out strip.png
    farsite-game diff-shot baseline.png --out diff.png
    farsite-game diff-shot ui-baseline.png --crisp-ui --out ui-diff.png
-   farsite-game shot --annotate --out frame.png
+   farsite-game shot --annotate --ref @s1:t15:e1 --out frame.png
    farsite-game probe --at 320,180
    farsite-game probe @s1:t15:e1 @s1:t15:e2 --out strip.png
+   farsite-game buffers list
    farsite-game buffers depth normals
    farsite-game debug-draw wireframe
    ```
@@ -72,4 +78,5 @@ Run with `farsite-game batch --file steps.txt`. Steps fail closed on the first e
 - **Pass `--session <name>`** for parallel agent tasks.
 - **Use `--json --fields ...`** to trim response payloads.
 - **Never ignore `StaleRef`:** after any tick step, scene load, or input action, refresh refs from the causal diff or `map`/`find`.
+- **Gamepad input:** works natively on Linux (`/dev/uinput`), Windows (built-in WinRT `InputInjector` when elevated, or `ViGEmClient.dll` fallback), Unreal (`Input.+key`), Unity (`InputSystem` over stock Mono SDB), SDKs, and macOS (`IOHIDUserDevice` when entitled, or `FARSITE_MACOS_GAMEPAD_SOCKET` broker).
 - **Clean up sessions** with `farsite-game session close <name>` or `farsite-game daemon stop`.

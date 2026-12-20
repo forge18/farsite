@@ -23,6 +23,3 @@ Zero-injection, dev-only SDK for any custom engine or non-engine game loop. Ever
 ## Optional UI Middleware Modules
 - **Dear ImGui:** [c/farsite_game_imgui.h](c/farsite_game_imgui.h) (`IMGUI_ENABLE_TEST_ENGINE` hooks — zero per-widget code)
 - **RmlUi:** [c/farsite_game_rmlui.h](c/farsite_game_rmlui.h) (`Rml::Context` DOM traversal + `DispatchEvent`)
-
-## Reference Out-of-Process Engine Plugin
-- **Bevy BRP:** [plugins/bevy_brp_plugin.py](plugins/bevy_brp_plugin.py) (stdio JSON-RPC bridge for `ExternalPluginAdapter`)

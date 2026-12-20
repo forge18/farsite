@@ -133,6 +133,8 @@ pub struct TraceStep {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<WorldDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filmstrip: Option<FilmstripReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
 }

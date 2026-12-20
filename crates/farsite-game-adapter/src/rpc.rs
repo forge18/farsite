@@ -89,9 +89,9 @@ impl JsonRpcClient {
             .map_err(|e| rpc_err(DiagnosticCode::InvalidQuery, e.to_string()))?;
         encoded.push('\n');
 
-        let mut line = String::new();
+        let deadline = tokio::time::Instant::now() + RPC_TIMEOUT;
         match &mut self.transport {
-            RpcTransport::Tcp { reader, writer } => {
+            RpcTransport::Tcp { writer, .. } => {
                 writer
                     .write_all(encoded.as_bytes())
                     .await
@@ -100,15 +100,8 @@ impl JsonRpcClient {
                     .flush()
                     .await
                     .map_err(|e| rpc_err(DiagnosticCode::TransportError, e.to_string()))?;
-                let n = tokio::time::timeout(RPC_TIMEOUT, reader.read_line(&mut line))
-                    .await
-                    .map_err(|_| rpc_err(DiagnosticCode::Timeout, format!("rpc '{method}' timed out")))?
-                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("read rpc '{method}': {e}")))?;
-                if n == 0 {
-                    return Err(rpc_err(DiagnosticCode::Detached, "JSON-RPC peer closed connection"));
-                }
             }
-            RpcTransport::Stdio { reader, writer, .. } => {
+            RpcTransport::Stdio { writer, .. } => {
                 writer
                     .write_all(encoded.as_bytes())
                     .await
@@ -117,30 +110,51 @@ impl JsonRpcClient {
                     .flush()
                     .await
                     .map_err(|e| rpc_err(DiagnosticCode::TransportError, e.to_string()))?;
-                let n = tokio::time::timeout(RPC_TIMEOUT, reader.read_line(&mut line))
-                    .await
-                    .map_err(|_| rpc_err(DiagnosticCode::Timeout, format!("plugin rpc '{method}' timed out")))?
-                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("read plugin '{method}': {e}")))?;
-                if n == 0 {
-                    return Err(rpc_err(DiagnosticCode::Detached, "external plugin process exited"));
-                }
             }
         }
 
-        let resp: PluginRpcResponse = serde_json::from_str(&line)
-            .map_err(|e| rpc_err(DiagnosticCode::EngineError, format!("invalid rpc response: {e}")))?;
-        if let Some(err) = resp.error {
-            return Err(rpc_err(
-                DiagnosticCode::EngineError,
-                format!("rpc '{method}' error ({}): {}", err.code, err.message),
-            ));
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Err(rpc_err(DiagnosticCode::Timeout, format!("rpc '{method}' timed out")));
+            }
+            let mut line = String::new();
+            let n = match &mut self.transport {
+                RpcTransport::Tcp { reader, .. } => tokio::time::timeout(rem, reader.read_line(&mut line))
+                    .await
+                    .map_err(|_| rpc_err(DiagnosticCode::Timeout, format!("rpc '{method}' timed out")))?
+                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("read rpc '{method}': {e}")))?,
+                RpcTransport::Stdio { reader, .. } => tokio::time::timeout(rem, reader.read_line(&mut line))
+                    .await
+                    .map_err(|_| rpc_err(DiagnosticCode::Timeout, format!("plugin rpc '{method}' timed out")))?
+                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("read plugin '{method}': {e}")))?,
+            };
+            if n == 0 {
+                return Err(rpc_err(DiagnosticCode::Detached, "JSON-RPC peer closed connection"));
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let resp: PluginRpcResponse = serde_json::from_str(&line)
+                .map_err(|e| rpc_err(DiagnosticCode::EngineError, format!("invalid rpc response: {e}")))?;
+            // Skip stale/out-of-order responses or async notifications with non-matching IDs.
+            if resp.id != id {
+                continue;
+            }
+            if let Some(err) = resp.error {
+                return Err(rpc_err(
+                    DiagnosticCode::EngineError,
+                    format!("rpc '{method}' error ({}): {}", err.code, err.message),
+                ));
+            }
+            return Ok(resp.result.unwrap_or(Value::Null));
         }
-        Ok(resp.result.unwrap_or(Value::Null))
     }
 
     pub async fn shutdown(&mut self) {
         if let RpcTransport::Stdio { child, .. } = &mut self.transport {
             let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     }
 }

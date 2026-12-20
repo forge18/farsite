@@ -160,6 +160,7 @@ async fn core_default_fallback_routes_ui_and_input_to_platform_providers() {
         accessibility: Some(a11y.clone()),
         os_input: Some(os_input.clone()),
         compositor: Some(comp.clone()),
+        telemetry: None,
     };
     let state = Arc::new(GameDaemonState::new(
         providers,

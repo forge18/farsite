@@ -6,8 +6,10 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -27,6 +29,9 @@ type Vec3 struct {
 
 type UiActionHandler func(uiID uint64, op map[string]any)
 type SetPropHandler func(entityID uint64, key string, value any)
+type InvokeHandler func(target, method string, args []any) any
+type RaycastHandler func(x, y float32) []map[string]any
+type CaptureFrameHandler func() map[string]any
 
 type Sdk struct {
 	mu           sync.Mutex
@@ -42,10 +47,14 @@ type Sdk struct {
 	entities     []map[string]any
 	ui           []map[string]any
 	logs         []map[string]any
-	onUiAction   UiActionHandler
-	onSetProp    SetPropHandler
-	listener     net.Listener
-	port         int
+	onUiAction     UiActionHandler
+	onSetProp      SetPropHandler
+	onInvoke       InvokeHandler
+	onRaycast      RaycastHandler
+	onCaptureFrame CaptureFrameHandler
+	listener       net.Listener
+	clients        map[net.Conn]struct{}
+	port           int
 }
 
 func Start(title string, port int) (*Sdk, error) {
@@ -65,6 +74,7 @@ func Start(title string, port int) (*Sdk, error) {
 		fps:         60.0,
 		frameTimeMs: 16.6,
 		listener:    ln,
+		clients:     make(map[net.Conn]struct{}),
 		port:        actualPort,
 	}
 	go s.acceptLoop()
@@ -73,7 +83,20 @@ func Start(title string, port int) (*Sdk, error) {
 
 func (s *Sdk) Port() int        { return s.port }
 func (s *Sdk) Endpoint() string { return fmt.Sprintf("sdk://127.0.0.1:%d", s.port) }
-func (s *Sdk) Close() error     { return s.listener.Close() }
+func (s *Sdk) Close() error {
+	err := s.listener.Close()
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.clients))
+	for c := range s.clients {
+		conns = append(conns, c)
+	}
+	s.clients = make(map[net.Conn]struct{})
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	return err
+}
 
 func (s *Sdk) OnUiAction(fn UiActionHandler) {
 	s.mu.Lock()
@@ -85,6 +108,24 @@ func (s *Sdk) OnSetProp(fn SetPropHandler) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onSetProp = fn
+}
+
+func (s *Sdk) OnInvoke(fn InvokeHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onInvoke = fn
+}
+
+func (s *Sdk) OnRaycast(fn RaycastHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onRaycast = fn
+}
+
+func (s *Sdk) OnCaptureFrame(fn CaptureFrameHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onCaptureFrame = fn
 }
 
 func (s *Sdk) IsPaused() bool {
@@ -114,8 +155,9 @@ func (s *Sdk) BeginFrame(scene string, tick uint64, simTimeSecs float64) {
 }
 
 func (s *Sdk) RegisterEntity(id uint64, name, kind string, pos Vec3, props map[string]any) {
-	if props == nil {
-		props = map[string]any{}
+	copied := make(map[string]any, len(props))
+	for k, v := range props {
+		copied[k] = v
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -127,7 +169,7 @@ func (s *Sdk) RegisterEntity(id uint64, name, kind string, pos Vec3, props map[s
 		"active":     true,
 		"in_frustum": true,
 		"transform":  map[string]any{"position": pos},
-		"properties": props,
+		"properties": copied,
 	})
 }
 
@@ -175,8 +217,47 @@ func (s *Sdk) acceptLoop() {
 	}
 }
 
+func decodeU64(v any) uint64 {
+	switch n := v.(type) {
+	case json.Number:
+		if u, err := strconv.ParseUint(n.String(), 10, 64); err == nil {
+			return u
+		}
+		if f, err := n.Float64(); err == nil && f >= 0 {
+			return uint64(f)
+		}
+	case float64:
+		if n >= 0 {
+			return uint64(n)
+		}
+	}
+	return 0
+}
+
+func decodeF32(v any) (float32, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		if f, err := n.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return float32(f), true
+		}
+	case float64:
+		if !math.IsNaN(n) && !math.IsInf(n, 0) {
+			return float32(n), true
+		}
+	}
+	return 0, false
+}
+
 func (s *Sdk) serveClient(conn net.Conn) {
-	defer conn.Close()
+	s.mu.Lock()
+	s.clients[conn] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.clients, conn)
+		s.mu.Unlock()
+		_ = conn.Close()
+	}()
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
@@ -189,46 +270,142 @@ func (s *Sdk) serveClient(conn net.Conn) {
 			Method string         `json:"method"`
 			Params map[string]any `json:"params"`
 		}
-		if err := json.Unmarshal([]byte(line), &req); err != nil {
+		dec := json.NewDecoder(strings.NewReader(line))
+		dec.UseNumber()
+		if err := dec.Decode(&req); err != nil {
+			_, _ = conn.Write([]byte("{\"id\":0,\"error\":{\"code\":-32700,\"message\":\"invalid json\"}}\n"))
 			continue
 		}
-		resp := s.dispatch(req.ID, req.Method, req.Params)
-		encoded, err := json.Marshal(resp)
+		encoded, drainLogs, err := s.dispatchAndMarshal(req.ID, req.Method, req.Params)
 		if err != nil {
-			continue
+			encoded = []byte(fmt.Sprintf("{\"id\":%d,\"error\":{\"code\":-32000,\"message\":\"response serialization failed\"}}", req.ID))
+			drainLogs = 0
 		}
 		encoded = append(encoded, '\n')
 		if _, err := conn.Write(encoded); err != nil {
 			return
 		}
+		if drainLogs > 0 {
+			s.mu.Lock()
+			if drainLogs >= len(s.logs) {
+				s.logs = s.logs[:0]
+			} else {
+				s.logs = append(s.logs[:0], s.logs[drainLogs:]...)
+			}
+			s.mu.Unlock()
+		}
 	}
 }
 
-func (s *Sdk) dispatch(id uint64, method string, params map[string]any) map[string]any {
+func (s *Sdk) dispatchAndMarshal(id uint64, method string, params map[string]any) ([]byte, int, error) {
+	// Handle callback-invoking RPCs without holding s.mu during user callbacks (no deadlock).
+	switch method {
+	case "ui_action":
+		uid := decodeU64(params["id"])
+		opMap, _ := params["op"].(map[string]any)
+		s.mu.Lock()
+		if opMap != nil && opMap["op"] == "set_value" {
+			if val, ok := opMap["value"].(string); ok {
+				for _, u := range s.ui {
+					if idv, ok := u["id"].(uint64); ok && idv == uid {
+						u["value"] = val
+						break
+					}
+				}
+			}
+		}
+		cb := s.onUiAction
+		s.mu.Unlock()
+		if cb != nil {
+			cb(uid, opMap)
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "result": map[string]any{"ok": true}})
+		return b, 0, err
+	case "set_prop":
+		eid := decodeU64(params["id"])
+		key, _ := params["key"].(string)
+		s.mu.Lock()
+		for _, ent := range s.entities {
+			if idv, ok := ent["id"].(uint64); ok && idv == eid {
+				if pm, ok := ent["properties"].(map[string]any); ok {
+					pm[key] = params["value"]
+				}
+				break
+			}
+		}
+		cb := s.onSetProp
+		s.mu.Unlock()
+		if cb != nil {
+			cb(eid, key, params["value"])
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "result": map[string]any{"ok": true}})
+		return b, 0, err
+	case "invoke":
+		tgt, _ := params["target"].(string)
+		mth, _ := params["method"].(string)
+		args, _ := params["args"].([]any)
+		s.mu.Lock()
+		cb := s.onInvoke
+		s.mu.Unlock()
+		if cb != nil {
+			b, err := json.Marshal(map[string]any{"id": id, "result": cb(tgt, mth, args)})
+			return b, 0, err
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "result": map[string]any{"invoked": mth, "target": tgt, "args": args}})
+		return b, 0, err
+	case "raycast":
+		x, _ := decodeF32(params["x"])
+		y, _ := decodeF32(params["y"])
+		s.mu.Lock()
+		cb := s.onRaycast
+		s.mu.Unlock()
+		if cb != nil {
+			b, err := json.Marshal(map[string]any{"id": id, "result": cb(x, y)})
+			return b, 0, err
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "result": []map[string]any{}})
+		return b, 0, err
+	case "capture_frame":
+		s.mu.Lock()
+		cb := s.onCaptureFrame
+		s.mu.Unlock()
+		if cb != nil {
+			if payload := cb(); payload != nil {
+				b, err := json.Marshal(map[string]any{"id": id, "result": payload})
+				return b, 0, err
+			}
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "error": map[string]any{"code": -32000, "message": "capture_frame unsupported"}})
+		return b, 0, err
+	}
+
+	// Marshal state snapshots while holding s.mu so concurrent map reads/writes cannot race.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	switch method {
 	case "handshake":
-		return map[string]any{
+		rendererCap := "core_default"
+		if s.onCaptureFrame != nil {
+			rendererCap = "sdk"
+		}
+		b, err := json.Marshal(map[string]any{
 			"id": id,
 			"result": map[string]any{
 				"title": s.title,
 				"pid":   os.Getpid(),
 				"capabilities": map[string]any{
 					"lifecycle": "sdk", "scene": "sdk", "ui": "sdk",
-					"input": "core_default", "renderer": "core_default",
+					"input": "core_default", "renderer": rendererCap,
 					"clock": "sdk", "telemetry": "sdk",
 					"invoke": true, "single_step": true,
 				},
 			},
-		}
+		})
+		return b, 0, err
 	case "snapshot":
-		drained := append([]map[string]any(nil), s.logs...)
-		s.logs = s.logs[:0]
-		ents := append([]map[string]any(nil), s.entities...)
-		uis := append([]map[string]any(nil), s.ui...)
-		return map[string]any{
+		logCount := len(s.logs)
+		b, err := json.Marshal(map[string]any{
 			"id": id,
 			"result": map[string]any{
 				"scene": s.scene,
@@ -237,11 +414,22 @@ func (s *Sdk) dispatch(id uint64, method string, params map[string]any) map[stri
 					"paused": s.paused, "time_scale": s.timeScale,
 				},
 				"perf":     map[string]any{"fps": s.fps, "frame_time_ms": s.frameTimeMs},
-				"entities": ents,
-				"ui":       uis,
-				"logs":     drained,
+				"entities": s.entities,
+				"ui":       s.ui,
+				"logs":     s.logs,
 			},
+		})
+		return b, logCount, err
+	case "get_props":
+		gid := decodeU64(params["id"])
+		for _, ent := range s.entities {
+			if eid, ok := ent["id"].(uint64); ok && eid == gid {
+				b, err := json.Marshal(map[string]any{"id": id, "result": ent["properties"]})
+				return b, 0, err
+			}
 		}
+		b, err := json.Marshal(map[string]any{"id": id, "result": map[string]any{}})
+		return b, 0, err
 	case "clock_op":
 		if opObj, ok := params["op"].(map[string]any); ok {
 			switch opObj["op"] {
@@ -250,46 +438,33 @@ func (s *Sdk) dispatch(id uint64, method string, params map[string]any) map[stri
 			case "resume":
 				s.paused = false
 			case "step":
-				frames := uint32(1)
-				if f, ok := opObj["frames"].(float64); ok && f >= 1 {
-					frames = uint32(f)
+				frames := uint32(decodeU64(opObj["frames"]))
+				if frames == 0 {
+					frames = 1
 				}
 				s.pendingSteps += frames
 				s.tick += uint64(frames)
 			case "time_scale":
-				if sc, ok := opObj["scale"].(float64); ok {
-					s.timeScale = float32(sc)
+				if sc, ok := opObj["scale"]; ok {
+					if f, valid := decodeF32(sc); valid {
+						s.timeScale = f
+					}
 				}
 			}
 		}
-		return map[string]any{
+		b, err := json.Marshal(map[string]any{
 			"id": id,
 			"result": map[string]any{
 				"tick": s.tick, "sim_time_secs": s.simTimeSecs,
 				"paused": s.paused, "time_scale": s.timeScale,
 			},
-		}
-	case "ui_action":
-		if s.onUiAction != nil {
-			var uid uint64
-			if f, ok := params["id"].(float64); ok {
-				uid = uint64(f)
-			}
-			opMap, _ := params["op"].(map[string]any)
-			s.onUiAction(uid, opMap)
-		}
-		return map[string]any{"id": id, "result": map[string]any{"ok": true}}
-	case "set_prop":
-		if s.onSetProp != nil {
-			var eid uint64
-			if f, ok := params["id"].(float64); ok {
-				eid = uint64(f)
-			}
-			key, _ := params["key"].(string)
-			s.onSetProp(eid, key, params["value"])
-		}
-		return map[string]any{"id": id, "result": map[string]any{"ok": true}}
+		})
+		return b, 0, err
 	default:
-		return map[string]any{"id": id, "result": map[string]any{"ok": true}}
+		b, err := json.Marshal(map[string]any{
+			"id":    id,
+			"error": map[string]any{"code": -32601, "message": "method not found"},
+		})
+		return b, 0, err
 	}
 }

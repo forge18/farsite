@@ -7,13 +7,15 @@ pub mod accessibility;
 pub mod capture;
 pub mod input;
 pub mod keymap;
+pub mod telemetry;
 
 #[cfg(target_os = "windows")]
 mod win_hwnd;
 
 pub use accessibility::{AccessibilityProvider, NativeAccessibilityProvider};
-pub use capture::{CompositorCaptureProvider, NativeCompositorCaptureProvider};
+pub use capture::{CompositorCaptureProvider, GpuFrameHandle, NativeCompositorCaptureProvider};
 pub use input::{NativeOsInputProvider, OsInputProvider};
+pub use telemetry::{NativeProcessTelemetryProvider, ProcessTelemetryProvider};
 
 use std::sync::Arc;
 
@@ -30,4 +32,9 @@ pub fn native_os_input_provider() -> Arc<dyn OsInputProvider> {
 /// Instantiate the default native OS compositor window capture provider.
 pub fn native_compositor_provider() -> Arc<dyn CompositorCaptureProvider> {
     Arc::new(NativeCompositorCaptureProvider)
+}
+
+/// Instantiate the default native OS process telemetry & log buffer provider.
+pub fn native_process_telemetry_provider() -> Arc<dyn ProcessTelemetryProvider> {
+    Arc::new(NativeProcessTelemetryProvider::new())
 }

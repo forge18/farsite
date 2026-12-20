@@ -16,5 +16,7 @@ pub use farsite_core::image_ops::{
     annotate_frame_labels, annotate_frame_labels_scaled, compose_filmstrip, compose_probe_strip,
     crop_frame, decode_image_to_frame, encode_png, optimize_frame,
 };
-pub use filmstrip::{FilmstripConfig, FilmstripOutput, analyze_filmstrip, render_keyframe_strip};
+pub use filmstrip::{
+    FilmstripConfig, FilmstripOutput, FilmstripSession, analyze_filmstrip, render_keyframe_strip,
+};
 pub use gpu::{GpuTileDiffEngine, TILE_SIZE, TileGridSummary, TileStat};

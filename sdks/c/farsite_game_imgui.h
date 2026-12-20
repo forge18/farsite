@@ -29,8 +29,9 @@ inline void fg_imgui_strip_id(const char* label, char* out, size_t cap) {
     out[i] = '\0';
 }
 
-/* Official Dear ImGui hook fired on every widget submission (ImGui::Button, Slider, InputText, etc.). */
-inline void ImGuiTestEngineHook_ItemAdd(
+/* Official Dear ImGui hook fired on every widget submission (ImGui::Button, Slider, InputText, etc.).
+ * Non-inline so the single C++ TU that includes this header exports strong symbols for imgui.cpp. */
+void ImGuiTestEngineHook_ItemAdd(
     ImGuiContext* ctx, ImGuiID id, const ImRect& bb, const ImGuiLastItemData* item_data
 ) {
     (void)ctx;
@@ -41,7 +42,7 @@ inline void ImGuiTestEngineHook_ItemAdd(
 }
 
 /* Official Dear ImGui hook fired with human-readable widget label & status flags. */
-inline void ImGuiTestEngineHook_ItemInfo(
+void ImGuiTestEngineHook_ItemInfo(
     ImGuiContext* ctx, ImGuiID id, const char* label, ImGuiItemStatusFlags flags
 ) {
     (void)ctx;
@@ -61,8 +62,18 @@ inline void ImGuiTestEngineHook_ItemInfo(
     fg_register_ui((uint64_t)id, role, clean, "", zero, true, true);
 }
 
-inline void ImGuiTestEngineHook_IdInfo(ImGuiContext*, ImGuiID, ImGuiDataType, const void*) {}
-inline void ImGuiTestEngineHook_Log(ImGuiContext*, const char* fmt, ...) { (void)fmt; }
+void ImGuiTestEngineHook_IdInfo(ImGuiContext*, ImGuiID, ImGuiDataType, const void*) {}
+void ImGuiTestEngineHook_Log(ImGuiContext*, const char* fmt, ...) { (void)fmt; }
+
+#elif defined(IMGUI_ENABLE_TEST_ENGINE)
+
+#include <imgui.h>
+#include <imgui_internal.h>
+
+void ImGuiTestEngineHook_ItemAdd(ImGuiContext*, ImGuiID, const ImRect&, const ImGuiLastItemData*) {}
+void ImGuiTestEngineHook_ItemInfo(ImGuiContext*, ImGuiID, const char*, ImGuiItemStatusFlags) {}
+void ImGuiTestEngineHook_IdInfo(ImGuiContext*, ImGuiID, ImGuiDataType, const void*) {}
+void ImGuiTestEngineHook_Log(ImGuiContext*, const char*, ...) {}
 
 #endif /* FARSITE_GAME_DEV && IMGUI_ENABLE_TEST_ENGINE */
 #endif /* FARSITE_GAME_IMGUI_H */

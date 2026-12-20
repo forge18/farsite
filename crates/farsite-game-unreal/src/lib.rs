@@ -8,5 +8,5 @@ pub mod client;
 pub mod dialect;
 
 pub use adapter::UnrealAdapter;
-pub use client::{MessageBusUdpReceiver, RemoteControlClient};
+pub use client::{MessageBusUdpReceiver, RemoteControlClient, RemoteControlWsClient};
 pub use dialect::{UnrealDialect, UnrealVersion};

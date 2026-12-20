@@ -6,8 +6,8 @@
 use crate::protocol::{
     DebuggerMessage, EnvelopeFormat, GodotDialect, GodotVersion, apply_object_props,
     apply_perf_message, debug_draw_to_godot_enum, parse_error_log, parse_inspect_object,
-    parse_scene_tree, read_debugger_message, synthesize_ui_from_scene_entities,
-    write_debugger_message,
+    parse_inspect_objects, parse_scene_tree, read_debugger_message_buffered,
+    synthesize_ui_from_scene_entities, write_debugger_message,
 };
 use crate::variant::GodotVariant;
 use farsite_core::image_ops::decode_image_to_frame;
@@ -33,6 +33,7 @@ const LAUNCH_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Engine adapter for Godot 4.0 through current over `--remote-debug tcp://...`.
 pub struct GodotAdapter {
     stream: Option<TcpStream>,
+    rx_buf: Vec<u8>,
     child: Option<Child>,
     dialect: GodotDialect,
     movie_dir: Option<PathBuf>,
@@ -56,6 +57,7 @@ impl GodotAdapter {
     pub fn new() -> Self {
         Self {
             stream: None,
+            rx_buf: Vec::new(),
             child: None,
             dialect: GodotDialect::default(),
             movie_dir: None,
@@ -87,6 +89,12 @@ impl GodotAdapter {
         self.dialect.envelope
     }
 
+    /// Toggle Godot's built-in `scene:override_cameras` debugger camera override.
+    pub async fn override_cameras(&mut self, enable: bool) -> Result<(), GameDiagnostic> {
+        self.send_cmd("scene:override_cameras", vec![GodotVariant::Bool(enable)])
+            .await
+    }
+
     fn require_stream(&mut self) -> Result<&mut TcpStream, GameDiagnostic> {
         self.stream.as_mut().ok_or_else(|| {
             diag(
@@ -107,11 +115,11 @@ impl GodotAdapter {
                 self.scene_name = scene;
                 self.entities = ents;
             }
-            "scene:inspect_object" => {
-                if let Some((id, _, props)) = parse_inspect_object(&msg.data)
-                    && let Some(e) = self.entities.iter_mut().find(|e| e.id == id)
-                {
-                    apply_object_props(e, &props, &mut self.camera);
+            "scene:inspect_object" | "scene:inspect_objects" => {
+                for (id, _, props) in parse_inspect_objects(&msg.data) {
+                    if let Some(e) = self.entities.iter_mut().find(|e| e.id == id) {
+                        apply_object_props(e, &props, &mut self.camera);
+                    }
                 }
             }
             "error" => {
@@ -155,30 +163,64 @@ impl GodotAdapter {
         data: Vec<GodotVariant>,
         expected_reply: &str,
     ) -> Result<DebuggerMessage, GameDiagnostic> {
+        self.request_reply_timeout(cmd, data, &[expected_reply], RPC_TIMEOUT)
+            .await
+    }
+
+    async fn request_reply_timeout(
+        &mut self,
+        cmd: &str,
+        data: Vec<GodotVariant>,
+        expected_replies: &[&str],
+        timeout: Duration,
+    ) -> Result<DebuggerMessage, GameDiagnostic> {
         self.send_cmd(cmd, data).await?;
-        let deadline = tokio::time::Instant::now() + RPC_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(diag(
                     DiagnosticCode::Timeout,
-                    format!("timed out waiting for Godot reply '{expected_reply}' to '{cmd}'"),
+                    format!(
+                        "timed out waiting for Godot reply {:?} to '{cmd}'",
+                        expected_replies
+                    ),
                 ));
             }
-            let stream = self.require_stream()?;
-            let msg = tokio::time::timeout(remaining, read_debugger_message(stream))
-                .await
-                .map_err(|_| {
-                    diag(
-                        DiagnosticCode::Timeout,
-                        format!("timed out waiting for Godot reply '{expected_reply}'"),
-                    )
-                })?
-                .map_err(|e| diag(DiagnosticCode::TransportError, e))?;
+            let Some(stream) = self.stream.as_mut() else {
+                return Err(diag(
+                    DiagnosticCode::Detached,
+                    "GodotAdapter is not attached to a --remote-debug TCP peer",
+                ));
+            };
+            let msg = tokio::time::timeout(
+                remaining,
+                read_debugger_message_buffered(stream, &mut self.rx_buf),
+            )
+            .await
+            .map_err(|_| {
+                diag(
+                    DiagnosticCode::Timeout,
+                    format!("timed out waiting for Godot reply {:?}", expected_replies),
+                )
+            })?
+            .map_err(|e| diag(DiagnosticCode::TransportError, e))?;
             self.ingest_unsolicited(&msg);
-            if msg.name == expected_reply {
+            if expected_replies.iter().any(|&r| msg.name == r) {
                 return Ok(msg);
             }
+        }
+    }
+
+    fn inspect_args_for_dialect(&self, entity_id: u64) -> Vec<GodotVariant> {
+        if self.dialect.inspect_object_cmd == "scene:inspect_objects" {
+            // Godot 4.5+ `scene:inspect_objects` requires `[ids_array, update_selection: bool]`.
+            vec![
+                GodotVariant::Array(vec![GodotVariant::Int(entity_id as i64)]),
+                GodotVariant::Bool(false),
+            ]
+        } else {
+            vec![GodotVariant::Int(entity_id as i64)]
         }
     }
 
@@ -236,7 +278,7 @@ impl EngineAdapter for GodotAdapter {
             telemetry: CapabilitySource::EngineNative,
             deep_buffers: false,
             invoke: false,
-            single_step: true,
+            single_step: self.clock.paused,
         }
     }
 
@@ -321,6 +363,7 @@ impl EngineAdapter for GodotAdapter {
 
             self.child = Some(child);
             self.stream = Some(stream);
+            self.rx_buf.clear();
             let info = TargetInfo {
                 id: format!("godot-{}", pid.unwrap_or(0)),
                 engine: GameEngineKind::Godot,
@@ -336,7 +379,11 @@ impl EngineAdapter for GodotAdapter {
     fn attach(&mut self, target: &str) -> AdapterFuture<'_, Result<TargetInfo, GameDiagnostic>> {
         let raw = target.trim().to_string();
         Box::pin(async move {
-            let (stream, endpoint) = if let Some(addr) = raw.strip_prefix("listen://") {
+            let (base, query) = raw.split_once('?').unwrap_or((&raw, ""));
+            let pid = query.split('&').find_map(|kv| {
+                kv.strip_prefix("pid=").and_then(|v| v.parse::<u32>().ok())
+            });
+            let (stream, endpoint) = if let Some(addr) = base.strip_prefix("listen://") {
                 let listener = TcpListener::bind(addr)
                     .await
                     .map_err(|e| diag(DiagnosticCode::TransportError, format!("listen {addr}: {e}")))?;
@@ -354,7 +401,7 @@ impl EngineAdapter for GodotAdapter {
                     .map_err(|e| diag(DiagnosticCode::TransportError, e.to_string()))?;
                 (s, format!("tcp://{bound}"))
             } else {
-                let addr = raw.strip_prefix("tcp://").unwrap_or(&raw);
+                let addr = base.strip_prefix("tcp://").unwrap_or(base);
                 let s = TcpStream::connect(addr).await.map_err(|e| {
                     diag(
                         DiagnosticCode::TransportError,
@@ -365,11 +412,12 @@ impl EngineAdapter for GodotAdapter {
             };
 
             self.stream = Some(stream);
+            self.rx_buf.clear();
             let info = TargetInfo {
                 id: endpoint.clone(),
                 engine: GameEngineKind::Godot,
                 title: self.scene_name.clone(),
-                pid: None,
+                pid,
                 endpoint: Some(endpoint),
             };
             self.target = Some(info.clone());
@@ -380,6 +428,7 @@ impl EngineAdapter for GodotAdapter {
     fn detach(&mut self) -> AdapterFuture<'_, Result<(), GameDiagnostic>> {
         Box::pin(async move {
             self.stream = None;
+            self.rx_buf.clear();
             if let Some(mut child) = self.child.take() {
                 let _ = child.kill().await;
             }
@@ -390,9 +439,28 @@ impl EngineAdapter for GodotAdapter {
 
     fn sync_snapshot(&mut self) -> AdapterFuture<'_, AdapterResult<()>> {
         let cmd = self.dialect.scene_tree_cmd;
+        let inspect_cmd = self.dialect.inspect_object_cmd;
         Box::pin(async move {
             if self.stream.is_some() {
                 let _ = self.request_reply(cmd, Vec::new(), "scene:scene_tree").await?;
+                if self.camera.is_none()
+                    && let Some(cam_id) = self
+                        .entities
+                        .iter()
+                        .find(|e| e.kind == "Camera3D" || e.kind == "Camera2D")
+                        .map(|e| e.id)
+                {
+                    // Best-effort camera transform/FOV hydration; cancel-safe buffered timeout.
+                    let args = self.inspect_args_for_dialect(cam_id);
+                    let _ = self
+                        .request_reply_timeout(
+                            inspect_cmd,
+                            args,
+                            &["scene:inspect_object", "scene:inspect_objects"],
+                            Duration::from_millis(250),
+                        )
+                        .await;
+                }
             }
             Ok(AdapterDispatch::Handled(()))
         })
@@ -454,17 +522,19 @@ impl EngineAdapter for GodotAdapter {
     ) -> AdapterFuture<'_, AdapterResult<BTreeMap<String, Value>>> {
         let cmd = self.dialect.inspect_object_cmd;
         Box::pin(async move {
+            let args = self.inspect_args_for_dialect(entity_id);
             let reply = self
-                .request_reply(
+                .request_reply_timeout(
                     cmd,
-                    vec![GodotVariant::Int(entity_id as i64)],
-                    "scene:inspect_object",
+                    args,
+                    &["scene:inspect_object", "scene:inspect_objects"],
+                    RPC_TIMEOUT,
                 )
                 .await?;
             let (_, _, props) = parse_inspect_object(&reply.data).ok_or_else(|| {
                 diag(
                     DiagnosticCode::EngineError,
-                    format!("malformed scene:inspect_object reply for {entity_id}"),
+                    format!("malformed {cmd} reply for {entity_id}"),
                 )
             })?;
             Ok(AdapterDispatch::Handled(props))
@@ -494,6 +564,39 @@ impl EngineAdapter for GodotAdapter {
                 e.properties.insert(key, value);
             }
             Ok(AdapterDispatch::Handled(()))
+        })
+    }
+
+    fn watch_props(
+        &mut self,
+        entity_ids: &[u64],
+    ) -> AdapterFuture<'_, AdapterResult<BTreeMap<u64, BTreeMap<String, Value>>>> {
+        let cmd = self.dialect.inspect_object_cmd;
+        let ids = entity_ids.to_vec();
+        Box::pin(async move {
+            let mut out = BTreeMap::new();
+            if self.stream.is_none() {
+                return Ok(AdapterDispatch::Handled(out));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for id in ids {
+                if seen.insert(id) {
+                    let args = self.inspect_args_for_dialect(id);
+                    if let Ok(reply) = self
+                        .request_reply_timeout(
+                            cmd,
+                            args,
+                            &["scene:inspect_object", "scene:inspect_objects"],
+                            Duration::from_millis(250),
+                        )
+                        .await
+                        && let Some((_, _, props)) = parse_inspect_object(&reply.data)
+                    {
+                        out.insert(id, props);
+                    }
+                }
+            }
+            Ok(AdapterDispatch::Handled(out))
         })
     }
 
@@ -583,7 +686,6 @@ impl EngineAdapter for GodotAdapter {
     }
 
     fn clock_op(&mut self, op: &ClockOp) -> AdapterFuture<'_, AdapterResult<ClockState>> {
-        let cmd = self.dialect.set_prop_cmd;
         let op = op.clone();
         Box::pin(async move {
             match op {
@@ -596,23 +698,21 @@ impl EngineAdapter for GodotAdapter {
                     self.clock.paused = false;
                 }
                 ClockOp::Step { frames } => {
+                    if !self.clock.paused {
+                        return Ok(AdapterDispatch::Unsupported(
+                            "Godot remote-debug stepping ('next') requires paused script-debugger state; call 'clock pause' first".into(),
+                        ));
+                    }
                     for _ in 0..frames {
                         self.send_cmd("next", Vec::new()).await?;
                     }
                     self.clock.tick += u64::from(frames);
                     self.clock.sim_time_secs += f64::from(frames) / 60.0;
                 }
-                ClockOp::TimeScale { scale } => {
-                    self.send_cmd(
-                        cmd,
-                        vec![
-                            GodotVariant::Int(0),
-                            GodotVariant::String("engine_time_scale".into()),
-                            GodotVariant::Float(f64::from(scale)),
-                        ],
-                    )
-                    .await?;
-                    self.clock.time_scale = scale;
+                ClockOp::TimeScale { .. } => {
+                    return Ok(AdapterDispatch::Unsupported(
+                        "Godot built-in SceneDebugger does not expose an Engine.time_scale setter".into(),
+                    ));
                 }
                 ClockOp::Status => {}
             }

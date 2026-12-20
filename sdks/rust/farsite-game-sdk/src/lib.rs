@@ -6,16 +6,24 @@
 
 use farsite_game_proto::{
     CapabilitySet, CapabilitySource, ClockOp, ClockState, LogEntry, LogLevel, PerfMetrics,
-    PluginRpcError, PluginRpcRequest, PluginRpcResponse, UiActionOp, UiNode, WorldEntity,
+    PluginFramePayload, PluginRpcError, PluginRpcRequest, PluginRpcResponse, UiActionOp, UiNode,
+    WorldEntity,
 };
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+const MAX_LINE_BYTES: u64 = 4 * 1024 * 1024;
+
+pub type InvokeCallback = Arc<dyn Fn(&str, &str, &[Value]) -> Value + Send + Sync>;
+pub type RaycastCallback = Arc<dyn Fn(f32, f32) -> Value + Send + Sync>;
+pub type CaptureFrameCallback = Arc<dyn Fn() -> Option<PluginFramePayload> + Send + Sync>;
+
 /// Shared dev-only state exposed by a custom Rust game to `farsite-game`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SdkWorldState {
     pub title: String,
     pub scene: String,
@@ -25,6 +33,21 @@ pub struct SdkWorldState {
     pub perf: PerfMetrics,
     pub logs: Vec<LogEntry>,
     pub ui_actions: Vec<(u64, UiActionOp)>,
+    pub on_invoke: Option<InvokeCallback>,
+    pub on_raycast: Option<RaycastCallback>,
+    pub on_capture_frame: Option<CaptureFrameCallback>,
+}
+
+impl std::fmt::Debug for SdkWorldState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SdkWorldState")
+            .field("title", &self.title)
+            .field("scene", &self.scene)
+            .field("clock", &self.clock)
+            .field("entities", &self.entities.len())
+            .field("ui", &self.ui.len())
+            .finish()
+    }
 }
 
 impl SdkWorldState {
@@ -41,6 +64,9 @@ impl SdkWorldState {
             perf: PerfMetrics::default(),
             logs: Vec::new(),
             ui_actions: Vec::new(),
+            on_invoke: None,
+            on_raycast: None,
+            on_capture_frame: None,
         }
     }
 
@@ -59,8 +85,12 @@ impl SdkWorldState {
 
 /// Localhost JSON-RPC dev SDK server feeding directly into `farsite-game`'s `SdkAdapter`.
 pub struct SdkServer {
+    addr: SocketAddr,
     endpoint: String,
     state: Arc<Mutex<SdkWorldState>>,
+    stop: Arc<AtomicBool>,
+    clients: Arc<Mutex<Vec<TcpStream>>>,
+    accept_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl SdkServer {
@@ -69,16 +99,33 @@ impl SdkServer {
         let listener = TcpListener::bind(bind_addr)?;
         let addr = listener.local_addr()?;
         let state = Arc::new(Mutex::new(initial));
+        let stop = Arc::new(AtomicBool::new(false));
+        let clients: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
         let bg = Arc::clone(&state);
-        thread::spawn(move || {
+        let bg_stop = Arc::clone(&stop);
+        let bg_clients = Arc::clone(&clients);
+        let accept_thread = thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                if bg_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(cloned) = stream.try_clone() {
+                    let mut list = bg_clients.lock().unwrap_or_else(|e| e.into_inner());
+                    list.push(cloned);
+                }
                 let s = Arc::clone(&bg);
-                thread::spawn(move || handle_client(stream, s));
+                let st_stop = Arc::clone(&bg_stop);
+                let st_clients = Arc::clone(&bg_clients);
+                thread::spawn(move || handle_client(stream, s, st_stop, st_clients));
             }
         });
         Ok(Self {
+            addr,
             endpoint: format!("sdk://{addr}"),
             state,
+            stop,
+            clients,
+            accept_thread: Some(accept_thread),
         })
     }
 
@@ -91,118 +138,252 @@ impl SdkServer {
     }
 }
 
-fn handle_client(stream: TcpStream, state: Arc<Mutex<SdkWorldState>>) {
-    let Ok(mut writer) = stream.try_clone() else {
-        return;
-    };
-    let reader = BufReader::new(stream);
-    for line in reader.lines().map_while(Result::ok) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let resp = match serde_json::from_str::<PluginRpcRequest>(&line) {
-            Ok(req) => dispatch_rpc(&req, &state),
-            Err(e) => PluginRpcResponse {
-                id: 0,
-                result: None,
-                error: Some(PluginRpcError {
-                    code: -32700,
-                    message: e.to_string(),
-                }),
-            },
+impl Drop for SdkServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Unblock `listener.incoming()` cleanly on shutdown (map unspecified bind addrs to loopback).
+        let wake_ip = match self.addr.ip() {
+            IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            other => other,
         };
-        let encoded = serde_json::to_string(&resp).unwrap_or_default();
-        if writeln!(writer, "{encoded}").is_err() || writer.flush().is_err() {
-            break;
+        let _ = TcpStream::connect(SocketAddr::new(wake_ip, self.addr.port()));
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        let active: Vec<TcpStream> = {
+            let mut list = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *list)
+        };
+        for c in active {
+            let _ = c.shutdown(Shutdown::Both);
         }
     }
 }
 
-fn dispatch_rpc(req: &PluginRpcRequest, state: &Arc<Mutex<SdkWorldState>>) -> PluginRpcResponse {
-    let mut st = state.lock().unwrap();
-    let result = match req.method.as_str() {
-        "handshake" => Ok(json!({
-            "title": st.title,
-            "pid": std::process::id(),
-            "capabilities": CapabilitySet {
-                lifecycle: CapabilitySource::Sdk,
-                scene: CapabilitySource::Sdk,
-                ui: CapabilitySource::Sdk,
-                input: CapabilitySource::CoreDefault,
-                renderer: CapabilitySource::CoreDefault,
-                clock: CapabilitySource::Sdk,
-                telemetry: CapabilitySource::Sdk,
-                deep_buffers: false,
-                invoke: true,
-                single_step: true,
-            }
-        })),
-        "snapshot" => {
-            let drained_logs = std::mem::take(&mut st.logs);
-            Ok(json!({
-                "scene": st.scene,
-                "clock": st.clock,
-                "entities": st.entities,
-                "ui": st.ui,
-                "perf": st.perf,
-                "logs": drained_logs,
-            }))
+fn handle_client(
+    stream: TcpStream,
+    state: Arc<Mutex<SdkWorldState>>,
+    stop: Arc<AtomicBool>,
+    clients: Arc<Mutex<Vec<TcpStream>>>,
+) {
+    let peer = stream.peer_addr().ok();
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::with_capacity(4096);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
         }
-        "get_props" => {
-            let id = req.params["id"].as_u64().unwrap_or(0);
-            st.entities
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| serde_json::to_value(&e.properties).unwrap_or(Value::Null))
-                .ok_or_else(|| format!("entity {id} not found"))
+        buf.clear();
+        let read_res = reader
+            .by_ref()
+            .take(MAX_LINE_BYTES + 1)
+            .read_until(b'\n', &mut buf);
+        match read_res {
+            Ok(0) | Err(_) => break,
+            Ok(n) if n as u64 > MAX_LINE_BYTES => break,
+            Ok(_) => {}
         }
-        "set_prop" => {
-            let id = req.params["id"].as_u64().unwrap_or(0);
-            let key = req.params["key"].as_str().unwrap_or("").to_string();
-            let val = req.params["value"].clone();
-            if let Some(e) = st.entities.iter_mut().find(|e| e.id == id) {
-                e.properties.insert(key, val);
-                Ok(json!({ "ok": true }))
+        let line = String::from_utf8_lossy(&buf);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (resp, snapshot_log_count) = match serde_json::from_str::<PluginRpcRequest>(trimmed) {
+            Ok(req) => dispatch_rpc(&req, &state),
+            Err(e) => (
+                PluginRpcResponse {
+                    id: 0,
+                    result: None,
+                    error: Some(PluginRpcError {
+                        code: -32700,
+                        message: e.to_string(),
+                    }),
+                },
+                0,
+            ),
+        };
+        let encoded = serde_json::to_string(&resp).unwrap_or_else(|_| {
+            format!(
+                r#"{{"id":{},"error":{{"code":-32000,"message":"response serialization failed"}}}}"#,
+                resp.id
+            )
+        });
+        if writeln!(writer, "{encoded}").is_err() || writer.flush().is_err() {
+            break;
+        }
+        if snapshot_log_count > 0 {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let drain_n = snapshot_log_count.min(st.logs.len());
+            st.logs.drain(..drain_n);
+        }
+    }
+    if let Some(p) = peer {
+        let mut list = clients.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|s| s.peer_addr().ok() != Some(p));
+    }
+}
+
+fn dispatch_rpc(
+    req: &PluginRpcRequest,
+    state: &Arc<Mutex<SdkWorldState>>,
+) -> (PluginRpcResponse, usize) {
+    let mut snapshot_log_count = 0usize;
+    let result: Result<Value, String> = match req.method.as_str() {
+        "invoke" => {
+            let target = req.params["target"].as_str().unwrap_or("");
+            let method = req.params["method"].as_str().unwrap_or("");
+            let args = req.params["args"].as_array().cloned().unwrap_or_default();
+            let cb = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.on_invoke.clone()
+            };
+            if let Some(cb) = cb {
+                Ok(cb(target, method, &args))
             } else {
-                Err(format!("entity {id} not found"))
+                Ok(json!({ "invoked": method, "target": target, "args": args }))
             }
         }
-        "ui_action" => {
-            let id = req.params["id"].as_u64().unwrap_or(0);
-            let op: UiActionOp = serde_json::from_value(req.params["op"].clone())
-                .unwrap_or(UiActionOp::Click);
-            if let UiActionOp::SetValue { ref value } = op
-                && let Some(u) = st.ui.iter_mut().find(|u| u.id == id)
+        "raycast" => {
+            let x = req.params["x"].as_f64().unwrap_or(0.0) as f32;
+            let y = req.params["y"].as_f64().unwrap_or(0.0) as f32;
+            let cb = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.on_raycast.clone()
+            };
+            if let Some(cb) = cb {
+                Ok(cb(x, y))
+            } else {
+                Ok(json!([]))
+            }
+        }
+        "capture_frame" => {
+            let cb = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.on_capture_frame.clone()
+            };
+            if let Some(cb) = cb
+                && let Some(payload) = cb()
             {
-                u.value = Some(value.clone());
+                Ok(serde_json::to_value(&payload).unwrap_or(Value::Null))
+            } else {
+                Err("no capture_frame callback registered".into())
             }
-            st.ui_actions.push((id, op));
-            Ok(json!({ "ok": true }))
         }
-        "clock_op" => {
-            if let Ok(op) = serde_json::from_value::<ClockOp>(req.params["op"].clone()) {
-                match op {
-                    ClockOp::Pause => st.clock.paused = true,
-                    ClockOp::Resume => st.clock.paused = false,
-                    ClockOp::Step { frames } => {
-                        st.clock.tick += u64::from(frames);
-                        st.clock.sim_time_secs += f64::from(frames) / 60.0;
+        _ => {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            match req.method.as_str() {
+                "handshake" => Ok(json!({
+                    "title": st.title,
+                    "pid": std::process::id(),
+                    "capabilities": CapabilitySet {
+                        lifecycle: CapabilitySource::Sdk,
+                        scene: CapabilitySource::Sdk,
+                        ui: CapabilitySource::Sdk,
+                        input: CapabilitySource::CoreDefault,
+                        renderer: if st.on_capture_frame.is_some() {
+                            CapabilitySource::Sdk
+                        } else {
+                            CapabilitySource::CoreDefault
+                        },
+                        clock: CapabilitySource::Sdk,
+                        telemetry: CapabilitySource::Sdk,
+                        deep_buffers: false,
+                        invoke: true,
+                        single_step: true,
                     }
-                    ClockOp::TimeScale { scale } => st.clock.time_scale = scale,
-                    ClockOp::Status => {}
+                })),
+                "snapshot" => {
+                    snapshot_log_count = st.logs.len();
+                    Ok(json!({
+                        "scene": st.scene,
+                        "clock": st.clock,
+                        "entities": st.entities,
+                        "ui": st.ui,
+                        "perf": st.perf,
+                        "logs": st.logs,
+                    }))
                 }
+                "get_props" => {
+                    let id = req.params["id"].as_u64().unwrap_or(0);
+                    st.entities
+                        .iter()
+                        .find(|e| e.id == id)
+                        .map(|e| serde_json::to_value(&e.properties).unwrap_or(Value::Null))
+                        .ok_or_else(|| format!("entity {id} not found"))
+                }
+                "set_prop" => {
+                    let id = req.params["id"].as_u64().unwrap_or(0);
+                    let key = req.params["key"].as_str().unwrap_or("").to_string();
+                    let val = req.params["value"].clone();
+                    if let Some(e) = st.entities.iter_mut().find(|e| e.id == id) {
+                        e.properties.insert(key, val);
+                        Ok(json!({ "ok": true }))
+                    } else {
+                        Err(format!("entity {id} not found"))
+                    }
+                }
+                "ui_action" => {
+                    let id = req.params["id"].as_u64().unwrap_or(0);
+                    match serde_json::from_value::<UiActionOp>(req.params["op"].clone()) {
+                        Ok(op) => {
+                            if let UiActionOp::SetValue { ref value } = op
+                                && let Some(u) = st.ui.iter_mut().find(|u| u.id == id)
+                            {
+                                u.value = Some(value.clone());
+                            }
+                            st.ui_actions.push((id, op));
+                            Ok(json!({ "ok": true }))
+                        }
+                        Err(e) => Err(format!("invalid ui_action op: {e}")),
+                    }
+                }
+                "clock_op" => {
+                    if let Ok(op) = serde_json::from_value::<ClockOp>(req.params["op"].clone()) {
+                        match op {
+                            ClockOp::Pause => st.clock.paused = true,
+                            ClockOp::Resume => st.clock.paused = false,
+                            ClockOp::Step { frames } => {
+                                st.clock.tick = st.clock.tick.saturating_add(u64::from(frames));
+                                st.clock.sim_time_secs += f64::from(frames) / 60.0;
+                            }
+                            ClockOp::TimeScale { scale } => {
+                                if scale.is_finite() {
+                                    st.clock.time_scale = scale;
+                                }
+                            }
+                            ClockOp::Status => {}
+                        }
+                    }
+                    Ok(serde_json::to_value(&st.clock).unwrap_or(Value::Null))
+                }
+                other => Err(format!("unknown SDK method '{other}'")),
             }
-            Ok(serde_json::to_value(&st.clock).unwrap_or(Value::Null))
         }
-        "invoke" => Ok(json!({
-            "invoked": req.params["method"],
-            "target": req.params["target"],
-            "args": req.params["args"],
-        })),
-        other => Err(format!("unknown SDK method '{other}'")),
     };
 
-    match result {
+    let code = if req.method.is_empty()
+        || !matches!(
+            req.method.as_str(),
+            "handshake"
+                | "snapshot"
+                | "get_props"
+                | "set_prop"
+                | "ui_action"
+                | "clock_op"
+                | "invoke"
+                | "raycast"
+                | "capture_frame"
+        )
+    {
+        -32601
+    } else {
+        -32000
+    };
+    let resp = match result {
         Ok(val) => PluginRpcResponse {
             id: req.id,
             result: Some(val),
@@ -211,10 +392,8 @@ fn dispatch_rpc(req: &PluginRpcRequest, state: &Arc<Mutex<SdkWorldState>>) -> Pl
         Err(msg) => PluginRpcResponse {
             id: req.id,
             result: None,
-            error: Some(PluginRpcError {
-                code: -32000,
-                message: msg,
-            }),
+            error: Some(PluginRpcError { code, message: msg }),
         },
-    }
+    };
+    (resp, snapshot_log_count)
 }

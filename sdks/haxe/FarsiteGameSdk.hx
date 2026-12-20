@@ -7,6 +7,9 @@
 package;
 
 import haxe.Json;
+import haxe.io.Bytes;
+import haxe.io.BytesBuffer;
+import haxe.io.Error;
 #if sys
 import sys.net.Host;
 import sys.net.Socket;
@@ -22,19 +25,23 @@ typedef FgRect = {
 class FarsiteGameSdk {
     public var title:String;
     public var scene:String = "Main";
-    public var tick:Int = 1;
+    public var tick:Float = 1;
     public var simTimeSecs:Float = 0.0;
     public var paused:Bool = false;
     public var timeScale:Float = 1.0;
     public var fps:Float = 60.0;
     public var frameTimeMs:Float = 16.6;
-    public var onUiAction:(Int, Dynamic) -> Void;
-    public var onSetProp:(Int, String, Dynamic) -> Void;
+    public var onUiAction:(Float, Dynamic) -> Void;
+    public var onSetProp:(Float, String, Dynamic) -> Void;
+    public var onInvoke:(String, String, Array<Dynamic>) -> Dynamic;
+    public var onRaycast:(Float, Float) -> Array<Dynamic>;
+    public var onCaptureFrame:() -> Dynamic;
 
     var pendingSteps:Int = 0;
     var entities:Array<Dynamic> = [];
     var uiNodes:Array<Dynamic> = [];
     var logs:Array<Dynamic> = [];
+    var rxBytes:Bytes = Bytes.alloc(0);
 
     #if sys
     var server:Socket;
@@ -51,15 +58,18 @@ class FarsiteGameSdk {
         #end
     }
 
-    public function beginFrame(scene:String, tick:Int, simTimeSecs:Float):Void {
+    public function beginFrame(scene:String, tick:Float, simTimeSecs:Float):Void {
+        #if (sys && debug)
         this.scene = scene;
-        this.tick = tick;
-        this.simTimeSecs = simTimeSecs;
+        this.tick = Math.isFinite(tick) ? tick : this.tick;
+        this.simTimeSecs = Math.isFinite(simTimeSecs) ? simTimeSecs : 0.0;
         this.entities = [];
         this.uiNodes = [];
+        #end
     }
 
-    public function registerEntity(id:Int, name:String, kind:String, x:Float, y:Float, z:Float = 0.0, ?props:Dynamic):Void {
+    public function registerEntity(id:Float, name:String, kind:String, x:Float, y:Float, z:Float = 0.0, ?props:Dynamic):Void {
+        #if (sys && debug)
         entities.push({
             id: id,
             name: name,
@@ -70,9 +80,11 @@ class FarsiteGameSdk {
             transform: { position: { x: x, y: y, z: z } },
             properties: props != null ? props : {}
         });
+        #end
     }
 
-    public function registerUi(id:Int, role:String, name:String, rect:FgRect, ?value:String, visible:Bool = true, enabled:Bool = true):Void {
+    public function registerUi(id:Float, role:String, name:String, rect:FgRect, ?value:String, visible:Bool = true, enabled:Bool = true):Void {
+        #if (sys && debug)
         var states = [visible ? "visible" : "offscreen"];
         if (enabled) states.push("enabled");
         uiNodes.push({
@@ -84,10 +96,20 @@ class FarsiteGameSdk {
             states: states,
             actions: ["click", "focus", "set_value"]
         });
+        #end
     }
 
     public function log(level:String, message:String):Void {
+        #if (sys && debug)
         logs.push({ level: level, message: message });
+        #end
+    }
+
+    public function setPerf(fps:Float, frameTimeMs:Float):Void {
+        #if (sys && debug)
+        if (Math.isFinite(fps)) this.fps = fps;
+        if (Math.isFinite(frameTimeMs)) this.frameTimeMs = frameTimeMs;
+        #end
     }
 
     public function consumeStep():Bool {
@@ -96,61 +118,160 @@ class FarsiteGameSdk {
         return true;
     }
 
+    #if sys
+    function dropClient():Void {
+        if (client != null) {
+            try { client.close(); } catch (_:Dynamic) {}
+            client = null;
+        }
+        rxBytes = Bytes.alloc(0);
+    }
+
+    function sendAll(payload:String):Bool {
+        var bytes = Bytes.ofString(payload);
+        var pos = 0;
+        var waits = 0;
+        while (pos < bytes.length) {
+            try {
+                var n = client.output.writeBytes(bytes, pos, bytes.length - pos);
+                if (n <= 0) return false;
+                pos += n;
+                waits = 0;
+            } catch (e:Error) {
+                if (e == Error.Blocked && waits < 5) {
+                    var sel = Socket.select(null, [client], null, 0.01);
+                    if (sel.write.length == 0) return false;
+                    waits++;
+                } else {
+                    return false;
+                }
+            } catch (_:Dynamic) {
+                return false;
+            }
+        }
+        return true;
+    }
+    #end
+
     public function poll():Void {
         #if (sys && debug)
         if (server == null) return;
         if (client == null) {
             try {
-                client = server.accept();
-                if (client != null) client.setBlocking(false);
+                var ready = Socket.select([server], null, null, 0.0);
+                if (ready.read.length > 0) {
+                    client = server.accept();
+                    if (client != null) {
+                        client.setBlocking(false);
+                        rxBytes = Bytes.alloc(0);
+                    }
+                }
             } catch (_:Dynamic) {}
         }
         if (client == null) return;
-        try {
-            var line = client.input.readLine();
-            if (line != null && StringTools.trim(line).length > 0) {
-                var req:Dynamic = Json.parse(line);
-                var resp = dispatch(req);
-                client.output.writeString(Json.stringify(resp) + "\n");
-                client.output.flush();
+
+        var chunk = Bytes.alloc(4096);
+        while (true) {
+            var sel = try {
+                Socket.select([client], null, null, 0.0);
+            } catch (_:Dynamic) {
+                dropClient();
+                return;
+            };
+            if (sel.read.length == 0) break;
+            try {
+                var n = client.input.readBytes(chunk, 0, chunk.length);
+                if (n <= 0) {
+                    dropClient();
+                    return;
+                }
+                if (rxBytes.length + n > 1024 * 1024) {
+                    dropClient();
+                    return;
+                }
+                var bb = new BytesBuffer();
+                if (rxBytes.length > 0) bb.addBytes(rxBytes, 0, rxBytes.length);
+                bb.addBytes(chunk, 0, n);
+                rxBytes = bb.getBytes();
+            } catch (e:Error) {
+                if (e == Error.Blocked) break;
+                dropClient();
+                return;
+            } catch (_:haxe.io.Eof) {
+                dropClient();
+                return;
+            } catch (_:Dynamic) {
+                dropClient();
+                return;
             }
-        } catch (e:haxe.io.Eof) {
-            client.close();
-            client = null;
-        } catch (_:Dynamic) {}
+        }
+
+        while (true) {
+            var nl = -1;
+            for (i in 0...rxBytes.length) {
+                if (rxBytes.get(i) == 10) { nl = i; break; }
+            }
+            if (nl < 0) break;
+            var line = StringTools.trim(rxBytes.getString(0, nl));
+            var rem = rxBytes.length - (nl + 1);
+            rxBytes = rem > 0 ? rxBytes.sub(nl + 1, rem) : Bytes.alloc(0);
+            if (line.length == 0) continue;
+            var drainLogs = 0;
+            var resp:Dynamic = try {
+                var req:Dynamic = Json.parse(line);
+                var out = dispatch(req);
+                drainLogs = out.drainLogs;
+                out.resp;
+            } catch (err:Dynamic) {
+                { id: 0, error: { code: -32700, message: Std.string(err) } };
+            };
+            if (!sendAll(Json.stringify(resp) + "\n")) {
+                dropClient();
+                return;
+            }
+            if (drainLogs > 0) {
+                var count = drainLogs < logs.length ? drainLogs : logs.length;
+                logs.splice(0, count);
+            }
+        }
         #end
     }
 
-    function dispatch(req:Dynamic):Dynamic {
-        var id:Int = req.id != null ? req.id : 0;
-        var method:String = req.method != null ? req.method : "";
+    function dispatch(req:Dynamic):{ resp:Dynamic, drainLogs:Int } {
+        var id:Float = req.id != null ? req.id : 0;
+        var method:String = req.method != null ? Std.string(req.method) : "";
         var params:Dynamic = req.params != null ? req.params : {};
 
         if (method == "handshake") {
             return {
-                id: id,
-                result: {
-                    title: title,
-                    capabilities: {
-                        lifecycle: "sdk", scene: "sdk", ui: "sdk",
-                        input: "core_default", renderer: "core_default",
-                        clock: "sdk", telemetry: "sdk", single_step: true
+                drainLogs: 0,
+                resp: {
+                    id: id,
+                    result: {
+                        title: title,
+                        capabilities: {
+                            lifecycle: "sdk", scene: "sdk", ui: "sdk",
+                            input: "core_default", renderer: onCaptureFrame != null ? "sdk" : "core_default",
+                            clock: "sdk", telemetry: "sdk", invoke: true, single_step: true
+                        }
                     }
                 }
             };
         }
         if (method == "snapshot") {
-            var drained = logs.copy();
-            logs = [];
+            var snapLogs = logs.copy();
             return {
-                id: id,
-                result: {
-                    scene: scene,
-                    clock: { tick: tick, sim_time_secs: simTimeSecs, paused: paused, time_scale: timeScale },
-                    perf: { fps: fps, frame_time_ms: frameTimeMs },
-                    entities: entities,
-                    ui: uiNodes,
-                    logs: drained
+                drainLogs: snapLogs.length,
+                resp: {
+                    id: id,
+                    result: {
+                        scene: scene,
+                        clock: { tick: tick, sim_time_secs: simTimeSecs, paused: paused, time_scale: timeScale },
+                        perf: { fps: fps, frame_time_ms: frameTimeMs },
+                        entities: entities,
+                        ui: uiNodes,
+                        logs: snapLogs
+                    }
                 }
             };
         }
@@ -159,28 +280,77 @@ class FarsiteGameSdk {
             if (opName == "pause") paused = true;
             else if (opName == "resume") paused = false;
             else if (opName == "step") {
-                var frames:Int = params.op.frames != null ? params.op.frames : 1;
+                var rawF:Float = params.op.frames != null ? params.op.frames : 1;
+                var frames:Int = (Math.isFinite(rawF) && rawF >= 1) ? Std.int(rawF) : 1;
                 pendingSteps += frames;
                 tick += frames;
             } else if (opName == "time_scale" && params.op.scale != null) {
-                timeScale = params.op.scale;
+                var sc:Float = params.op.scale;
+                if (Math.isFinite(sc)) timeScale = sc;
             }
             return {
-                id: id,
-                result: { tick: tick, sim_time_secs: simTimeSecs, paused: paused, time_scale: timeScale }
+                drainLogs: 0,
+                resp: {
+                    id: id,
+                    result: { tick: tick, sim_time_secs: simTimeSecs, paused: paused, time_scale: timeScale }
+                }
             };
         }
-        if (method == "ui_action" && onUiAction != null) {
-            onUiAction(params.id, params.op);
-        } else if (method == "set_prop" && onSetProp != null) {
-            onSetProp(params.id, params.key, params.value);
+        if (method == "get_props") {
+            var eid:Float = params.id != null ? params.id : 0;
+            for (e in entities) {
+                if (e.id == eid) return { drainLogs: 0, resp: { id: id, result: e.properties != null ? e.properties : {} } };
+            }
+            return { drainLogs: 0, resp: { id: id, result: {} } };
         }
-        return { id: id, result: { ok: true } };
+        if (method == "ui_action") {
+            var uid:Float = params.id != null ? params.id : 0;
+            if (params.op != null && params.op.op == "set_value" && params.op.value != null) {
+                for (u in uiNodes) {
+                    if (u.id == uid) { u.value = params.op.value; break; }
+                }
+            }
+            if (onUiAction != null) onUiAction(uid, params.op);
+            return { drainLogs: 0, resp: { id: id, result: { ok: true } } };
+        }
+        if (method == "set_prop") {
+            var eid:Float = params.id != null ? params.id : 0;
+            var key:String = params.key != null ? Std.string(params.key) : "";
+            for (e in entities) {
+                if (e.id == eid && e.properties != null) {
+                    Reflect.setField(e.properties, key, params.value);
+                    break;
+                }
+            }
+            if (onSetProp != null) onSetProp(eid, key, params.value);
+            return { drainLogs: 0, resp: { id: id, result: { ok: true } } };
+        }
+        if (method == "invoke") {
+            var tgt:String = params.target != null ? Std.string(params.target) : "";
+            var mth:String = params.method != null ? Std.string(params.method) : "";
+            var args:Array<Dynamic> = params.args != null ? params.args : [];
+            var res:Dynamic = onInvoke != null ? onInvoke(tgt, mth, args) : { invoked: mth, target: tgt, args: args };
+            return { drainLogs: 0, resp: { id: id, result: res } };
+        }
+        if (method == "raycast") {
+            var rx:Float = (params.x != null && Math.isFinite(params.x)) ? params.x : 0.0;
+            var ry:Float = (params.y != null && Math.isFinite(params.y)) ? params.y : 0.0;
+            var hits:Array<Dynamic> = onRaycast != null ? onRaycast(rx, ry) : [];
+            return { drainLogs: 0, resp: { id: id, result: hits } };
+        }
+        if (method == "capture_frame") {
+            if (onCaptureFrame != null) {
+                var payload = onCaptureFrame();
+                if (payload != null) return { drainLogs: 0, resp: { id: id, result: payload } };
+            }
+            return { drainLogs: 0, resp: { id: id, error: { code: -32000, message: "capture_frame unsupported" } } };
+        }
+        return { drainLogs: 0, resp: { id: id, error: { code: -32601, message: "method not found" } } };
     }
 
     public function close():Void {
         #if sys
-        if (client != null) { client.close(); client = null; }
+        dropClient();
         if (server != null) { server.close(); server = null; }
         #end
     }

@@ -11,7 +11,16 @@ pub enum CliEngine {
     Unreal,
     Unity,
     Sdk,
+    #[value(alias = "plugin")]
     External,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliDiffMode {
+    #[value(name = "3d")]
+    Perceptual3d,
+    #[value(name = "ui")]
+    CrispUi,
 }
 
 impl From<CliEngine> for GameEngineKind {
@@ -142,8 +151,10 @@ pub enum GameCommand {
     Targets,
     Launch {
         target: String,
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
         accessibility: bool,
+        #[arg(long)]
+        no_accessibility: bool,
         #[arg(last = true)]
         args: Vec<String>,
     },
@@ -162,7 +173,7 @@ pub enum GameCommand {
         ui: bool,
         #[arg(long)]
         world: bool,
-        #[arg(long)]
+        #[arg(long, alias = "type")]
         kind: Option<String>,
         #[arg(long)]
         near: Option<String>,
@@ -192,6 +203,10 @@ pub enum GameCommand {
         op: UiSubcommand,
     },
     Input {
+        #[arg(long, global = true)]
+        filmstrip: bool,
+        #[arg(long, global = true, value_delimiter = ',')]
+        watch: Vec<String>,
         #[command(subcommand)]
         op: InputSubcommand,
     },
@@ -206,6 +221,8 @@ pub enum GameCommand {
         ui_text: Option<String>,
         #[arg(long)]
         entity: Option<String>,
+        #[arg(long = "prop")]
+        props: Vec<String>,
         #[arg(long)]
         error: bool,
         #[arg(long)]
@@ -235,6 +252,8 @@ pub enum GameCommand {
     Shot {
         #[arg(long)]
         annotate: bool,
+        #[arg(long = "ref")]
+        target: Option<String>,
         #[arg(long, default_value = "png")]
         format: CliShotFormat,
         #[arg(long)]
@@ -243,7 +262,9 @@ pub enum GameCommand {
         base64: bool,
     },
     Buffers {
-        kinds: Vec<CliBufferKind>,
+        #[arg(long)]
+        list: bool,
+        kinds: Vec<String>,
     },
     DebugDraw {
         mode: CliDebugDraw,
@@ -252,7 +273,11 @@ pub enum GameCommand {
         #[arg(long, default_value_t = 500)]
         duration_ms: u64,
         #[arg(long)]
+        duration: Option<String>,
+        #[arg(long)]
         frames: Option<u32>,
+        #[arg(long)]
+        roi: Option<String>,
         #[arg(long)]
         target: Option<String>,
         #[arg(long)]
@@ -262,6 +287,8 @@ pub enum GameCommand {
         baseline: String,
         #[arg(long)]
         crisp_ui: bool,
+        #[arg(long)]
+        mode: Option<CliDiffMode>,
         #[arg(long, default_value_t = 0.02)]
         threshold: f64,
         #[arg(long)]
@@ -310,6 +337,11 @@ pub enum InputSubcommand {
         #[arg(long)]
         for_ms: Option<u64>,
     },
+    Hold {
+        key: String,
+        #[arg(long, default_value_t = 500)]
+        for_ms: u64,
+    },
     Chord {
         keys: Vec<String>,
         #[arg(long)]
@@ -336,6 +368,19 @@ pub enum InputSubcommand {
         #[arg(long)]
         for_ms: Option<u64>,
     },
+    Record {
+        #[command(subcommand)]
+        op: InputRecordSubcommand,
+    },
+    Replay {
+        file: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InputRecordSubcommand {
+    Start,
+    Stop { out: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -372,6 +417,15 @@ pub enum AssertSubcommand {
     },
     Vram {
         max_mb: f32,
+    },
+    DiffShot {
+        baseline: String,
+        #[arg(long)]
+        crisp_ui: bool,
+        #[arg(long)]
+        mode: Option<CliDiffMode>,
+        #[arg(long, default_value_t = 0.02)]
+        threshold: f64,
     },
 }
 

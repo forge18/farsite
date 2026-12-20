@@ -146,6 +146,7 @@ async fn external_plugin_and_degraded_non_a11y_mode_preserve_cli_parity() {
         accessibility: None,
         os_input: None,
         compositor: Some(Arc::new(StubComp)),
+        telemetry: None,
     };
     let state = Arc::new(GameDaemonState::with_registry(providers, registry));
     let _server = GameDaemonServer::start(&sock, state).await.unwrap();

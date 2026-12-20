@@ -79,21 +79,68 @@ fn run_batch<T: GameDaemonTransport>(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let tokens = split_batch_line(trimmed, last_ref.as_deref())?;
-        let mut argv = vec!["farsite-game".to_string()];
-        if let Some(ref s) = cli.session {
-            argv.push("--session".into());
-            argv.push(s.clone());
-        }
-        argv.extend(tokens);
-        let step_cli = GameCli::try_parse_from(&argv)
-            .map_err(|e| CliError::Usage(format!("batch step '{trimmed}': {e}")))?;
-        let req = cli_to_request(&step_cli)?;
+        let req = if trimmed.starts_with('{') {
+            let mut val: serde_json::Value = serde_json::from_str(trimmed)
+                .map_err(|e| CliError::Usage(format!("batch JSONL step '{trimmed}': {e}")))?;
+            substitute_json_last_ref(&mut val, last_ref.as_deref())?;
+            let mut req: farsite_game_proto::GameIpcRequest =
+                if let Ok(full) = serde_json::from_value(val.clone()) {
+                    full
+                } else {
+                    let command: farsite_game_proto::GameIpcCommand = serde_json::from_value(val)
+                        .map_err(|e| CliError::Usage(format!("batch JSONL step '{trimmed}': {e}")))?;
+                    farsite_game_proto::GameIpcRequest {
+                        options: farsite_game_proto::GameRequestOptions::default(),
+                        command,
+                    }
+                };
+            if req.options.session.is_none() {
+                req.options.session = cli.session.clone();
+            }
+            if req.options.engine.is_none() {
+                req.options.engine = cli.engine.map(Into::into);
+            }
+            if req.options.timeout_ms.is_none() {
+                req.options.timeout_ms = cli.timeout_ms;
+            }
+            req
+        } else {
+            let tokens = split_batch_line(trimmed, last_ref.as_deref())?;
+            let mut argv = vec!["farsite-game".to_string()];
+            if let Some(ref s) = cli.session {
+                argv.push("--session".into());
+                argv.push(s.clone());
+            }
+            if let Some(eng) = cli.engine {
+                let eng_str = match eng {
+                    commands::CliEngine::Auto => "auto",
+                    commands::CliEngine::Godot => "godot",
+                    commands::CliEngine::Unreal => "unreal",
+                    commands::CliEngine::Unity => "unity",
+                    commands::CliEngine::Sdk => "sdk",
+                    commands::CliEngine::External => "external",
+                };
+                argv.push("--engine".into());
+                argv.push(eng_str.into());
+            }
+            if let Some(t) = cli.timeout_ms {
+                argv.push("--timeout-ms".into());
+                argv.push(t.to_string());
+            }
+            argv.extend(tokens);
+            let step_cli = GameCli::try_parse_from(&argv)
+                .map_err(|e| CliError::Usage(format!("batch step '{trimmed}': {e}")))?;
+            cli_to_request(&step_cli)?
+        };
+        let is_find = matches!(req.command, farsite_game_proto::GameIpcCommand::Find(_));
         let resp = transport.send(&req)?;
         if let Some(found_ref) = extract_first_ref(&resp) {
             last_ref = Some(found_ref);
+        } else if is_find {
+            last_ref = None;
         }
         let failed = response_failed(&resp);
+        let step_exit = exit_code_for_response(&resp);
         steps_out.push(serde_json::to_value(&resp).unwrap_or_default());
         if failed {
             let summary = GameIpcResponse::Json {
@@ -101,7 +148,7 @@ fn run_batch<T: GameDaemonTransport>(
             };
             return Ok(CliOutcome {
                 output: format_response(&summary, cli.json, &cli.fields),
-                exit_code: 1,
+                exit_code: if step_exit != 0 { step_exit } else { 1 },
             });
         }
     }
@@ -143,6 +190,34 @@ fn split_batch_line(line: &str, last_ref: Option<&str>) -> Result<Vec<String>, C
         }
     }
     Ok(tokens)
+}
+
+fn substitute_json_last_ref(
+    val: &mut serde_json::Value,
+    last_ref: Option<&str>,
+) -> Result<(), CliError> {
+    match val {
+        serde_json::Value::String(s) if s == "$last_ref" => {
+            let r = last_ref.ok_or_else(|| {
+                CliError::Usage("batch step referenced $last_ref before any ref was produced".into())
+            })?;
+            *s = r.to_string();
+            Ok(())
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                substitute_json_last_ref(item, last_ref)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                substitute_json_last_ref(v, last_ref)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

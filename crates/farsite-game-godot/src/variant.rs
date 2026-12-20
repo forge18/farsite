@@ -287,11 +287,23 @@ pub fn encode_variant(v: &GodotVariant, out: &mut Vec<u8>) {
         }
         GodotVariant::Transform3D(t) => {
             out.extend_from_slice(&TYPE_TRANSFORM3D.to_le_bytes());
+            let q = t.rotation;
+            let (xx, yy, zz) = (q.x * q.x, q.y * q.y, q.z * q.z);
+            let (xy, xz, yz) = (q.x * q.y, q.x * q.z, q.y * q.z);
+            let (wx, wy, wz) = (q.w * q.x, q.w * q.y, q.w * q.z);
             let floats = [
-                t.scale.x, 0.0, 0.0,
-                0.0, t.scale.y, 0.0,
-                0.0, 0.0, t.scale.z,
-                t.position.x, t.position.y, t.position.z,
+                (1.0 - 2.0 * (yy + zz)) * t.scale.x,
+                (2.0 * (xy - wz)) * t.scale.y,
+                (2.0 * (xz + wy)) * t.scale.z,
+                (2.0 * (xy + wz)) * t.scale.x,
+                (1.0 - 2.0 * (xx + zz)) * t.scale.y,
+                (2.0 * (yz - wx)) * t.scale.z,
+                (2.0 * (xz - wy)) * t.scale.x,
+                (2.0 * (yz + wx)) * t.scale.y,
+                (1.0 - 2.0 * (xx + yy)) * t.scale.z,
+                t.position.x,
+                t.position.y,
+                t.position.z,
             ];
             for f in floats {
                 out.extend_from_slice(&f.to_le_bytes());
@@ -308,7 +320,8 @@ pub fn encode_variant(v: &GodotVariant, out: &mut Vec<u8>) {
             out.extend_from_slice(&id.to_le_bytes());
         }
         GodotVariant::ObjectId(id) => {
-            out.extend_from_slice(&TYPE_OBJECT_ID.to_le_bytes());
+            let header = TYPE_OBJECT_ID | HEADER_DATA_FLAG_64;
+            out.extend_from_slice(&header.to_le_bytes());
             out.extend_from_slice(&id.to_le_bytes());
         }
         GodotVariant::Dictionary(pairs) => {
@@ -364,6 +377,10 @@ struct Cursor<'a> {
 impl<'a> Cursor<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], VariantError> {
@@ -470,9 +487,24 @@ fn decode_inner(c: &mut Cursor<'_>, depth: usize) -> Result<GodotVariant, Varian
             let sx = (m[0] * m[0] + m[3] * m[3] + m[6] * m[6]).sqrt();
             let sy = (m[1] * m[1] + m[4] * m[4] + m[7] * m[7]).sqrt();
             let sz = (m[2] * m[2] + m[5] * m[5] + m[8] * m[8]).sqrt();
+            let (isx, isy, isz) = (
+                if sx > 1e-6 { 1.0 / sx } else { 0.0 },
+                if sy > 1e-6 { 1.0 / sy } else { 0.0 },
+                if sz > 1e-6 { 1.0 / sz } else { 0.0 },
+            );
+            let r00 = m[0] * isx;
+            let r01 = m[1] * isy;
+            let r02 = m[2] * isz;
+            let r10 = m[3] * isx;
+            let r11 = m[4] * isy;
+            let r12 = m[5] * isz;
+            let r20 = m[6] * isx;
+            let r21 = m[7] * isy;
+            let r22 = m[8] * isz;
+            let rotation = basis_to_quat(r00, r01, r02, r10, r11, r12, r20, r21, r22);
             Ok(GodotVariant::Transform3D(Transform3D {
                 position: Vec3 { x: m[9], y: m[10], z: m[11] },
-                rotation: Quat::default(),
+                rotation,
                 scale: Vec3 { x: sx, y: sy, z: sz },
             }))
         }
@@ -480,12 +512,40 @@ fn decode_inner(c: &mut Cursor<'_>, depth: usize) -> Result<GodotVariant, Varian
         TYPE_COLOR => Ok(GodotVariant::Color(c.read_f32()?, c.read_f32()?, c.read_f32()?, c.read_f32()?)),
         TYPE_NODE_PATH => decode_node_path(c),
         TYPE_RID => Ok(GodotVariant::Rid(c.read_u64()?)),
-        TYPE_OBJECT_ID => Ok(GodotVariant::ObjectId(c.read_u64()?)),
+        TYPE_OBJECT_ID => {
+            // In Godot 4 `core/io/marshalls.cpp`, tag 24 is `Variant::OBJECT`.
+            // When `HEADER_DATA_FLAG_OBJECT_AS_ID` (bit 16) is set (or no serialized class follows),
+            // it encodes an 8-byte `ObjectID`. Otherwise it encodes `[String class][u32 prop_count][(String, Variant)*]`.
+            let as_id = (header & (1 << 16)) != 0;
+            if as_id || c.remaining() == 8 {
+                Ok(GodotVariant::ObjectId(c.read_u64()?))
+            } else {
+                let class_name = String::from_utf8(c.read_padded_bytes()?)?;
+                let prop_count = (c.read_u32()? as usize).min(c.remaining() / 8);
+                for _ in 0..prop_count {
+                    let _ = c.read_padded_bytes()?;
+                    let _ = decode_inner(c, depth + 1)?;
+                }
+                Ok(GodotVariant::Opaque {
+                    type_name: "Object",
+                    summary: json!({ "class": class_name, "properties": prop_count }),
+                })
+            }
+        }
         TYPE_CALLABLE => Ok(GodotVariant::Opaque { type_name: "Callable", summary: Value::Null }),
-        TYPE_SIGNAL => Ok(GodotVariant::Opaque { type_name: "Signal", summary: Value::Null }),
+        TYPE_SIGNAL => {
+            // Godot 4 `marshalls.cpp`: `Variant::SIGNAL` encodes `[String name][u64 object_id]`.
+            let name = String::from_utf8(c.read_padded_bytes()?)?;
+            let object_id = c.read_u64()?;
+            Ok(GodotVariant::Opaque {
+                type_name: "Signal",
+                summary: json!({ "name": name, "object_id": object_id }),
+            })
+        }
         TYPE_DICTIONARY => {
             let count = (c.read_u32()? & 0x7fff_ffff) as usize;
-            let mut pairs = Vec::with_capacity(count);
+            let cap = count.min(c.remaining() / 8);
+            let mut pairs = Vec::with_capacity(cap);
             for _ in 0..count {
                 pairs.push((decode_inner(c, depth + 1)?, decode_inner(c, depth + 1)?));
             }
@@ -493,7 +553,8 @@ fn decode_inner(c: &mut Cursor<'_>, depth: usize) -> Result<GodotVariant, Varian
         }
         TYPE_ARRAY => {
             let count = (c.read_u32()? & 0x7fff_ffff) as usize;
-            let mut items = Vec::with_capacity(count);
+            let cap = count.min(c.remaining() / 4);
+            let mut items = Vec::with_capacity(cap);
             for _ in 0..count {
                 items.push(decode_inner(c, depth + 1)?);
             }
@@ -506,7 +567,8 @@ fn decode_inner(c: &mut Cursor<'_>, depth: usize) -> Result<GodotVariant, Varian
         TYPE_PACKED_FLOAT64_ARRAY => skip_packed(c, 8, "PackedFloat64Array"),
         TYPE_PACKED_STRING_ARRAY => {
             let count = c.read_u32()? as usize;
-            let mut out = Vec::with_capacity(count);
+            let cap = count.min(c.remaining() / 4);
+            let mut out = Vec::with_capacity(cap);
             for _ in 0..count {
                 out.push(GodotVariant::String(String::from_utf8(c.read_padded_bytes()?)?));
             }
@@ -520,17 +582,39 @@ fn decode_inner(c: &mut Cursor<'_>, depth: usize) -> Result<GodotVariant, Varian
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn basis_to_quat(
+    r00: f32, r01: f32, r02: f32,
+    r10: f32, r11: f32, r12: f32,
+    r20: f32, r21: f32, r22: f32,
+) -> Quat {
+    let trace = r00 + r11 + r22;
+    if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        Quat { x: (r21 - r12) / s, y: (r02 - r20) / s, z: (r10 - r01) / s, w: 0.25 * s }
+    } else if r00 > r11 && r00 > r22 {
+        let s = (1.0 + r00 - r11 - r22).max(1e-6).sqrt() * 2.0;
+        Quat { x: 0.25 * s, y: (r01 + r10) / s, z: (r02 + r20) / s, w: (r21 - r12) / s }
+    } else if r11 > r22 {
+        let s = (1.0 + r11 - r00 - r22).max(1e-6).sqrt() * 2.0;
+        Quat { x: (r01 + r10) / s, y: 0.25 * s, z: (r12 + r21) / s, w: (r02 - r20) / s }
+    } else {
+        let s = (1.0 + r22 - r00 - r11).max(1e-6).sqrt() * 2.0;
+        Quat { x: (r02 + r20) / s, y: (r12 + r21) / s, z: 0.25 * s, w: (r10 - r01) / s }
+    }
+}
+
 fn decode_node_path(c: &mut Cursor<'_>) -> Result<GodotVariant, VariantError> {
     let raw_name_count = c.read_u32()?;
     let new_fmt = (raw_name_count & 0x8000_0000) != 0;
     let name_count = (raw_name_count & 0x7fff_ffff) as usize;
     let subname_count = c.read_u32()? as usize;
     let flags = c.read_u32()?;
-    let mut parts = Vec::with_capacity(name_count);
+    let mut parts = Vec::with_capacity(name_count.min(c.remaining() / 4));
     for _ in 0..name_count {
         parts.push(String::from_utf8(c.read_padded_bytes()?)?);
     }
-    let mut subs = Vec::with_capacity(subname_count);
+    let mut subs = Vec::with_capacity(subname_count.min(c.remaining() / 4));
     for _ in 0..subname_count {
         subs.push(String::from_utf8(c.read_padded_bytes()?)?);
     }

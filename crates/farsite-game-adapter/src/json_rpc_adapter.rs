@@ -4,14 +4,14 @@
 
 use crate::rpc::JsonRpcClient;
 use crate::{
-    AdapterDispatch, AdapterFuture, AdapterResult, EngineAdapter, EntityIdTable,
+    AdapterDispatch, AdapterFuture, AdapterResult, BufferCapture, EngineAdapter, EntityIdTable,
     ExternalPluginManifest, FrameCapture, LogRingBuffer, RaycastHit,
 };
 use farsite_core::image_ops::decode_image_to_frame;
 use farsite_game_proto::{
-    CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState, DiagnosticCode, EntityRef,
-    GameDiagnostic, GameEngineKind, InputEvent, LaunchConfig, LogEntry, LogLevel, PerfMetrics,
-    PluginFramePayload, TargetInfo, UiActionOp, UiNode, WorldEntity,
+    BufferKind, CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState, DebugDrawMode,
+    DiagnosticCode, EntityRef, GameDiagnostic, GameEngineKind, InputEvent, LaunchConfig, LogEntry,
+    LogLevel, PerfMetrics, PluginFramePayload, TargetInfo, UiActionOp, UiNode, WorldEntity,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -163,8 +163,10 @@ impl JsonRpcEngineAdapter {
                     self.logs.push_entry(entry);
                 } else if let Some(msg) = item.get("message").and_then(Value::as_str) {
                     let lvl = match item.get("level").and_then(Value::as_str).unwrap_or("info") {
-                        "error" => LogLevel::Error,
-                        "warn" => LogLevel::Warn,
+                        "error" | "fatal" => LogLevel::Error,
+                        "warn" | "warning" => LogLevel::Warn,
+                        "debug" => LogLevel::Debug,
+                        "trace" => LogLevel::Trace,
                         _ => LogLevel::Info,
                     };
                     self.logs.push(lvl, "sdk", msg, None);
@@ -243,14 +245,15 @@ impl EngineAdapter for JsonRpcEngineAdapter {
         Box::pin(async move {
             let stripped = raw.strip_prefix("plugin://").unwrap_or(&raw);
             let client = if let Some(cmd_line) = stripped.strip_prefix("stdio://") {
-                let mut parts = cmd_line.split_whitespace();
-                let cmd = parts.next().ok_or_else(|| GameDiagnostic {
-                    code: DiagnosticCode::InvalidQuery,
-                    message: "empty stdio:// plugin command".into(),
-                    target: None,
-                })?;
-                let args: Vec<String> = parts.map(str::to_string).collect();
-                JsonRpcClient::spawn_stdio(cmd, &args)?
+                let parts = split_quoted_args(cmd_line)?;
+                let Some((cmd, args)) = parts.split_first() else {
+                    return Err(GameDiagnostic {
+                        code: DiagnosticCode::InvalidQuery,
+                        message: "empty stdio:// plugin command".into(),
+                        target: None,
+                    });
+                };
+                JsonRpcClient::spawn_stdio(cmd, args)?
             } else if Path::new(stripped).extension().and_then(|e| e.to_str()) == Some("json")
                 && Path::new(stripped).is_file()
             {
@@ -355,6 +358,44 @@ impl EngineAdapter for JsonRpcEngineAdapter {
         })
     }
 
+    fn watch_props(
+        &mut self,
+        entity_ids: &[u64],
+    ) -> AdapterFuture<'_, AdapterResult<BTreeMap<u64, BTreeMap<String, Value>>>> {
+        let ids = entity_ids.to_vec();
+        Box::pin(async move {
+            let mut out = BTreeMap::new();
+            let mut seen = std::collections::HashSet::new();
+            for id in ids {
+                if !seen.insert(id) {
+                    continue;
+                }
+                match self.require_client()?.call("get_props", json!({ "id": id })).await {
+                    Ok(val) => {
+                        if let Ok(props) = serde_json::from_value::<BTreeMap<String, Value>>(val) {
+                            if let Some(e) = self.entities.iter_mut().find(|e| e.id == id) {
+                                for (k, v) in &props {
+                                    e.properties.insert(k.clone(), v.clone());
+                                }
+                            }
+                            out.insert(id, props);
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.code,
+                            DiagnosticCode::Detached | DiagnosticCode::TransportError
+                        ) =>
+                    {
+                        return Err(e);
+                    }
+                    Err(_) => {}
+                }
+            }
+            Ok(AdapterDispatch::Handled(out))
+        })
+    }
+
     fn invoke(
         &mut self,
         target: &str,
@@ -441,22 +482,11 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                     height,
                     byte_len,
                 } => {
-                    let bytes = std::fs::read(&name).map_err(|e| GameDiagnostic {
-                        code: DiagnosticCode::EngineError,
-                        message: format!("read shared-memory frame {name}: {e}"),
-                        target: None,
-                    })?;
-                    if bytes.len() < byte_len {
-                        return Err(GameDiagnostic {
-                            code: DiagnosticCode::EngineError,
-                            message: format!("truncated shm frame: {} < {byte_len}", bytes.len()),
-                            target: None,
-                        });
-                    }
+                    let bytes = read_shm_or_file(&name, width, height, byte_len)?;
                     Ok(AdapterDispatch::Handled(FrameCapture::Rgba {
                         width,
                         height,
-                        bytes: bytes[..byte_len].to_vec(),
+                        bytes,
                     }))
                 }
                 PluginFramePayload::FilePath { path, .. } => {
@@ -478,6 +508,101 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                 }
                 other => Ok(AdapterDispatch::Handled(FrameCapture::External(other))),
             }
+        })
+    }
+
+    fn capture_buffers(
+        &mut self,
+        kinds: &[BufferKind],
+    ) -> AdapterFuture<'_, AdapterResult<Vec<BufferCapture>>> {
+        let deep = self.caps.deep_buffers;
+        let kinds = kinds.to_vec();
+        Box::pin(async move {
+            if !deep {
+                return Ok(AdapterDispatch::Unsupported(
+                    "deep_buffers not advertised by plugin/SDK capabilities".into(),
+                ));
+            }
+            let val = self
+                .require_client()?
+                .call("capture_buffers", json!({ "kinds": kinds }))
+                .await?;
+            let mut out = Vec::new();
+            if let Some(items) = val.get("buffers").and_then(Value::as_array) {
+                for item in items {
+                    let kind_val = item.get("kind").cloned().ok_or_else(|| GameDiagnostic {
+                        code: DiagnosticCode::EngineError,
+                        message: "buffer entry missing required 'kind' field".into(),
+                        target: None,
+                    })?;
+                    let kind: BufferKind = serde_json::from_value(kind_val).map_err(|e| {
+                        GameDiagnostic {
+                            code: DiagnosticCode::EngineError,
+                            message: format!("invalid buffer kind in capture_buffers: {e}"),
+                            target: None,
+                        }
+                    })?;
+                    let frame_val = item.get("frame").ok_or_else(|| GameDiagnostic {
+                        code: DiagnosticCode::EngineError,
+                        message: "buffer entry missing required 'frame' field".into(),
+                        target: None,
+                    })?;
+                    let payload: PluginFramePayload =
+                        serde_json::from_value(frame_val.clone()).map_err(|e| GameDiagnostic {
+                            code: DiagnosticCode::EngineError,
+                            message: format!("invalid buffer frame payload: {e}"),
+                            target: None,
+                        })?;
+                    let frame = match payload {
+                        PluginFramePayload::FilePath { path, .. } => {
+                            let raw = std::fs::read(&path).map_err(|e| GameDiagnostic {
+                                code: DiagnosticCode::EngineError,
+                                message: format!("read buffer file {path}: {e}"),
+                                target: None,
+                            })?;
+                            let decoded = decode_image_to_frame(&raw).map_err(|e| GameDiagnostic {
+                                code: DiagnosticCode::EngineError,
+                                message: e.to_string(),
+                                target: None,
+                            })?;
+                            FrameCapture::Rgba {
+                                width: decoded.width,
+                                height: decoded.height,
+                                bytes: decoded.rgba,
+                            }
+                        }
+                        PluginFramePayload::SharedMemory {
+                            name,
+                            width,
+                            height,
+                            byte_len,
+                        } => {
+                            let bytes = read_shm_or_file(&name, width, height, byte_len)?;
+                            FrameCapture::Rgba {
+                                width,
+                                height,
+                                bytes,
+                            }
+                        }
+                        other => FrameCapture::External(other),
+                    };
+                    out.push(BufferCapture { kind, frame });
+                }
+            }
+            Ok(AdapterDispatch::Handled(out))
+        })
+    }
+
+    fn set_debug_draw(
+        &mut self,
+        mode: DebugDrawMode,
+    ) -> AdapterFuture<'_, AdapterResult<()>> {
+        Box::pin(async move {
+            let _ = self
+                .require_client()?
+                .call("set_debug_draw", json!({ "mode": mode }))
+                .await?;
+            Ok(AdapterDispatch::Handled(()))
         })
     }
 
@@ -509,4 +634,209 @@ impl EngineAdapter for JsonRpcEngineAdapter {
         let p = self.perf.clone();
         Box::pin(async move { Ok(AdapterDispatch::Handled(p)) })
     }
+}
+
+/// Shell-style argument splitter supporting `'...'`, `"..."`, and `\` escapes for `stdio://` targets.
+fn split_quoted_args(input: &str) -> Result<Vec<String>, GameDiagnostic> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_token = false;
+
+    for ch in input.chars() {
+        if escaped {
+            if in_double && !matches!(ch, '"' | '\\' | '$' | '`') {
+                // Keep literal backslash inside double quotes (e.g. Windows paths).
+                cur.push('\\');
+            }
+            cur.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => escaped = true,
+                _ => cur.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escaped = true;
+                has_token = true;
+            }
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            c if c.is_whitespace() => {
+                if has_token {
+                    out.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            _ => {
+                cur.push(ch);
+                has_token = true;
+            }
+        }
+    }
+    if in_single || in_double || escaped {
+        return Err(GameDiagnostic {
+            code: DiagnosticCode::InvalidQuery,
+            message: format!("unterminated quote or escape in stdio:// command '{input}'"),
+            target: None,
+        });
+    }
+    if has_token {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+const MAX_SHM_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
+/// Read an RGBA frame from a file path or POSIX `shm_open` shared-memory object, validating exact dimensions.
+fn read_shm_or_file(
+    name: &str,
+    width: u32,
+    height: u32,
+    byte_len: usize,
+) -> Result<Vec<u8>, GameDiagnostic> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| GameDiagnostic {
+            code: DiagnosticCode::EngineError,
+            message: format!("invalid shared-memory frame dimensions {width}x{height}"),
+            target: None,
+        })?;
+    if expected == 0 || expected > MAX_SHM_FRAME_BYTES || byte_len < expected {
+        return Err(GameDiagnostic {
+            code: DiagnosticCode::EngineError,
+            message: format!(
+                "invalid shm byte_len {byte_len} for {width}x{height} RGBA (need {expected})"
+            ),
+            target: None,
+        });
+    }
+
+    let file_res = (|| -> Result<Vec<u8>, std::io::Error> {
+        use std::io::Read as _;
+        let file = std::fs::File::open(name)?;
+        let meta = file.metadata()?;
+        if (meta.len() as usize) < expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("file size {} < {expected}", meta.len()),
+            ));
+        }
+        let mut buf = vec![0u8; expected];
+        let mut limited = file.take(expected as u64);
+        limited.read_exact(&mut buf)?;
+        Ok(buf)
+    })();
+
+    let bytes = match file_res {
+        Ok(b) => b,
+        Err(file_err) => {
+            #[cfg(unix)]
+            {
+                read_posix_shm(name, expected).map_err(|shm_err| GameDiagnostic {
+                    code: DiagnosticCode::EngineError,
+                    message: format!(
+                        "read shared-memory frame {name}: file={file_err}; shm_open={shm_err}"
+                    ),
+                    target: None,
+                })?
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(GameDiagnostic {
+                    code: DiagnosticCode::EngineError,
+                    message: format!("read shared-memory frame {name}: {file_err}"),
+                    target: None,
+                });
+            }
+        }
+    };
+
+    if bytes.len() < expected {
+        return Err(GameDiagnostic {
+            code: DiagnosticCode::EngineError,
+            message: format!("truncated shm frame {name}: {} < {expected}", bytes.len()),
+            target: None,
+        });
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn read_posix_shm(name: &str, needed: usize) -> Result<Vec<u8>, String> {
+    use std::ffi::{CString, c_void};
+    use std::os::fd::FromRawFd;
+
+    const PROT_READ: i32 = 1;
+    const MAP_SHARED: i32 = 1;
+    const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+
+    unsafe extern "C" {
+        fn shm_open(name: *const std::ffi::c_char, oflag: i32, ...) -> i32;
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, length: usize) -> i32;
+    }
+
+    let shm_name = if name.starts_with('/') {
+        name.to_string()
+    } else {
+        format!("/{name}")
+    };
+    let c_name = CString::new(shm_name).map_err(|_| "shm name contains NUL".to_string())?;
+    // SAFETY: Variadic POSIX `shm_open` with `O_RDONLY = 0` and mode `0u32`.
+    let fd = unsafe { shm_open(c_name.as_ptr(), 0, 0u32) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: `fd` is an owned descriptor returned by `shm_open`; `File` closes it on drop
+    // and provides portable `fstat` metadata across macOS and Linux.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().map_err(|e| format!("fstat shm: {e}"))?;
+    if (meta.len() as usize) < needed {
+        return Err(format!("truncated POSIX shm object: {} < {needed}", meta.len()));
+    }
+    // SAFETY: `needed <= meta.len()`, mapping read-only shared view of `fd`.
+    let ptr = unsafe { mmap(std::ptr::null_mut(), needed, PROT_READ, MAP_SHARED, fd, 0) };
+    if ptr.is_null() || ptr == MAP_FAILED {
+        return Err(format!("mmap shm failed: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `ptr` is valid for `needed` readable bytes until `munmap`.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), needed).to_vec() };
+    unsafe {
+        munmap(ptr, needed);
+    }
+    Ok(bytes)
 }

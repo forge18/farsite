@@ -4,16 +4,18 @@
 //! at the top of the struct, performing one bookended `VM_SUSPEND` -> snapshot -> `VM_RESUME`
 //! round-trip inside `sync_snapshot()` while delegating live filmstrips and OS input to Core.
 
-use crate::client::{PlayerConnectionClient, SdbClient};
+use crate::client::{PlayerConnectionClient, SdbClient, SdbWireFormat, discover_unity_players_udp};
 use crate::dialect::{UnityDialect, UnityVersion};
+use crate::reflection::UnityNativeReflection;
+use farsite_core::image_ops::decode_image_to_frame;
 use farsite_game_adapter::{
     AdapterDispatch, AdapterFuture, AdapterResult, BufferCapture, EngineAdapter, EntityIdTable,
-    LogRingBuffer, RaycastHit,
+    FrameCapture, LogRingBuffer, RaycastHit,
 };
 use farsite_game_proto::{
-    BufferKind, CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState, DiagnosticCode,
-    EntityRef, GameDiagnostic, GameEngineKind, LaunchConfig, LogEntry, PerfMetrics, Rect,
-    TargetInfo, Transform3D, UiActionOp, UiNode, UiState, Vec3, WorldEntity,
+    BufferKind, CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState, DebugDrawMode,
+    DiagnosticCode, EntityRef, GameDiagnostic, GameEngineKind, InputEvent, LaunchConfig, LogEntry,
+    PerfMetrics, Rect, TargetInfo, Transform3D, UiActionOp, UiNode, UiState, Vec3, WorldEntity,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -23,6 +25,7 @@ use tokio::process::{Child, Command};
 /// Engine adapter for Unity 2022.3 LTS through Unity 6.x+ dev / Play Mode builds.
 pub struct UnityAdapter {
     sdb: Option<SdbClient>,
+    native_refl: UnityNativeReflection,
     player_conn: Option<PlayerConnectionClient>,
     child: Option<Child>,
     dialect: UnityDialect,
@@ -48,6 +51,7 @@ impl UnityAdapter {
     pub fn new() -> Self {
         Self {
             sdb: None,
+            native_refl: UnityNativeReflection::default(),
             player_conn: None,
             child: None,
             dialect: UnityDialect::default(),
@@ -264,6 +268,11 @@ impl EngineAdapter for UnityAdapter {
                     endpoint: Some(sdb.endpoint().to_string()),
                 });
             }
+            for udp_player in discover_unity_players_udp(std::time::Duration::from_millis(120)).await {
+                if !out.iter().any(|t| t.id == udp_player.id) {
+                    out.push(udp_player);
+                }
+            }
             if let Some(bin) = discover_unity_binary() {
                 out.push(TargetInfo {
                     id: bin.display().to_string(),
@@ -328,6 +337,7 @@ impl EngineAdapter for UnityAdapter {
                 format!("Unity {}", sdb.vm_version())
             };
             self.sdb = Some(sdb);
+            self.native_refl.clear();
 
             if let Some(p_addr) = player_part {
                 let pc = PlayerConnectionClient::connect(p_addr)
@@ -351,6 +361,7 @@ impl EngineAdapter for UnityAdapter {
     fn detach(&mut self) -> AdapterFuture<'_, Result<(), GameDiagnostic>> {
         Box::pin(async move {
             self.sdb = None;
+            self.native_refl.clear();
             self.player_conn = None;
             if let Some(mut child) = self.child.take() {
                 let _ = child.kill().await;
@@ -365,7 +376,27 @@ impl EngineAdapter for UnityAdapter {
             if let Some(ref mut pc) = self.player_conn {
                 pc.poll_telemetry(&mut self.logs, &mut self.perf).await;
             }
-            if let Some(ref sdb) = self.sdb {
+            let is_native = self
+                .sdb
+                .as_ref()
+                .is_some_and(|s| matches!(s.wire_format(), SdbWireFormat::NativeBinary { .. }));
+            if is_native {
+                if let Some(ref sdb) = self.sdb {
+                    let snap = self
+                        .native_refl
+                        .capture_snapshot(sdb, &mut self.ids)
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    if snap.scene_name != self.scene_name && !self.entities.is_empty() {
+                        self.scene_epoch += 1;
+                    }
+                    self.scene_name = snap.scene_name;
+                    self.clock.time_scale = snap.time_scale;
+                    self.clock.paused = snap.time_scale == 0.0;
+                    self.entities = snap.entities;
+                    self.camera = snap.camera;
+                }
+            } else if let Some(ref sdb) = self.sdb {
                 // Single serialized VM_SUSPEND -> snapshot -> VM_RESUME round-trip!
                 let snap = sdb
                     .invoke_suspended(
@@ -399,6 +430,11 @@ impl EngineAdapter for UnityAdapter {
     fn raycast(&mut self, x: f32, y: f32) -> AdapterFuture<'_, AdapterResult<Vec<RaycastHit>>> {
         Box::pin(async move {
             let sdb = self.require_sdb()?;
+            if matches!(sdb.wire_format(), SdbWireFormat::NativeBinary { .. }) {
+                return Ok(AdapterDispatch::Unsupported(
+                    "screen-point raycast over stock Mono SDB requires Physics.Raycast out-param marshaling; use JsonBridge or OS probe".into(),
+                ));
+            }
             let res = sdb
                 .invoke_suspended(
                     "UnityEngine.Physics",
@@ -448,17 +484,27 @@ impl EngineAdapter for UnityAdapter {
                 .resolve(entity_id)
                 .map(str::to_string)
                 .ok_or_else(|| diag(DiagnosticCode::Detached, format!("Unity entity {entity_id} not found")))?;
-            let sdb = self.require_sdb()?;
-            let val = sdb
-                .get_object_values(&key)
-                .await
-                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
-            let mut props = BTreeMap::new();
-            if let Some(obj) = val.as_object() {
-                for (k, v) in obj {
-                    props.insert(k.clone(), v.clone());
+            let is_native = matches!(self.require_sdb()?.wire_format(), SdbWireFormat::NativeBinary { .. });
+            let props = if is_native {
+                let sdb = self.sdb.as_ref().unwrap();
+                self.native_refl
+                    .get_entity_props(sdb, &key)
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?
+            } else {
+                let sdb = self.require_sdb()?;
+                let val = sdb
+                    .get_object_values(&key)
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                let mut props = BTreeMap::new();
+                if let Some(obj) = val.as_object() {
+                    for (k, v) in obj {
+                        props.insert(k.clone(), v.clone());
+                    }
                 }
-            }
+                props
+            };
             if let Some(e) = self.entities.iter_mut().find(|e| e.id == entity_id) {
                 for (k, v) in &props {
                     e.properties.insert(k.clone(), v.clone());
@@ -481,14 +527,66 @@ impl EngineAdapter for UnityAdapter {
                 .resolve(entity_id)
                 .map(str::to_string)
                 .ok_or_else(|| diag(DiagnosticCode::Detached, format!("Unity entity {entity_id} not found")))?;
-            let sdb = self.require_sdb()?;
-            sdb.set_object_value(&obj_key, &field, &value)
-                .await
-                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            let is_native = matches!(self.require_sdb()?.wire_format(), SdbWireFormat::NativeBinary { .. });
+            if is_native {
+                let sdb = self.sdb.as_ref().unwrap();
+                self.native_refl
+                    .set_entity_prop(sdb, &obj_key, &field, &value)
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            } else {
+                let sdb = self.require_sdb()?;
+                sdb.set_object_value(&obj_key, &field, &value)
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            }
             if let Some(e) = self.entities.iter_mut().find(|e| e.id == entity_id) {
                 e.properties.insert(field, value);
             }
             Ok(AdapterDispatch::Handled(()))
+        })
+    }
+
+    fn watch_props(
+        &mut self,
+        entity_ids: &[u64],
+    ) -> AdapterFuture<'_, AdapterResult<BTreeMap<u64, BTreeMap<String, Value>>>> {
+        let ids = entity_ids.to_vec();
+        Box::pin(async move {
+            let is_native = matches!(self.require_sdb()?.wire_format(), SdbWireFormat::NativeBinary { .. });
+            let mut out = BTreeMap::new();
+            let mut seen = std::collections::HashSet::new();
+            for entity_id in ids {
+                if !seen.insert(entity_id) {
+                    continue;
+                }
+                let Some(key) = self.ids.resolve(entity_id).map(str::to_string) else {
+                    continue;
+                };
+                let props_opt = if is_native {
+                    let sdb = self.sdb.as_ref().unwrap();
+                    self.native_refl.get_entity_props(sdb, &key).await.ok()
+                } else {
+                    let sdb = self.require_sdb()?;
+                    sdb.get_object_values(&key).await.ok().and_then(|val| {
+                        let obj = val.as_object()?;
+                        let mut m = BTreeMap::new();
+                        for (k, v) in obj {
+                            m.insert(k.clone(), v.clone());
+                        }
+                        Some(m)
+                    })
+                };
+                if let Some(props) = props_opt {
+                    if let Some(e) = self.entities.iter_mut().find(|e| e.id == entity_id) {
+                        for (k, v) in &props {
+                            e.properties.insert(k.clone(), v.clone());
+                        }
+                    }
+                    out.insert(entity_id, props);
+                }
+            }
+            Ok(AdapterDispatch::Handled(out))
         })
     }
 
@@ -503,12 +601,39 @@ impl EngineAdapter for UnityAdapter {
         let args = args.to_vec();
         Box::pin(async move {
             let key = self.resolve_target_key(&target)?;
-            let sdb = self.require_sdb()?;
-            let res = sdb
-                .invoke_suspended(&key, &method, &Value::Array(args))
-                .await
-                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            let is_native = matches!(self.require_sdb()?.wire_format(), SdbWireFormat::NativeBinary { .. });
+            let res = if is_native {
+                let sdb = self.sdb.as_ref().unwrap();
+                self.native_refl
+                    .invoke_member(sdb, &key, &method, &args)
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?
+            } else {
+                let sdb = self.require_sdb()?;
+                sdb.invoke_suspended(&key, &method, &Value::Array(args))
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?
+            };
             Ok(AdapterDispatch::Handled(res))
+        })
+    }
+
+    fn send_input(&mut self, event: &InputEvent) -> AdapterFuture<'_, AdapterResult<()>> {
+        let event = event.clone();
+        Box::pin(async move {
+            if matches!(
+                event,
+                InputEvent::GamepadButton { .. } | InputEvent::GamepadAxis { .. }
+            ) && let Some(ref sdb) = self.sdb
+                && matches!(sdb.wire_format(), SdbWireFormat::NativeBinary { .. })
+            {
+                match self.native_refl.send_gamepad_input(sdb, &event).await {
+                    Ok(true) => return Ok(AdapterDispatch::Handled(())),
+                    Ok(false) => return Ok(AdapterDispatch::UseCoreDefault),
+                    Err(e) => return Err(diag(DiagnosticCode::EngineError, e)),
+                }
+            }
+            Ok(AdapterDispatch::UseCoreDefault)
         })
     }
 
@@ -534,6 +659,9 @@ impl EngineAdapter for UnityAdapter {
                 return Ok(AdapterDispatch::UseCoreDefault);
             };
             let sdb = self.require_sdb()?;
+            if matches!(sdb.wire_format(), SdbWireFormat::NativeBinary { .. }) {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            }
             let (method, args) = match op {
                 UiActionOp::Click => ("Click", json!([])),
                 UiActionOp::Focus => ("Focus", json!([])),
@@ -543,6 +671,51 @@ impl EngineAdapter for UnityAdapter {
                 .invoke_suspended(&key, method, &args)
                 .await
                 .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            Ok(AdapterDispatch::Handled(()))
+        })
+    }
+
+    fn capture_frame(&mut self) -> AdapterFuture<'_, AdapterResult<FrameCapture>> {
+        Box::pin(async move {
+            if let Ok(sdb) = self.require_sdb()
+                && matches!(sdb.wire_format(), SdbWireFormat::JsonBridge)
+                && let Ok(val) = sdb
+                    .invoke_suspended("UnityEngine.ScreenCapture", "CaptureScreenshotAsPngPath", &json!([]))
+                    .await
+                && let Some(path) = val.as_str().or_else(|| val.get("path").and_then(Value::as_str))
+                && let Ok(raw) = std::fs::read(path)
+                && let Ok(frame) = decode_image_to_frame(&raw)
+            {
+                return Ok(AdapterDispatch::Handled(FrameCapture::Rgba {
+                    width: frame.width,
+                    height: frame.height,
+                    bytes: frame.rgba,
+                }));
+            }
+            Ok(AdapterDispatch::UseCoreDefault)
+        })
+    }
+
+    fn set_debug_draw(
+        &mut self,
+        mode: DebugDrawMode,
+    ) -> AdapterFuture<'_, AdapterResult<()>> {
+        Box::pin(async move {
+            let is_native = matches!(self.require_sdb()?.wire_format(), SdbWireFormat::NativeBinary { .. });
+            if is_native {
+                let sdb = self.sdb.as_ref().unwrap();
+                self.native_refl
+                    .set_wireframe(sdb, mode)
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            } else {
+                let sdb = self.require_sdb()?;
+                let wireframe = matches!(mode, DebugDrawMode::Wireframe);
+                let _ = sdb
+                    .invoke_suspended("UnityEngine.GL", "set_wireframe", &json!([wireframe]))
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            }
             Ok(AdapterDispatch::Handled(()))
         })
     }
@@ -578,6 +751,34 @@ impl EngineAdapter for UnityAdapter {
     fn clock_op(&mut self, op: &ClockOp) -> AdapterFuture<'_, AdapterResult<ClockState>> {
         let op = op.clone();
         Box::pin(async move {
+            let is_native = matches!(self.require_sdb()?.wire_format(), SdbWireFormat::NativeBinary { .. });
+            if is_native {
+                let sdb = self.sdb.as_ref().unwrap();
+                self.native_refl
+                    .apply_clock_op(sdb, &op)
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                match op {
+                    ClockOp::Pause => {
+                        self.clock.paused = true;
+                        self.clock.time_scale = 0.0;
+                    }
+                    ClockOp::Resume => {
+                        self.clock.paused = false;
+                        self.clock.time_scale = 1.0;
+                    }
+                    ClockOp::TimeScale { scale } => {
+                        self.clock.time_scale = scale;
+                        self.clock.paused = scale == 0.0;
+                    }
+                    ClockOp::Step { frames } => {
+                        self.clock.tick += u64::from(frames);
+                        self.clock.sim_time_secs += f64::from(frames) / 60.0;
+                    }
+                    ClockOp::Status => {}
+                }
+                return Ok(AdapterDispatch::Handled(self.clock.clone()));
+            }
             let sdb = self.require_sdb()?;
             match op {
                 ClockOp::Pause => {
@@ -605,10 +806,12 @@ impl EngineAdapter for UnityAdapter {
                     self.clock.paused = scale == 0.0;
                 }
                 ClockOp::Step { frames } => {
-                    let _ = sdb
-                        .invoke_suspended("UnityEditor.EditorApplication", "Step", &json!([frames]))
-                        .await
-                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    for _ in 0..frames {
+                        let _ = sdb
+                            .invoke_suspended("UnityEditor.EditorApplication", "Step", &json!([]))
+                            .await
+                            .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    }
                     self.clock.tick += u64::from(frames);
                     self.clock.sim_time_secs += f64::from(frames) / 60.0;
                 }
