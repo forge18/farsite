@@ -2,6 +2,8 @@
 
 pub mod batch;
 pub mod commands;
+pub mod completions;
+pub mod config;
 pub mod convert;
 pub mod format;
 pub mod transport;

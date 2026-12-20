@@ -40,6 +40,7 @@ async fn batch_pipelines_commands() {
     let ok_batch = daemon
         .handle_request(req(
             IpcCommand::Batch {
+                continue_on_error: false,
                 commands: vec![
                     IpcCommand::Open {
                         url: format!("{base}/batch"),
@@ -105,6 +106,7 @@ async fn batch_short_circuits_on_error() {
     let bad_batch = daemon
         .handle_request(req(
             IpcCommand::Batch {
+                continue_on_error: false,
                 commands: vec![
                     IpcCommand::Eval {
                         expression: "globalThis.__ranStep0 = true; 's0'".into(),

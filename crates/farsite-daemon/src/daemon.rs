@@ -497,7 +497,7 @@ impl DaemonState {
 
         // A batch containing registry-wide commands cannot hold a session lock while
         // closing that very session. Ordinary session-local batches keep one lock.
-        if let IpcCommand::Batch { commands } = &req.command
+        if let IpcCommand::Batch { commands, .. } = &req.command
             && commands.iter().any(|command| batch_has_global_command(command, &req.options))
         {
             return Box::pin(self.run_batch(None, req.options, commands.clone())).await;
@@ -854,7 +854,7 @@ impl DaemonState {
                 TraceOp::Inspect { .. } => inspect_trace_op(op).expect("trace inspection response"),
             };
         }
-        if let IpcCommand::Batch { commands } = req.command {
+        if let IpcCommand::Batch { commands, .. } = req.command {
             return Box::pin(self.run_batch(Some(session), req.options, commands)).await;
         }
 
@@ -1210,6 +1210,7 @@ impl DaemonState {
                 same_origin,
                 respect_robots,
                 format,
+                ..
             } => {
                 if let Err(d) = apply_session_policy_and_transport(session, &req).await {
                     return IpcResponse::Error { diagnostic: d };
@@ -1455,7 +1456,7 @@ fn batch_has_global_command(command: &IpcCommand, options: &farsite_proto::Reque
     };
     let command = &prepared.command;
     match command {
-        IpcCommand::Batch { commands } => commands.iter()
+        IpcCommand::Batch { commands, .. } => commands.iter()
             .any(|command| batch_has_global_command(command, &prepared.options)),
         IpcCommand::DaemonStatus
         | IpcCommand::DaemonStop
@@ -1537,7 +1538,7 @@ fn resolve_command_paths(command: &mut IpcCommand, resolve: &impl Fn(&mut String
         }
     };
     match command {
-        IpcCommand::Batch { commands } => {
+        IpcCommand::Batch { commands, .. } => {
             for cmd in commands {
                 resolve_command_paths(cmd, resolve);
             }

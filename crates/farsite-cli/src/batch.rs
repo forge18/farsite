@@ -107,6 +107,7 @@ fn parse_batch_line(line: &str) -> Result<IpcCommand, CliError> {
         expect: request.options.expect,
         frame: request.options.frame,
         timeout_ms: request.options.timeout_ms,
+        save_as: None,
     };
     let mut command = serde_json::to_value(request.command).map_err(invalid)?;
     restore_variables(&mut command, &replacements);
