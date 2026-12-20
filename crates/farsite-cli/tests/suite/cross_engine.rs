@@ -101,7 +101,7 @@ fn verify_engine_parity(
         &["--session", session, "--engine", engine, "--json", "shot", "--annotate", "--base64", "--max-width", "640"],
     ))
     .unwrap();
-    assert!(b64_out["value"]["data_uri"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+    assert!(b64_out["value"]["data_uri"].as_str().unwrap().starts_with("data:image/png;base64,"));
 
     let diff_out: serde_json::Value = serde_json::from_str(&run_cli(
         sock,

@@ -367,7 +367,7 @@ impl CommandExpectations {
                 if refresh_dom {
                     tab.refresh_snapshot_checked(SemanticOptions {
                         mask_untrusted: masked_tabs.contains(&tab.tab_id()),
-                        scope_active_modal: true,
+                        scope_active_modal: false,
                         collapse_repeating: true,
                     }).await?;
                 }

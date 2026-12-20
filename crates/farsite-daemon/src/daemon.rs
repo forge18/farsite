@@ -354,11 +354,20 @@ impl DaemonState {
                 host.try_lock()
                     .is_ok_and(|host| host.config.connect.is_some())
             });
-        close_tabs(&mut session).await;
-        if detach {
+        if detach && external {
+            session.chrome_tabs.clear();
+            session.firefox_tabs.clear();
+            session.webkit_tabs.clear();
             session.chrome_external = None;
             session.firefox_external = None;
             session.webkit_external = None;
+        } else {
+            close_tabs(&mut session).await;
+            if detach {
+                session.chrome_external = None;
+                session.firefox_external = None;
+                session.webkit_external = None;
+            }
         }
         self.reap_unused_hosts().await;
         (true, external)
@@ -1030,7 +1039,7 @@ impl DaemonState {
         let unified_sem_opts = SemanticOptions {
             mask_untrusted: req.options.mask_untrusted
                 || (retain_mask && active_id.is_some_and(|id| session.masked_tabs.contains(&id))),
-            scope_active_modal: true,
+            scope_active_modal: false,
             collapse_repeating: true,
         };
         if let Some(resp) = Box::pin(crate::dispatch::try_dispatch_unified(

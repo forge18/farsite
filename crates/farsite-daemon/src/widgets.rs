@@ -268,11 +268,17 @@ pub(crate) async fn execute_set_date_with_popups(
         if live.tab_id != snap.tab_id || live.doc_epoch != snap.doc_epoch {
             return Err(widget_error(DiagnosticCode::StaleRef, target, "date input document changed"));
         }
-        farsite_semantic::validate_action_target_in_snapshot(
+        let node = farsite_semantic::validate_action_target_in_snapshot(
             &live,
             live.node_ref(target.node_id),
-            &ActionOp::Type { text: iso_date.to_string(), clear: true },
+            &ActionOp::Focus,
         )?;
+        if node.states.contains(&NodeState::Disabled) {
+            return Err(widget_error(DiagnosticCode::Disabled, target, format!("target {target} is disabled")));
+        }
+        if node.states.contains(&NodeState::Readonly) {
+            return Err(widget_error(DiagnosticCode::Disabled, target, format!("target {target} is readonly")));
+        }
 
         let prev_url = tab.url();
         let (frame, local_id) = farsite_runtime::split_frame_node_id(target.node_id);
@@ -590,8 +596,7 @@ pub fn find_overlay_dismiss_ref(graph: &SemanticGraph) -> Option<SnapshotRef> {
                 let low = name.to_ascii_lowercase();
                 let safe_label = matches!(low.trim(), "close" | "close dialog" | "close modal" | "dismiss" | "dismiss dialog" | "not now" | "no thanks" | "no, thanks" | "×" | "x");
                 let consent = region.summary.label.as_deref().is_some_and(|label| {
-                    let label = label.to_ascii_lowercase();
-                    label.contains("cookie") && (label.contains("consent") || label.contains("preferences") || label.contains("notice"))
+                    label.to_ascii_lowercase().contains("cookie")
                 });
                 if safe_label || (consent && matches!(low.trim(), "accept" | "accept all" | "accept cookies" | "reject" | "reject all" | "reject cookies" | "only necessary")) {
                     return Some(node.r#ref);

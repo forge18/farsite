@@ -163,11 +163,46 @@ pub(crate) async fn dispatch_wait_in_frame(
     let mut deadline_diagnostic = crate::dispatch::diag(
         DiagnosticCode::SettleTimeout, format!("wait timed out after {}ms", spec.timeout_ms),
     );
+    let mut last_pending = Vec::new();
     let result = tokio::time::timeout(
         Duration::from_millis(spec.timeout_ms),
-        poll_wait(session, engine, spec, sem_opts, frame, &mut deadline_diagnostic),
+        poll_wait(session, engine, spec, sem_opts, frame, &mut deadline_diagnostic, &mut last_pending),
     ).await;
-    result.unwrap_or(IpcResponse::Error { diagnostic: deadline_diagnostic })
+    match result {
+        Ok(resp) => resp,
+        Err(_) => {
+            if let Ok(mut tab) = EngineTab::from_session(session, engine) {
+                let diag_fut = async {
+                    let diag = tab.diagnostics().await;
+                    let js_errors: Vec<String> = diag["js_errors"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .or_else(|| v["message"].as_str().map(str::to_string))
+                        })
+                        .collect();
+                    let last_failed = tab.last_failed_request().await;
+                    let snap = tab.snapshot();
+                    build_wait_timeout_diagnostic(
+                        spec,
+                        &last_pending,
+                        &snap.url,
+                        tab.graph(),
+                        &js_errors,
+                        last_failed.as_deref(),
+                        snap.active_dialog.as_deref(),
+                    )
+                };
+                if let Ok(enriched) = tokio::time::timeout(Duration::from_millis(250), diag_fut).await {
+                    deadline_diagnostic = enriched;
+                }
+            }
+            IpcResponse::Error { diagnostic: deadline_diagnostic }
+        }
+    }
 }
 
 async fn poll_wait(
@@ -177,6 +212,7 @@ async fn poll_wait(
     sem_opts: SemanticOptions,
     frame: Option<u64>,
     deadline_diagnostic: &mut ActionDiagnostic,
+    last_pending: &mut Vec<String>,
 ) -> IpcResponse {
     if spec.target.is_none()
         && spec.url.is_none()
@@ -303,8 +339,15 @@ async fn poll_wait(
                 }),
             };
         }
+        *last_pending = eval.pending.clone();
         *deadline_diagnostic = build_wait_timeout_diagnostic(
-            spec, &eval.pending, &snapshot.url, tab.graph(), &[], None, None,
+            spec,
+            &eval.pending,
+            &snapshot.url,
+            tab.graph(),
+            &[],
+            None,
+            snapshot.active_dialog.as_deref(),
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

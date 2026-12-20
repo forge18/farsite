@@ -137,7 +137,7 @@ async fn optimized_shot_base64_and_diff_shot_roundtrip() {
         panic!("expected base64 Shot JSON");
     };
     assert_eq!(shot_b64["width"], 400);
-    assert!(shot_b64["data_uri"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+    assert!(shot_b64["data_uri"].as_str().unwrap().starts_with("data:image/png;base64,"));
 
     let IpcResponse::Json { value: diff } = state
         .handle_request(session_req(

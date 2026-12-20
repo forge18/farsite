@@ -280,6 +280,9 @@ pub enum NodeState {
     Inert,
     Mixed,
     Pressed,
+    Collapsed,
+    NotPressed,
+    NotSelected,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
