@@ -8,7 +8,8 @@ pub mod snapshot;
 
 pub use diff::{
     DiagnosticCode, EntityMoveDelta, FilmstripEventKind, FilmstripInterval, FilmstripKeyframe,
-    FilmstripReport, GameDiagnostic, PropertyDelta, UiChange, WorldDiff,
+    FilmstripReport, GameDiagnostic, PropertyDelta, TraceBundle, TraceDigest, TraceStep, UiChange,
+    WorldDiff,
 };
 pub use farsite_core::{Rect, ShotFormat};
 pub use ops::{

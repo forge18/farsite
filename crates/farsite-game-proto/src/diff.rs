@@ -121,3 +121,39 @@ pub struct FilmstripReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strip_path: Option<String>,
 }
+
+/// One recorded step inside an agent-readable post-mortem `TraceBundle`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraceStep {
+    pub index: usize,
+    pub command: String,
+    pub scene: String,
+    pub tick: u64,
+    pub passed: bool,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<WorldDiff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+/// Persisted session trace bundle (`farsite-game trace stop <out.json>`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TraceBundle {
+    pub session: String,
+    pub engine: String,
+    pub steps: Vec<TraceStep>,
+}
+
+/// Compact `<400`-token post-mortem digest emitted by `trace stop` / `trace inspect`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraceDigest {
+    pub session: String,
+    pub engine: String,
+    pub total_steps: usize,
+    pub failed_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_path: Option<String>,
+    #[serde(default)]
+    pub highlights: Vec<TraceStep>,
+}

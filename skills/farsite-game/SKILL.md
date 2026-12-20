@@ -1,6 +1,6 @@
 ---
 name: farsite-game
-description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot 4.0+, Unreal Engine 5, Unity 6, and custom SDL3/ImGui/RmlUi engines) purely through the `farsite-game` CLI with zero injection and zero MCP overhead.
+description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot 4.0+, Unreal Engine 5, Unity 2022.3+/6, and custom games via engine-agnostic SDK language bindings) purely through the `farsite-game` CLI with zero injection and zero MCP overhead.
 ---
 
 # `farsite-game` — Agent-First Game Runtime CLI Skill
@@ -41,6 +41,9 @@ description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot
    farsite-game assert ui
    farsite-game assert wiring
    farsite-game assert fps 30
+   farsite-game trace start
+   farsite-game trace stop run-trace.json
+   farsite-game trace inspect run-trace.json --failures
    ```
 5. **Visual verification (engine buffers + `wgpu` filmstrip diffs + annotated shots + probes)**:
    ```bash

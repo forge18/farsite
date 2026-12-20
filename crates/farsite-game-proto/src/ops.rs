@@ -291,6 +291,15 @@ pub enum GameIpcCommand {
     AuditUi,
     AuditWiring,
     Diag,
+    TraceStart,
+    TraceStop {
+        out: String,
+    },
+    TraceInspect {
+        file: String,
+        #[serde(default)]
+        failures_only: bool,
+    },
     Batch {
         steps: Vec<GameIpcRequest>,
     },

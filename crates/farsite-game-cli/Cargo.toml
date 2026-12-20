@@ -15,9 +15,11 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 farsite-core = { workspace = true, features = ["image-ops"] }
+farsite-game-adapter.workspace = true
 farsite-game-daemon.workspace = true
 farsite-game-godot.workspace = true
 farsite-game-unreal.workspace = true
+farsite-game-unity.workspace = true
 farsite-game-proto.workspace = true
 farsite-game-semantic.workspace = true
 serde.workspace = true
@@ -26,6 +28,6 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-farsite-game-adapter.workspace = true
 farsite-game-platform.workspace = true
+farsite-game-sdk.workspace = true
 farsite-game-testkit.workspace = true

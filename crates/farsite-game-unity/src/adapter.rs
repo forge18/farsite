@@ -1,0 +1,717 @@
+//! `UnityAdapter`: static 7-area `EngineAdapter` for Unity 2022.3 LTS through Unity 6.x+.
+//!
+//! Owns the serialized Mono/IL2CPP `SDB` TCP client and optional `PlayerConnection` TCP client
+//! at the top of the struct, performing one bookended `VM_SUSPEND` -> snapshot -> `VM_RESUME`
+//! round-trip inside `sync_snapshot()` while delegating live filmstrips and OS input to Core.
+
+use crate::client::{PlayerConnectionClient, SdbClient};
+use crate::dialect::{UnityDialect, UnityVersion};
+use farsite_game_adapter::{
+    AdapterDispatch, AdapterFuture, AdapterResult, BufferCapture, EngineAdapter, EntityIdTable,
+    LogRingBuffer, RaycastHit,
+};
+use farsite_game_proto::{
+    BufferKind, CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState, DiagnosticCode,
+    EntityRef, GameDiagnostic, GameEngineKind, LaunchConfig, LogEntry, PerfMetrics, Rect,
+    TargetInfo, Transform3D, UiActionOp, UiNode, UiState, Vec3, WorldEntity,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use tokio::process::{Child, Command};
+
+/// Engine adapter for Unity 2022.3 LTS through Unity 6.x+ dev / Play Mode builds.
+pub struct UnityAdapter {
+    sdb: Option<SdbClient>,
+    player_conn: Option<PlayerConnectionClient>,
+    child: Option<Child>,
+    dialect: UnityDialect,
+    ids: EntityIdTable,
+    logs: LogRingBuffer,
+    target: Option<TargetInfo>,
+    scene_name: String,
+    scene_epoch: u64,
+    clock: ClockState,
+    entities: Vec<WorldEntity>,
+    ui_nodes: Vec<UiNode>,
+    camera: Option<CameraState>,
+    perf: PerfMetrics,
+}
+
+impl Default for UnityAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UnityAdapter {
+    pub fn new() -> Self {
+        Self {
+            sdb: None,
+            player_conn: None,
+            child: None,
+            dialect: UnityDialect::default(),
+            ids: EntityIdTable::new(),
+            logs: LogRingBuffer::default(),
+            target: None,
+            scene_name: "SampleScene".into(),
+            scene_epoch: 1,
+            clock: ClockState {
+                tick: 1,
+                ..ClockState::default()
+            },
+            entities: Vec::new(),
+            ui_nodes: Vec::new(),
+            camera: None,
+            perf: PerfMetrics::default(),
+        }
+    }
+
+    pub fn with_version(mut self, version: UnityVersion) -> Self {
+        self.dialect = UnityDialect::for_version(version);
+        self
+    }
+
+    pub fn dialect(&self) -> &UnityDialect {
+        &self.dialect
+    }
+
+    fn require_sdb(&self) -> Result<&SdbClient, GameDiagnostic> {
+        self.sdb.as_ref().ok_or_else(|| {
+            diag(
+                DiagnosticCode::Detached,
+                "UnityAdapter is not attached to a Mono/IL2CPP SDB peer",
+            )
+        })
+    }
+
+    fn resolve_target_key(&self, raw: &str) -> Result<String, GameDiagnostic> {
+        if let Ok(eref) = raw.parse::<EntityRef>() {
+            return self
+                .ids
+                .resolve(eref.entity_id)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    diag(
+                        DiagnosticCode::Detached,
+                        format!("unknown Unity entity ref {eref}"),
+                    )
+                });
+        }
+        Ok(raw.to_string())
+    }
+
+    fn ingest_snapshot_json(&mut self, snap: &Value) {
+        if let Some(scene) = snap.get("scene").and_then(Value::as_str) {
+            if scene != self.scene_name && !self.entities.is_empty() {
+                self.scene_epoch += 1;
+            }
+            self.scene_name = scene.to_string();
+        }
+        if let Some(ts) = snap.get("timeScale").and_then(Value::as_f64) {
+            self.clock.time_scale = ts as f32;
+            self.clock.paused = ts == 0.0;
+        }
+        if let Some(objs) = snap.get("gameObjects").and_then(Value::as_array) {
+            self.entities = objs.iter().filter_map(|o| self.parse_game_object(o)).collect();
+        }
+        if let Some(ui) = snap.get("ui").and_then(Value::as_array) {
+            self.ui_nodes = ui.iter().filter_map(|u| self.parse_ui_element(u)).collect();
+        }
+        if let Some(cam) = snap.get("camera") {
+            self.camera = parse_camera(cam);
+        }
+    }
+
+    fn parse_game_object(&mut self, obj: &Value) -> Option<WorldEntity> {
+        let key = obj
+            .get("instanceId")
+            .and_then(Value::as_i64)
+            .map(|i| format!("go:{i}"))
+            .or_else(|| obj.get("path").and_then(Value::as_str).map(str::to_string))?;
+        let id = self.ids.intern(&key);
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("GameObject")
+            .to_string();
+        let path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or(&name)
+            .to_string();
+        let components = obj
+            .get("components")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_else(|| vec!["Transform".into()]);
+        let kind = components
+            .iter()
+            .find(|c| c.as_str() != "Transform")
+            .cloned()
+            .unwrap_or_else(|| "GameObject".into());
+        let mut properties = BTreeMap::new();
+        if let Some(map) = obj.get("properties").and_then(Value::as_object) {
+            for (k, v) in map {
+                properties.insert(k.clone(), v.clone());
+            }
+        }
+        let tags = obj
+            .get("tag")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty() && *t != "Untagged")
+            .map(|t| vec![t.to_string()])
+            .unwrap_or_default();
+
+        Some(WorldEntity {
+            id,
+            parent_id: None,
+            name,
+            kind,
+            path,
+            tags,
+            components,
+            active: obj.get("active").and_then(Value::as_bool).unwrap_or(true),
+            transform: Transform3D {
+                position: parse_vec3(obj.get("position")),
+                ..Transform3D::default()
+            },
+            screen_rect: None,
+            in_frustum: obj.get("inFrustum").and_then(Value::as_bool).unwrap_or(true),
+            distance_to_camera: obj.get("distance").and_then(Value::as_f64).map(|d| d as f32),
+            properties,
+        })
+    }
+
+    fn parse_ui_element(&mut self, item: &Value) -> Option<UiNode> {
+        let key = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| item.get("instanceId").and_then(Value::as_i64).map(|i| format!("ui:{i}")))?;
+        let id = self.ids.intern(&key);
+        let role = item
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("button")
+            .to_string();
+        let name = item.get("name").and_then(Value::as_str).map(str::to_string);
+        let value = item.get("value").and_then(Value::as_str).map(str::to_string);
+        let rect = item.get("rect").and_then(|r| {
+            Some(Rect {
+                x: r.get("x")?.as_f64()? as f32,
+                y: r.get("y")?.as_f64()? as f32,
+                width: r.get("width")?.as_f64()? as f32,
+                height: r.get("height")?.as_f64()? as f32,
+            })
+        });
+        let mut states = Vec::new();
+        if item.get("visible").and_then(Value::as_bool).unwrap_or(true) {
+            states.push(UiState::Visible);
+        }
+        if item.get("interactable").and_then(Value::as_bool).unwrap_or(true) {
+            states.push(UiState::Enabled);
+        }
+        let actions = match role.as_str() {
+            "button" | "checkbox" => vec!["click".into(), "focus".into()],
+            "textbox" => vec!["focus".into(), "set_value".into()],
+            _ => vec!["focus".into()],
+        };
+        Some(UiNode {
+            id,
+            parent_id: None,
+            role,
+            name,
+            value,
+            rect,
+            states,
+            actions,
+        })
+    }
+}
+
+impl EngineAdapter for UnityAdapter {
+    fn engine_kind(&self) -> GameEngineKind {
+        GameEngineKind::Unity
+    }
+
+    fn capabilities(&self) -> CapabilitySet {
+        CapabilitySet {
+            lifecycle: CapabilitySource::EngineNative,
+            scene: CapabilitySource::EngineNative,
+            ui: CapabilitySource::EngineNative,
+            input: CapabilitySource::CoreDefault,
+            renderer: CapabilitySource::CoreDefault,
+            clock: CapabilitySource::EngineNative,
+            telemetry: CapabilitySource::EngineNative,
+            deep_buffers: self.dialect.supports_frame_debugger && self.player_conn.is_some(),
+            invoke: true,
+            single_step: true,
+        }
+    }
+
+    fn targets(&mut self) -> AdapterFuture<'_, Result<Vec<TargetInfo>, GameDiagnostic>> {
+        let port = self.dialect.default_sdb_port;
+        Box::pin(async move {
+            let mut out = Vec::new();
+            let endpoint = format!("127.0.0.1:{port}");
+            if let Ok(sdb) = SdbClient::connect(&endpoint).await {
+                out.push(TargetInfo {
+                    id: sdb.endpoint().to_string(),
+                    engine: GameEngineKind::Unity,
+                    title: format!("Unity SDB ({})", sdb.vm_version()),
+                    pid: None,
+                    endpoint: Some(sdb.endpoint().to_string()),
+                });
+            }
+            if let Some(bin) = discover_unity_binary() {
+                out.push(TargetInfo {
+                    id: bin.display().to_string(),
+                    engine: GameEngineKind::Unity,
+                    title: format!("Unity ({})", bin.display()),
+                    pid: None,
+                    endpoint: None,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn launch(
+        &mut self,
+        config: LaunchConfig,
+    ) -> AdapterFuture<'_, Result<TargetInfo, GameDiagnostic>> {
+        Box::pin(async move {
+            let bin = discover_unity_binary().ok_or_else(|| {
+                diag(
+                    DiagnosticCode::Detached,
+                    "Unity binary not found; set UNITY_BIN or attach to a running sdb://127.0.0.1:56000 player",
+                )
+            })?;
+            let mut cmd = Command::new(&bin);
+            if !config.target_path.is_empty() {
+                cmd.arg("-projectPath").arg(&config.target_path);
+            }
+            cmd.args(&config.args);
+            let child = cmd
+                .spawn()
+                .map_err(|e| diag(DiagnosticCode::EngineError, format!("spawn Unity: {e}")))?;
+            let pid = child.id();
+            self.child = Some(child);
+            let endpoint = format!("sdb://127.0.0.1:{}", self.dialect.default_sdb_port);
+            let info = TargetInfo {
+                id: format!("unity-{}", pid.unwrap_or(0)),
+                engine: GameEngineKind::Unity,
+                title: config.target_path,
+                pid,
+                endpoint: Some(endpoint),
+            };
+            self.target = Some(info.clone());
+            Ok(info)
+        })
+    }
+
+    fn attach(&mut self, target: &str) -> AdapterFuture<'_, Result<TargetInfo, GameDiagnostic>> {
+        let raw = target.trim().to_string();
+        Box::pin(async move {
+            let (sdb_part, player_part) = split_player_query(&raw);
+            let sdb = SdbClient::connect(sdb_part)
+                .await
+                .map_err(|e| diag(DiagnosticCode::TransportError, e))?;
+            if let Some(ver) = UnityVersion::parse(sdb.vm_version()) {
+                self.dialect = UnityDialect::for_version(ver);
+            }
+            let endpoint = sdb.endpoint().to_string();
+            let title = if sdb.vm_version().is_empty() {
+                "Unity Player".to_string()
+            } else {
+                format!("Unity {}", sdb.vm_version())
+            };
+            self.sdb = Some(sdb);
+
+            if let Some(p_addr) = player_part {
+                let pc = PlayerConnectionClient::connect(p_addr)
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::TransportError, e))?;
+                self.player_conn = Some(pc);
+            }
+
+            let info = TargetInfo {
+                id: endpoint.clone(),
+                engine: GameEngineKind::Unity,
+                title,
+                pid: None,
+                endpoint: Some(endpoint),
+            };
+            self.target = Some(info.clone());
+            Ok(info)
+        })
+    }
+
+    fn detach(&mut self) -> AdapterFuture<'_, Result<(), GameDiagnostic>> {
+        Box::pin(async move {
+            self.sdb = None;
+            self.player_conn = None;
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill().await;
+            }
+            self.target = None;
+            Ok(())
+        })
+    }
+
+    fn sync_snapshot(&mut self) -> AdapterFuture<'_, AdapterResult<()>> {
+        Box::pin(async move {
+            if let Some(ref mut pc) = self.player_conn {
+                pc.poll_telemetry(&mut self.logs, &mut self.perf).await;
+            }
+            if let Some(ref sdb) = self.sdb {
+                // Single serialized VM_SUSPEND -> snapshot -> VM_RESUME round-trip!
+                let snap = sdb
+                    .invoke_suspended(
+                        "UnityEngine.SceneManagement.SceneManager",
+                        "GetActiveSceneSnapshot",
+                        &json!({ "includeUiToolkit": self.dialect.supports_ui_toolkit_query }),
+                    )
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                self.ingest_snapshot_json(&snap);
+            }
+            Ok(AdapterDispatch::Handled(()))
+        })
+    }
+
+    fn scene_name(&mut self) -> AdapterFuture<'_, AdapterResult<(String, u64)>> {
+        let out = (self.scene_name.clone(), self.scene_epoch);
+        Box::pin(async move { Ok(AdapterDispatch::Handled(out)) })
+    }
+
+    fn scene_tree(&mut self) -> AdapterFuture<'_, AdapterResult<Vec<WorldEntity>>> {
+        let ents = self.entities.clone();
+        Box::pin(async move { Ok(AdapterDispatch::Handled(ents)) })
+    }
+
+    fn camera(&mut self) -> AdapterFuture<'_, AdapterResult<Option<CameraState>>> {
+        let cam = self.camera.clone();
+        Box::pin(async move { Ok(AdapterDispatch::Handled(cam)) })
+    }
+
+    fn raycast(&mut self, x: f32, y: f32) -> AdapterFuture<'_, AdapterResult<Vec<RaycastHit>>> {
+        Box::pin(async move {
+            let sdb = self.require_sdb()?;
+            let res = sdb
+                .invoke_suspended(
+                    "UnityEngine.Physics",
+                    "RaycastScreenPoint",
+                    &json!({ "x": x, "y": y }),
+                )
+                .await
+                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            let hits = res
+                .get("hits")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|h| {
+                            let key = h
+                                .get("instanceId")
+                                .and_then(Value::as_i64)
+                                .map(|i| format!("go:{i}"))
+                                .or_else(|| h.get("path").and_then(Value::as_str).map(str::to_string))?;
+                            let entity_id = self.ids.intern(&key);
+                            let name = h
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("GameObject")
+                                .to_string();
+                            let distance = h.get("distance").and_then(Value::as_f64).map(|d| d as f32);
+                            Some(RaycastHit {
+                                entity_id,
+                                name,
+                                distance,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(AdapterDispatch::Handled(hits))
+        })
+    }
+
+    fn get_props(
+        &mut self,
+        entity_id: u64,
+    ) -> AdapterFuture<'_, AdapterResult<BTreeMap<String, Value>>> {
+        Box::pin(async move {
+            let key = self
+                .ids
+                .resolve(entity_id)
+                .map(str::to_string)
+                .ok_or_else(|| diag(DiagnosticCode::Detached, format!("Unity entity {entity_id} not found")))?;
+            let sdb = self.require_sdb()?;
+            let val = sdb
+                .get_object_values(&key)
+                .await
+                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            let mut props = BTreeMap::new();
+            if let Some(obj) = val.as_object() {
+                for (k, v) in obj {
+                    props.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(e) = self.entities.iter_mut().find(|e| e.id == entity_id) {
+                for (k, v) in &props {
+                    e.properties.insert(k.clone(), v.clone());
+                }
+            }
+            Ok(AdapterDispatch::Handled(props))
+        })
+    }
+
+    fn set_prop(
+        &mut self,
+        entity_id: u64,
+        key: &str,
+        value: Value,
+    ) -> AdapterFuture<'_, AdapterResult<()>> {
+        let field = key.to_string();
+        Box::pin(async move {
+            let obj_key = self
+                .ids
+                .resolve(entity_id)
+                .map(str::to_string)
+                .ok_or_else(|| diag(DiagnosticCode::Detached, format!("Unity entity {entity_id} not found")))?;
+            let sdb = self.require_sdb()?;
+            sdb.set_object_value(&obj_key, &field, &value)
+                .await
+                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            if let Some(e) = self.entities.iter_mut().find(|e| e.id == entity_id) {
+                e.properties.insert(field, value);
+            }
+            Ok(AdapterDispatch::Handled(()))
+        })
+    }
+
+    fn invoke(
+        &mut self,
+        target: &str,
+        method: &str,
+        args: &[Value],
+    ) -> AdapterFuture<'_, AdapterResult<Value>> {
+        let target = target.to_string();
+        let method = method.to_string();
+        let args = args.to_vec();
+        Box::pin(async move {
+            let key = self.resolve_target_key(&target)?;
+            let sdb = self.require_sdb()?;
+            let res = sdb
+                .invoke_suspended(&key, &method, &Value::Array(args))
+                .await
+                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            Ok(AdapterDispatch::Handled(res))
+        })
+    }
+
+    fn ui_tree(&mut self) -> AdapterFuture<'_, AdapterResult<Vec<UiNode>>> {
+        let nodes = self.ui_nodes.clone();
+        Box::pin(async move {
+            if nodes.is_empty() {
+                Ok(AdapterDispatch::UseCoreDefault)
+            } else {
+                Ok(AdapterDispatch::Handled(nodes))
+            }
+        })
+    }
+
+    fn ui_action(
+        &mut self,
+        ui_id: u64,
+        op: &UiActionOp,
+    ) -> AdapterFuture<'_, AdapterResult<()>> {
+        let op = op.clone();
+        Box::pin(async move {
+            let Some(key) = self.ids.resolve(ui_id).map(str::to_string) else {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            };
+            let sdb = self.require_sdb()?;
+            let (method, args) = match op {
+                UiActionOp::Click => ("Click", json!([])),
+                UiActionOp::Focus => ("Focus", json!([])),
+                UiActionOp::SetValue { value } => ("SetText", json!([value])),
+            };
+            let _ = sdb
+                .invoke_suspended(&key, method, &args)
+                .await
+                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            Ok(AdapterDispatch::Handled(()))
+        })
+    }
+
+    fn capture_buffers(
+        &mut self,
+        kinds: &[BufferKind],
+    ) -> AdapterFuture<'_, AdapterResult<Vec<BufferCapture>>> {
+        let kinds = if kinds.is_empty() {
+            vec![BufferKind::Color, BufferKind::Depth]
+        } else {
+            kinds.to_vec()
+        };
+        Box::pin(async move {
+            let Some(ref mut pc) = self.player_conn else {
+                return Ok(AdapterDispatch::Unsupported(
+                    "Unity FrameDebugger buffers require a PlayerConnection endpoint (?player=host:port)".into(),
+                ));
+            };
+            let bufs = pc
+                .capture_frame_debugger_buffers(&kinds, &mut self.logs, &mut self.perf)
+                .await
+                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            Ok(AdapterDispatch::Handled(bufs))
+        })
+    }
+
+    fn clock_state(&mut self) -> AdapterFuture<'_, AdapterResult<ClockState>> {
+        let c = self.clock.clone();
+        Box::pin(async move { Ok(AdapterDispatch::Handled(c)) })
+    }
+
+    fn clock_op(&mut self, op: &ClockOp) -> AdapterFuture<'_, AdapterResult<ClockState>> {
+        let op = op.clone();
+        Box::pin(async move {
+            let sdb = self.require_sdb()?;
+            match op {
+                ClockOp::Pause => {
+                    let _ = sdb
+                        .invoke_suspended("UnityEngine.Time", "set_timeScale", &json!([0.0]))
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    self.clock.paused = true;
+                    self.clock.time_scale = 0.0;
+                }
+                ClockOp::Resume => {
+                    let _ = sdb
+                        .invoke_suspended("UnityEngine.Time", "set_timeScale", &json!([1.0]))
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    self.clock.paused = false;
+                    self.clock.time_scale = 1.0;
+                }
+                ClockOp::TimeScale { scale } => {
+                    let _ = sdb
+                        .invoke_suspended("UnityEngine.Time", "set_timeScale", &json!([scale]))
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    self.clock.time_scale = scale;
+                    self.clock.paused = scale == 0.0;
+                }
+                ClockOp::Step { frames } => {
+                    let _ = sdb
+                        .invoke_suspended("UnityEditor.EditorApplication", "Step", &json!([frames]))
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    self.clock.tick += u64::from(frames);
+                    self.clock.sim_time_secs += f64::from(frames) / 60.0;
+                }
+                ClockOp::Status => {}
+            }
+            Ok(AdapterDispatch::Handled(self.clock.clone()))
+        })
+    }
+
+    fn drain_logs(&mut self, since_seq: u64) -> AdapterFuture<'_, AdapterResult<Vec<LogEntry>>> {
+        let logs = self.logs.drain_since(since_seq);
+        Box::pin(async move { Ok(AdapterDispatch::Handled(logs)) })
+    }
+
+    fn perf_metrics(&mut self) -> AdapterFuture<'_, AdapterResult<PerfMetrics>> {
+        let p = self.perf.clone();
+        Box::pin(async move { Ok(AdapterDispatch::Handled(p)) })
+    }
+}
+
+fn diag(code: DiagnosticCode, message: impl Into<String>) -> GameDiagnostic {
+    GameDiagnostic {
+        code,
+        message: message.into(),
+        target: None,
+    }
+}
+
+fn split_player_query(raw: &str) -> (&str, Option<&str>) {
+    if let Some((base, query)) = raw.split_once('?') {
+        let player = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("player="));
+        (base, player)
+    } else {
+        (raw, None)
+    }
+}
+
+fn parse_vec3(v: Option<&Value>) -> Vec3 {
+    let Some(val) = v else {
+        return Vec3::ZERO;
+    };
+    if let Some(arr) = val.as_array()
+        && arr.len() >= 3
+    {
+        return Vec3 {
+            x: arr[0].as_f64().unwrap_or(0.0) as f32,
+            y: arr[1].as_f64().unwrap_or(0.0) as f32,
+            z: arr[2].as_f64().unwrap_or(0.0) as f32,
+        };
+    }
+    if let Some(obj) = val.as_object() {
+        return Vec3 {
+            x: obj.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            y: obj.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            z: obj.get("z").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+        };
+    }
+    Vec3::ZERO
+}
+
+fn parse_camera(v: &Value) -> Option<CameraState> {
+    let obj = v.as_object()?;
+    Some(CameraState {
+        name: obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("Main Camera")
+            .to_string(),
+        transform: Transform3D {
+            position: parse_vec3(obj.get("position")),
+            ..Transform3D::default()
+        },
+        fov_deg: obj.get("fov").and_then(Value::as_f64).unwrap_or(60.0) as f32,
+        orthographic: obj.get("orthographic").and_then(Value::as_bool).unwrap_or(false),
+        viewport: (
+            obj.get("width").and_then(Value::as_u64).unwrap_or(1280) as u32,
+            obj.get("height").and_then(Value::as_u64).unwrap_or(720) as u32,
+        ),
+    })
+}
+
+fn discover_unity_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("UNITY_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let p = dir.join("Unity");
+        if p.is_file() {
+            return Some(p);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join("Unity.exe");
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
