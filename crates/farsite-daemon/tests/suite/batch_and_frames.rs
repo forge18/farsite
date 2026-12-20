@@ -1,4 +1,4 @@
-//! Phase 12.3 & 12.4 integration tests: pipelined `batch` (success + fail-closed short-circuit),
+//! Batch execution and frame-scoping integration tests: pipelined `batch` (success + fail-closed short-circuit),
 //! `find --css` / `--xpath`, `frames` + `--frame <id>` scoping.
 
 

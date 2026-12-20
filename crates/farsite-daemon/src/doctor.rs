@@ -4,29 +4,37 @@ use serde_json::{Value, json};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-pub fn run_doctor(daemon_status: Option<Value>) -> Value {
+pub fn browser_inventory() -> Vec<Value> {
     let cache_dir = farsite_proto::farsite_cache_dir();
-    let chrome = browser_report(
-        "chrome",
-        farsite_cdp::find_chrome_binary(),
-        &farsite_cdp::chrome_cache_root(),
-        "FARSITE_CHROME_PATH",
-    );
-    let firefox = browser_report(
-        "firefox",
-        farsite_bidi::find_firefox_binary(),
-        &farsite_bidi::firefox_cache_root(),
-        "FARSITE_FIREFOX_PATH",
-    );
     let webkit_path = if let Some(path) = farsite_webkit::find_webkit_binary(false) {
         Some(path)
-    } else if std::env::var("FARSITE_WEBKIT_WEBDRIVER").as_deref() == Ok("1") {
+    } else if std::env::var("FARSITE_WEBKIT_WEBDRIVER").as_deref() == Ok("1")
+        || std::env::var_os("FARSITE_TAURI_APP").is_some()
+    {
         farsite_webkit::find_webkit_driver()
     } else {
         None
     };
-    let webkit = browser_report("webkit", webkit_path, &cache_dir, "FARSITE_WEBKIT_BIN");
-    let browsers = vec![chrome, firefox, webkit];
+    vec![
+        browser_report(
+            "chrome",
+            farsite_cdp::find_chrome_binary(),
+            &farsite_cdp::chrome_cache_root(),
+            "FARSITE_CHROME_PATH",
+        ),
+        browser_report(
+            "firefox",
+            farsite_bidi::find_firefox_binary(),
+            &farsite_bidi::firefox_cache_root(),
+            "FARSITE_FIREFOX_PATH",
+        ),
+        browser_report("webkit", webkit_path, &cache_dir, "FARSITE_WEBKIT_BIN"),
+    ]
+}
+
+pub fn run_doctor(daemon_status: Option<Value>) -> Value {
+    let cache_dir = farsite_proto::farsite_cache_dir();
+    let browsers = browser_inventory();
     let mut warnings = Vec::new();
     let cache_is_writable = cache_writable(&cache_dir);
     for browser in &browsers {

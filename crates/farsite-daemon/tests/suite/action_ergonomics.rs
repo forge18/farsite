@@ -3,12 +3,12 @@ use farsite_daemon::widgets::{
     DateTarget, collect_list_items_from_snapshot, find_date_target, find_option_ref,
     find_overlay_dismiss_ref, find_pagination_trigger_ref,
 };
-use farsite_daemon::{DaemonConfig, DaemonState};
 use farsite_proto::{
     EngineKind, PageSnapshot, RawNode, Rect, RegionId, SnapshotRef,
 };
 use farsite_scan::{CapturedApiExchange, synthesize_api_actions_from_exchanges};
 use farsite_semantic::{SemanticGraph, SemanticOptions};
+use crate::common::standalone_daemon;
 use farsite_testkit::{TestSandbox, start_http_server};
 
 use farsite_proto::{ActionOp, FindQuery, IpcCommand, IpcRequest, IpcResponse, RequestOptions};
@@ -109,12 +109,8 @@ fn engine_agnostic_shadow_api_synthesizer_merges_network_and_js() {
 
 #[tokio::test]
 async fn isolated_sandbox_daemon_constructs_cleanly() {
-    let sb = TestSandbox::new("phase9_5_unit");
-    let daemon = DaemonState::new(DaemonConfig {
-        runtime_dir: Some(sb.path().join("runtime")),
-        chrome_disk_cache_dir: Some(sb.path().join("chrome-cache")),
-        ..DaemonConfig::default()
-    });
+    let sb = TestSandbox::new("isolated-daemon");
+    let daemon = standalone_daemon(&sb);
     daemon.shutdown().await;
 }
 
@@ -199,7 +195,7 @@ const PARITY_HTML: &str = r#"<!doctype html>
 
 async fn open_parity_page() -> (SessionGuard, RequestOptions, farsite_proto::RegionMap) {
     let base = start_parity_server().await;
-    let mut daemon = shared_daemon("phase9_5_live_chrome").await;
+    let mut daemon = shared_daemon("action-ergonomics-live").await;
     let mut opts = RequestOptions {
         engine: EngineKind::Chrome,
         session: Some("chrome-parity".into()),
@@ -334,7 +330,7 @@ async fn chrome_parity_shadow_api() {
 
 #[tokio::test]
 async fn chrome_recipe_record_export_and_replay() {
-    let sb = TestSandbox::new("phase9_5_recipe");
+    let sb = TestSandbox::new("recipe-ergonomics");
     let (mut daemon, opts, _) = open_parity_page().await;
     // Record Act -> ExportRecipe -> Replay on Chrome.
     let btn_ref = find_first_ref(&mut daemon, &opts, "Count").await;

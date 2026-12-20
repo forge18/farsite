@@ -497,11 +497,8 @@ async fn run_job(state: &DaemonState, mut job: EngineJob) {
         timeout_ms,
         ..
     } = job.request;
-    if let Some(cwd) = caller_cwd {
-        crate::daemon::resolve_request_paths(&mut request, &cwd);
-    }
     request.options.timeout_ms = request.options.timeout_ms.or(timeout_ms);
-    let operation = state.dispatch_request(request);
+    let operation = state.dispatch_request_with_cwd(request, caller_cwd.as_deref());
     tokio::select! {
         biased;
         _ = job.reply.closed() => {}
