@@ -39,6 +39,12 @@ impl WebKitHost {
         ignore_https_errors: bool,
     ) -> Result<WebDriverClient, ActionDiagnostic> {
         if let Some(url) = connect_url {
+            if !session.net.transport_config().client_certificates.is_empty() {
+                return Err(diag_err(
+                    DiagnosticCode::InvalidQuery,
+                    "--connect cannot be combined with --client-cert",
+                ));
+            }
             let client = WebDriverClient::new(url)
                 .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
             if !webkit_client_healthy(&client).await {
@@ -54,11 +60,13 @@ impl WebKitHost {
             session.webkit_external = None;
         }
         let client_certificates = session.net.transport_config().client_certificates;
+        let policy = session.net.policy();
         if proxy.is_some() && !client_certificates.is_empty() {
             start_browser_mtls_proxy(
                 proxy,
                 &client_certificates,
                 ignore_https_errors,
+                &policy,
             )
             .await
             .map(|_| ())?;
@@ -69,6 +77,9 @@ impl WebKitHost {
             && self.mtls_ignore_https_errors == Some(ignore_https_errors);
         if (needs_mtls_proxy && !proxy_matches) || (!needs_mtls_proxy && self.mtls_proxy.is_some()) {
             self.shutdown();
+        }
+        if let Some(guard) = &self.mtls_proxy {
+            guard.set_policy(policy.clone());
         }
         let exited = self
             .process
@@ -90,6 +101,7 @@ impl WebKitHost {
                 proxy,
                 &client_certificates,
                 ignore_https_errors,
+                &policy,
             )
             .await?;
             self.mtls_ignore_https_errors = Some(ignore_https_errors);
@@ -272,6 +284,11 @@ pub async fn handle_webkit_request(
                 .unwrap_or_else(|| session.net.mocks());
             let scripts = if needs_emulation { &[][..] } else { &session.init_scripts };
             let headers = if needs_emulation { &[][..] } else { &extra_headers };
+            let effective_proxy = req
+                .options
+                .proxy
+                .as_deref()
+                .or_else(|| host.mtls_proxy.as_ref().map(MtlsProxyGuard::proxy_url));
             match WebKitTab::open_with_options(
                 client.clone(),
                 tid,
@@ -279,7 +296,7 @@ pub async fn handle_webkit_request(
                 open_vp,
                 headed,
                 req.options.ignore_https_errors,
-                req.options.proxy.as_deref(),
+                effective_proxy,
                 initial_policy,
                 initial_mocks,
                 initial_storage.as_ref(),
@@ -381,6 +398,11 @@ pub async fn handle_webkit_request(
             };
             let tid = session.alloc_tab_id();
             let extra_headers = session.net.extra_headers();
+            let effective_proxy = req
+                .options
+                .proxy
+                .as_deref()
+                .or_else(|| host.mtls_proxy.as_ref().map(MtlsProxyGuard::proxy_url));
             match WebKitTab::open_with_options(
                 client,
                 tid,
@@ -388,7 +410,7 @@ pub async fn handle_webkit_request(
                 default_viewport,
                 false,
                 req.options.ignore_https_errors,
-                req.options.proxy.as_deref(),
+                effective_proxy,
                 session.net.policy(),
                 session.net.mocks(),
                 None,

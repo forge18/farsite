@@ -7,12 +7,9 @@ use crate::install::{
 use crate::transport::{CdpConnection, CdpError};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-
-static LAUNCH_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct ChromeLaunchOptions {
@@ -328,13 +325,8 @@ impl ChromeProcess {
             acquire_profile_lock(pdir)?;
             (pdir.clone(), true)
         } else {
-            let seq = LAUNCH_COUNTER.fetch_add(1, Ordering::SeqCst);
-            let dir = std::env::temp_dir().join(format!(
-                "farsite-chrome-{}-{seq}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| CdpError::Launch(format!("create profile dir: {e}")))?;
+            let dir = farsite_runtime::create_private_temp_dir("farsite-chrome")
+                .map_err(CdpError::Launch)?;
             (dir, false)
         };
 

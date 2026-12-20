@@ -6,19 +6,50 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const CFT_VERSIONS_URL: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
 
 use farsite_runtime::install_support::{
-    allowed_https_download_url, validate_release_version, verify_sha256_hex,
+    allowed_https_download_url, validate_release_version, validate_zip_archive_bytes,
+    verify_extracted_tree_confined, verify_sha256_hex,
 };
 #[cfg(test)]
 use farsite_runtime::install_support::{safe_archive_entry, sha256_hex};
+
+fn allowed_manifest_url(url: &str) -> bool {
+    allowed_https_download_url(url, &["googlechromelabs.github.io"])
+}
 
 fn allowed_download_url(url: &str) -> bool {
     allowed_https_download_url(url, &["storage.googleapis.com", "edgedl.me.gvt1.com"])
 }
 
-fn validate_archive_listing(output: std::process::Output) -> Result<(), CdpError> {
-    farsite_runtime::install_support::validate_archive_listing(output).map_err(CdpError::Install)
+async fn read_bounded_response(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, CdpError> {
+    if let Some(len) = response.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(CdpError::Install(format!(
+            "{label} exceeds {max_bytes}-byte limit ({len} bytes)"
+        )));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| CdpError::Install(format!("read {label}: {e}")))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CdpError::Install(format!(
+                "{label} exceeds {max_bytes}-byte limit"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 fn verify_sha256(bytes: &[u8], expected: &str) -> Result<(), CdpError> {
@@ -144,17 +175,28 @@ pub async fn ensure_chrome(force_download: bool) -> Result<InstalledChrome, CdpE
         ))
     })?;
 
-    let client = reqwest::Client::new();
-    let raw = client
+    let manifest_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if allowed_manifest_url(attempt.url().as_str()) && attempt.previous().len() < 5 {
+                attempt.follow()
+            } else {
+                attempt.error("untrusted Chrome manifest redirect")
+            }
+        }))
+        .build()
+        .map_err(|e| CdpError::Install(format!("create manifest client: {e}")))?;
+    let manifest_resp = manifest_client
         .get(CFT_VERSIONS_URL)
         .send()
         .await
         .map_err(|e| CdpError::Install(format!("fetch CfT manifest: {e}")))?
         .error_for_status()
-        .map_err(|e| CdpError::Install(format!("manifest HTTP status: {e}")))?
-        .text()
-        .await
-        .map_err(|e| CdpError::Install(format!("read CfT manifest: {e}")))?;
+        .map_err(|e| CdpError::Install(format!("manifest HTTP status: {e}")))?;
+    let raw_bytes = read_bounded_response(manifest_resp, MAX_MANIFEST_BYTES, "CfT manifest").await?;
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|e| CdpError::Install(format!("decode CfT manifest: {e}")))?;
     let meta: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| CdpError::Install(format!("parse CfT manifest: {e}")))?;
 
@@ -180,6 +222,8 @@ pub async fn ensure_chrome(force_download: bool) -> Result<InstalledChrome, CdpE
         return Err(CdpError::Install("untrusted Chrome download URL".into()));
     }
     let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(300))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if allowed_download_url(attempt.url().as_str()) && attempt.previous().len() < 10 {
                 attempt.follow()
@@ -265,7 +309,7 @@ async fn ensure_cft_headless_shell(
         client,
         &url,
         sha256.as_deref(),
-        None,
+        Some("FARSITE_CHROME_HEADLESS_SHELL_SHA256"),
         &target_dir,
         "chrome-headless-shell.zip",
     )
@@ -280,60 +324,71 @@ async fn download_and_extract_cft_zip(
     target_dir: &Path,
     zip_name: &str,
 ) -> Result<(), CdpError> {
-    std::fs::create_dir_all(target_dir)
-        .map_err(|e| CdpError::Install(format!("create cache dir: {e}")))?;
+    farsite_runtime::reject_symlink_ancestors(target_dir).map_err(CdpError::Install)?;
+    let parent = target_dir
+        .parent()
+        .ok_or_else(|| CdpError::Install("invalid target cache directory".into()))?;
+    let staging = farsite_runtime::create_private_staging_dir(parent, ".cft-stage")
+        .map_err(CdpError::Install)?;
+    let result = async {
+        let resp = client
+            .get(download_url)
+            .send()
+            .await
+            .map_err(|e| CdpError::Install(format!("download Chrome for Testing: {e}")))?
+            .error_for_status()
+            .map_err(|e| CdpError::Install(format!("download HTTP status: {e}")))?;
+        let bytes = read_bounded_response(resp, MAX_ARCHIVE_BYTES, "Chrome archive").await?;
+        if let Some(expected) = manifest_sha256 {
+            verify_sha256(&bytes, expected)?;
+        }
+        if let Some(key) = env_sha256_key
+            && let Ok(expected) = std::env::var(key)
+        {
+            verify_sha256(&bytes, &expected)?;
+        }
+        validate_zip_archive_bytes(&bytes).map_err(CdpError::Install)?;
 
-    let zip_path = target_dir.join(zip_name);
-    let bytes = client
-        .get(download_url)
-        .send()
-        .await
-        .map_err(|e| CdpError::Install(format!("download Chrome for Testing: {e}")))?
-        .error_for_status()
-        .map_err(|e| CdpError::Install(format!("download HTTP status: {e}")))?
-        .bytes()
-        .await
-        .map_err(|e| CdpError::Install(format!("read download stream: {e}")))?;
-    if let Some(expected) = manifest_sha256 {
-        verify_sha256(&bytes, expected)?;
-    }
-    if let Some(key) = env_sha256_key
-        && let Ok(expected) = std::env::var(key)
-    {
-        verify_sha256(&bytes, &expected)?;
-    }
-    std::fs::write(&zip_path, &bytes).map_err(|e| CdpError::Install(format!("write zip: {e}")))?;
+        let zip_path = staging.join(zip_name);
+        let extracted = staging.join("extracted");
+        std::fs::create_dir(&extracted)
+            .map_err(|e| CdpError::Install(format!("create extract dir: {e}")))?;
+        std::fs::write(&zip_path, &bytes)
+            .map_err(|e| CdpError::Install(format!("write zip: {e}")))?;
 
-    let listing = if cfg!(target_os = "windows") {
-        std::process::Command::new("powershell")
-            .env("FARSITE_ZIP", &zip_path)
-            .args(["-NoProfile", "-Command",
-                "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.IO.Compression.FileSystem; $zip = [IO.Compression.ZipFile]::OpenRead($env:FARSITE_ZIP); try { $zip.Entries | ForEach-Object { $_.FullName } } finally { $zip.Dispose() }"])
-            .output()
-    } else {
-        std::process::Command::new("unzip").arg("-Z1").arg(&zip_path).output()
-    }.map_err(|e| CdpError::Install(format!("list Chrome zip: {e}")))?;
-    validate_archive_listing(listing)?;
+        let status = if cfg!(target_os = "windows") {
+            std::process::Command::new("powershell")
+                .env("FARSITE_ZIP", &zip_path)
+                .env("FARSITE_DST", &extracted)
+                .args(["-NoProfile", "-Command",
+                    "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $env:FARSITE_ZIP -DestinationPath $env:FARSITE_DST -Force"])
+                .status()
+        } else {
+            std::process::Command::new("unzip")
+                .args(["-q", "-o"]).arg(&zip_path).arg("-d").arg(&extracted)
+                .status()
+        }
+        .map_err(|e| CdpError::Install(format!("extract Chrome zip: {e}")))?;
 
-    let status = if cfg!(target_os = "windows") {
-        std::process::Command::new("powershell")
-            .env("FARSITE_ZIP", &zip_path)
-            .env("FARSITE_DST", target_dir)
-            .args(["-NoProfile", "-Command",
-                "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $env:FARSITE_ZIP -DestinationPath $env:FARSITE_DST -Force"])
-            .status()
-    } else {
-        std::process::Command::new("unzip")
-            .args(["-q", "-o"]).arg(&zip_path).arg("-d").arg(target_dir)
-            .status()
+        let _ = std::fs::remove_file(&zip_path);
+        if !status.success() {
+            return Err(CdpError::Install("archive extraction failed".into()));
+        }
+        verify_extracted_tree_confined(&extracted).map_err(CdpError::Install)?;
+        if let Ok(meta) = std::fs::symlink_metadata(target_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(CdpError::Install("refusing symlinked cache target".into()));
+            }
+            std::fs::remove_dir_all(target_dir)
+                .map_err(|e| CdpError::Install(format!("remove existing cache dir: {e}")))?;
+        }
+        std::fs::rename(&extracted, target_dir)
+            .map_err(|e| CdpError::Install(format!("install extracted Chrome dir: {e}")))?;
+        Ok(())
     }
-    .map_err(|e| CdpError::Install(format!("extract Chrome zip: {e}")))?;
-
-    let _ = std::fs::remove_file(&zip_path);
-    if !status.success() {
-        return Err(CdpError::Install("archive extraction failed".into()));
-    }
-    Ok(())
+    .await;
+    let _ = std::fs::remove_dir_all(&staging);
+    result
 }
 
 /// Force a fresh CfT install, then remove older cached versions.
