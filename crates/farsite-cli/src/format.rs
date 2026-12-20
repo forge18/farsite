@@ -63,9 +63,9 @@ pub fn format_response_with_fields(
             val
         } else {
             let mut projected = project_json_fields(&val, fields);
-            if attached_capture {
+            if as_json || attached_capture {
                 projected["status"] = val["status"].clone();
-                if projected.get("value").is_none() {
+                if matches!(resp, IpcResponse::Json { .. }) && projected.get("value").is_none() {
                     projected["value"] = serde_json::json!({});
                 }
             }

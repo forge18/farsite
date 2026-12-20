@@ -1,6 +1,7 @@
 //! Shared multi-frame `PageSnapshot` payload decoder and top-level coordinate stitcher
 //! used across Chrome (CDP), Firefox (BiDi), and WebKit (WebDriver).
 
+use crate::{FRAME_ID_STRIDE, split_frame_node_id};
 use farsite_proto::{EngineKind, FrameInfo, PageSnapshot, RawNode, Rect, SnapshotRef};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -148,6 +149,24 @@ mod tests {
     }
 
     #[test]
+    fn decoder_rejects_aliased_frame_node_ids() {
+        for (id, frame_id, valid) in [
+            (FRAME_ID_STRIDE - 1, 0, true),
+            (FRAME_ID_STRIDE, 0, false),
+            (FRAME_ID_STRIDE + 1, 0, false),
+            (FRAME_ID_STRIDE + 1, 1, true),
+            (1_u64 << 53, (1_u64 << 53) / FRAME_ID_STRIDE, false),
+        ] {
+            let raw = json!({
+                "url": "about:blank", "title": "", "viewport": [800, 600],
+                "nodes": [{"id": id, "frame_id": frame_id, "tag": "button", "role": "button",
+                    "opacity": 1, "offscreen": false, "untrusted_content": false}]
+            });
+            assert_eq!(decode_frame_snapshot(&raw.to_string()).is_ok(), valid, "{id} in frame {frame_id}");
+        }
+    }
+
+    #[test]
     fn explicit_frame_id_matches_redirected_child() {
         let main = decode_frame_snapshot(
             r#"{"url":"https://root.test","title":"","viewport":[800,600],"nodes":[],
@@ -190,8 +209,18 @@ pub fn collect_snapshot_expr(
 
 /// Decode a JSON string returned by `__farsiteCollectSnapshot`.
 pub fn decode_frame_snapshot(raw: &str) -> Result<FrameSnapshotPayload, String> {
-    serde_json::from_str::<FrameSnapshotPayload>(raw)
-        .map_err(|e| format!("decode snapshot JSON: {e}"))
+    let payload = serde_json::from_str::<FrameSnapshotPayload>(raw)
+        .map_err(|e| format!("decode snapshot JSON: {e}"))?;
+    // A browser-side number must fit both its frame namespace and JS's exact integer range.
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    for node in &payload.nodes {
+        let (frame_id, local_id) = split_frame_node_id(node.id);
+        if node.id > MAX_SAFE_INTEGER || local_id == 0 || frame_id != node.frame_id {
+            return Err(format!("snapshot node ID {} outside frame {} namespace (stride {FRAME_ID_STRIDE})",
+                node.id, node.frame_id));
+        }
+    }
+    Ok(payload)
 }
 
 /// Resolve the top-level viewport `(offset_x, offset_y)` for a child iframe URL.

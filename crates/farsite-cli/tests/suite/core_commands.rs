@@ -1,124 +1,110 @@
+//! Keep the CLI table inspection, diagnostics, attachment, and image output contracts covered.
 use crate::run_cli;
 use farsite_daemon::{DaemonConfig, DaemonServer};
 use farsite_net::corpus_server::CorpusServer;
 use farsite_testkit::{TestSandbox, corpus_root};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+struct TableFixture {
+    _daemon: DaemonServer,
+    _corpus: CorpusServer,
+    socket: PathBuf,
+    url: String,
+    sandbox: TestSandbox,
+}
+
+impl TableFixture {
+    async fn start() -> Self {
+        let sandbox = TestSandbox::new("cli-table");
+        let corpus = CorpusServer::start(&corpus_root()).await.unwrap();
+        let socket = sandbox.socket("e2e.sock");
+        let daemon = DaemonServer::start(
+            &socket,
+            DaemonConfig {
+                runtime_dir: Some(sandbox.runtime_dir()),
+                chrome_disk_cache_dir: Some(sandbox.chrome_cache_dir()),
+                ..DaemonConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let url = format!("{}/06-data-table.html", corpus.base_url());
+        Self { sandbox, _corpus: corpus, _daemon: daemon, socket, url }
+    }
+
+    fn open(&self) -> String {
+        run_cli(&self.socket, &["--session", "e2e", "open", &self.url])
+    }
+
+    fn run_json(&self, args: &[&str]) -> Value {
+        table_json(&self.socket, args)
+    }
+
+    fn table_region(&self) -> (Value, String) {
+        let map = self.run_json(&["map"]);
+        let region = map["regions"].as_array().unwrap().iter()
+            .find(|r| r["kind"] == "table").expect("table region")["id"]
+            .as_str().unwrap().to_string();
+        (map, region)
+    }
+}
+
+fn table_json(socket: &Path, args: &[&str]) -> Value {
+    let mut full = vec!["--session", "e2e", "--json"];
+    full.extend_from_slice(args);
+    serde_json::from_str(&run_cli(socket, &full)).unwrap()
+}
 
 #[tokio::test]
-async fn cli_v1_end_to_end_over_local_daemon_socket() {
-    let sandbox = TestSandbox::new("cli-v1");
-    let corpus = CorpusServer::start(&corpus_root()).await.unwrap();
-
-    let sock_path = sandbox.socket("e2e.sock");
-    let _daemon = DaemonServer::start(
-        &sock_path,
-        DaemonConfig {
-            runtime_dir: Some(sandbox.runtime_dir()),
-            chrome_disk_cache_dir: Some(sandbox.chrome_cache_dir()),
-            ..DaemonConfig::default()
-        },
-    )
-    .await
-    .unwrap();
-
-    let sock = sock_path.clone();
-    let table_url = format!("{}/06-data-table.html", corpus.base_url());
-    let shot_path = sandbox.file("e2e-shot.png");
-    let shot_str = shot_path.display().to_string();
-
-    // Run blocking CLI calls off the Tokio reactor thread (just like the real CLI binary).
+async fn open_tabs_map_zoom_and_extract_table() {
+    let fixture = TableFixture::start().await;
     tokio::task::spawn_blocking(move || {
-        // 1. Open page -> returns compact RegionMap
-        let open_out = run_cli(&sock, &["--session", "e2e", "open", &table_url]);
+        let open_out = fixture.open();
         assert!(open_out.contains("Invoice Table"));
         assert!(open_out.contains("table"));
+        let tabs = fixture.run_json(&["tabs"]);
+        assert_eq!(tabs["value"]["tabs"].as_array().unwrap().len(), 1);
+        let (map, region) = fixture.table_region();
+        let zoom = fixture.run_json(&["zoom", &region]);
+        let first_ref: farsite_proto::SnapshotRef = zoom["nodes"][0]["ref"]
+            .as_str().unwrap().parse().unwrap();
+        assert_eq!(first_ref.generation, map["generation"].as_u64().unwrap());
+        let extracted = fixture.run_json(&["extract", &region, "--format", "table"]);
+        assert_eq!(extracted["value"]["rows"][0][1], "Acme Corp");
+    }).await.unwrap();
+}
 
-        // 2. Tabs
-        let tabs_json: serde_json::Value =
-            serde_json::from_str(&run_cli(&sock, &["--session", "e2e", "--json", "tabs"]))
-                .unwrap();
-        assert_eq!(tabs_json["value"]["tabs"].as_array().unwrap().len(), 1);
+#[tokio::test]
+async fn table_dom_performance_and_diagnostics() {
+    let fixture = TableFixture::start().await;
+    tokio::task::spawn_blocking(move || {
+        fixture.open();
+        let (_, region) = fixture.table_region();
+        let zoom = fixture.run_json(&["zoom", &region]);
+        let first_ref = zoom["nodes"][0]["ref"].as_str().unwrap();
+        let dom = fixture.run_json(&["dom", first_ref, "--styles", "--html", "--listeners"]);
+        assert_eq!(dom["value"]["tag"], "button");
+        let perf = fixture.run_json(&["perf"]);
+        assert!(perf["value"]["dom_nodes"].as_u64().unwrap() > 10);
+        let diag = fixture.run_json(&["diag"]);
+        assert!(diag["value"]["failed_requests"].as_array().unwrap().is_empty());
+    }).await.unwrap();
+}
 
-        // 3. Map & Zoom
-        let map_json: serde_json::Value =
-            serde_json::from_str(&run_cli(&sock, &["--session", "e2e", "--json", "map"]))
-                .unwrap();
-        let table_region = map_json["regions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["kind"] == "table")
-            .expect("table region")["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-
-        let zoom_json: serde_json::Value = serde_json::from_str(&run_cli(
-            &sock,
-            &["--session", "e2e", "--json", "zoom", &table_region],
-        ))
-        .unwrap();
-        let first_ref = zoom_json["nodes"][0]["ref"].as_str().unwrap().to_string();
-        assert_eq!(first_ref.parse::<farsite_proto::SnapshotRef>().unwrap().generation, map_json["generation"].as_u64().unwrap());
-
-        // 4. Extract structured table JSON
-        let extract_json: serde_json::Value = serde_json::from_str(&run_cli(
-            &sock,
-            &[
-                "--session",
-                "e2e",
-                "--json",
-                "extract",
-                &table_region,
-                "--format",
-                "table",
-            ],
-        ))
-        .unwrap();
-        assert_eq!(extract_json["value"]["rows"][0][1], "Acme Corp");
-
-        // 5. DevTools `dom` + `perf` + `diag`
-        let dom_json: serde_json::Value = serde_json::from_str(&run_cli(
-            &sock,
-            &[
-                "--session",
-                "e2e",
-                "--json",
-                "dom",
-                &first_ref,
-                "--styles",
-                "--html",
-                "--listeners",
-            ],
-        ))
-        .unwrap();
-        assert_eq!(dom_json["value"]["tag"], "button");
-
-        let perf_json: serde_json::Value =
-            serde_json::from_str(&run_cli(&sock, &["--session", "e2e", "--json", "perf"]))
-                .unwrap();
-        assert!(perf_json["value"]["dom_nodes"].as_u64().unwrap() > 10);
-
-        let diag_json: serde_json::Value =
-            serde_json::from_str(&run_cli(&sock, &["--session", "e2e", "--json", "diag"]))
-                .unwrap();
-        assert!(diag_json["value"]["failed_requests"].as_array().unwrap().is_empty());
-
-        // 6. Attach / Detach chromeless viewport without losing state
-        let att = run_cli(&sock, &["--session", "e2e", "attach", "1"]);
+#[tokio::test]
+async fn attach_detach_and_annotated_screenshot() {
+    let fixture = TableFixture::start().await;
+    tokio::task::spawn_blocking(move || {
+        fixture.open();
+        let att = run_cli(&fixture.socket, &["--session", "e2e", "attach", "1"]);
         assert!(att.contains("attached"));
-        let det = run_cli(&sock, &["--session", "e2e", "detach", "1"]);
+        let det = run_cli(&fixture.socket, &["--session", "e2e", "detach", "1"]);
         assert!(det.contains("detached"));
-
-        // 7. Annotated screenshot
-        let shot_json: serde_json::Value = serde_json::from_str(&run_cli(
-            &sock,
-            &["--session", "e2e", "--json", "shot", "--annotate", "--out", &shot_str],
-        ))
-        .unwrap();
-        assert!(shot_json["value"]["annotated_targets"].as_u64().unwrap() >= 4);
-        let bytes = std::fs::read(&shot_path).unwrap();
-        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-    })
-    .await
-    .unwrap();
+        let shot_path = fixture.sandbox.file("e2e-shot.png");
+        let shot_str = shot_path.display().to_string();
+        let shot = fixture.run_json(&["shot", "--annotate", "--out", &shot_str]);
+        assert!(shot["value"]["annotated_targets"].as_u64().unwrap() >= 4);
+        assert!(std::fs::read(&shot_path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+    }).await.unwrap();
 }

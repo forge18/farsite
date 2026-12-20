@@ -729,11 +729,11 @@
   };
 
   // --- 6. Service Worker registry & blocker ---
-  let swBlocked = false;
+  const swBlocked = () => Boolean(globalThis.__farsiteBlockSw);
   if (globalThis.navigator && globalThis.navigator.serviceWorker && typeof globalThis.navigator.serviceWorker.register === "function") {
     const origReg = globalThis.navigator.serviceWorker.register.bind(globalThis.navigator.serviceWorker);
     globalThis.navigator.serviceWorker.register = function (...args) {
-      if (swBlocked) {
+      if (swBlocked()) {
         const err = typeof DOMException === "function"
           ? new DOMException("ServiceWorker blocked by farsite sw block", "SecurityError")
           : new Error("SecurityError: ServiceWorker registration blocked by farsite sw block");
@@ -748,7 +748,7 @@
             ? await globalThis.navigator.serviceWorker.getRegistrations()
             : [];
         return JSON.stringify({
-          blocked: swBlocked,
+          blocked: swBlocked(),
           registrations: regs.map((r) => ({
             script_url: r.active ? r.active.scriptURL : r.installing ? r.installing.scriptURL : "",
             scope: r.scope || "",
@@ -766,11 +766,11 @@
             if (await r.unregister()) cleared++;
           } catch (_) {}
         }
-        return JSON.stringify({ cleared, blocked: swBlocked });
+        return JSON.stringify({ cleared, blocked: swBlocked() });
       },
       block(enabled) {
-        swBlocked = Boolean(enabled);
-        return JSON.stringify({ blocked: swBlocked });
+        globalThis.__farsiteBlockSw = Boolean(enabled);
+        return JSON.stringify({ blocked: swBlocked() });
       },
     };
   } else {
@@ -780,7 +780,7 @@
     }
     globalThis.navigator.serviceWorker = {
       register(scriptURL, opts) {
-        if (swBlocked) {
+        if (swBlocked()) {
           return Promise.reject(new Error("SecurityError: ServiceWorker registration blocked by farsite sw block"));
         }
         const reg = {
@@ -803,18 +803,18 @@
     globalThis.__farsiteSw = {
       list() {
         return JSON.stringify({
-          blocked: swBlocked,
+          blocked: swBlocked(),
           registrations: swRegs.map((r) => ({ script_url: r.scriptURL, scope: r.scope })),
         });
       },
       clear() {
         const count = swRegs.length;
         swRegs.splice(0, swRegs.length);
-        return JSON.stringify({ cleared: count, blocked: swBlocked });
+        return JSON.stringify({ cleared: count, blocked: swBlocked() });
       },
       block(enabled) {
-        swBlocked = Boolean(enabled);
-        return JSON.stringify({ blocked: swBlocked });
+        globalThis.__farsiteBlockSw = Boolean(enabled);
+        return JSON.stringify({ blocked: swBlocked() });
       },
     };
   }

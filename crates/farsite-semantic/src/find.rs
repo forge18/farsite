@@ -1,11 +1,12 @@
 //! *Prune4Web*-style programmatic DOM pruning (`farsite find`).
-//! Scores interactive candidates deterministically in Rust and returns only the top-N snapshot refs.
+//! Scores locator candidates deterministically in Rust and returns the top-N snapshot refs.
 
 use crate::{SemanticGraph, TextMatcher, MASKED_PLACEHOLDER};
+use crate::graph::is_interactive;
 use farsite_proto::{ActionDiagnostic, DiagnosticCode, FindHit, FindQuery, NodeState, PageSnapshot, RawNode, Rect, SemanticNode, SnapshotRef};
 use std::collections::HashMap;
 
-/// Score interactive nodes against `query` and return the top `query.limit` hits sorted descending.
+/// Score locator nodes against `query` and return the top `query.limit` hits sorted descending.
 pub fn find_targets(
     snapshot: &PageSnapshot,
     graph: &SemanticGraph,
@@ -25,17 +26,20 @@ pub fn find_targets_strict(
     let has_not_text = compile_filter(query.has_not_text.as_deref())?;
     let include_non_interactive = query.include_non_interactive
         || query.testid.is_some() || query.role.is_some() || query.has_text.is_some()
-        || query.has_not_text.is_some() || query.level.is_some();
+        || query.has_not_text.is_some() || query.level.is_some()
+        || query.label.is_some() || query.alt.is_some() || query.title.is_some()
+        || query.placeholder.is_some();
     let composable = include_non_interactive || query.strict || query.nth.is_some()
         || query.exact || query.visible_only.is_some() || query.checked.is_some()
         || query.pressed.is_some() || query.expanded.is_some() || query.disabled.is_some();
-    let expanded = composable.then(|| {
-        let mut grouped: HashMap<_, Vec<SemanticNode>> = HashMap::new();
-        for node in graph.locator_nodes(snapshot, include_non_interactive, query.visible_only) {
-            grouped.entry(node.region_id).or_default().push(node);
-        }
-        grouped
-    });
+    // The presentation graph can collapse repeated controls. Locators and counts
+    // must see each real element independently.
+    let mut expanded: HashMap<_, Vec<SemanticNode>> = HashMap::new();
+    for node in graph.locator_nodes(snapshot, include_non_interactive,
+        !query.query.trim().is_empty(), query.visible_only)
+    {
+        expanded.entry(node.region_id).or_default().push(node);
+    }
     let raw_by_id: HashMap<u64, &RawNode> = snapshot.nodes.iter().map(|n| (n.id, n)).collect();
     let q_lower = query.query.trim().to_ascii_lowercase();
     let tokens: Vec<&str> = q_lower
@@ -90,10 +94,7 @@ pub fn find_targets_strict(
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        let nodes = match &expanded {
-            Some(grouped) => grouped.get(&entry.summary.id).map_or(&[][..], Vec::as_slice),
-            None => &entry.nodes,
-        };
+        let nodes = expanded.get(&entry.summary.id).map_or(&[][..], Vec::as_slice);
         for node in nodes {
             if !node.r#ref.matches_snapshot(snapshot) {
                 continue;
@@ -117,18 +118,6 @@ pub fn find_targets_strict(
             } else {
                 &raw_node.text
             };
-            if composable && !q_lower.is_empty() {
-                let matches = |actual: &str| {
-                    if query.exact {
-                        actual.trim() == query.query.trim()
-                    } else {
-                        actual.to_ascii_lowercase().contains(&q_lower)
-                    }
-                };
-                if !matches(node_name) && !matches(text) {
-                    continue;
-                }
-            }
             if has_text.as_ref().is_some_and(|matcher| !matcher.contains(text, false))
                 || has_not_text.as_ref().is_some_and(|matcher| matcher.contains(text, false))
                 || query.level.is_some_and(|level| crate::schema::heading_level(raw_node) != Some(level))
@@ -143,6 +132,35 @@ pub fn find_targets_strict(
             let val_lower = node.value.as_deref().unwrap_or("").to_ascii_lowercase();
             let role_lower = node.role.to_ascii_lowercase();
             let attr_blob = raw.map(searchable_attrs).unwrap_or_default();
+            let implicit_content = !include_non_interactive && !is_interactive(raw_node, &node.role);
+            // A plain query can find meaningful non-interactive content, but
+            // matching the encompassing region's label would count unrelated descendants.
+            let content_text = if implicit_content && (matches!(node.role.as_str(), "heading" | "paragraph" | "status" | "alert" | "math")
+                || raw_node.attr("data-testid").is_some() || raw_node.attr("data-test-id").is_some())
+            {
+                text.to_ascii_lowercase()
+            } else {
+                String::new()
+            };
+            let content_match = !q_lower.is_empty()
+                && (name_lower.contains(&q_lower) || role_lower == q_lower
+                    || attr_blob.contains(&q_lower) || content_text.contains(&q_lower));
+            if implicit_content && !content_match {
+                continue;
+            }
+            if composable && !q_lower.is_empty() {
+                let matches = |actual: &str| {
+                    if query.exact {
+                        actual.trim() == query.query.trim()
+                    } else {
+                        actual.to_ascii_lowercase().contains(&q_lower)
+                    }
+                };
+                let matches_content = implicit_content && !query.exact && content_match;
+                if !matches(node_name) && !matches(text) && !matches_content {
+                    continue;
+                }
+            }
 
             if let Some(ref lf) = label_filter {
                 let aria_lbl = raw
@@ -275,7 +293,7 @@ pub fn find_targets_strict(
                 }
             }
 
-            let mut score = if composable { 4.0_f32 } else { 0.0_f32 };
+            let mut score = if composable || implicit_content { 4.0_f32 } else { 0.0_f32 };
             let mut reasons: Vec<String> = Vec::new();
             if has_locator_filter {
                 score += 10.0;
@@ -305,7 +323,13 @@ pub fn find_targets_strict(
                     reasons.push("role match".to_string());
                 }
 
+                if implicit_content && content_text.contains(&q_lower) {
+                    score += 5.0;
+                    reasons.push("text match".to_string());
+                }
+
                 let mut matched_tokens = 0usize;
+                let mut region_matches = 0usize;
                 for tok in &tokens {
                     if name_lower.contains(tok) {
                         score += 3.0;
@@ -319,10 +343,14 @@ pub fn find_targets_strict(
                     } else if role_lower.contains(tok) {
                         score += 1.0;
                         matched_tokens += 1;
-                    } else if region_label.contains(tok) {
-                        score += 0.75;
-                        matched_tokens += 1;
+                    } else if !implicit_content && region_label.contains(tok) {
+                        region_matches += 1;
                     }
+                }
+                // Region context improves ranking only after the element itself matches.
+                if score > 0.0 {
+                    score += 0.75 * region_matches as f32;
+                    matched_tokens += region_matches;
                 }
                 if !tokens.is_empty() && matched_tokens == tokens.len() {
                     score += 3.0;
@@ -352,20 +380,19 @@ pub fn find_targets_strict(
                 reasons.push("active modal".to_string());
             }
 
-            if composable || score > 0.0 {
-                hits.push(FindHit {
-                    r#ref: node.r#ref,
-                    role: node.role.clone(),
-                    name: node.name.clone(),
-                    region_id: node.region_id,
-                    score: (score * 100.0).round() / 100.0,
-                    reason: if reasons.is_empty() {
-                        "match".to_string()
-                    } else {
-                        reasons.join(", ")
-                    },
-                });
-            }
+            // Actionability changes rank, but a matched element still counts.
+            hits.push(FindHit {
+                r#ref: node.r#ref,
+                role: node.role.clone(),
+                name: node.name.clone(),
+                region_id: node.region_id,
+                score: (score * 100.0).round() / 100.0,
+                reason: if reasons.is_empty() {
+                    "match".to_string()
+                } else {
+                    reasons.join(", ")
+                },
+            });
         }
     }
 
@@ -426,7 +453,7 @@ fn searchable_attrs(raw: &RawNode) -> String {
     for (k, v) in &raw.attrs {
         if matches!(
             k.to_ascii_lowercase().as_str(),
-            "id" | "name" | "placeholder" | "aria-label" | "title" | "href" | "type" | "data-testid"
+            "id" | "name" | "placeholder" | "aria-label" | "title" | "href" | "type" | "data-testid" | "data-test-id"
         ) {
             buf.push_str(&v.to_ascii_lowercase());
             buf.push(' ');

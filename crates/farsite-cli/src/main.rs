@@ -2,7 +2,7 @@ use base64::Engine as _;
 use clap::Parser;
 use farsite_cli::{
     AGENT_SKILL_MD, Cli, Commands, DaemonSubcommand, DaemonTransport, SkillSubcommand,
-    SocketTransport, format_response_with_fields,
+    SocketTransport,
 };
 use farsite_daemon::{DaemonConfig, DaemonServer, default_socket_path};
 use farsite_proto::IpcResponse;
@@ -83,10 +83,7 @@ fn main() {
         return;
     }
 
-    print!(
-        "{}",
-        format_response_with_fields(&resp, cli.json, &cli.fields)
-    );
+    print!("{}", cli.format_response(&resp));
 
     if let IpcResponse::Error { .. } = &resp {
         std::process::exit(err_code);

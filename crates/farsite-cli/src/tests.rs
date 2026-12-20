@@ -152,7 +152,7 @@ fn parse_diff_shot_emulate_and_os_path_normalization() {
 }
 
 #[test]
-fn parse_phase9_inputs_wait_tabs_downloads_and_clipboard() {
+fn parse_inputs_wait_tabs_downloads_and_clipboard() {
     assert!(matches!(parse_req(&["act", "@g1:e2", "hover"]).command, IpcCommand::Act { action: ActionOp::Hover, .. }));
     assert!(matches!(parse_req(&["act", "@g1:e2", "drag-to", "@g1:e9"]).command, IpcCommand::Act { action: ActionOp::DragTo { .. }, .. }));
     assert_eq!(parse_req(&["press", "Control+a"]).command, IpcCommand::Press { key: "Control+a".into() });
@@ -176,7 +176,7 @@ fn parse_devtools_commands() {
 }
 
 #[test]
-fn parse_phase10_clock_har_and_ws_commands() {
+fn parse_clock_har_and_ws_commands() {
     assert_eq!(
         parse_req(&["clock", "set", "2026-01-01T00:00:00Z"]).command,
         IpcCommand::Clock { op: ClockOp::Set { timestamp_ms: 1_767_225_600_000 } }
@@ -190,7 +190,7 @@ fn parse_phase10_clock_har_and_ws_commands() {
 }
 
 #[test]
-fn parse_phase10_enterprise_flags_and_sw_block() {
+fn parse_enterprise_flags_and_sw_block() {
     let ent = parse_req(&[
         "--proxy", "http://proxy:8080", "--proxy-bypass", "localhost,127.0.0.1",
         "--http-auth", "alice:secret", "--ignore-https-errors", "--grant", "geolocation", "sw", "block",
@@ -204,7 +204,7 @@ fn parse_phase10_enterprise_flags_and_sw_block() {
 }
 
 #[test]
-fn parse_phase11_a11y_webauthn_assert_schema_and_trace() {
+fn parse_a11y_webauthn_assert_schema_and_trace() {
     assert_eq!(
         parse_req(&["a11y", "--wcag", "aaa", "--check-pixels", "--diff"]).command,
         IpcCommand::A11y(A11yOptions { wcag: WcagLevel::Aaa, check_pixels: true, diff: true })
@@ -222,7 +222,7 @@ fn parse_phase11_a11y_webauthn_assert_schema_and_trace() {
 }
 
 #[test]
-fn parse_phase12_connect_profile_frame_and_selectors() {
+fn parse_connect_profile_frame_and_selectors() {
     let conn = parse_req(&["--connect", "http://127.0.0.1:9222", "--profile-dir", "./profiles/work", "--frame", "2", "find", "--css", "button.primary"]);
     assert_eq!((conn.options.connect.as_deref(), conn.options.frame), (Some("http://127.0.0.1:9222"), Some(2)));
     assert!(conn.options.profile_dir.is_some());
@@ -234,7 +234,7 @@ fn parse_phase12_connect_profile_frame_and_selectors() {
 }
 
 #[test]
-fn parse_phase12_intercept_install_detach_batch_and_skill() {
+fn parse_intercept_install_detach_batch_and_skill() {
     let inter = parse_req(&["net", "intercept", "*/api/*", "--action", "continue", "--set-header", "X-Test:1", "--delay-ms", "25"]);
     assert!(matches!(inter.command, IpcCommand::Net { op: NetOp::Intercept { action: InterceptAction::Continue, delay_ms: 25, .. } }));
     assert_eq!(parse_req(&["install", "--list"]).command, IpcCommand::InstallList);
@@ -247,7 +247,7 @@ fn parse_phase12_intercept_install_detach_batch_and_skill() {
 }
 
 #[test]
-fn parse_competitor_parity_and_webkit_commands() {
+fn parse_assertions_and_webkit_commands() {
     let wk = parse_req(&["--engine", "webkit", "open", "https://example.com"]);
     assert_eq!(wk.options.engine, EngineKind::Webkit);
     assert!(matches!(parse_req(&["net", "route-list"]).command, IpcCommand::Net { op: NetOp::RouteList }));
@@ -413,7 +413,7 @@ fn reject_invalid_scroll_direction_and_scope_find() {
 
 // Ensure raw protocol methods and typed storage operations reach IPC unchanged.
 #[test]
-fn phase3_raw_protocol_commands() {
+fn parse_raw_protocol_commands() {
     let cdp = parse_req(&["cdp", "Network.enable", "{}"]);
     assert_eq!(
         cdp.command,
@@ -439,7 +439,7 @@ fn phase3_raw_protocol_commands() {
 }
 
 #[test]
-fn phase3_storage_commands() {
+fn parse_storage_commands() {
     assert!(
         matches!(parse_req(&["storage", "indexeddb", "get", "db", "store", "42"]).command,
         IpcCommand::Storage { op: StorageOp::IndexedDb { operation: IndexedDbOp::Get { key, .. } }, .. }
@@ -457,7 +457,7 @@ fn phase3_storage_commands() {
 }
 
 #[test]
-fn phase3_route_options() {
+fn parse_route_options() {
     let route = parse_req(&[
         "route",
         "*/api/*",
@@ -496,7 +496,7 @@ fn phase3_route_options() {
 }
 
 #[test]
-fn phase3_client_identity() {
+fn parse_client_identity() {
     let req = parse_req(&[
         "req",
         "GET",
@@ -519,7 +519,7 @@ fn phase3_client_identity() {
 }
 
 #[test]
-fn phase5_locators_and_assertion_deadlines_are_forwarded() {
+fn parse_locators_and_assertion_deadlines() {
     let req = parse_req(&["find", "--has-text", "Ready", "--has-not-text", "Error", "--visible",
         "--exact", "--strict", "--last", "--level", "2", "--checked=false", "--all-nodes"]);
     let IpcCommand::Find(query) = req.command else { panic!("find"); };
@@ -564,4 +564,26 @@ fn projection_preserves_capture_wrapped_failure() {
     assert_eq!(projected["value"]["diagnostic"]["code"], "invalid_query");
     assert_eq!(projected["value"]["diagnostic"]["message"], "invalid ref");
     assert!(projected["value"].get("capture").is_none());
+}
+
+
+#[test]
+fn inline_capture_errors_keep_json_envelope_with_projected_fields() {
+    let cli = Cli::try_parse_from(["farsite", "--shot", "--fields", "ref", "map"]).unwrap();
+    let response = IpcResponse::Error {
+        diagnostic: ActionDiagnostic {
+            code: DiagnosticCode::InvalidQuery,
+            message: "invalid target".into(),
+            target: None,
+            blocking_ref: None,
+            suggested_ref: None,
+        },
+    };
+    let out: serde_json::Value = serde_json::from_str(&cli.format_response(&response)).unwrap();
+    assert_eq!(out["status"], "error");
+    assert_eq!(out["diagnostic"]["code"], "INVALID_QUERY");
+    assert_eq!(out["diagnostic"]["message"], "invalid target");
+    let response = IpcResponse::Json { value: serde_json::json!({"count": 12}) };
+    let out: serde_json::Value = serde_json::from_str(&cli.format_response(&response)).unwrap();
+    assert_eq!(out, serde_json::json!({"status": "json", "value": {}}));
 }

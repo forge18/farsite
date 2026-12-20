@@ -354,10 +354,63 @@
     });
   } catch (_) {}
 
+  // Keep Chromium's reported browser identity consistent in headless mode.
+  try {
+    const ua = navigator.userAgent;
+    if (ua.includes("HeadlessChrome")) {
+      const nativeUa = Object.getOwnPropertyDescriptor(Navigator.prototype, "userAgent");
+      Object.defineProperty(Navigator.prototype, "userAgent", {
+        ...nativeUa,
+        get() { return nativeUa.get.call(this).replace(/HeadlessChrome/g, "Chrome"); },
+      });
+    }
+    const data = navigator.userAgentData;
+    if (data && ua.includes("Chrome")) {
+      const normalizeBrands = (brands) => brands.map((brand) => ({
+        ...brand, brand: brand.brand.replace(/HeadlessChrome/g, "Chrome"),
+      }));
+      const proto = Object.getPrototypeOf(data);
+      const nativeBrands = Object.getOwnPropertyDescriptor(proto, "brands");
+      if (typeof nativeBrands?.get === "function") {
+        Object.defineProperty(proto, "brands", {
+          ...nativeBrands,
+          get() { return normalizeBrands(nativeBrands.get.call(this)); },
+        });
+      }
+      const normalizeData = (value) => {
+        if (value.brands) value.brands = normalizeBrands(value.brands);
+        if (value.fullVersionList) value.fullVersionList = normalizeBrands(value.fullVersionList);
+        return value;
+      };
+      const highEntropy = proto.getHighEntropyValues;
+      if (typeof highEntropy === "function") {
+        proto.getHighEntropyValues = async function (...args) {
+          return normalizeData(await highEntropy.apply(this, args));
+        };
+      }
+      const toJSON = proto.toJSON;
+      if (typeof toJSON === "function") {
+        proto.toJSON = function () { return normalizeData(toJSON.call(this)); };
+      }
+    }
+    if (ua.includes("Chrome") && !window.chrome) window.chrome = { runtime: {} };
+  } catch (_) {}
+  for (const [outer, inner] of [["outerWidth", "innerWidth"], ["outerHeight", "innerHeight"]]) {
+    if (window[outer] === 0) {
+      try {
+        Object.defineProperty(window, outer, { get: () => window[inner], configurable: true });
+      } catch (_) {}
+    }
+  }
+
   const shadowRoots = new WeakMap();
   const listenerMap = new WeakMap();
   const nodeIds = new WeakMap();
   const byId = new Map();
+  const idFinalizer = typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry((id) => byId.delete(id)) : null;
+  // Must agree with farsite_runtime::FRAME_ID_STRIDE.
+  const FRAME_ID_STRIDE = 1000000;
   const observedRoots = new WeakSet();
   const dirtyIds = new Set();
   const removedIds = new Set();
@@ -433,44 +486,58 @@
   // Track event listeners added to DOM targets.
   const origAdd = EventTarget.prototype.addEventListener;
   const origRemove = EventTarget.prototype.removeEventListener;
+  function listenerCapture(options) {
+    return typeof options === "boolean" ? options : Boolean(options && options.capture);
+  }
+
   if (typeof origAdd === "function") {
     EventTarget.prototype.addEventListener = function (type, listener, options) {
+      const result = origAdd.call(this, type, listener, options);
       try {
-        if (type && listener) {
+        if (listener && !options?.signal?.aborted) {
           let types = listenerMap.get(this);
           if (!types) {
             types = new Map();
             listenerMap.set(this, types);
           }
           const key = String(type);
-          if (!types.has(key)) types.set(key, new Set());
-          types.get(key).add(listener);
+          if (!types.has(key)) types.set(key, new Map());
+          const listeners = types.get(key);
+          if (!listeners.has(listener)) listeners.set(listener, new Set());
+          listeners.get(listener).add(listenerCapture(options));
         }
       } catch (_) {}
-      return origAdd.call(this, type, listener, options);
+      return result;
     };
   }
   if (typeof origRemove === "function") {
     EventTarget.prototype.removeEventListener = function (type, listener, options) {
+      const result = origRemove.call(this, type, listener, options);
       try {
         const types = listenerMap.get(this);
         const key = String(type);
         const listeners = types && types.get(key);
-        if (listeners) {
-          listeners.delete(listener);
+        const captures = listeners && listeners.get(listener);
+        if (captures) {
+          captures.delete(listenerCapture(options));
+          if (!captures.size) listeners.delete(listener);
           if (!listeners.size) types.delete(key);
         }
       } catch (_) {}
-      return origRemove.call(this, type, listener, options);
+      return result;
     };
   }
 
   function ensureId(el) {
     let id = nodeIds.get(el);
     if (!id) {
+      if (nextId >= FRAME_ID_STRIDE) {
+        throw new RangeError("farsite frame node ID namespace exhausted");
+      }
       id = nextId++;
       nodeIds.set(el, id);
       byId.set(id, new WeakRef(el));
+      if (idFinalizer) idFinalizer.register(el, id);
       if (nextId % 1024 === 0 && OrigDate.now() - lastPruneTs >= 10000) pruneIds();
     }
     return id;
@@ -530,6 +597,7 @@
   function inferRole(el) {
     const explicit = el.getAttribute("role");
     if (explicit && explicit.trim()) return explicit.trim().toLowerCase();
+    if (el.isContentEditable && !el.parentElement?.isContentEditable) return "textbox";
     const tag = el.tagName.toLowerCase();
     switch (tag) {
       case "a":
@@ -565,6 +633,13 @@
         return "heading";
       case "article":
         return "article";
+      case "p":
+        return "paragraph";
+      case "svg":
+      case "img":
+        return "img";
+      case "math":
+        return "math";
       case "input": {
         const t = (el.getAttribute("type") || "text").toLowerCase();
         if (t === "checkbox") return "checkbox";
@@ -595,6 +670,13 @@
     return false;
   }
 
+  function composedChildren(el) {
+    if (typeof el.assignedNodes === "function") return el.assignedNodes({ flatten: true });
+    const root = el.shadowRoot || shadowRoots.get(el);
+    if (root) observeRoot(root);
+    return (root || el).childNodes;
+  }
+
   function nameFromContent(el, includeHidden) {
     function text(node) {
       if (node.nodeType === 3) return node.nodeValue;
@@ -602,10 +684,7 @@
       if (node.matches("script,style,noscript,template")) return "";
       const label = node.getAttribute("aria-label") || node.getAttribute("alt");
       if (node !== el && collapseWs(label)) return label;
-      const sr = node.shadowRoot || shadowRoots.get(node);
-      const assigned = node.tagName === "SLOT" ? node.assignedNodes({ flatten: true }) : [];
-      const children = assigned.length ? assigned : (sr || node).childNodes;
-      return Array.from(children, text).join(" ");
+      return Array.from(composedChildren(node), text).join(" ");
     }
     return collapseWs(text(el));
   }
@@ -630,6 +709,13 @@
     }
     const alt = el.getAttribute("alt");
     if (alt && alt.trim()) return collapseWs(alt);
+    if (el.namespaceURI === "http://www.w3.org/2000/svg") {
+      for (const tag of ["title", "desc"]) {
+        const child = Array.from(el.children).find((node) => node.localName === tag);
+        const name = collapseWs(child?.textContent);
+        if (name) return name;
+      }
+    }
     if (
       referenced ||
       role === "button" ||
@@ -637,7 +723,13 @@
       role === "tab" ||
       role === "option" ||
       role === "menuitem" ||
-      role === "heading"
+      role === "menuitemcheckbox" ||
+      role === "menuitemradio" ||
+      role === "switch" ||
+      role === "treeitem" ||
+      role === "gridcell" ||
+      role === "heading" ||
+      role === "math"
     ) {
       const txt = nameFromContent(el, referenced && referencedNameHidden(el));
       if (txt) return referenced ? txt : txt.slice(0, 120);
@@ -680,7 +772,21 @@
       for (const type of types.keys()) out.add(type.toLowerCase());
     }
     for (const attr of ["onclick", "onmousedown", "onpointerdown", "oninput", "onchange", "onsubmit"]) {
-      if (el.hasAttribute(attr)) out.add(attr.slice(2));
+      try {
+        if (el.hasAttribute(attr) || typeof el[attr] === "function") out.add(attr.slice(2));
+      } catch (_) {}
+    }
+    // React delegates events at the root; the element still owns its props.
+    for (const key of Object.keys(el)) {
+      if (!key.startsWith("__reactProps$")) continue;
+      const props = Object.getOwnPropertyDescriptor(el, key)?.value;
+      for (const event of ["Click", "MouseDown", "PointerDown", "Input", "Change", "Submit"]) {
+        try {
+          if (typeof props?.["on" + event] === "function" || typeof props?.["on" + event + "Capture"] === "function") {
+            out.add(event.toLowerCase());
+          }
+        } catch (_) {}
+      }
     }
     return Array.from(out);
   }
@@ -759,6 +865,13 @@
       const outer = typeof root.elementFromPoint === "function" ? root.elementFromPoint(x, y) : document.elementFromPoint(x, y);
       if (!outer || !isAncestorOrSelf(host, outer)) hit = outer;
     }
+    while (hit) {
+      const shadow = hit.shadowRoot || shadowRoots.get(hit);
+      const inner = shadow && typeof shadow.elementFromPoint === "function"
+        ? shadow.elementFromPoint(x, y) : null;
+      if (!inner || inner === hit || !isAncestorOrSelf(hit, inner)) break;
+      hit = inner;
+    }
     return hit;
   }
 
@@ -776,6 +889,11 @@
     "tab",
     "option",
     "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "switch",
+    "treeitem",
+    "gridcell",
   ]);
 
   // Browsing-context indices are accessible across origins; URLs are not unique frame identifiers.
@@ -802,6 +920,10 @@
 
   globalThis.__farsiteCollectSnapshot = function (frameId, offsetX, offsetY, generation, idBase) {
     const base = Number(idBase || 0);
+    if (!Number.isSafeInteger(frameId) || frameId < 0 || base !== frameId * FRAME_ID_STRIDE ||
+        !Number.isSafeInteger(base + FRAME_ID_STRIDE - 1)) {
+      throw new RangeError("farsite frame ID namespace exceeds safe integer range");
+    }
     const nodes = [];
     const iframeRects = [];
     const frame_path = framePath();
@@ -831,14 +953,20 @@
       const localId = ensureId(el);
       const outId = base + localId;
       const role = inferRole(el);
-      const name = inferName(el, role);
+      const listeners = getListeners(el);
+      const hasPointerListener = listeners.some((type) => ["click", "mousedown", "pointerdown"].includes(type));
+      const name = inferName(el, role) || (hasPointerListener ? nameFromContent(el, false).slice(0, 120) || null : null);
       const cs = window.getComputedStyle(el);
       const opacity = cs ? parseFloat(cs.opacity || "1") : 1.0;
       const fontSize = cs ? parseFloat(cs.fontSize || "16") : 16.0;
       const hidden =
         el.hasAttribute("hidden") ||
         el.getAttribute("aria-hidden") === "true" ||
-        (cs && (cs.display === "none" || cs.visibility === "hidden"));
+        (cs && (cs.display === "none" || cs.visibility === "hidden" ||
+          cs.visibility === "collapse" || cs.contentVisibility === "hidden"));
+      // An auto-skipped subtree is still in the DOM and can be scrolled into view.
+      const autoSkipped = typeof el.checkVisibility === "function" &&
+        el.checkVisibility() && !el.checkVisibility({ contentVisibilityAuto: true });
 
       const r = el.getBoundingClientRect();
       const rect =
@@ -852,6 +980,7 @@
           : null;
 
       const offscreen =
+        autoSkipped ||
         fontSize <= 0.5 ||
         !rect ||
         rect.width <= 0 ||
@@ -877,12 +1006,7 @@
       if (active === el) states.push("focused");
       if (hidden) states.push("hidden");
 
-      const listeners = getListeners(el);
-      const isInteractive =
-        INTERACTIVE.has(role) ||
-        listeners.includes("click") ||
-        listeners.includes("mousedown") ||
-        Boolean(el.isContentEditable);
+      const isInteractive = INTERACTIVE.has(role) || hasPointerListener || Boolean(el.isContentEditable);
 
       let occludedBy = null;
       if (!hidden && isInteractive && rect && rect.width > 0 && rect.height > 0) {
@@ -925,7 +1049,7 @@
           } else if (cur.nodeType === 1) {
             const t = cur.tagName ? cur.tagName.toLowerCase() : "";
             if (t === "script" || t === "style" || t === "noscript" || t === "template") continue;
-            const kids = cur.childNodes;
+            const kids = composedChildren(cur);
             for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
           }
         }
@@ -997,15 +1121,8 @@
         });
       }
 
-      // Traverse open OR closed shadow root first, then light DOM children.
-      const sr = el.shadowRoot || shadowRoots.get(el);
-      if (sr) {
-        observeRoot(sr);
-        for (const child of sr.children || []) {
-          walk(child, outId, untrusted);
-        }
-      }
-      for (const child of el.children || []) {
+      // The flattened slot assignments replace fallback and unslotted light DOM.
+      for (const child of composedChildren(el)) {
         walk(child, outId, untrusted);
       }
     }
@@ -1146,58 +1263,88 @@
     }
   }
 
-  globalThis.__farsiteSetValue = function (localId, val, clearFirst) {
-    const wr = byId.get(Number(localId));
-    const el = wr ? wr.deref() : null;
-    if (!el || !el.isConnected) return false;
+  function editValue(el, text, clearFirst, composing) {
     el.focus();
-    const text = String(val);
+    let host = el;
     if (el.isContentEditable) {
-      let host = el;
       while (host.parentElement && host.parentElement.isContentEditable) host = host.parentElement;
       host.focus();
-      const root = el.getRootNode();
-      const selection = typeof root.getSelection === "function" ? root.getSelection() : document.getSelection();
-      if (!selection) return false;
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      if (!clearFirst) range.collapse(false);
-      selection.removeAllRanges();
-      selection.addRange(range);
-      const inputType = clearFirst && !text ? "deleteContentBackward" : "insertText";
-      const init = { bubbles: true, composed: true, inputType, data: text };
-      const targetRanges = typeof StaticRange === "function" ? [new StaticRange({
-        startContainer: range.startContainer, startOffset: range.startOffset,
-        endContainer: range.endContainer, endOffset: range.endOffset,
-      })] : [];
-      const before = new InputEvent("beforeinput", { ...init, targetRanges, cancelable: true });
-      if (!el.dispatchEvent(before)) return true;
+    } else if (!("value" in el)) return false;
+
+    if (composing) {
+      host.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, composed: true, data: "" }));
+      host.dispatchEvent(new CompositionEvent("compositionupdate", { bubbles: true, composed: true, data: text }));
+    }
+    try {
       if (!el.isConnected) return false;
-      // Native editor commands preserve undo history and emit input events.
-      const command = clearFirst && !text ? "delete" : "insertText";
-      let edited = false;
-      try { edited = document.execCommand(command, false, text); } catch (_) {}
-      if (!edited) {
-        range.deleteContents();
-        if (text) {
-          const node = document.createTextNode(text);
-          range.insertNode(node);
-          range.setStartAfter(node);
-        }
-        range.collapse(true);
+      if (el.isContentEditable) {
+        const root = el.getRootNode();
+        const selection = typeof root.getSelection === "function" ? root.getSelection() : document.getSelection();
+        if (!selection) return false;
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        if (!clearFirst) range.collapse(false);
         selection.removeAllRanges();
         selection.addRange(range);
-        el.dispatchEvent(new InputEvent("input", init));
+        const deleting = clearFirst && !text;
+        const inputType = deleting ? "deleteContentBackward" : composing ? "insertCompositionText" : "insertText";
+        const init = { bubbles: true, composed: true, inputType, data: deleting ? null : text, isComposing: composing };
+        const targetRanges = typeof StaticRange === "function" ? [new StaticRange({
+          startContainer: range.startContainer, startOffset: range.startOffset,
+          endContainer: range.endContainer, endOffset: range.endOffset,
+        })] : [];
+        const before = new InputEvent("beforeinput", { ...init, targetRanges, cancelable: true });
+        // Editors may handle the entire operation through their own transaction.
+        if (!host.dispatchEvent(before)) return true;
+        if (!el.isConnected || !host.isConnected) return false;
+        // Native editor commands preserve undo history and emit input events.
+        let edited = false;
+        try { edited = document.execCommand(deleting ? "delete" : "insertText", false, text); } catch (_) {}
+        if (!edited) {
+          range.deleteContents();
+          if (text) {
+            const node = document.createTextNode(text);
+            range.insertNode(node);
+            range.setStartAfter(node);
+          }
+          range.collapse(true);
+          selection.removeAllRanges();
+          selection.addRange(range);
+          host.dispatchEvent(new InputEvent("input", init));
+        }
+      } else {
+        const next = clearFirst ? text : String(el.value || "") + text;
+        if (composing) {
+          const init = { bubbles: true, composed: true, inputType: "insertCompositionText", data: text, isComposing: true };
+          if (!el.dispatchEvent(new InputEvent("beforeinput", { ...init, cancelable: true }))) return true;
+          if (!el.isConnected) return false;
+          setNativeControlValue(el, next);
+          el.dispatchEvent(new InputEvent("input", init));
+        } else {
+          setNativeControlValue(el, next);
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+        }
       }
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-      return true;
-    } else if ("value" in el) {
-      const next = clearFirst ? text : String(el.value || "") + text;
-      setNativeControlValue(el, next);
-    } else return false;
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
+    } finally {
+      if (composing) {
+        host.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, composed: true, data: text }));
+      }
+    }
+    host.dispatchEvent(new Event("change", { bubbles: true }));
     return true;
+  }
+
+  globalThis.__farsiteSetValue = function (localId, val, clearFirst) {
+    const el = globalThis.__farsiteResolveElement(localId);
+    if (!el || !el.isConnected) return false;
+    const text = String(val);
+    return editValue(el, text, clearFirst, /[^\x00-\x7f]/.test(text));
+  };
+
+  globalThis.__farsiteInsertComposition = function (localId, val, clearFirst = false) {
+    const el = globalThis.__farsiteResolveElement(localId);
+    if (!el || !el.isConnected) return false;
+    return editValue(el, String(val), clearFirst, true);
   };
 
   globalThis.__farsiteSelectOption = function (localId, val) {
@@ -1319,8 +1466,10 @@
   };
 
   globalThis.__farsiteResolveElement = function (localId) {
-    const wr = byId.get(Number(localId));
-    return wr ? wr.deref() || null : null;
+    const id = Number(localId);
+    const el = byId.get(id)?.deref();
+    if (!el) byId.delete(id);
+    return el || null;
   };
 
   globalThis.__farsiteSetChecked = function (localId, desired) {
@@ -2499,10 +2648,10 @@
     }
     return JSON.stringify({
       ok: true,
-      scrollLeft: Math.round(el.scrollLeft || 0),
-      scrollTop: Math.round(el.scrollTop || 0),
-      scrollWidth: Math.round(el.scrollWidth || 0),
-      scrollHeight: Math.round(el.scrollHeight || 0),
+      scroll_left: Math.round(el.scrollLeft || 0),
+      scroll_top: Math.round(el.scrollTop || 0),
+      scroll_width: Math.round(el.scrollWidth || 0),
+      scroll_height: Math.round(el.scrollHeight || 0),
     });
   };
 
