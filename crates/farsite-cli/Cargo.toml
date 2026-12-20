@@ -2,7 +2,6 @@
 name = "farsite-cli"
 description = "Agent-first Rust browser automation CLI with semantic perception, diffs, and multi-engine support"
 repository = "https://github.com/forge18/farsite"
-homepage = "https://github.com/forge18/farsite"
 readme = "../../README.md"
 keywords = ["browser", "automation", "cli", "cdp", "webdriver"]
 categories = ["command-line-utilities", "web-programming"]
