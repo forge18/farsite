@@ -846,6 +846,7 @@ pub(super) async fn dispatch_download(
             trigger_download(session, engine, *target, out.as_deref(), first_new,
                 settle_timeout, sem_opts, max_tabs, default_viewport).await
         }
+        DownloadOp::Wait { .. } => Err(diag(DiagnosticCode::Detached, "download wait not yet wired")),
     };
     result
         .map(|record| IpcResponse::Json {

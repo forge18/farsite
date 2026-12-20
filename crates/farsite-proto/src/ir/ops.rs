@@ -86,6 +86,12 @@ pub enum DownloadOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         out: Option<String>,
     },
+    Wait {
+        #[serde(default = "default_wait_timeout_ms")]
+        timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        out: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

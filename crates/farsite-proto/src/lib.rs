@@ -480,6 +480,17 @@ pub enum ExtractFormat {
     Jsonl,
 }
 
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipeExportFormat {
+    #[default]
+    Json,
+    Shell,
+    Playwright,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
@@ -1110,7 +1121,11 @@ pub enum IpcCommand {
     Checkpoint { name: String },
     Fork { name: String },
     Rewind { name: String },
-    ExportRecipe { path: String },
+    ExportRecipe {
+        path: String,
+        #[serde(default)]
+        format: RecipeExportFormat,
+    },
     Replay { path: String },
     SessionList,
     SessionClose { name: Option<String> },

@@ -344,6 +344,10 @@ impl Cli {
                         target: *target,
                         out: out.as_deref().map(norm_path),
                     },
+                    DownloadSubcommand::Wait { out } => DownloadOp::Wait {
+                        timeout_ms: self.timeout.unwrap_or(10_000),
+                        out: out.as_deref().map(norm_path),
+                    },
                 },
             },
             Commands::Clipboard { op } => IpcCommand::Clipboard {
@@ -766,6 +770,7 @@ impl Cli {
             Commands::Rewind { name } => IpcCommand::Rewind { name: name.clone() },
             Commands::Export(args) => IpcCommand::ExportRecipe {
                 path: norm_path(&args.recipe),
+                format: args.format.into(),
             },
             Commands::Replay { path } => IpcCommand::Replay {
                 path: norm_path(path),

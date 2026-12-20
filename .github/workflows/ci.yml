@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  hygiene-and-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --frozen
+          command: check advisories licenses bans sources
+      - name: Test-suite hygiene guard
+        run: cargo test -p farsite-testkit
+      - name: Workspace clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cargo_profile_dev_debug: "0"
+          - os: macos-latest
+            cargo_profile_dev_debug: "1"
+          - os: windows-latest
+            cargo_profile_dev_debug: "0"
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.cargo_profile_dev_debug }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit and protocol suites
+        run: cargo test --workspace --lib
+      - name: Hygiene guard
+        run: cargo test -p farsite-testkit
+      - name: Non-browser integration suites
+        run: |
+          cargo test -p farsite-net --tests
+          cargo test -p farsite-semantic --tests
+          cargo test -p farsite-paint --tests
+          cargo test -p farsite-cache --tests
+          cargo test -p farsite-scan --tests
+          cargo test -p farsite-cdp --test cdp_mock
+          cargo test -p farsite-bidi --test bidi_suite -- --skip firefox_live
+          cargo test -p farsite-webkit --test webkit_suite -- --skip inspector_

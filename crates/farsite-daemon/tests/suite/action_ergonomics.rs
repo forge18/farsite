@@ -332,7 +332,7 @@ async fn chrome_recipe_record_export_and_replay() {
     let recipe_path = sb.path().join("chrome_recipe.json");
     let IpcResponse::Json { value } = daemon
         .handle_request(IpcRequest {
-            command: IpcCommand::ExportRecipe { path: recipe_path.to_string_lossy().into_owned() },
+            command: IpcCommand::ExportRecipe { path: recipe_path.to_string_lossy().into_owned(), format: Default::default() },
             options: opts.clone(),
         })
         .await

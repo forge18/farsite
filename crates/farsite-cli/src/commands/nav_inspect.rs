@@ -355,10 +355,31 @@ pub enum DaemonSubcommand {
     Run,
 }
 
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub enum CliRecipeExportFormat {
+    #[default]
+    Json,
+    Shell,
+    Playwright,
+}
+
+impl From<CliRecipeExportFormat> for farsite_proto::RecipeExportFormat {
+    fn from(value: CliRecipeExportFormat) -> Self {
+        match value {
+            CliRecipeExportFormat::Json => Self::Json,
+            CliRecipeExportFormat::Shell => Self::Shell,
+            CliRecipeExportFormat::Playwright => Self::Playwright,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct ExportArgs {
     #[arg(long)]
     pub recipe: String,
+    /// Export format: `json` (replayable recipe), `shell` (bash CLI script), or `playwright` (TypeScript test)
+    #[arg(long, value_enum, default_value_t = CliRecipeExportFormat::Json)]
+    pub format: CliRecipeExportFormat,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -491,6 +512,11 @@ pub enum DownloadSubcommand {
     List,
     Get {
         target: SnapshotRef,
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// Wait for the next download triggered by any action (form submit, redirect, or eval)
+    Wait {
         #[arg(long)]
         out: Option<String>,
     },
