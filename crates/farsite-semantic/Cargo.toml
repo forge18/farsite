@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 scraper.workspace = true
+regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 farsite-proto.workspace = true
