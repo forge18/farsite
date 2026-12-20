@@ -1,9 +1,9 @@
 
-use crate::common::{SessionGuard, shared_daemon};
+use crate::common::{SessionGuard, eval_text, shared_daemon};
 use farsite_proto::{
-    ClockOp, IpcCommand, IpcRequest, IpcResponse, NetOp, RequestOptions,
+    CassetteOp, ClockOp, IpcCommand, IpcRequest, IpcResponse, NetOp, RequestOptions,
 };
-use farsite_testkit::TestSandbox;
+use farsite_testkit::{RouteResponse, TestSandbox, start_route_server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -312,4 +312,24 @@ async fn chrome_har_replay_ignores_volatile_params() {
     assert_eq!(value["status"], 200);
     assert_eq!(value["http_version"], "MOCK");
     assert!(value["body"].as_str().unwrap().contains("[REDACTED_EMAIL]"));
+}
+
+#[tokio::test]
+async fn chrome_cassette_records_scrubs_and_replays_graphql_offline() {
+    let sb = TestSandbox::new("graphql-cassette");
+    let base = start_route_server(|path, raw| if path == "/" { RouteResponse::html("200 OK", r#"<script>window.runQueries=async()=>Promise.all(['GetUser','GetTeam'].map(name=>fetch('/graphql',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer cassette-secret'},body:JSON.stringify({query:'query '+name+' { value }',variables:{b:2,a:1}})}).then(r=>r.json())))</script>"#) } else if path == "/graphql" { RouteResponse::json("200 OK", if raw.contains("GetUser") { r#"{"data":{"value":"user"}}"# } else { r#"{"data":{"value":"team"}}"# }).with_header("Set-Cookie", "session=cassette-secret").with_header("X-Api-Key", "cassette-secret") } else { RouteResponse::text("404 Not Found", "missing") }).await;
+    let mut daemon = shared_daemon("graphql-cassette").await;
+    let opts = RequestOptions { session: Some("graphql".into()), ..Default::default() };
+    let _ = daemon.handle_request(IpcRequest { command: IpcCommand::Open { url: base, headed: false }, options: opts.clone() }).await;
+    let path = sb.file("cassette.json");
+    let IpcResponse::Json { .. } = daemon.handle_request(IpcRequest { command: IpcCommand::Cassette { op: CassetteOp::Record { path: path.display().to_string() } }, options: opts.clone() }).await else { panic!("record start"); };
+    assert!(eval_text(&mut daemon, &opts, "window.runQueries()").await.contains("user"));
+    let IpcResponse::Json { value: stopped } = daemon.handle_request(IpcRequest { command: IpcCommand::Cassette { op: CassetteOp::Stop }, options: opts.clone() }).await else { panic!("record stop"); };
+    assert_eq!((stopped["entries"].as_u64(), stopped["graphql_entries"].as_u64()), (Some(2), Some(2)));
+    let stored = std::fs::read_to_string(&path).unwrap();
+    assert!(!stored.contains("cassette-secret"));
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600); }
+    let IpcResponse::Json { value: replay } = daemon.handle_request(IpcRequest { command: IpcCommand::Cassette { op: CassetteOp::Replay { path: path.display().to_string(), strict: true } }, options: opts.clone() }).await else { panic!("replay"); };
+    assert_eq!((replay["replaying"].as_bool(), replay["strict"].as_bool(), replay["rules"].as_u64()), (Some(true), Some(true), Some(2)));
+    assert!(eval_text(&mut daemon, &opts, "window.runQueries()").await.contains("team"));
 }

@@ -8,6 +8,7 @@
 pub mod api_tools;
 pub mod assertions;
 pub mod capture;
+pub mod cassette;
 pub mod chrome_bridge;
 pub mod crawl;
 pub mod crypto;

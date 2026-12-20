@@ -29,6 +29,7 @@ pub(super) async fn dispatch_net_cmd(
     req: &IpcRequest,
 ) -> Option<IpcResponse> {
     match &req.command {
+        IpcCommand::Cassette { op } => Some(crate::cassette::dispatch_cassette(session, engine, op).await),
         IpcCommand::Har { path, scrub_pii } => {
             let net = session.net.clone();
             let eng = engine_label(engine);

@@ -603,6 +603,10 @@ impl WebKitTab {
             .unwrap_or_else(|| self.mocks.clone())
     }
 
+    pub fn unmatched_requests(&self) -> Vec<String> {
+        self.backend.page().map(|p| p.state.lock().unwrap().settings.routes.unmatched_requests().to_vec()).unwrap_or_default()
+    }
+
     pub async fn set_strict_unmatched_abort(&self, enabled: bool) -> Result<(), WebKitError> {
         if self.backend.page().is_none() {
             return if enabled {

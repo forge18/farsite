@@ -151,3 +151,20 @@ async fn optimized_shot_base64_and_diff_shot_roundtrip() {
     };
     assert_eq!((&diff["match"], &diff["changed_pixels"]), (&serde_json::json!(true), &serde_json::json!(0)));
 }
+
+#[tokio::test]
+async fn chrome_diff_shot_mask_ignores_mutated_counter() {
+    let sb = TestSandbox::new("diff-shot-mask");
+    let base = farsite_testkit::start_html_server(r#"<main><div id="counter" style="position:absolute;left:40px;top:40px;width:220px;height:100px;background:#eee;font:48px Arial">0000</div></main>"#).await;
+    let mut daemon = shared_daemon("diff-shot-mask").await;
+    let opts = farsite_proto::RequestOptions::default();
+    let _ = daemon.handle_request(session_req("mask", opts.clone(), IpcCommand::Open { url: base, headed: false })).await;
+    let baseline = sb.file("baseline.png");
+    let _ = daemon.handle_request(session_req("mask", opts.clone(), IpcCommand::Shot(ShotOptions { out: Some(baseline.display().to_string()), ..Default::default() }))).await;
+    let _ = daemon.handle_request(session_req("mask", opts.clone(), IpcCommand::Eval { expression: "document.querySelector('#counter').textContent='9999'".into() })).await;
+    let IpcResponse::Json { value: plain } = daemon.handle_request(session_req("mask", opts.clone(), IpcCommand::DiffShot { baseline: baseline.display().to_string(), threshold: 0.0, out: None, base64: false, mask: vec![] })).await else { panic!("plain diff"); };
+    let IpcResponse::Json { value: found } = daemon.handle_request(session_req("mask", opts.clone(), IpcCommand::FindSelector { selector: "#counter".into(), xpath: false, limit: 1, pierce_shadow: true })).await else { panic!("counter ref"); };
+    let target = found["hits"][0]["ref"].as_str().unwrap().parse().unwrap();
+    let IpcResponse::Json { value: masked } = daemon.handle_request(session_req("mask", opts, IpcCommand::DiffShot { baseline: baseline.display().to_string(), threshold: 0.0, out: None, base64: false, mask: vec![target] })).await else { panic!("masked diff"); };
+    assert_eq!((plain["match"].as_bool(), masked["match"].as_bool(), masked["masked_count"].as_u64()), (Some(false), Some(true), Some(1)));
+}
