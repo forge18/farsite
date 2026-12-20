@@ -4,6 +4,7 @@
 use crate::external_bridge::{
     check_open_preconditions, check_tab_capacity, finish_origin_bootstrap, load_optional_storage_state_checked, origin_bootstrap, register_webkit_tab, resolve_open_profile, tab_list_entries,
 };
+use crate::mtls_proxy::MtlsProxyGuard;
 use crate::session_state::Session;
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, EmulateConfig, IpcCommand, IpcRequest, IpcResponse, TabOp,
@@ -19,11 +20,13 @@ use std::time::Duration;
 pub struct WebKitHost {
     process: Option<WebKitProcess>,
     client: Option<WebDriverClient>,
+    mtls_proxy: Option<MtlsProxyGuard>,
+    mtls_ignore_https_errors: Option<bool>,
 }
 
 impl WebKitHost {
     pub fn is_running(&self) -> bool {
-        self.process.is_some()
+        self.process.is_some() || self.mtls_proxy.is_some()
     }
 
     pub async fn connect_or_launch(
@@ -50,6 +53,14 @@ impl WebKitHost {
             }
             session.webkit_external = None;
         }
+        let client_certificates = session.net.transport_config().client_certificates;
+        let needs_mtls_proxy = proxy.is_none() && !client_certificates.is_empty();
+        let proxy_matches = needs_mtls_proxy
+            && self.mtls_proxy.as_ref().is_some_and(|guard| guard.certs() == client_certificates)
+            && self.mtls_ignore_https_errors == Some(ignore_https_errors);
+        if (needs_mtls_proxy && !proxy_matches) || (!needs_mtls_proxy && self.mtls_proxy.is_some()) {
+            self.shutdown();
+        }
         let exited = self
             .process
             .as_mut()
@@ -65,10 +76,21 @@ impl WebKitHost {
             session.webkit_external = Some((isolated.base_url().to_string(), isolated.clone()));
             return Ok(isolated);
         }
+        if needs_mtls_proxy && self.mtls_proxy.is_none() {
+            self.mtls_proxy = Some(
+                MtlsProxyGuard::start(&client_certificates, ignore_https_errors)
+                    .await
+                    .map_err(|error| diag_err(DiagnosticCode::Detached, error))?,
+            );
+            self.mtls_ignore_https_errors = Some(ignore_https_errors);
+        }
+        let proxy = proxy.map(ToString::to_string).or_else(|| {
+            self.mtls_proxy.as_ref().map(|guard| guard.proxy_url().to_string())
+        });
         let proc = WebKitProcess::launch(WebKitLaunchOptions {
             viewport,
             headed,
-            proxy: proxy.map(ToString::to_string),
+            proxy,
             ignore_https_errors,
         })
         .await
@@ -85,6 +107,8 @@ impl WebKitHost {
     pub fn shutdown(&mut self) {
         self.client = None;
         self.process = None;
+        self.mtls_proxy = None;
+        self.mtls_ignore_https_errors = None;
     }
 }
 

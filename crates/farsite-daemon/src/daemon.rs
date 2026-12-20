@@ -17,7 +17,7 @@ use crate::session_state::Session;
 use crate::trace_bundle::TraceRecorder;
 use crate::webkit_bridge::{WebKitHost, handle_webkit_request};
 use farsite_proto::{
-    ActionDiagnostic, DiagnosticCode, EngineKind, FilmstripStart, IpcCommand, IpcRequest,
+    ActionDiagnostic, ClientCertificate, DiagnosticCode, EngineKind, FilmstripStart, IpcCommand, IpcRequest,
     IpcResponse, TabOp, TraceOp,
 };
 use farsite_semantic::SemanticOptions;
@@ -61,7 +61,7 @@ impl Default for DaemonConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LaunchConfig {
     pub headed: bool,
     pub proxy: Option<String>,
@@ -71,6 +71,28 @@ pub(crate) struct LaunchConfig {
     pub extensions: Vec<String>,
     pub fake_audio: Option<String>,
     pub ignore_https_errors: bool,
+    pub client_certificates: Vec<ClientCertificate>,
+}
+
+impl std::hash::Hash for LaunchConfig {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.headed.hash(state);
+        self.proxy.hash(state);
+        self.proxy_bypass.hash(state);
+        self.profile_dir.hash(state);
+        self.connect.hash(state);
+        self.extensions.hash(state);
+        self.fake_audio.hash(state);
+        self.ignore_https_errors.hash(state);
+        for cert in &self.client_certificates {
+            cert.origin.hash(state);
+            cert.cert_path.hash(state);
+            cert.key_path.hash(state);
+            cert.pfx_path.hash(state);
+            cert.passphrase.hash(state);
+        }
+        self.client_certificates.len().hash(state);
+    }
 }
 
 impl LaunchConfig {
@@ -88,6 +110,7 @@ impl LaunchConfig {
             extensions: options.extensions.clone(),
             fake_audio: options.fake_audio.clone(),
             ignore_https_errors: options.ignore_https_errors,
+            client_certificates: options.client_certificates.clone(),
         }
     }
 }
