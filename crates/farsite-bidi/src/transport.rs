@@ -3,6 +3,8 @@
 
 use farsite_runtime::{JsonRpcEvent, JsonRpcWsClient, JsonRpcWsError, RpcDialect};
 use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -42,12 +44,25 @@ pub type BidiEvent = JsonRpcEvent;
 #[derive(Clone)]
 pub struct BidiConnection {
     inner: JsonRpcWsClient,
+    download_dir: Option<Arc<PathBuf>>,
 }
 
 impl BidiConnection {
     pub async fn connect(ws_url: &str) -> Result<Self, BidiError> {
         let inner = JsonRpcWsClient::connect(ws_url, RpcDialect::Bidi).await?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            download_dir: None,
+        })
+    }
+
+    pub(crate) fn with_download_dir(mut self, dir: PathBuf) -> Self {
+        self.download_dir = Some(Arc::new(dir));
+        self
+    }
+
+    pub(crate) fn download_dir(&self) -> Option<&Path> {
+        self.download_dir.as_deref().map(PathBuf::as_path)
     }
 
     pub fn ws_url(&self) -> &str {

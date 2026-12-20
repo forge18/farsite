@@ -138,6 +138,16 @@ impl FirefoxTab {
         let left = loc["left"].as_f64().unwrap_or(0.0) * sx + ox;
         let top = loc["top"].as_f64().unwrap_or(0.0) * sy + oy;
 
+        if matches!(
+            action,
+            ActionOp::Click { .. }
+                | ActionOp::ClickAt { .. }
+                | ActionOp::DoubleClick
+                | ActionOp::Tap
+                | ActionOp::Press { .. }
+        ) {
+            self.capture_before_navigation().await;
+        }
         match action {
             ActionOp::Click { .. } | ActionOp::ClickAt { .. } => {
                 let (modifiers, _, _, button, count, _) = click_options.expect("click options");
@@ -550,6 +560,7 @@ impl FirefoxTab {
         let _ = self
             .eval_in_context(&self.context_id, "globalThis.__farsiteClearDirty()")
             .await;
+        self.capture_before_navigation().await;
         self.dispatch_key_chord(key, mode).await?;
         let _ = self.settle(settle_timeout).await;
         self.generation += 1;

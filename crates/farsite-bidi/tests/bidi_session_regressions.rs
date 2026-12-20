@@ -122,10 +122,10 @@ async fn strict_offline_replay_fulfills_mocks_and_blocks_unmatched_requests() {
 }
 
 #[tokio::test]
-async fn storage_preload_is_origin_guarded_and_removed_after_initial_navigation() {
+async fn storage_preload_is_origin_guarded_and_removed_after_matching_navigation() {
     let mock = MockBrowser::new(false).await;
     let storage = FirefoxStorageState {
-        origin: "https://original.example.test".into(),
+        origin: "https://app.example.test".into(),
         local_storage: [("local-key".into(), "value".into())].into(),
         session_storage: [("session-key".into(), "value".into())].into(),
         ..Default::default()
@@ -146,8 +146,9 @@ async fn storage_preload_is_origin_guarded_and_removed_after_initial_navigation(
         })
         .unwrap();
     let declaration = preload["params"]["functionDeclaration"].as_str().unwrap();
-    assert!(declaration.contains("if (location.origin === \"https://original.example.test\" && !globalThis.__farsiteStorageRestored)"));
-    assert!(declaration.contains("globalThis.__farsiteStorageRestored = true;"));
+    assert!(declaration.contains("window.location.origin !== entry.origin"));
+    assert!(declaration.contains("https://app.example.test"));
+    assert!(declaration.contains("globalThis.__farsiteStorageRestored = (async () =>"));
     assert!(declaration.contains("local-key") && declaration.contains("session-key"));
     let navigate = calls
         .iter()
