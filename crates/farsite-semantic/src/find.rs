@@ -1,9 +1,10 @@
 //! *Prune4Web*-style programmatic DOM pruning (`farsite find`).
 //! Scores locator candidates deterministically in Rust and returns the top-N snapshot refs.
 
-use crate::{SemanticGraph, TextMatcher, MASKED_PLACEHOLDER};
-use crate::graph::is_interactive;
+use crate::{SemanticGraph, MASKED_PLACEHOLDER};
+use crate::graph::{is_ancestor_raw, is_interactive};
 use farsite_proto::{ActionDiagnostic, DiagnosticCode, FindHit, FindQuery, NodeState, PageSnapshot, RawNode, Rect, SemanticNode, SnapshotRef};
+use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
 
 /// Score locator nodes against `query` and return the top `query.limit` hits sorted descending.
@@ -24,11 +25,14 @@ pub fn find_targets_strict(
 ) -> Result<Vec<FindHit>, ActionDiagnostic> {
     let has_text = compile_filter(query.has_text.as_deref())?;
     let has_not_text = compile_filter(query.has_not_text.as_deref())?;
+    let child_hits = query.has_child.as_deref().map(|child| descendant_hits(snapshot, graph, child)).transpose()?;
+    let not_child_hits = query.has_not_child.as_deref().map(|child| descendant_hits(snapshot, graph, child)).transpose()?;
     let include_non_interactive = query.include_non_interactive
         || query.testid.is_some() || query.role.is_some() || query.has_text.is_some()
         || query.has_not_text.is_some() || query.level.is_some()
         || query.label.is_some() || query.alt.is_some() || query.title.is_some()
-        || query.placeholder.is_some();
+        || query.placeholder.is_some() || query.name.is_some() || query.selected.is_some()
+        || child_hits.is_some() || not_child_hits.is_some();
     let composable = include_non_interactive || query.strict || query.nth.is_some()
         || query.exact || query.visible_only.is_some() || query.checked.is_some()
         || query.pressed.is_some() || query.expanded.is_some() || query.disabled.is_some();
@@ -41,20 +45,20 @@ pub fn find_targets_strict(
         expanded.entry(node.region_id).or_default().push(node);
     }
     let raw_by_id: HashMap<u64, &RawNode> = snapshot.nodes.iter().map(|n| (n.id, n)).collect();
-    let q_lower = query.query.trim().to_ascii_lowercase();
+    let q_lower = query.query.trim().to_lowercase();
     let tokens: Vec<&str> = q_lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect();
     let role_filter = query.role.as_deref().map(str::to_ascii_lowercase);
-    let label_filter = query.label.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let label_filter = query.label.as_deref().map(|s| s.trim().to_lowercase());
     let placeholder_filter = query
         .placeholder
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase());
-    let testid_filter = query.testid.as_deref().map(|s| s.trim().to_ascii_lowercase());
-    let alt_filter = query.alt.as_deref().map(|s| s.trim().to_ascii_lowercase());
-    let title_filter = query.title.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        .map(|s| s.trim().to_lowercase());
+    let testid_filter = query.testid.as_deref();
+    let alt_filter = query.alt.as_deref().map(|s| s.trim().to_lowercase());
+    let title_filter = query.title.as_deref().map(|s| s.trim().to_lowercase());
     let has_locator_filter = label_filter.is_some()
         || placeholder_filter.is_some()
         || testid_filter.is_some()
@@ -92,7 +96,7 @@ pub fn find_targets_strict(
             .label
             .as_deref()
             .unwrap_or("")
-            .to_ascii_lowercase();
+            .to_lowercase();
 
         let nodes = expanded.get(&entry.summary.id).map_or(&[][..], Vec::as_slice);
         for node in nodes {
@@ -112,7 +116,20 @@ pub fn find_targets_strict(
                 continue;
             }
             let Some(raw_node) = raw else { continue };
+            let has_descendant = |ids: &[u64]| {
+                ids.iter().any(|&id| id != raw_node.id
+                    && raw_by_id[&id].tree_scope() == raw_node.tree_scope()
+                    && is_ancestor_raw(raw_node.id, id, &graph.parents))
+            };
+            if child_hits.as_deref().is_some_and(|ids| !has_descendant(ids))
+                || not_child_hits.as_deref().is_some_and(has_descendant)
+            {
+                continue;
+            }
             let node_name = node.name.as_deref().unwrap_or("");
+            if query.name.as_deref().is_some_and(|expected| !locator_text_matches(node_name, expected, query.exact)) {
+                continue;
+            }
             let text = if node_name == MASKED_PLACEHOLDER {
                 MASKED_PLACEHOLDER
             } else {
@@ -125,12 +142,13 @@ pub fn find_targets_strict(
                 || !state_matches(raw_node, query.pressed, NodeState::Pressed)
                 || !state_matches(raw_node, query.expanded, NodeState::Expanded)
                 || !state_matches(raw_node, query.disabled, NodeState::Disabled)
+                || !state_matches(raw_node, query.selected, NodeState::Selected)
             {
                 continue;
             }
-            let name_lower = node_name.to_ascii_lowercase();
-            let val_lower = node.value.as_deref().unwrap_or("").to_ascii_lowercase();
-            let role_lower = node.role.to_ascii_lowercase();
+            let name_lower = node_name.to_lowercase();
+            let val_lower = node.value.as_deref().unwrap_or("").to_lowercase();
+            let role_lower = node.role.to_lowercase();
             let attr_blob = raw.map(searchable_attrs).unwrap_or_default();
             let implicit_content = !include_non_interactive && !is_interactive(raw_node, &node.role);
             // A plain query can find meaningful non-interactive content, but
@@ -138,7 +156,7 @@ pub fn find_targets_strict(
             let content_text = if implicit_content && (matches!(node.role.as_str(), "heading" | "paragraph" | "status" | "alert" | "math")
                 || raw_node.attr("data-testid").is_some() || raw_node.attr("data-test-id").is_some())
             {
-                text.to_ascii_lowercase()
+                text.to_lowercase()
             } else {
                 String::new()
             };
@@ -153,35 +171,28 @@ pub fn find_targets_strict(
                     if query.exact {
                         actual.trim() == query.query.trim()
                     } else {
-                        actual.to_ascii_lowercase().contains(&q_lower)
+                        actual.to_lowercase().contains(&q_lower)
                     }
                 };
                 let matches_content = implicit_content && !query.exact && content_match;
-                if !matches(node_name) && !matches(text) && !matches_content {
+                let raw_text_match = !query.exact && query.role.is_none() && matches(text);
+                if !matches(node_name) && !raw_text_match && !matches_content {
                     continue;
                 }
             }
 
-            if let Some(ref lf) = label_filter {
-                let aria_lbl = raw
-                    .and_then(|r| r.attr("aria-label"))
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let matches = if query.exact {
-                    let expected = query.label.as_deref().unwrap_or("").trim();
-                    node_name.trim() == expected || raw_node.attr("aria-label") == Some(expected)
-                } else {
-                    name_lower.contains(lf) || aria_lbl.contains(lf)
-                };
-                if !matches {
-                    continue;
-                }
+            if let Some(expected) = query.label.as_deref()
+                && (node_name == MASKED_PLACEHOLDER
+                    || !associated_labels(raw_node, snapshot, &raw_by_id)
+                        .iter().any(|label| locator_text_matches(label, expected, query.exact)))
+            {
+                continue;
             }
             if let Some(ref pf) = placeholder_filter {
                 let ph = raw
                     .and_then(|r| r.attr("placeholder"))
                     .unwrap_or("")
-                    .to_ascii_lowercase();
+                    .to_lowercase();
                 let matches = if query.exact {
                     raw_node.attr("placeholder") == query.placeholder.as_deref().map(str::trim)
                 } else {
@@ -191,24 +202,16 @@ pub fn find_targets_strict(
                     continue;
                 }
             }
-            if let Some(ref tf) = testid_filter {
-                let matches = raw_node.attr("data-testid").or_else(|| raw_node.attr("data-test-id"))
-                    .is_some_and(|tid| {
-                        if query.exact {
-                            Some(tid) == query.testid.as_deref().map(str::trim)
-                        } else {
-                            tid.eq_ignore_ascii_case(tf)
-                        }
-                    });
-                if !matches {
-                    continue;
-                }
+            if let Some(tf) = testid_filter
+                && raw_node.attr("data-testid").or_else(|| raw_node.attr("data-test-id")) != Some(tf)
+            {
+                continue;
             }
             if let Some(ref af) = alt_filter {
                 let alt = raw
                     .and_then(|r| r.attr("alt"))
                     .unwrap_or("")
-                    .to_ascii_lowercase();
+                    .to_lowercase();
                 let matches = if query.exact {
                     raw_node.attr("alt") == query.alt.as_deref().map(str::trim)
                 } else {
@@ -222,7 +225,7 @@ pub fn find_targets_strict(
                 let ti = raw
                     .and_then(|r| r.attr("title"))
                     .unwrap_or("")
-                    .to_ascii_lowercase();
+                    .to_lowercase();
                 let matches = if query.exact {
                     raw_node.attr("title") == query.title.as_deref().map(str::trim)
                 } else {
@@ -440,11 +443,65 @@ fn compile_filter(pattern: Option<&str>) -> Result<Option<TextMatcher<'_>>, Acti
     })
 }
 
+fn locator_text_matches(actual: &str, expected: &str, exact: bool) -> bool {
+    if exact {
+        actual.trim() == expected.trim()
+    } else {
+        actual.to_lowercase().contains(&expected.trim().to_lowercase())
+    }
+}
+
+fn associated_labels<'a>(
+    node: &'a RawNode, snapshot: &'a PageSnapshot, by_id: &HashMap<u64, &RawNode>,
+) -> Vec<String> {
+    let mut labels = Vec::new();
+    if let Some(label) = node.attr("aria-label") {
+        labels.push(label.to_string());
+    }
+    if let Some(ids) = node.attr("aria-labelledby") {
+        let combined = ids.split_ascii_whitespace().filter_map(|id| {
+            snapshot.nodes.iter().find(|n| n.tree_scope() == node.tree_scope() && n.attr("id") == Some(id))
+                .map(|n| n.text.trim())
+        }).collect::<Vec<_>>().join(" ");
+        if !combined.is_empty() {
+            labels.push(combined);
+        }
+    }
+    if matches!(node.tag.as_str(), "input" | "textarea" | "select" | "button" | "meter" | "output" | "progress") {
+        for label in snapshot.nodes.iter().filter(|n| n.tag == "label" && n.tree_scope() == node.tree_scope()) {
+            let associated = if let Some(target) = label.attr("for") {
+                node.attr("id") == Some(target)
+            } else {
+                let mut parent = node.parent_id;
+                let mut found = false;
+                for _ in 0..512 {
+                    let Some(id) = parent else { break };
+                    if id == label.id { found = true; break; }
+                    parent = by_id.get(&id).and_then(|n| n.parent_id);
+                }
+                found
+            };
+            if associated {
+                labels.push(label.text.clone());
+            }
+        }
+    }
+    labels
+}
+
+#[allow(clippy::result_large_err)]
+fn descendant_hits(snapshot: &PageSnapshot, graph: &SemanticGraph, query: &FindQuery) -> Result<Vec<u64>, ActionDiagnostic> {
+    let query = FindQuery { limit: usize::MAX, strict: false, include_non_interactive: true, ..query.clone() };
+    Ok(find_targets_strict(snapshot, graph, &query)?.into_iter().map(|hit| hit.r#ref.node_id).collect())
+}
+
 fn state_matches(node: &RawNode, expected: Option<bool>, state: NodeState) -> bool {
     expected.is_none_or(|expected| {
         let mixed = matches!(state, NodeState::Checked | NodeState::Pressed)
             && node.states.contains(&NodeState::Mixed);
-        !mixed && node.states.contains(&state) == expected
+        let actual = node.states.contains(&state)
+            || (state == NodeState::Selected && node.attr("aria-selected") == Some("true"));
+        !mixed && actual == expected
     })
 }
 
@@ -452,10 +509,10 @@ fn searchable_attrs(raw: &RawNode) -> String {
     let mut buf = String::new();
     for (k, v) in &raw.attrs {
         if matches!(
-            k.to_ascii_lowercase().as_str(),
+            k.to_lowercase().as_str(),
             "id" | "name" | "placeholder" | "aria-label" | "title" | "href" | "type" | "data-testid" | "data-test-id"
         ) {
-            buf.push_str(&v.to_ascii_lowercase());
+            buf.push_str(&v.to_lowercase());
             buf.push(' ');
         }
     }
@@ -506,4 +563,65 @@ fn rect_edge_distance(a: Rect, b: Rect) -> f32 {
         0.0
     };
     (dx * dx + dy * dy).sqrt()
+}
+
+/// A literal or a slash-delimited regular expression, compiled once per query.
+pub enum TextMatcher<'a> {
+    Literal(&'a str),
+    Regex(Regex),
+}
+
+impl<'a> TextMatcher<'a> {
+    pub fn new(pattern: &'a str) -> Result<Self, String> {
+        if let Some((body, flags)) = pattern.strip_prefix('/').and_then(|s| s.rsplit_once('/')) {
+            return Self::regex_with_flags(body, flags);
+        }
+        Ok(Self::Literal(pattern))
+    }
+
+    pub fn regex(pattern: &'a str) -> Result<Self, String> {
+        match Self::new(pattern)? {
+            Self::Literal(_) => Self::regex_with_flags(pattern, ""),
+            regex => Ok(regex),
+        }
+    }
+
+    fn regex_with_flags(pattern: &str, flags: &str) -> Result<Self, String> {
+        let mut builder = RegexBuilder::new(pattern);
+        for flag in flags.chars() {
+            match flag {
+                'i' => {
+                    builder.case_insensitive(true);
+                }
+                'm' => {
+                    builder.multi_line(true);
+                }
+                's' => {
+                    builder.dot_matches_new_line(true);
+                }
+                // Stateful JavaScript matching flags do not affect a single match.
+                'g' | 'u' => {}
+                _ => return Err(format!("unsupported regex flag: {flag}")),
+            }
+        }
+        builder
+            .build()
+            .map(Self::Regex)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn contains(&self, text: &str, case_sensitive: bool) -> bool {
+        match self {
+            Self::Literal(needle) if case_sensitive => text.contains(needle),
+            Self::Literal(needle) => text.to_lowercase().contains(&needle.to_lowercase()),
+            Self::Regex(regex) => regex.is_match(text),
+        }
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::Literal(needle) => text == *needle,
+            Self::Regex(regex) => regex.is_match(text),
+        }
+    }
 }

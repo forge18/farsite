@@ -15,7 +15,9 @@ pub fn compute_diff_from_snapshot(
     after: &SemanticGraph,
     prev_url: &str,
 ) -> SemanticDiff {
-    let from_gen = before.region_map().generation;
+    let before_map = before.region_map();
+    let from_gen = before_map.generation;
+    let same_document = (before_map.tab_id, before_map.doc_epoch) == (snapshot.tab_id, snapshot.doc_epoch);
     let to_gen = snapshot.generation;
 
     let url_changed = if snapshot.url != prev_url {
@@ -24,16 +26,17 @@ pub fn compute_diff_from_snapshot(
         None
     };
 
-    let mut before_nodes: HashMap<u64, &SemanticNode> = HashMap::new();
-    for r in before.regions() {
-        for n in &r.nodes {
-            before_nodes.insert(n.r#ref.node_id, n);
-        }
-    }
-    let mut after_nodes: HashMap<u64, &SemanticNode> = HashMap::new();
-    for r in after.regions() {
-        for n in &r.nodes {
-            after_nodes.insert(n.r#ref.node_id, n);
+    let before_nodes: HashMap<u64, &SemanticNode> = before.causal_nodes.iter()
+        .map(|node| (node.r#ref.node_id, node)).collect();
+    let mut after_nodes: HashMap<u64, SemanticNode> = after.causal_nodes.iter()
+        .map(|node| (node.r#ref.node_id, node.clone())).collect();
+    if same_document {
+        // A previously actionable element can become hidden or lose its role
+        // while remaining attached. Report its new state instead of a removal.
+        for raw in &snapshot.nodes {
+            if let Some(previous) = before_nodes.get(&raw.id) {
+                after_nodes.entry(raw.id).or_insert_with(|| after.changed_node(snapshot, raw, previous));
+            }
         }
     }
 
@@ -41,15 +44,22 @@ pub fn compute_diff_from_snapshot(
 
     let mut added = Vec::new();
     let mut updated = Vec::new();
-    for (&nid, &node) in &after_nodes {
-        match before_nodes.get(&nid) {
+    for (&nid, node) in &after_nodes {
+        match before_nodes.get(&nid).filter(|_| same_document) {
             None => added.push(node.clone()),
             Some(prev) => {
                 let changed = dirty_ids.contains(&nid)
                     || prev.name != node.name
                     || prev.value != node.value
                     || prev.states != node.states
-                    || prev.occluded_by != node.occluded_by;
+                    || prev.occluded_by.map(|r| (r.tab_id, r.doc_epoch, r.node_id))
+                        != node.occluded_by.map(|r| (r.tab_id, r.doc_epoch, r.node_id))
+                    || prev.rect != node.rect
+                    || prev.role != node.role
+                    || prev.region_id != node.region_id
+                    || prev.listeners != node.listeners
+                    || before.parents.get(&nid) != after.parents.get(&nid)
+                    || before.relationships.get(&nid) != after.relationships.get(&nid);
                 if changed {
                     updated.push(node.clone());
                 }
@@ -57,10 +67,15 @@ pub fn compute_diff_from_snapshot(
         }
     }
 
-    let mut removed: Vec<SnapshotRef> = snapshot.removed_refs.clone();
+    let present: HashSet<u64> = snapshot.nodes.iter().map(|n| n.id).collect();
+    let mut removed: Vec<SnapshotRef> = snapshot.removed_refs.iter().copied()
+        .filter(|r| !present.contains(&r.node_id)
+            || r.tab_id.is_some_and(|tab| tab != snapshot.tab_id)
+            || r.doc_epoch.is_some_and(|epoch| epoch != snapshot.doc_epoch))
+        .collect();
     let removed_ids: HashSet<u64> = removed.iter().map(|r| r.node_id).collect();
     for (&nid, &prev) in &before_nodes {
-        if !after_nodes.contains_key(&nid) && !removed_ids.contains(&nid) {
+        if (!same_document || !present.contains(&nid)) && !removed_ids.contains(&nid) {
             removed.push(prev.r#ref);
         }
     }
@@ -75,7 +90,7 @@ pub fn compute_diff_from_snapshot(
         .regions()
         .iter()
         .filter(|r| {
-            r.summary.kind == RegionKind::Dialog && !before_dialogs.contains(&r.raw_node_id)
+            r.summary.kind == RegionKind::Dialog && (!same_document || !before_dialogs.contains(&r.raw_node_id))
         })
         .map(|r| r.summary.clone())
         .collect();

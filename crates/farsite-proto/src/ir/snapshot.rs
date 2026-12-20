@@ -79,6 +79,17 @@ impl RawNode {
             .map(|(_, v)| v.as_str())
     }
 
+    /// Tree scope metadata uses the `shadow_root_id` attribute when supplied
+    /// by the snapshot producer. Legacy producers fall back to frame scope.
+    pub fn tree_scope(&self) -> (u64, Option<&str>) {
+        (self.frame_id, self.attr("shadow_root_id").or_else(|| self.attr("shadow-root-id")))
+    }
+
+    /// Base URI metadata provided by snapshot producers, when available.
+    pub fn base_uri(&self) -> Option<&str> {
+        self.attr("base_uri").or_else(|| self.attr("baseURI")).or_else(|| self.attr("base-uri"))
+    }
+
     pub fn is_visually_hidden(&self) -> bool {
         self.opacity <= 0.01
             || self.offscreen
@@ -187,6 +198,16 @@ pub struct FindQuery {
     pub expanded: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    /// Accessible name filter, independent of raw descendant text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Require a matching descendant in the same tree scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_child: Option<Box<FindQuery>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_not_child: Option<Box<FindQuery>>,
 }
 
 fn default_find_limit() -> usize {
@@ -225,6 +246,10 @@ impl Default for FindQuery {
             pressed: None,
             expanded: None,
             disabled: None,
+            selected: None,
+            name: None,
+            has_child: None,
+            has_not_child: None,
         }
     }
 }
@@ -285,3 +310,9 @@ pub struct ExpectationOutcome {
     pub detail: String,
 }
 
+
+
+/// Resolve a reference using URL-standard relative paths, query strings and fragments.
+pub fn resolve_relative_url(base: &str, reference: &str) -> Option<String> {
+    url::Url::parse(base).ok()?.join(reference).ok().map(Into::into)
+}

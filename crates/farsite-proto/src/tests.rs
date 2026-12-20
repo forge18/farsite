@@ -310,3 +310,25 @@ fn legacy_intercept_and_curl_default_phase_three_fields() {
         }
     ));
 }
+
+#[test]
+fn strict_snapshot_matching_requires_complete_document_identity() {
+    let mut snapshot: PageSnapshot = serde_json::from_value(json!({
+        "url": "about:blank", "title": "", "generation": 4, "tab_id": 7, "doc_epoch": 3,
+        "engine": "chrome", "viewport": [800, 600]
+    })).unwrap();
+    let qualified = snapshot.node_ref(12);
+    assert!(qualified.matches_snapshot_strict(&snapshot));
+    let legacy = SnapshotRef::new(4, 12);
+    assert!(legacy.matches_snapshot(&snapshot));
+    assert!(!legacy.matches_snapshot_strict(&snapshot));
+    for wire in ["@t7:g4:e12", "@d3:g4:e12", "@t8:d3:g4:e12", "@t7:d4:g4:e12"] {
+        let r: SnapshotRef = wire.parse().unwrap();
+        assert!(!r.matches_snapshot(&snapshot));
+        assert!(!r.matches_snapshot_strict(&snapshot));
+    }
+    snapshot.tab_id = 0;
+    snapshot.doc_epoch = 0;
+    assert!(legacy.matches_snapshot_strict(&snapshot));
+    assert!(!qualified.matches_snapshot_strict(&snapshot));
+}

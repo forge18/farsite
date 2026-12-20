@@ -3,18 +3,21 @@
 
 pub mod a11y;
 pub mod diff;
-pub mod extract;
 pub mod find;
 pub mod graph;
 pub mod health;
 pub mod readability;
 pub mod schema;
-mod text_match;
 pub mod validate;
 
 pub use a11y::{A11yDiff, A11yReport, A11ySeverity, A11yViolation, audit_snapshot, diff_a11y_reports};
 pub use diff::compute_diff_from_snapshot;
-pub use extract::extract_region;
+pub use readability::extract_region;
+
+/// Compatibility module for structured extraction.
+pub mod extract {
+    pub use crate::readability::extract_region;
+}
 pub use find::{find_targets, find_targets_strict};
 pub use graph::{MASKED_PLACEHOLDER, RegionEntry, SemanticGraph, SemanticOptions};
 pub use health::classify_page_health;
@@ -29,7 +32,7 @@ pub use schema::{
 pub use validate::{
     find_dismiss_in_snapshot, validate_action_target_in_snapshot, validate_target_in_snapshot,
 };
-pub use text_match::TextMatcher;
+pub use find::TextMatcher;
 
 #[cfg(test)]
 mod locator_tests;

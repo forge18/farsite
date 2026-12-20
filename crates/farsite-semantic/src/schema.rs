@@ -31,10 +31,11 @@ struct AriaNode {
 }
 
 impl AriaTree {
-    pub(crate) fn from_nodes(nodes: &[RawNode], mask_untrusted: bool) -> Self {
+    pub(crate) fn from_nodes(nodes: &[RawNode], parents: &HashMap<u64, u64>, mask_untrusted: bool) -> Self {
         let mut tree = Self::default();
+        let by_id: HashMap<_, _> = nodes.iter().map(|node| (node.id, node)).collect();
         for raw in nodes {
-            if let Some(parent) = raw.parent_id {
+            if let Some(&parent) = parents.get(&raw.id) {
                 tree.children.entry(parent).or_default().push(raw.id);
             }
         }
@@ -54,7 +55,7 @@ impl AriaTree {
                 attributes: aria_attributes(raw),
                 text,
                 value,
-                hidden: raw.states.contains(&NodeState::Hidden)
+                hidden: crate::graph::is_hidden_in_snapshot(raw.id, &by_id, mask_untrusted)
                     || raw.attr("aria-hidden") == Some("true") || raw.opacity <= 0.0
                     || (mask_untrusted && raw.is_visually_hidden()),
             });
@@ -176,38 +177,75 @@ fn yaml_string(text: &str) -> String {
 
 /// Compare an approved ARIA snapshot baseline against the current rendered snapshot (`+`/`-` diff).
 pub fn diff_aria_snapshots(baseline: &str, current: &str) -> AriaSnapshotDiff {
-    let base_lines: Vec<&str> = baseline.lines().collect();
-    let cur_lines: Vec<&str> = current.lines().collect();
-    if base_lines == cur_lines {
-        return AriaSnapshotDiff {
-            matched: true,
-            diff_lines: Vec::new(),
-        };
-    }
-    let mut diff_lines = Vec::new();
-    let max_len = base_lines.len().max(cur_lines.len());
-    for i in 0..max_len {
-        match (base_lines.get(i), cur_lines.get(i)) {
-            (Some(b), Some(c)) if aria_line_matches(b, c) => {}
-            (Some(b), Some(c)) => {
-                diff_lines.push(format!("- {b}"));
-                diff_lines.push(format!("+ {c}"));
-            }
-            (Some(b), None) => diff_lines.push(format!("- {b}")),
-            (None, Some(c)) => diff_lines.push(format!("+ {c}")),
-            (None, None) => {}
+    let matched = match (parse_aria_yaml(baseline), parse_aria_yaml(current)) {
+        (Some(expected), Some(actual)) => subtree_matches(&expected, &actual),
+        _ => false,
+    };
+    let diff_lines = if matched {
+        Vec::new()
+    } else {
+        baseline.lines().map(|line| format!("- {line}"))
+            .chain(current.lines().map(|line| format!("+ {line}"))).collect()
+    };
+    AriaSnapshotDiff { matched, diff_lines }
+}
+
+/// The ARIA YAML format is a sequence of role/name scalars or mappings whose
+/// values are nested sequences or text. Parse the hierarchy before matching.
+struct AriaPattern<'a> {
+    label: &'a str,
+    children: Vec<AriaPattern<'a>>,
+}
+
+fn parse_aria_yaml(input: &str) -> Option<Vec<AriaPattern<'_>>> {
+    let lines: Vec<_> = input.lines().filter(|line| {
+        !line.trim().is_empty() && !line.trim_start().starts_with('#')
+    }).map(|line| {
+        let trimmed = line.trim_start_matches(' ');
+        Some((line.len() - trimmed.len(), trimmed.strip_prefix("- ")?.trim_end()))
+    }).collect::<Option<_>>()?;
+    fn sequence<'a>(lines: &[(usize, &'a str)], index: &mut usize, depth: usize) -> Option<Vec<AriaPattern<'a>>> {
+        if depth > 512 { return None; }
+        let mut nodes = Vec::new();
+        let indent = lines.get(*index)?.0;
+        while let Some(&(spaces, label)) = lines.get(*index) {
+            if spaces < indent { break; }
+            if spaces != indent || label.is_empty() { return None; }
+            *index += 1;
+            let children = if lines.get(*index).is_some_and(|(next, _)| *next > indent) {
+                if !label.ends_with(':') { return None; }
+                sequence(lines, index, depth + 1)?
+            } else {
+                Vec::new()
+            };
+            nodes.push(AriaPattern { label: label.strip_suffix(':').unwrap_or(label), children });
         }
+        Some(nodes)
     }
-    AriaSnapshotDiff {
-        matched: diff_lines.is_empty(),
-        diff_lines,
-    }
+    if lines.is_empty() { return Some(Vec::new()); }
+    let mut index = 0;
+    let tree = sequence(&lines, &mut index, 0)?;
+    (index == lines.len()).then_some(tree)
+}
+
+fn subtree_matches(expected: &[AriaPattern<'_>], actual: &[AriaPattern<'_>]) -> bool {
+    let mut candidates = actual.iter();
+    expected.iter().all(|node| candidates.any(|candidate| {
+        aria_line_matches(node.label, candidate.label)
+            && subtree_matches(&node.children, &candidate.children)
+    }))
 }
 
 // Slash-delimited names and text can match dynamic values while indentation, roles,
 // and state attributes remain part of the comparison.
 fn aria_line_matches(baseline: &str, current: &str) -> bool {
     if baseline == current {
+        return true;
+    }
+    // A role-only pattern leaves the accessible name and state unconstrained.
+    if baseline.chars().all(|ch| ch.is_ascii_alphabetic() || ch == '-')
+        && current.strip_prefix(baseline).is_some_and(|tail| tail.starts_with([' ', ':']))
+    {
         return true;
     }
     let mut quoted = false;
@@ -245,6 +283,8 @@ pub struct SchemaExtractionReport {
     pub data: Value,
     pub missing_fields: Vec<String>,
     pub matched_fields: Vec<String>,
+    pub valid: bool,
+    pub violations: Vec<String>,
 }
 
 /// Deterministically extract structured data matching a JSON Schema from a region (zero LLM calls).
@@ -309,11 +349,85 @@ pub fn extract_with_schema(
         }
     }
 
+    let data = Value::Object(data);
+    let mut violations = Vec::new();
+    validate_schema(&schema, &data, "$", &mut violations);
     Ok(SchemaExtractionReport {
-        data: Value::Object(data),
+        data,
         missing_fields,
         matched_fields,
+        valid: violations.is_empty(),
+        violations,
     })
+}
+
+fn validate_schema(schema: &Value, data: &Value, path: &str, violations: &mut Vec<String>) {
+    let matches_type = |kind: &str| match kind {
+        "object" => data.is_object(),
+        "array" => data.is_array(),
+        "string" => data.is_string(),
+        "number" => data.is_number(),
+        "integer" => data.as_f64().is_some_and(|n| n.fract() == 0.0),
+        "boolean" => data.is_boolean(),
+        "null" => data.is_null(),
+        _ => false,
+    };
+    if let Some(kind) = schema.get("type") {
+        let valid = kind.as_str().is_some_and(matches_type)
+            || kind.as_array().is_some_and(|types| types.iter().filter_map(Value::as_str).any(matches_type));
+        if !valid {
+            violations.push(format!("{path}: expected type {kind}"));
+            return;
+        }
+    }
+    if schema.get("enum").and_then(Value::as_array).is_some_and(|choices| !choices.contains(data)) {
+        violations.push(format!("{path}: value is outside enum"));
+    }
+    if let Some(number) = data.as_f64() {
+        for (key, violated) in [
+            ("minimum", schema.get("minimum").and_then(Value::as_f64).is_some_and(|min| number < min)),
+            ("maximum", schema.get("maximum").and_then(Value::as_f64).is_some_and(|max| number > max)),
+            ("exclusiveMinimum", schema.get("exclusiveMinimum").and_then(Value::as_f64).is_some_and(|min| number <= min)),
+            ("exclusiveMaximum", schema.get("exclusiveMaximum").and_then(Value::as_f64).is_some_and(|max| number >= max)),
+        ] {
+            if violated { violations.push(format!("{path}: violates {key}")); }
+        }
+    }
+    for (size, minimum, maximum) in [
+        (data.as_str().map(|s| s.chars().count()), "minLength", "maxLength"),
+        (data.as_array().map(Vec::len), "minItems", "maxItems"),
+        (data.as_object().map(Map::len), "minProperties", "maxProperties"),
+    ] {
+        if let Some(size) = size {
+            if schema.get(minimum).and_then(Value::as_u64).is_some_and(|min| (size as u64) < min) {
+                violations.push(format!("{path}: violates {minimum}"));
+            }
+            if schema.get(maximum).and_then(Value::as_u64).is_some_and(|max| (size as u64) > max) {
+                violations.push(format!("{path}: violates {maximum}"));
+            }
+        }
+    }
+    if let Some(object) = data.as_object() {
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for key in required.iter().filter_map(Value::as_str) {
+                if !object.contains_key(key) {
+                    violations.push(format!("{path}.{key}: required property is missing"));
+                }
+            }
+        }
+        if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+            for (key, property) in properties {
+                if let Some(value) = object.get(key) {
+                    validate_schema(property, value, &format!("{path}.{key}"), violations);
+                }
+            }
+        }
+    }
+    if let Some(items) = data.as_array() && let Some(item_schema) = schema.get("items") {
+        for (idx, item) in items.iter().enumerate() {
+            validate_schema(item_schema, item, &format!("{path}[{idx}]"), violations);
+        }
+    }
 }
 
 fn collect_subtree_nodes<'a>(snapshot: &'a PageSnapshot, root_id: u64) -> Vec<&'a RawNode> {
@@ -453,7 +567,14 @@ fn extract_single_field(
 
     match field_type {
         "number" => extract_f64(&candidate).and_then(serde_json::Number::from_f64).map(Value::Number),
-        "integer" => extract_f64(&candidate).map(|f| Value::Number((f.round() as i64).into())),
+        "integer" => extract_f64(&candidate).and_then(|f| {
+            if f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64 {
+                Some(Value::from(f as i64))
+            } else {
+                serde_json::Number::from_f64(f).map(Value::Number)
+            }
+        }),
+        "object" | "null" => serde_json::from_str(&candidate).ok(),
         _ => Some(Value::String(candidate)),
     }
 }

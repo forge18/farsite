@@ -2,100 +2,81 @@ use crate::run_cli;
 use farsite_daemon::{DaemonConfig, DaemonServer};
 use farsite_net::corpus_server::CorpusServer;
 use farsite_testkit::{TestSandbox, corpus_root};
+use serde_json::Value;
+use std::path::Path;
 
-#[tokio::test]
-async fn records_trace_exports_recipe_replays_fast_and_falls_back_on_drift() {
-    let sandbox = TestSandbox::new("recipe");
-    let corpus = CorpusServer::start(&corpus_root()).await.unwrap();
+struct RecipeFixture {
+    _daemon: DaemonServer,
+    _corpus: CorpusServer,
+    _sandbox: TestSandbox,
+    socket: std::path::PathBuf,
+    tabs_url: String,
+    drift_url: String,
+    recipe: String,
+}
 
-    let sock_path = sandbox.socket("recipe.sock");
-    let _daemon = DaemonServer::start(
-        &sock_path,
-        DaemonConfig {
+impl RecipeFixture {
+    async fn start() -> Self {
+        let sandbox = TestSandbox::new("recipe");
+        let corpus = CorpusServer::start(&corpus_root()).await.unwrap();
+        let socket = sandbox.socket("recipe.sock");
+        let daemon = DaemonServer::start(&socket, DaemonConfig {
             runtime_dir: Some(sandbox.runtime_dir()),
             chrome_disk_cache_dir: Some(sandbox.chrome_cache_dir()),
             ..DaemonConfig::default()
-        },
-    )
-    .await
-    .unwrap();
+        }).await.unwrap();
+        let recipe = sandbox.file("recipe.json").display().to_string();
+        let tabs_url = format!("{}/15-spa-tabs-routing.html", corpus.base_url());
+        let drift_url = format!("{}/01-static-article.html", corpus.base_url());
+        Self { _sandbox: sandbox, _daemon: daemon, _corpus: corpus, socket, tabs_url, drift_url, recipe }
+    }
+}
 
-    let recipe_path = sandbox.file("recipe.json");
-    let recipe_str = recipe_path.display().to_string();
-    let tabs_url = format!("{}/15-spa-tabs-routing.html", corpus.base_url());
-    let drift_url = format!("{}/01-static-article.html", corpus.base_url());
-    let sock = sock_path.clone();
+fn json_command(socket: &Path, args: &[&str]) -> Value {
+    serde_json::from_str(&run_cli(socket, args)).unwrap()
+}
 
+fn record_recipe(socket: &Path, tabs_url: &str, recipe: &str) {
+    let open = json_command(socket, &["--session", "rec", "--json", "open", tabs_url]);
+    let region = open["regions"][0]["id"].as_str().unwrap();
+    for name in ["Billing", "API Keys"] {
+        let zoom = json_command(socket, &["--session", "rec", "--json", "zoom", region]);
+        let target = zoom["nodes"].as_array().unwrap().iter()
+            .find(|n| n["name"] == name).unwrap()["ref"].as_str().unwrap();
+        run_cli(socket, &["--session", "rec", "act", target, "click"]);
+    }
+    let exported = json_command(socket, &["--session", "rec", "--json", "export", "--recipe", recipe]);
+    assert_eq!(exported["value"]["steps"], 2);
+}
+
+#[tokio::test]
+async fn records_trace_exports_recipe_and_replays_fast() {
+    let fixture = RecipeFixture::start().await;
+    let socket = fixture.socket.clone();
+    let tabs = fixture.tabs_url.clone();
+    let recipe = fixture.recipe.clone();
     tokio::task::spawn_blocking(move || {
-        // 1. Open SPA tabs page and click Billing + API Keys tabs (recorded into session trace)
-        let open_json: serde_json::Value = serde_json::from_str(&run_cli(
-            &sock,
-            &["--session", "rec", "--json", "open", &tabs_url],
-        ))
-        .unwrap();
-        let tablist_r = open_json["regions"][0]["id"].as_str().unwrap().to_string();
-        let zoom1: serde_json::Value = serde_json::from_str(&run_cli(
-            &sock,
-            &["--session", "rec", "--json", "zoom", &tablist_r],
-        ))
-        .unwrap();
-        let billing_ref = zoom1["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|n| n["name"] == "Billing")
-            .unwrap()["ref"]
-            .as_str()
-            .unwrap()
-            .to_string();
-
-        let _ = run_cli(&sock, &["--session", "rec", "act", &billing_ref, "click"]);
-
-        let zoom2: serde_json::Value = serde_json::from_str(&run_cli(
-            &sock,
-            &["--session", "rec", "--json", "zoom", &tablist_r],
-        ))
-        .unwrap();
-        let keys_ref = zoom2["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|n| n["name"] == "API Keys")
-            .unwrap()["ref"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let _ = run_cli(&sock, &["--session", "rec", "act", &keys_ref, "click"]);
-
-        // 2. Export PII-free recipe
-        let exported: serde_json::Value = serde_json::from_str(&run_cli(
-            &sock,
-            &["--session", "rec", "--json", "export", "--recipe", &recipe_str],
-        ))
-        .unwrap();
-        assert_eq!(exported["value"]["steps"], 2);
-
-        // 3. Open fresh session and replay deterministically without live fallback
-        let _ = run_cli(&sock, &["--session", "rep", "open", &tabs_url]);
-        let replay: serde_json::Value = serde_json::from_str(&run_cli(
-            &sock,
-            &["--session", "rep", "--json", "replay", &recipe_str],
-        ))
-        .unwrap();
+        record_recipe(&socket, &tabs, &recipe);
+        run_cli(&socket, &["--session", "rep", "open", &tabs]);
+        let replay = json_command(&socket, &["--session", "rep", "--json", "replay", &recipe]);
         assert_eq!(replay["value"]["replayed"], true);
         assert_eq!(replay["value"]["steps_completed"], 2);
         assert!(replay["value"]["fallback_reason"].is_null());
+    }).await.unwrap();
+}
 
-        // 4. Replay on a drifted/different page fails closed cleanly with fallback_reason
-        let _ = run_cli(&sock, &["--session", "drift", "open", &drift_url]);
-        let drifted: serde_json::Value = serde_json::from_str(&run_cli(
-            &sock,
-            &["--session", "drift", "--json", "replay", &recipe_str],
-        ))
-        .unwrap();
-        assert_eq!(drifted["value"]["replayed"], false);
-        assert!(drifted["value"]["fallback_reason"].as_str().is_some());
-    })
-    .await
-    .unwrap();
+#[tokio::test]
+async fn recipe_replay_falls_back_on_drift() {
+    let fixture = RecipeFixture::start().await;
+    let socket = fixture.socket.clone();
+    let tabs = fixture.tabs_url.clone();
+    let drift = fixture.drift_url.clone();
+    let recipe = fixture.recipe.clone();
+    tokio::task::spawn_blocking(move || {
+        record_recipe(&socket, &tabs, &recipe);
+        run_cli(&socket, &["--session", "drift", "open", &drift]);
+        let result = json_command(&socket, &["--session", "drift", "--json", "replay", &recipe]);
+        assert_eq!(result["value"]["replayed"], false);
+        assert!(result["value"]["fallback_reason"].as_str().is_some());
+    }).await.unwrap();
 }

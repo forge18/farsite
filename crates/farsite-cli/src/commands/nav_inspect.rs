@@ -184,6 +184,10 @@ pub struct FindArgs {
     pub expanded: Option<bool>,
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub disabled: Option<bool>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub selected: Option<bool>,
+    #[arg(long)]
+    pub name: Option<String>,
     #[arg(long, default_value_t = 8)]
     pub limit: usize,
 }

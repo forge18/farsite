@@ -28,7 +28,7 @@ pub fn validate_action_target_in_snapshot<'a>(
         target: destination,
     } = action
     {
-        validate_target_in_snapshot(snapshot, *destination)?;
+        validate_target(snapshot, *destination, Some(action))?;
     }
     Ok(node)
 }
@@ -125,7 +125,23 @@ fn validate_target<'a>(
         });
     }
 
-    if node.states.contains(&NodeState::Hidden) {
+    if matches!(action, Some(ActionOp::Type { .. })) && !is_text_editable(node) {
+        return Err(ActionDiagnostic {
+            code: DiagnosticCode::Disabled,
+            message: format!("target {target} is not editable"),
+            target: Some(target),
+            blocking_ref: None,
+            suggested_ref: None,
+        });
+    }
+
+    let pointer = matches!(action, None | Some(
+        ActionOp::Click { .. } | ActionOp::ClickAt { .. } | ActionOp::DoubleClick
+        | ActionOp::RightClick | ActionOp::Hover | ActionOp::Check | ActionOp::Uncheck
+        | ActionOp::Drag { .. } | ActionOp::DragTo { .. } | ActionOp::Tap
+        | ActionOp::Swipe { .. } | ActionOp::Scroll { .. }
+    ));
+    if node.states.contains(&NodeState::Hidden) || node.opacity <= 0.01 {
         return Err(ActionDiagnostic {
             code: DiagnosticCode::Detached,
             message: format!("target {target} is hidden"),
@@ -135,7 +151,11 @@ fn validate_target<'a>(
         });
     }
 
-    if node.rect.is_none_or(|r| r.width <= 0.0 || r.height <= 0.0) {
+    if node.rect.is_none_or(|r| r.width <= 0.0 || r.height <= 0.0)
+        || (pointer && (node.offscreen || node.rect.is_some_and(|r| {
+            r.x + r.width <= 0.0 || r.y + r.height <= 0.0
+                || r.x >= snapshot.viewport.0 as f32 || r.y >= snapshot.viewport.1 as f32
+        }))) {
         return Err(ActionDiagnostic {
             code: DiagnosticCode::Detached,
             message: format!("target {target} has zero layout area or is outside viewport"),
@@ -145,7 +165,7 @@ fn validate_target<'a>(
         });
     }
 
-    if !forced && let Some(by_ref) = node.occluded_by {
+    if pointer && !forced && let Some(by_ref) = node.occluded_by {
         let suggested = if by_ref.matches_snapshot(snapshot) {
             find_dismiss_in_snapshot(snapshot, by_ref.node_id)
         } else {
@@ -161,6 +181,18 @@ fn validate_target<'a>(
     }
 
     Ok(node)
+}
+
+fn is_text_editable(node: &RawNode) -> bool {
+    node.is_content_editable
+        || node.attr("contenteditable").is_some_and(|value| {
+            matches!(value.to_ascii_lowercase().as_str(), "" | "true" | "plaintext-only")
+        })
+        || node.tag == "textarea"
+        || (node.tag == "input" && matches!(
+            node.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(),
+            "text" | "search" | "email" | "url" | "tel" | "password" | "number"
+        ))
 }
 
 pub fn find_dismiss_in_snapshot(snapshot: &PageSnapshot, blocker_id: u64) -> Option<SnapshotRef> {
