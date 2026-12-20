@@ -268,7 +268,7 @@ impl EngineAdapter for UnityAdapter {
                     endpoint: Some(sdb.endpoint().to_string()),
                 });
             }
-            for udp_player in discover_unity_players_udp(std::time::Duration::from_millis(120)).await {
+            for udp_player in discover_unity_players_udp(std::time::Duration::from_millis(1200)).await {
                 if !out.iter().any(|t| t.id == udp_player.id) {
                     out.push(udp_player);
                 }
@@ -393,7 +393,22 @@ impl EngineAdapter for UnityAdapter {
                     self.scene_name = snap.scene_name;
                     self.clock.time_scale = snap.time_scale;
                     self.clock.paused = snap.time_scale == 0.0;
-                    self.entities = snap.entities;
+                    // Preserve hydrated properties for entities still present in the live snapshot.
+                    let prev_props: std::collections::HashMap<u64, BTreeMap<String, Value>> = self
+                        .entities
+                        .iter()
+                        .filter(|e| !e.properties.is_empty())
+                        .map(|e| (e.id, e.properties.clone()))
+                        .collect();
+                    let mut next_entities = snap.entities;
+                    for ent in &mut next_entities {
+                        if let Some(old) = prev_props.get(&ent.id) {
+                            for (k, v) in old {
+                                ent.properties.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                        }
+                    }
+                    self.entities = next_entities;
                     self.camera = snap.camera;
                 }
             } else if let Some(ref sdb) = self.sdb {
