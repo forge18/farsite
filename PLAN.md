@@ -17,8 +17,8 @@ Managed browser hosts are pooled by launch configuration. Chrome, Firefox, and W
 
 ## Production hardening
 
-- `deny.toml` is checked with `cargo deny check advisories licenses bans sources`.
-- `.github/workflows/ci.yml` runs hygiene, security, clippy, test, and platform-matrix checks. `.github/workflows/release.yml` builds and publishes tagged platform artifacts.
+- `deny.toml` is checked with `cargo deny check advisories licenses bans sources` via the Ubuntu-only `.github/workflows/security.yml`.
+- `factory.yml` defines the server-side Factory CI/CD pipeline (`security`, `hygiene-and-lint`, `unit-and-protocol`, plus manual `live-browsers` and `release-build` jobs), ready for when the repository is registered with Factory.
 - Private exports, profile locks, and sensitive state reject symlinked paths and use staged, atomic owner-only writes (`0o600` on Unix). IPC socket directories and endpoints also enforce private permissions.
 - The CLI and daemon negotiate `IPC_PROTOCOL_VERSION = 2` (auto-restarting idle mismatched daemons) and enforce a 16 MiB IPC wire frame cap with malformed-input resilience.
 - The WebKit installer enforces a `cdn.playwright.dev` host allowlist and validates every ZIP member path against traversal and symlinks before invoking extraction.
