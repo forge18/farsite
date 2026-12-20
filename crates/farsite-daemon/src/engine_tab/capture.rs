@@ -417,7 +417,14 @@ impl<'a> EngineTab<'a> {
                     let raw = self
                         .eval_js(&expr, None, Duration::from_millis(500))
                         .await?;
-                    serde_json::from_str::<Vec<Value>>(&raw).unwrap_or_default()
+                    let snap = self.snapshot();
+                    let mut parsed = serde_json::from_str::<Vec<Value>>(&raw).unwrap_or_default();
+                    for hit in &mut parsed {
+                        if let Some(id) = hit.get("id").and_then(Value::as_u64) {
+                            hit["ref"] = json!(snap.node_ref(id));
+                        }
+                    }
+                    parsed
                 };
                 Ok(json!({
                     "mode": "point",

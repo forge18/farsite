@@ -722,8 +722,17 @@
     return new Promise((resolve) => {
       let previous = el.getBoundingClientRect();
       let stable = 0;
+      let moved = false;
       let frame;
-      const timer = origSetTimeout(() => finish(false), 250);
+      const timer = origSetTimeout(() => {
+        if (!el.isConnected) return finish(false);
+        const now = el.getBoundingClientRect();
+        const stillSame = ["left", "top", "width", "height"].every(
+          (key) => Math.abs(now[key] - previous[key]) < 0.25,
+        );
+        // If headless/background tab throttled rAF before 2 ticks, treat a stationary box as stable.
+        finish(!moved && stillSame);
+      }, 250);
       function finish(ok) {
         origClearTimeout(timer);
         if (frame !== undefined && origCancelRAF) origCancelRAF(frame);
@@ -733,6 +742,7 @@
         if (!el.isConnected) return finish(false);
         const next = el.getBoundingClientRect();
         const equal = ["left", "top", "width", "height"].every((key) => Math.abs(next[key] - previous[key]) < 0.25);
+        if (!equal) moved = true;
         stable = equal ? stable + 1 : 0;
         previous = next;
         if (stable >= 2) return finish(true);

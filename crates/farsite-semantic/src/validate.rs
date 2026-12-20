@@ -163,9 +163,10 @@ fn validate_target<'a>(
     Ok(node)
 }
 
-fn find_dismiss_in_snapshot(snapshot: &PageSnapshot, blocker_id: u64) -> Option<SnapshotRef> {
+pub fn find_dismiss_in_snapshot(snapshot: &PageSnapshot, blocker_id: u64) -> Option<SnapshotRef> {
     let by_id: HashMap<u64, &RawNode> = snapshot.nodes.iter().map(|n| (n.id, n)).collect();
     let mut overlay_root = blocker_id;
+    let mut found_dialog = false;
     let mut cur = Some(blocker_id);
     while let Some(id) = cur {
         let Some(n) = by_id.get(&id) else {
@@ -177,37 +178,54 @@ fn find_dismiss_in_snapshot(snapshot: &PageSnapshot, blocker_id: u64) -> Option<
             || n.is_popover_open
         {
             overlay_root = id;
+            found_dialog = true;
             break;
         }
         cur = n.parent_id;
     }
 
-    for n in &snapshot.nodes {
-        if n.role != "button" {
-            continue;
-        }
-        // Check ancestor chain up to overlay_root
-        let mut inside = false;
-        let mut walk = Some(n.id);
-        while let Some(id) = walk {
-            if id == overlay_root {
-                inside = true;
-                break;
+    let is_dismiss_label = |label: &str| {
+        let low = label.to_ascii_lowercase();
+        low.contains("accept")
+            || low.contains("close")
+            || low.contains("dismiss")
+            || low.contains("ok")
+            || low.contains("reject")
+    };
+
+    let find_under = |root_id: u64| -> Option<SnapshotRef> {
+        for n in &snapshot.nodes {
+            if n.role != "button" {
+                continue;
             }
-            walk = by_id.get(&id).and_then(|x| x.parent_id);
-        }
-        if !inside {
-            continue;
-        }
-        if let Some(label) = &n.name {
-            let low = label.to_ascii_lowercase();
-            if low.contains("accept")
-                || low.contains("close")
-                || low.contains("dismiss")
-                || low.contains("ok")
-                || low.contains("reject")
-            {
+            let mut inside = false;
+            let mut walk = Some(n.id);
+            while let Some(id) = walk {
+                if id == root_id {
+                    inside = true;
+                    break;
+                }
+                walk = by_id.get(&id).and_then(|x| x.parent_id);
+            }
+            if inside && n.name.as_deref().is_some_and(is_dismiss_label) {
                 return Some(snapshot.node_ref(n.id));
+            }
+        }
+        None
+    };
+
+    if let Some(hit) = find_under(overlay_root) {
+        return Some(hit);
+    }
+    if !found_dialog {
+        for n in &snapshot.nodes {
+            if (n.attr("role") == Some("dialog")
+                || n.attr("aria-modal") == Some("true")
+                || n.is_modal_top_layer
+                || n.is_popover_open)
+                && let Some(hit) = find_under(n.id)
+            {
+                return Some(hit);
             }
         }
     }
