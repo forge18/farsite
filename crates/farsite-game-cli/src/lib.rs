@@ -260,43 +260,28 @@ mod tests {
 
     #[test]
     fn parses_audio_subcommands_assert_audio_and_wait_audio() {
+        use farsite_game_proto::{AudioAssertKind, AudioOp, GameAssertOp, GameIpcCommand, WaitCondition};
         let status = GameCli::try_parse_from(["farsite-game", "audio"]).unwrap();
-        assert!(matches!(
-            cli_to_request(&status).unwrap().command,
-            farsite_game_proto::GameIpcCommand::Audio(farsite_game_proto::AudioOp::Status)
-        ));
+        assert!(matches!(cli_to_request(&status).unwrap().command, GameIpcCommand::Audio(AudioOp::Status)));
 
         let cap = GameCli::try_parse_from([
             "farsite-game", "audio", "capture", "--duration-ms", "250", "--out", "clip.wav",
-        ])
-        .unwrap();
+        ]).unwrap();
         assert!(matches!(
             cli_to_request(&cap).unwrap().command,
-            farsite_game_proto::GameIpcCommand::Audio(farsite_game_proto::AudioOp::Capture {
-                duration_ms: 250,
-                out: Some(_),
-                base64: false
-            })
+            GameIpcCommand::Audio(AudioOp::Capture { duration_ms: 250, out: Some(_), base64: false })
         ));
 
-        let a_src =
-            GameCli::try_parse_from(["farsite-game", "assert", "audio", "source", "BGM"]).unwrap();
+        let a_src = GameCli::try_parse_from(["farsite-game", "assert", "audio", "source", "BGM"]).unwrap();
         assert!(matches!(
             cli_to_request(&a_src).unwrap().command,
-            farsite_game_proto::GameIpcCommand::Assert {
-                op: farsite_game_proto::GameAssertOp::Audio {
-                    check: farsite_game_proto::AudioAssertKind::Source { .. }
-                },
-                ..
-            }
+            GameIpcCommand::Assert { op: GameAssertOp::Audio { check: AudioAssertKind::Source { .. } }, .. }
         ));
 
-        let wait = GameCli::try_parse_from(["farsite-game", "wait", "--audio", "--timeout", "1000"])
-            .unwrap();
+        let wait = GameCli::try_parse_from(["farsite-game", "wait", "--audio", "--timeout", "1000"]).unwrap();
         assert!(matches!(
             cli_to_request(&wait).unwrap().command,
-            farsite_game_proto::GameIpcCommand::Wait(spec)
-                if spec.conditions == vec![farsite_game_proto::WaitCondition::AudioPlaying]
+            GameIpcCommand::Wait(spec) if spec.conditions == vec![WaitCondition::AudioPlaying]
         ));
     }
 }

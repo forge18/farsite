@@ -179,18 +179,12 @@ async fn core_default_fallback_routes_ui_and_input_to_platform_providers() {
         calls: Mutex::new(Vec::new()),
     });
     let providers = CoreProviders {
-        accessibility: Some(a11y.clone()),
-        audio: Some(Arc::new(FakeAudio)),
-        os_input: Some(os_input.clone()),
-        compositor: Some(comp.clone()),
-        telemetry: None,
+        accessibility: Some(a11y.clone()), audio: Some(Arc::new(FakeAudio)),
+        os_input: Some(os_input.clone()), compositor: Some(comp.clone()), telemetry: None,
     };
-    let state = Arc::new(GameDaemonState::new(
-        providers,
-        Arc::new(|_| Some(Box::new(build_mock_adapter(true)))),
-    ));
+    let state = Arc::new(GameDaemonState::new(providers, Arc::new(|_| Some(Box::new(build_mock_adapter(true))))));
     let _server = GameDaemonServer::start(&sock, state).await.unwrap();
-    let sock_clone = sock.clone();
+    let (sock_clone, wav_out) = (sock.clone(), sandbox.file("mock_audio.wav"));
 
     tokio::task::spawn_blocking(move || {
         let tx = GameSocketTransport::new(&sock_clone, false);
@@ -210,11 +204,9 @@ async fn core_default_fallback_routes_ui_and_input_to_platform_providers() {
         assert_eq!(run_cmd(&tx, &["assert", "audio", "no-clipping"]).0, 0);
         assert_eq!(run_cmd(&tx, &["assert", "audio", "silent"]).0, 1);
         assert_eq!(run_cmd(&tx, &["wait", "--audio", "--timeout", "200"]).0, 0);
-        let wav_out = std::env::temp_dir().join(format!("farsite_mock_audio_{}.wav", std::process::id()));
         let (c, _) = run_cmd(&tx, &["audio", "capture", "--duration-ms", "100", "--out", &wav_out.to_string_lossy()]);
         assert_eq!(c, 0);
         assert!(std::fs::read(&wav_out).unwrap().starts_with(b"RIFF"));
-        let _ = std::fs::remove_file(&wav_out);
     })
     .await
     .unwrap();
