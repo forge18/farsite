@@ -794,6 +794,8 @@ pub struct RequestOptions {
     pub wait_popup: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub popup_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -994,6 +996,8 @@ pub enum IpcCommand {
     },
     StorageStateSave {
         path: String,
+        #[serde(default)]
+        encrypt: bool,
     },
     StorageStateLoad {
         path: String,
@@ -1111,7 +1115,13 @@ pub enum IpcCommand {
     },
     Trace { op: TraceOp },
     Install { browser: EngineKind },
+    InstallUpdate { browser: EngineKind },
+    InstallClean {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browser: Option<EngineKind>,
+    },
     InstallList,
+    Doctor,
     Checkpoint { name: String },
     Fork { name: String },
     Rewind { name: String },
@@ -1121,12 +1131,23 @@ pub enum IpcCommand {
         format: RecipeExportFormat,
     },
     Replay { path: String },
-    SessionList,
+    SessionList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+    },
     SessionClose { name: Option<String> },
     SessionCloseAll,
     SessionDetach { name: Option<String> },
     DaemonStatus,
     DaemonStop,
+    DaemonLogs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lines: Option<usize>,
+    },
+    DaemonDrain {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
 }
 
 fn default_selector_limit() -> usize {

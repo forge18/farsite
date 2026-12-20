@@ -242,7 +242,7 @@ async fn session_list_and_close_all_report_daemon_lifecycle() {
     let opts = RequestOptions::default();
     let base = spawn_checkout_server().await;
     assert!(matches!(daemon.handle_request(req(IpcCommand::Open { url: base, headed: false }, opts.clone())).await, IpcResponse::Map(_)));
-    let IpcResponse::Json { value: sl } = daemon.handle_request(req(IpcCommand::SessionList, opts.clone())).await else { panic!("expected SessionList"); };
+    let IpcResponse::Json { value: sl } = daemon.handle_request(req(IpcCommand::SessionList { owner: None }, opts.clone())).await else { panic!("expected SessionList"); };
     assert_eq!(sl["count"], 1);
     let IpcResponse::Json { value: ca } = daemon.handle_request(req(IpcCommand::SessionCloseAll, opts)).await else { panic!("expected SessionCloseAll"); };
     assert_eq!((&ca["closed"], &ca["active_sessions"]), (&serde_json::json!(1), &serde_json::json!(0)));

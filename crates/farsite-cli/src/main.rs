@@ -38,19 +38,30 @@ fn main() {
             let server = DaemonServer::start(&socket, DaemonConfig::default())
                 .await
                 .expect("start farsite daemon");
+            #[cfg(unix)]
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("install SIGTERM handler");
+            #[cfg(unix)]
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
+                _ = tokio::signal::ctrl_c() => { server.shutdown().await; }
+                _ = sigterm.recv() => { server.shutdown().await; }
+                _ = server.wait_shutdown() => {}
+            }
+            #[cfg(not(unix))]
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => { server.shutdown().await; }
                 _ = server.wait_shutdown() => {}
             }
         });
         return;
     }
 
-    // `daemon status` / `daemon stop` should not auto-start a brand-new daemon just to stop it.
+    // `daemon status|stop|drain` should not auto-start a brand-new daemon just to inspect/stop it.
     let auto_start = !matches!(
         cli.command,
         Commands::Daemon {
-            op: Some(DaemonSubcommand::Status | DaemonSubcommand::Stop)
+            op: Some(DaemonSubcommand::Status | DaemonSubcommand::Stop | DaemonSubcommand::Drain { .. })
         }
     );
     let transport = SocketTransport::new(socket, auto_start);

@@ -61,7 +61,8 @@ async fn dispatch_unified(
         IpcCommand::Storage { scope, op } => {
             Some(storage::dispatch_storage(session, engine, *scope, op, &req.options).await)
         }
-        IpcCommand::StorageStateSave { path } => {
+        IpcCommand::StorageStateSave { path, encrypt } => {
+            let _ = encrypt;
             Some(storage::dispatch_storage_state_save(session, engine, path).await)
         }
         IpcCommand::Pdf(_) | IpcCommand::DiffShot { .. } | IpcCommand::Probe(_) | IpcCommand::Media { .. } => {
@@ -473,7 +474,7 @@ mod tests {
             options: BatchStepOptions { engine: Some(EngineKind::Chrome), ..Default::default() },
         });
         let prepared = prepare_batch_step(global, &base).unwrap();
-        assert!(matches!(prepared.command, IpcCommand::SessionList));
+        assert!(matches!(prepared.command, IpcCommand::SessionList { .. }));
         assert_eq!(prepared.options.engine, EngineKind::Chrome);
         let mut shot_json = serde_json::to_value(IpcCommand::Shot(Default::default())).unwrap();
         shot_json["out"] = json!("b.png");
@@ -489,8 +490,8 @@ mod tests {
     #[test]
     fn plain_batch_commands_use_the_same_typed_preparation() {
         let base = RequestOptions { engine: EngineKind::Chrome, session: Some("demo".into()), ..Default::default() };
-        let prepared = prepare_batch_step(IpcCommand::SessionList, &base).unwrap();
-        assert!(matches!(prepared.command, IpcCommand::SessionList));
+        let prepared = prepare_batch_step(IpcCommand::SessionList { owner: None }, &base).unwrap();
+        assert!(matches!(prepared.command, IpcCommand::SessionList { .. }));
         assert_eq!(prepared.options.engine, EngineKind::Chrome);
         assert_eq!(prepared.options.session.as_deref(), Some("demo"));
     }

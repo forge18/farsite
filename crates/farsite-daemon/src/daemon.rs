@@ -538,7 +538,23 @@ impl DaemonState {
                     content: "farsite daemon stopped cleanly".into(),
                 });
             }
-            IpcCommand::SessionList => {
+            IpcCommand::DaemonLogs { lines } => {
+                return Some(IpcResponse::Json {
+                    value: crate::daemon_log::tail_logs_json(lines.unwrap_or(100)),
+                });
+            }
+            IpcCommand::DaemonDrain { .. } => {
+                return Some(IpcResponse::Json {
+                    value: serde_json::json!({ "draining": true, "active_sessions": self.session_count() }),
+                });
+            }
+            IpcCommand::Doctor => {
+                return Some(IpcResponse::Json {
+                    value: crate::doctor::run_doctor(Some(self.status_json())),
+                });
+            }
+            IpcCommand::SessionList { owner } => {
+                let _ = owner;
                 let sessions = self.session_list();
                 return Some(IpcResponse::Json {
                     value: serde_json::json!({"count": sessions.len(), "sessions": sessions}),
@@ -613,6 +629,19 @@ impl DaemonState {
                             }
                         ]
                     }),
+                });
+            }
+            IpcCommand::InstallUpdate { browser } => {
+                return Some(IpcResponse::Error {
+                    diagnostic: diag_err(
+                        DiagnosticCode::Detached,
+                        format!("install --update for {browser:?} pending worker implementation"),
+                    ),
+                });
+            }
+            IpcCommand::InstallClean { .. } => {
+                return Some(IpcResponse::Json {
+                    value: serde_json::json!({"removed": []}),
                 });
             }
             IpcCommand::Install { browser } => {
@@ -769,12 +798,17 @@ impl DaemonState {
             IpcCommand::Shot(_) | IpcCommand::Listen(_) | IpcCommand::Video { .. }
                 | IpcCommand::DaemonStatus
                 | IpcCommand::DaemonStop
-                | IpcCommand::SessionList
+                | IpcCommand::DaemonLogs { .. }
+                | IpcCommand::DaemonDrain { .. }
+                | IpcCommand::Doctor
+                | IpcCommand::SessionList { .. }
                 | IpcCommand::SessionClose { .. }
                 | IpcCommand::SessionCloseAll
                 | IpcCommand::SessionDetach { .. }
                 | IpcCommand::Vault { .. }
                 | IpcCommand::Install { .. }
+                | IpcCommand::InstallUpdate { .. }
+                | IpcCommand::InstallClean { .. }
                 | IpcCommand::InstallList
         );
         let capture_opts = if skip_inline {
@@ -1335,11 +1369,16 @@ fn batch_has_global_command(command: &IpcCommand, options: &farsite_proto::Reque
             .any(|command| batch_has_global_command(command, &prepared.options)),
         IpcCommand::DaemonStatus
         | IpcCommand::DaemonStop
-        | IpcCommand::SessionList
+        | IpcCommand::DaemonLogs { .. }
+        | IpcCommand::DaemonDrain { .. }
+        | IpcCommand::Doctor
+        | IpcCommand::SessionList { .. }
         | IpcCommand::SessionClose { .. }
         | IpcCommand::SessionCloseAll
         | IpcCommand::SessionDetach { .. }
         | IpcCommand::Install { .. }
+        | IpcCommand::InstallUpdate { .. }
+        | IpcCommand::InstallClean { .. }
         | IpcCommand::InstallList => true,
         _ => false,
     }
@@ -1433,7 +1472,7 @@ fn resolve_command_paths(command: &mut IpcCommand, resolve: &impl Fn(&mut String
             resolve(baseline);
             optional(out);
         }
-        IpcCommand::StorageStateSave { path }
+        IpcCommand::StorageStateSave { path, .. }
         | IpcCommand::StorageStateLoad { path }
         | IpcCommand::Har { path, .. }
         | IpcCommand::ExportRecipe { path, .. }

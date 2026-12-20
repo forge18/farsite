@@ -60,7 +60,8 @@ impl Cli {
                 (origin.to_owned(), path.to_owned())
             } else {
                 let url = match &self.command {
-                    Commands::Open { url, .. } | Commands::Req { url, .. } => url,
+                    Commands::Open { url, .. } => url,
+                    Commands::Req(args) => &args.url,
                     _ => {
                         return Err(CliError::InvalidArgument(
                             "--client-cert requires HTTPS_ORIGIN=PATH for this command".into(),
@@ -79,11 +80,7 @@ impl Cli {
             Vec::new()
         };
         let (wait_popup, popup_timeout_ms) = match &self.command {
-            Commands::Act {
-                wait_popup,
-                popup_timeout,
-                ..
-            } => (*wait_popup, *popup_timeout),
+            Commands::Act(args) => (args.wait_popup, args.popup_timeout),
             _ => (false, None),
         };
         let options = RequestOptions {
@@ -121,6 +118,7 @@ impl Cli {
             timeout_ms: self.timeout,
             wait_popup,
             popup_timeout_ms,
+            owner: self.owner.clone(),
         };
 
         let command = match &self.command {
@@ -287,12 +285,9 @@ impl Cli {
             Commands::Query { include } => IpcCommand::Query {
                 include: include.clone(),
             },
-            Commands::Act {
-                target,
-                adaptive,
-                op,
-                ..
-            } => interact::convert_act(*target, adaptive.as_deref(), op)?,
+            Commands::Act(args) => {
+                interact::convert_act(args.target, args.adaptive.as_deref(), &args.op)?
+            }
             Commands::Press { key } => IpcCommand::Press { key: key.clone() },
             Commands::Keydown { key } => IpcCommand::KeyDown { key: key.clone() },
             Commands::Keyup { key } => IpcCommand::KeyUp { key: key.clone() },
@@ -445,26 +440,20 @@ impl Cli {
                     assertions: assertions.clone(),
                 },
             },
-            Commands::Req {
-                method,
-                url,
-                headers,
-                data,
-                assertions,
-            } => {
-                let mut parsed_headers = Vec::with_capacity(headers.len());
-                for h in headers {
+            Commands::Req(args) => {
+                let mut parsed_headers = Vec::with_capacity(args.headers.len());
+                for h in &args.headers {
                     let (k, v) = h.split_once(':').ok_or_else(|| {
                         CliError::InvalidArgument(format!("header '{h}': expected 'Key: Value'"))
                     })?;
                     parsed_headers.push((k.trim().to_string(), v.trim().to_string()));
                 }
                 IpcCommand::Req {
-                    method: method.clone(),
-                    url: url.clone(),
+                    method: args.method.clone(),
+                    url: args.url.clone(),
                     headers: parsed_headers,
-                    data: data.clone(),
-                    assertions: assertions.clone(),
+                    data: args.data.clone(),
+                    assertions: args.assertions.clone(),
                 }
             }
             Commands::Env { op } => {
@@ -520,9 +509,10 @@ impl Cli {
             },
             Commands::Storage { scope, op } => net_assert::convert_storage(*scope, op)?,
             Commands::StorageState { op } => match op {
-                StorageStateSubcommand::Save { path } => {
+                StorageStateSubcommand::Save { path, encrypt } => {
                     IpcCommand::StorageStateSave {
                         path: norm_path(path),
+                        encrypt: *encrypt,
                     }
                 }
                 StorageStateSubcommand::Load { path } => {
@@ -536,18 +526,12 @@ impl Cli {
                 action: (*action).into(),
                 prompt: prompt.clone(),
             },
-            Commands::Speech {
-                transcript,
-                interim,
-                confidence,
-                lang,
-                wav_out,
-            } => IpcCommand::Speech {
-                transcript: transcript.clone(),
-                interim: *interim,
-                confidence: *confidence,
-                lang: lang.clone(),
-                wav_out: wav_out.as_deref().map(norm_path),
+            Commands::Speech(args) => IpcCommand::Speech {
+                transcript: args.transcript.clone(),
+                interim: args.interim,
+                confidence: args.confidence,
+                lang: args.lang.clone(),
+                wav_out: args.wav_out.as_deref().map(norm_path),
             },
             Commands::Listen {
                 duration,
@@ -612,20 +596,13 @@ impl Cli {
                 set_baseline: *set_baseline,
                 diff_baseline: *diff_baseline,
             },
-            Commands::Crawl {
-                url,
-                max_pages,
-                max_depth,
-                allow_external,
-                ignore_robots,
-                format,
-            } => IpcCommand::Crawl {
-                url: url.clone(),
-                max_pages: *max_pages,
-                max_depth: *max_depth,
-                same_origin: !*allow_external,
-                respect_robots: !*ignore_robots,
-                format: (*format).into(),
+            Commands::Crawl(args) => IpcCommand::Crawl {
+                url: args.url.clone(),
+                max_pages: args.max_pages,
+                max_depth: args.max_depth,
+                same_origin: !args.allow_external,
+                respect_robots: !args.ignore_robots,
+                format: args.format.into(),
             },
             Commands::Window { op } => IpcCommand::Window {
                 op: match op {
@@ -751,8 +728,27 @@ impl Cli {
                     },
                 },
             },
-            Commands::Install { browser, list } => {
-                if *list || browser.is_none() {
+            Commands::Install {
+                browser,
+                list,
+                update,
+                clean,
+            } => {
+                if *clean {
+                    IpcCommand::InstallClean {
+                        browser: browser.map(Into::into),
+                    }
+                } else if *update {
+                    let Some(target) = browser else {
+                        return Err(CliError::Transport(
+                            "install --update requires a browser name (chrome, firefox, or webkit)"
+                                .into(),
+                        ));
+                    };
+                    IpcCommand::InstallUpdate {
+                        browser: (*target).into(),
+                    }
+                } else if *list || browser.is_none() {
                     IpcCommand::InstallList
                 } else {
                     IpcCommand::Install {
@@ -760,6 +756,7 @@ impl Cli {
                     }
                 }
             }
+            Commands::Doctor => IpcCommand::Doctor,
             Commands::Skill { .. } => {
                 return Err(CliError::Transport(
                     "skill print executes locally, not over IPC".into(),
@@ -776,7 +773,9 @@ impl Cli {
                 path: norm_path(path),
             },
             Commands::Session { op } => match op {
-                SessionSubcommand::List => IpcCommand::SessionList,
+                SessionSubcommand::List { owner } => IpcCommand::SessionList {
+                    owner: owner.clone(),
+                },
                 SessionSubcommand::Close { name } => IpcCommand::SessionClose { name: name.clone() },
                 SessionSubcommand::CloseAll => IpcCommand::SessionCloseAll,
                 SessionSubcommand::Detach { name } => IpcCommand::SessionDetach { name: name.clone() },
@@ -784,6 +783,10 @@ impl Cli {
             Commands::Daemon { op } => match op {
                 Some(DaemonSubcommand::Status) => IpcCommand::DaemonStatus,
                 Some(DaemonSubcommand::Stop) => IpcCommand::DaemonStop,
+                Some(DaemonSubcommand::Logs { lines }) => IpcCommand::DaemonLogs { lines: *lines },
+                Some(DaemonSubcommand::Drain { timeout_ms }) => IpcCommand::DaemonDrain {
+                    timeout_ms: *timeout_ms,
+                },
                 None | Some(DaemonSubcommand::Run) => {
                     return Err(CliError::Transport(
                         "daemon run executes locally, not over IPC".into(),

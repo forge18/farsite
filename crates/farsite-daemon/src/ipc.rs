@@ -199,6 +199,20 @@ impl DaemonServer {
             },
         })
     }
+
+    pub async fn shutdown(&self) {
+        let (reply, reply_rx) = oneshot::channel();
+        let _ = self.tx.send(EngineJob {
+            request: IpcRequest {
+                command: IpcCommand::DaemonStop,
+                options: Default::default(),
+            }
+            .into(),
+            reply,
+        });
+        let _ = reply_rx.await;
+        self.wait_shutdown().await;
+    }
 }
 
 impl Drop for DaemonServer {

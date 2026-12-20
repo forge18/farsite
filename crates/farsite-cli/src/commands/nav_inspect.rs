@@ -9,7 +9,11 @@ use farsite_proto::{
 #[derive(Debug, Subcommand)]
 pub enum SessionSubcommand {
     /// List all active isolated sessions and their open tab counts
-    List,
+    List {
+        /// Filter sessions by owner tag
+        #[arg(long)]
+        owner: Option<String>,
+    },
     /// Immediately close a session and release its tabs/browser contexts
     Close { name: Option<String> },
     /// Immediately close every active session and terminate managed browser processes
@@ -350,6 +354,18 @@ pub enum DaemonSubcommand {
     Status,
     /// Gracefully stop the daemon and all child browser processes
     Stop,
+    /// Tail the rotating daemon log file
+    Logs {
+        /// Number of recent lines to return (default 100)
+        #[arg(long)]
+        lines: Option<usize>,
+    },
+    /// Stop accepting new sessions and wait for active sessions to close before exiting
+    Drain {
+        /// Maximum time in ms to wait for active sessions (default 30000)
+        #[arg(long = "timeout-ms")]
+        timeout_ms: Option<u64>,
+    },
     /// Run the daemon process in the foreground (used internally by auto-start)
     #[command(hide = true)]
     Run,
@@ -478,7 +494,12 @@ pub enum EnvSubcommand {
 
 #[derive(Debug, Subcommand)]
 pub enum StorageStateSubcommand {
-    Save { path: String },
+    Save {
+        path: String,
+        /// Encrypt saved storage state with the local Vault key
+        #[arg(long)]
+        encrypt: bool,
+    },
     Load { path: String },
 }
 
