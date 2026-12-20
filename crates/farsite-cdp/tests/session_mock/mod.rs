@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use farsite_cdp::{CdpConnection, CdpError, ChromeStorageState, ChromeTab};
 use farsite_net::MockRule;
 use farsite_proto::HttpPolicy;

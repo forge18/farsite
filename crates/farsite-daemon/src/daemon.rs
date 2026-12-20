@@ -614,6 +614,7 @@ impl DaemonState {
                 let chrome_cached = farsite_cdp::find_installed_chrome();
                 let ff_sys = farsite_bidi::find_firefox_binary();
                 let ff_cached = farsite_bidi::find_installed_firefox();
+                let wk_bin = farsite_webkit::find_webkit_binary(false);
                 let wk_driver = farsite_webkit::find_webkit_driver();
                 return IpcResponse::Json {
                     value: serde_json::json!({
@@ -632,9 +633,9 @@ impl DaemonState {
                             },
                             {
                                 "engine": "webkit",
-                                "installed": wk_driver.is_some(),
-                                "source": if wk_driver.is_some() { "system_webdriver" } else { "missing" },
-                                "path": wk_driver.as_ref().map(|p| p.display().to_string()),
+                                "installed": wk_bin.is_some() || wk_driver.is_some(),
+                                "source": if wk_bin.is_some() { "inspector_pipe" } else if wk_driver.is_some() { "system_webdriver" } else { "missing" },
+                                "path": wk_bin.as_ref().or(wk_driver.as_ref()).map(|p| p.display().to_string()),
                             }
                         ]
                     }),
@@ -658,12 +659,17 @@ impl DaemonState {
                             diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
                         },
                     },
-                    EngineKind::Webkit => IpcResponse::Json {
-                        value: serde_json::json!({
-                            "browser": "webkit",
-                            "status": "system_webdriver",
-                            "message": "WebKit uses safaridriver (macOS) or WebKitWebDriver (Linux/Windows).",
-                        }),
+                    EngineKind::Webkit => match farsite_webkit::install_webkit_binary().await {
+                        Ok(path) => IpcResponse::Json {
+                            value: serde_json::json!({
+                                "browser": "webkit",
+                                "status": "installed",
+                                "path": path.display().to_string(),
+                            }),
+                        },
+                        Err(e) => IpcResponse::Error {
+                            diagnostic: diag_err(DiagnosticCode::Detached, e.to_string()),
+                        },
                     },
                 };
             }

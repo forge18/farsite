@@ -33,7 +33,7 @@ impl<'a> EngineTab<'a> {
         })
     }
 
-    pub async fn drain_popups(&self) -> Vec<PopupTarget> {
+    pub async fn drain_popups(&mut self) -> Vec<PopupTarget> {
         match self {
             Self::Chrome(t) => t
                 .drain_popups()
@@ -57,7 +57,17 @@ impl<'a> EngineTab<'a> {
                     attached: t.attached,
                 })
                 .collect(),
-            Self::WebKit(_) => Vec::new(),
+            Self::WebKit(t) => {
+                let source_tab_id = t.id;
+                t.drain_popups()
+                    .await
+                    .into_iter()
+                    .map(|proxy_id| PopupTarget::WebKit {
+                        source_tab_id,
+                        proxy_id,
+                    })
+                    .collect()
+            }
         }
     }
 
@@ -124,6 +134,25 @@ impl<'a> EngineTab<'a> {
                         }
                         session.firefox_tabs.insert(new_id, ptab);
                         session.active_firefox_tab = Some(new_id);
+                        last_id = Some(new_id);
+                    }
+                }
+                PopupTarget::WebKit {
+                    source_tab_id,
+                    proxy_id,
+                } => {
+                    let new_id = session.alloc_tab_id();
+                    let adopted = if let Some(src) = session.webkit_tabs.get(&source_tab_id) {
+                        src.adopt_popup(new_id, &proxy_id).await.ok()
+                    } else {
+                        None
+                    };
+                    if let Some(ptab) = adopted {
+                        if session.active_webkit_tab.is_some_and(|id| session.masked_tabs.contains(&id)) {
+                            session.masked_tabs.insert(new_id);
+                        }
+                        session.webkit_tabs.insert(new_id, ptab);
+                        session.active_webkit_tab = Some(new_id);
                         last_id = Some(new_id);
                     }
                 }
@@ -230,7 +259,7 @@ impl<'a> EngineTab<'a> {
         match self {
             Self::Chrome(t) => t.touch(op).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
             Self::Firefox(t) => t.touch(op).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
-            Self::WebKit(_) => Err(diag(DiagnosticCode::Detached, "touch is not supported on WebKit yet")),
+            Self::WebKit(t) => t.touch(op).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
         }
     }
 
@@ -238,7 +267,7 @@ impl<'a> EngineTab<'a> {
         match self {
             Self::Chrome(t) => t.file_chooser(op).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
             Self::Firefox(t) => t.file_chooser(op).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
-            Self::WebKit(_) => Err(diag(DiagnosticCode::Detached, "file chooser is not supported on WebKit yet")),
+            Self::WebKit(t) => t.file_chooser(op).await.map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
         }
     }
 

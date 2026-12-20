@@ -319,7 +319,7 @@ impl<'a> EngineTab<'a> {
         match self {
             Self::Chrome(t) => t.last_dialog_message().await,
             Self::Firefox(t) => t.last_dialog_message().await,
-            Self::WebKit(_) => None,
+            Self::WebKit(t) => t.last_dialog_message().await,
         }
     }
 
