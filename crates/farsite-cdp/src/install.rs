@@ -38,10 +38,30 @@ pub fn chrome_cache_root() -> PathBuf {
         .join("chrome")
 }
 
+pub fn chrome_headless_shell_cache_root() -> PathBuf {
+    farsite_proto::farsite_cache_dir()
+        .join("browsers")
+        .join("chrome-headless-shell")
+}
+
 /// Find a previously installed Chrome for Testing binary inside `~/.cache/farsite/browsers/chrome`.
 pub fn find_installed_chrome() -> Option<PathBuf> {
-    let root = chrome_cache_root();
-    let entries = std::fs::read_dir(&root).ok()?;
+    find_newest_cached_binary(&chrome_cache_root(), locate_chrome_binary_in)
+}
+
+/// Find a previously installed `chrome-headless-shell` binary inside `~/.cache/farsite/browsers/chrome-headless-shell`.
+pub fn find_installed_chrome_headless_shell() -> Option<PathBuf> {
+    find_newest_cached_binary(
+        &chrome_headless_shell_cache_root(),
+        locate_chrome_headless_shell_in,
+    )
+}
+
+fn find_newest_cached_binary(
+    root: &Path,
+    locate: fn(&Path) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(root).ok()?;
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
@@ -50,7 +70,7 @@ pub fn find_installed_chrome() -> Option<PathBuf> {
     dirs.sort();
     dirs.reverse();
     for d in dirs {
-        if let Some(bin) = locate_chrome_binary_in(&d) {
+        if let Some(bin) = locate(&d) {
             return Some(bin);
         }
     }
@@ -75,6 +95,26 @@ fn locate_chrome_binary_in(dir: &Path) -> Option<PathBuf> {
         "chrome-linux64/chrome",
         "chrome-win64/chrome.exe",
         "chrome-win32/chrome.exe",
+    ];
+    for r in rels {
+        let p = dir.join(r);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub(crate) fn locate_chrome_headless_shell_in(dir: &Path) -> Option<PathBuf> {
+    let rels = [
+        "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+        "chrome-headless-shell-mac-x64/chrome-headless-shell",
+        "chrome-headless-shell-linux64/chrome-headless-shell",
+        "chrome-headless-shell-win64/chrome-headless-shell.exe",
+        "chrome-headless-shell-win32/chrome-headless-shell.exe",
+        "chrome-linux/headless_shell",
+        "chrome-mac/headless_shell",
+        "chrome-win/headless_shell.exe",
     ];
     for r in rels {
         let p = dir.join(r);
@@ -127,24 +167,14 @@ pub async fn ensure_chrome(force_download: bool) -> Result<InstalledChrome, CdpE
         return Err(CdpError::Install("invalid release version".into()));
     }
 
-    let download = stable["downloads"]["chrome"]
-        .as_array()
-        .and_then(|arr| {
-            arr.iter()
-                .find(|entry| entry["platform"].as_str() == Some(platform))
-                .and_then(|entry| {
-                    entry["url"]
-                        .as_str()
-                        .map(|url| (url, entry["sha256"].as_str()))
-                })
-        })
-        .ok_or_else(|| {
-            CdpError::Install(format!(
-                "no Chrome for Testing download found for platform '{platform}'"
-            ))
-        })?;
-    let download_url = download.0.to_string();
+    let download = cft_download_entry(stable, "chrome", platform).ok_or_else(|| {
+        CdpError::Install(format!(
+            "no Chrome for Testing download found for platform '{platform}'"
+        ))
+    })?;
+    let download_url = download.0;
     let manifest_sha256 = download.1;
+    let headless_download = cft_download_entry(stable, "chrome-headless-shell", platform);
 
     if !allowed_download_url(&download_url) {
         return Err(CdpError::Install("untrusted Chrome download URL".into()));
@@ -161,6 +191,7 @@ pub async fn ensure_chrome(force_download: bool) -> Result<InstalledChrome, CdpE
         .map_err(|e| CdpError::Install(format!("create download client: {e}")))?;
     let target_dir = chrome_cache_root().join(&version);
     if !force_download && let Some(existing) = locate_chrome_binary_in(&target_dir) {
+        let _ = ensure_cft_headless_shell(&client, &version, headless_download, false).await;
         return Ok(InstalledChrome {
             version,
             executable_path: existing.display().to_string(),
@@ -168,12 +199,93 @@ pub async fn ensure_chrome(force_download: bool) -> Result<InstalledChrome, CdpE
         });
     }
 
-    std::fs::create_dir_all(&target_dir)
+    download_and_extract_cft_zip(
+        &client,
+        &download_url,
+        manifest_sha256.as_deref(),
+        Some("FARSITE_CHROME_SHA256"),
+        &target_dir,
+        "chrome.zip",
+    )
+    .await?;
+
+    let bin = locate_chrome_binary_in(&target_dir).ok_or_else(|| {
+        CdpError::Install(format!(
+            "Chrome binary not found after extraction in {}",
+            target_dir.display()
+        ))
+    })?;
+    let _ = ensure_cft_headless_shell(&client, &version, headless_download, force_download).await;
+
+    Ok(InstalledChrome {
+        version,
+        executable_path: bin.display().to_string(),
+        source: "chrome_for_testing".to_string(),
+    })
+}
+
+fn cft_download_entry(
+    stable: &serde_json::Value,
+    artifact: &str,
+    platform: &str,
+) -> Option<(String, Option<String>)> {
+    stable["downloads"][artifact].as_array().and_then(|arr| {
+        arr.iter()
+            .find(|entry| entry["platform"].as_str() == Some(platform))
+            .and_then(|entry| {
+                entry["url"].as_str().map(|url| {
+                    (
+                        url.to_string(),
+                        entry["sha256"].as_str().map(ToString::to_string),
+                    )
+                })
+            })
+    })
+}
+
+async fn ensure_cft_headless_shell(
+    client: &reqwest::Client,
+    version: &str,
+    download: Option<(String, Option<String>)>,
+    force_download: bool,
+) -> Result<(), CdpError> {
+    let Some((url, sha256)) = download else {
+        return Ok(());
+    };
+    if !allowed_download_url(&url) {
+        return Err(CdpError::Install(
+            "untrusted Chrome headless-shell download URL".into(),
+        ));
+    }
+    let target_dir = chrome_headless_shell_cache_root().join(version);
+    if !force_download && locate_chrome_headless_shell_in(&target_dir).is_some() {
+        return Ok(());
+    }
+    download_and_extract_cft_zip(
+        client,
+        &url,
+        sha256.as_deref(),
+        None,
+        &target_dir,
+        "chrome-headless-shell.zip",
+    )
+    .await
+}
+
+async fn download_and_extract_cft_zip(
+    client: &reqwest::Client,
+    download_url: &str,
+    manifest_sha256: Option<&str>,
+    env_sha256_key: Option<&str>,
+    target_dir: &Path,
+    zip_name: &str,
+) -> Result<(), CdpError> {
+    std::fs::create_dir_all(target_dir)
         .map_err(|e| CdpError::Install(format!("create cache dir: {e}")))?;
 
-    let zip_path = target_dir.join("chrome.zip");
+    let zip_path = target_dir.join(zip_name);
     let bytes = client
-        .get(&download_url)
+        .get(download_url)
         .send()
         .await
         .map_err(|e| CdpError::Install(format!("download Chrome for Testing: {e}")))?
@@ -185,7 +297,9 @@ pub async fn ensure_chrome(force_download: bool) -> Result<InstalledChrome, CdpE
     if let Some(expected) = manifest_sha256 {
         verify_sha256(&bytes, expected)?;
     }
-    if let Ok(expected) = std::env::var("FARSITE_CHROME_SHA256") {
+    if let Some(key) = env_sha256_key
+        && let Ok(expected) = std::env::var(key)
+    {
         verify_sha256(&bytes, &expected)?;
     }
     std::fs::write(&zip_path, &bytes).map_err(|e| CdpError::Install(format!("write zip: {e}")))?;
@@ -204,13 +318,13 @@ pub async fn ensure_chrome(force_download: bool) -> Result<InstalledChrome, CdpE
     let status = if cfg!(target_os = "windows") {
         std::process::Command::new("powershell")
             .env("FARSITE_ZIP", &zip_path)
-            .env("FARSITE_DST", &target_dir)
+            .env("FARSITE_DST", target_dir)
             .args(["-NoProfile", "-Command",
                 "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $env:FARSITE_ZIP -DestinationPath $env:FARSITE_DST -Force"])
             .status()
     } else {
         std::process::Command::new("unzip")
-            .args(["-q", "-o"]).arg(&zip_path).arg("-d").arg(&target_dir)
+            .args(["-q", "-o"]).arg(&zip_path).arg("-d").arg(target_dir)
             .status()
     }
     .map_err(|e| CdpError::Install(format!("extract Chrome zip: {e}")))?;
@@ -219,19 +333,7 @@ pub async fn ensure_chrome(force_download: bool) -> Result<InstalledChrome, CdpE
     if !status.success() {
         return Err(CdpError::Install("archive extraction failed".into()));
     }
-
-    let bin = locate_chrome_binary_in(&target_dir).ok_or_else(|| {
-        CdpError::Install(format!(
-            "Chrome binary not found after extraction in {}",
-            target_dir.display()
-        ))
-    })?;
-
-    Ok(InstalledChrome {
-        version,
-        executable_path: bin.display().to_string(),
-        source: "chrome_for_testing".to_string(),
-    })
+    Ok(())
 }
 
 /// Force a fresh CfT install, then remove older cached versions.
@@ -249,13 +351,22 @@ pub async fn update_chrome() -> Result<InstalledChrome, CdpError> {
             })?;
         }
     }
+    let hs_root = chrome_headless_shell_cache_root();
+    let hs_keep = hs_root.join(&installed.version);
+    for path in cached_browser_dirs(&hs_root)? {
+        if path != hs_keep {
+            std::fs::remove_dir_all(&path).map_err(|e| {
+                CdpError::Install(format!("remove old Chrome cache {}: {e}", path.display()))
+            })?;
+        }
+    }
     Ok(installed)
 }
 
 /// Remove cached Chrome for Testing version directories and return their paths.
 pub fn clean_chrome_cache() -> Result<Vec<String>, CdpError> {
-    let root = chrome_cache_root();
-    let paths = cached_browser_dirs(&root)?;
+    let mut paths = cached_browser_dirs(&chrome_cache_root())?;
+    paths.extend(cached_browser_dirs(&chrome_headless_shell_cache_root())?);
     for path in &paths {
         std::fs::remove_dir_all(path).map_err(|e| {
             CdpError::Install(format!("remove Chrome cache {}: {e}", path.display()))

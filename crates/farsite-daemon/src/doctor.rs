@@ -18,7 +18,8 @@ pub fn browser_inventory() -> Vec<Value> {
     vec![
         browser_report(
             "chrome",
-            farsite_cdp::find_chrome_binary(),
+            farsite_cdp::find_chrome_binary()
+                .or_else(farsite_cdp::find_chrome_headless_shell_binary),
             &farsite_cdp::chrome_cache_root(),
             "FARSITE_CHROME_PATH",
         ),

@@ -56,7 +56,7 @@ impl SocketTransport {
             if can_connect_endpoint(&self.socket_path) {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(3));
         }
 
         Err(CliError::Transport(format!(
@@ -100,7 +100,7 @@ impl SocketTransport {
                     "timed out stopping incompatible daemon".into(),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(5));
         }
         self.ensure_daemon_running()?;
         let mut stream = self.connect_stream(request)?;

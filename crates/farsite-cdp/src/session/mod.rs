@@ -712,15 +712,15 @@ impl ChromeTab {
             {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
     /// Event-driven settling: waits until Chrome's in-flight network count reaches zero
-    /// AND the preload `MutationObserver` has been quiet for at least 40ms.
+    /// AND the preload `MutationObserver` has been quiet for at least 25ms.
     pub async fn settle(&self, timeout: Duration) -> Result<(), ActionDiagnostic> {
         let deadline = Instant::now() + timeout;
-        let _ = ensure_preload_installed(&self.cdp, &self.session_id).await;
+        let mut preload_checked = false;
         loop {
             let in_flight = self.in_flight_count();
             let eval_res = self
@@ -729,7 +729,7 @@ impl ChromeTab {
                     Some(&self.session_id),
                     "Runtime.evaluate",
                     json!({
-                        "expression": "JSON.stringify({ready: document.readyState === 'complete', quiet: typeof globalThis.__farsiteLastMutationAgeMs === 'function' ? globalThis.__farsiteLastMutationAgeMs() : 100})",
+                        "expression": "JSON.stringify({ready: document.readyState === 'complete', installed: typeof globalThis.__farsiteLastMutationAgeMs === 'function', quiet: typeof globalThis.__farsiteLastMutationAgeMs === 'function' ? globalThis.__farsiteLastMutationAgeMs() : 100})",
                         "returnByValue": true
                     }),
                     Duration::from_secs(2),
@@ -739,16 +739,23 @@ impl ChromeTab {
                 .and_then(|v| v["result"]["value"].as_str().map(ToString::to_string))
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok());
 
-            let (doc_ready, quiet_ms) = match eval_res {
+            let (doc_ready, installed, quiet_ms) = match eval_res {
                 Some(obj) => (
                     obj["ready"].as_bool().unwrap_or(false),
+                    obj["installed"].as_bool().unwrap_or(false),
                     obj["quiet"].as_u64().unwrap_or(0),
                 ),
                 // Evaluation can fail transiently while Chrome swaps execution contexts mid-navigation.
-                None => (false, 0),
+                None => (false, true, 0),
             };
 
-            if in_flight == 0 && doc_ready && quiet_ms >= 40 {
+            if !installed && !preload_checked {
+                preload_checked = true;
+                let _ = ensure_preload_installed(&self.cdp, &self.session_id).await;
+                continue;
+            }
+
+            if in_flight == 0 && doc_ready && quiet_ms >= 25 {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -763,7 +770,7 @@ impl ChromeTab {
                     suggested_ref: None,
                 });
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 

@@ -1,7 +1,9 @@
 //! Stealth Chrome/Chromium process launcher (no `--enable-automation`, isolated temp profile,
 //! bare chromeless window when headed, automatic WebSocket endpoint discovery).
 
-use crate::install::find_installed_chrome;
+use crate::install::{
+    find_installed_chrome, find_installed_chrome_headless_shell, locate_chrome_headless_shell_in,
+};
 use crate::transport::{CdpConnection, CdpError};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -111,6 +113,79 @@ pub fn find_chrome_binary() -> Option<PathBuf> {
     }
 
     None
+}
+
+/// Locate a lightweight `chrome-headless-shell` binary (env override -> farsite cache -> Playwright cache).
+pub fn find_chrome_headless_shell_binary() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("FARSITE_CHROME_HEADLESS_SHELL_PATH") {
+        let p = farsite_proto::normalize_os_path(&env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    if let Some(cached) = find_installed_chrome_headless_shell() {
+        return Some(cached);
+    }
+
+    let mut roots = Vec::new();
+    if let Some(home) = farsite_proto::user_home_dir() {
+        roots.push(home.join("Library/Caches/ms-playwright"));
+        roots.push(home.join(".cache/ms-playwright"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("ms-playwright"));
+    }
+
+    roots
+        .iter()
+        .filter_map(|root| std::fs::read_dir(root).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let rev = entry
+                .file_name()
+                .to_str()?
+                .strip_prefix("chromium_headless_shell-")?
+                .parse::<u32>()
+                .ok()?;
+            let bin = locate_chrome_headless_shell_in(&entry.path())?;
+            Some((rev, bin))
+        })
+        .max_by_key(|(rev, _)| *rev)
+        .map(|(_, bin)| bin)
+}
+
+fn env_chrome_override() -> Option<PathBuf> {
+    let env_path = std::env::var("FARSITE_CHROME_PATH").ok()?;
+    let path = farsite_proto::normalize_os_path(&env_path);
+    path.is_file().then_some(path)
+}
+
+fn select_chrome_executable(
+    explicit_opt: Option<PathBuf>,
+    headed: bool,
+    has_extensions: bool,
+    env_chrome: Option<PathBuf>,
+    headless_shell: Option<PathBuf>,
+    full_chrome: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit_opt.or(env_chrome) {
+        return Some(path);
+    }
+    if !headed && !has_extensions {
+        return headless_shell.or(full_chrome);
+    }
+    full_chrome
+}
+
+fn is_headless_shell_binary(exe: &std::path::Path) -> bool {
+    exe.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("headless-shell") || lower.contains("headless_shell")
+        })
 }
 
 /// Live Chrome child process + connected CDP WebSocket + isolated or persistent user-data-dir.
@@ -239,10 +314,15 @@ pub fn acquire_profile_lock(dir: &std::path::Path) -> Result<PathBuf, CdpError> 
 
 impl ChromeProcess {
     pub async fn launch(opts: ChromeLaunchOptions) -> Result<Self, CdpError> {
-        let exe = opts
-            .executable
-            .or_else(find_chrome_binary)
-            .ok_or(CdpError::ChromeNotFound)?;
+        let exe = select_chrome_executable(
+            opts.executable,
+            opts.headed,
+            !opts.extensions.is_empty(),
+            env_chrome_override(),
+            find_chrome_headless_shell_binary(),
+            find_chrome_binary(),
+        )
+        .ok_or(CdpError::ChromeNotFound)?;
 
         let (user_data_dir, persistent_profile) = if let Some(ref pdir) = opts.profile_dir {
             acquire_profile_lock(pdir)?;
@@ -292,7 +372,12 @@ impl ChromeProcess {
             .arg("--use-mock-keychain")
             .arg(format!("--window-size={},{}", opts.viewport.0, opts.viewport.1));
 
-        if let Some(ref cache_dir) = opts.disk_cache_dir {
+        let headless_shell = is_headless_shell_binary(&exe);
+        // `chrome-headless-shell` deadlocks the HTTP cache on a second `Target.createBrowserContext`
+        // when all contexts share one `--disk-cache-dir`; only full Chrome uses it.
+        if !headless_shell
+            && let Some(ref cache_dir) = opts.disk_cache_dir
+        {
             let _ = std::fs::create_dir_all(cache_dir);
             cmd.arg(format!("--disk-cache-dir={}", cache_dir.display()));
         }
@@ -330,8 +415,10 @@ impl ChromeProcess {
             cmd.arg("--app=about:blank");
         } else {
             // Headless with SwiftShader ANGLE so WebGL 1/2 + Canvas 2D work deterministically even without a GPU.
-            cmd.arg("--headless=new")
-                .arg("--use-gl=angle")
+            if !headless_shell {
+                cmd.arg("--headless=new");
+            }
+            cmd.arg("--use-gl=angle")
                 .arg("--use-angle=swiftshader")
                 .arg("--enable-unsafe-swiftshader")
                 .arg("about:blank");
@@ -521,5 +608,20 @@ mod fake_media_tests {
         assert_eq!(args.iter().filter(|arg| *arg == "--use-fake-ui-for-media-stream").count(), 1);
         assert_eq!(args.iter().filter(|arg| *arg == "--use-fake-device-for-media-stream").count(), 1);
         assert!(args.iter().any(|arg| arg == "--use-file-for-fake-video-capture=video.y4m"));
+    }
+
+    #[test]
+    fn headless_mode_prefers_headless_shell_unless_headed_extensions_or_override() {
+        let hs = Some(PathBuf::from("/cache/chrome-headless-shell"));
+        let full = Some(PathBuf::from("/apps/chrome"));
+        let env_bin = Some(PathBuf::from("/custom/chrome"));
+        assert_eq!(select_chrome_executable(None, false, false, None, hs.clone(), full.clone()), hs);
+        assert_eq!(select_chrome_executable(None, false, false, None, None, full.clone()), full);
+        assert_eq!(select_chrome_executable(None, true, false, None, hs.clone(), full.clone()), full);
+        assert_eq!(select_chrome_executable(None, false, true, None, hs.clone(), full.clone()), full);
+        assert_eq!(select_chrome_executable(None, false, false, env_bin.clone(), hs, full), env_bin);
+        assert!(is_headless_shell_binary(std::path::Path::new("/bin/chrome-headless-shell")));
+        assert!(is_headless_shell_binary(std::path::Path::new(r"C:\bin\headless_shell.exe")));
+        assert!(!is_headless_shell_binary(std::path::Path::new("/usr/bin/google-chrome")));
     }
 }
