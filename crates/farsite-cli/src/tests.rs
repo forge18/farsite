@@ -699,3 +699,31 @@ fn parse_agent_workflow_commands_and_flags() {
         IpcCommand::Cassette { op: farsite_proto::CassetteOp::Replay { strict: false, .. } }
     ));
 }
+
+#[test]
+fn download_wait_and_recipe_export_parse_their_contracts() {
+    assert!(matches!(parse_req(&["download", "wait", "--out", "file.bin", "--timeout", "4000"]).command,
+        IpcCommand::Download { op: DownloadOp::Wait { timeout_ms: 4000, out: Some(path) } } if path.ends_with("file.bin")));
+    for (format, expected) in [("playwright", RecipeExportFormat::Playwright), ("shell", RecipeExportFormat::Shell)] {
+        assert_eq!(parse_req(&["export", "--recipe", "flow.ts", "--format", format]).command,
+            IpcCommand::ExportRecipe { path: "flow.ts".into(), format: expected });
+    }
+}
+
+#[test]
+fn cli_outcome_exit_codes_follow_response_contract() {
+    struct Respond(IpcResponse);
+    impl DaemonTransport for Respond { fn send(&self, _: &IpcRequest) -> Result<IpcResponse, CliError> { Ok(self.0.clone()) } }
+    let open = Cli::try_parse_from(["farsite", "open", "https://example.test"]).unwrap();
+    let expect = Cli::try_parse_from(["farsite", "--expect", "text~missing", "open", "https://example.test"]).unwrap();
+    let assert = Cli::try_parse_from(["farsite", "assert", "text", "ready"]).unwrap();
+    let ok = IpcResponse::Json { value: serde_json::json!({"ok": true}) };
+    let failed = IpcResponse::Json { value: serde_json::json!({"passed": false}) };
+    let expectation_failed = IpcResponse::Json { value: serde_json::json!({"expectations": [{"passed": false}]}) };
+    let error = IpcResponse::Error { diagnostic: ActionDiagnostic { code: DiagnosticCode::Detached, message: "failed".into(), target: None, blocking_ref: None, suggested_ref: None } };
+    assert_eq!(run_with_transport_status(&open, &Respond(ok.clone())).unwrap().exit_code, 0);
+    assert_eq!(run_with_transport_status(&expect, &Respond(expectation_failed)).unwrap().exit_code, 1);
+    assert_eq!(run_with_transport_status(&assert, &Respond(failed)).unwrap().exit_code, 1);
+    assert_eq!(run_with_transport_status(&open, &Respond(error.clone())).unwrap().exit_code, 1);
+    assert_eq!(run_with_transport_status(&assert, &Respond(error)).unwrap().exit_code, 2);
+}

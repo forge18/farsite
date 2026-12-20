@@ -28,6 +28,7 @@ pub mod listen;
 pub mod middleware;
 pub mod page_audit;
 pub mod profiles;
+pub mod recipes;
 pub mod resources;
 pub mod session_state;
 pub mod speech;
