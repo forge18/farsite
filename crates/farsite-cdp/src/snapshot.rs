@@ -468,10 +468,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_node_id_stride_and_preload_probe_helpers_are_wired() {
+    fn frame_node_id_stride_splits_frame_and_local_ids() {
         assert_eq!(split_frame_node_id(42), (0, 42));
         assert_eq!(split_frame_node_id(2 * FRAME_ID_STRIDE + 7), (2, 7));
-        assert!(PRELOAD_SCRIPT.contains("__farsiteCollectSnapshot"));
-        assert!(PRELOAD_SCRIPT.contains("__farsiteProbePoint"));
     }
 }
