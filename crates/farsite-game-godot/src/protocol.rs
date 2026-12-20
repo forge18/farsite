@@ -27,6 +27,7 @@ impl GodotVersion {
     pub const V4_0: Self = Self { major: 4, minor: 0, patch: 0 };
     pub const V4_1: Self = Self { major: 4, minor: 1, patch: 0 };
     pub const V4_2: Self = Self { major: 4, minor: 2, patch: 0 };
+    pub const V4_4: Self = Self { major: 4, minor: 4, patch: 0 };
     pub const V4_5: Self = Self { major: 4, minor: 5, patch: 0 };
 
     /// Parse `godot --version` output such as `"4.3.stable.official.77dcf97d8"` or `"4.5.1.dev"`.
@@ -64,6 +65,12 @@ pub struct GodotDialect {
     pub inspect_object_cmd: &'static str,
     pub set_prop_cmd: &'static str,
     pub pick_point_cmd: Option<&'static str>,
+    /// Godot 4.4+ `DisplayServerEmbedded` (`--embedded --display-driver embedded` + `embed:event`).
+    pub supports_embedded_input: bool,
+    /// Godot 4.4+ `SceneDebugger` `scene:rq_screenshot` -> `game_view:get_screenshot`.
+    pub supports_rq_screenshot: bool,
+    /// Godot 4.4+ `SceneDebugger` `scene:speed_changed` (`Engine.time_scale`).
+    pub supports_speed_changed: bool,
 }
 
 impl Default for GodotDialect {
@@ -86,6 +93,9 @@ impl GodotDialect {
             inspect_object_cmd: "scene:inspect_object",
             set_prop_cmd: "scene:set_object_property",
             pick_point_cmd: None,
+            supports_embedded_input: false,
+            supports_rq_screenshot: false,
+            supports_speed_changed: false,
         };
 
         // Godot 4.1+: SceneDebuggerTree adds a 6th `view_flags` field per node (replacement).
@@ -95,6 +105,13 @@ impl GodotDialect {
         // Godot 4.2+: Multi-threaded EngineDebugger switches to 3-element envelope (replacement).
         if version >= GodotVersion::V4_2 {
             d.envelope = EnvelopeFormat::V42Threaded;
+        }
+        // Godot 4.4+: Embedded game window debugger (`embed:event`), `scene:rq_screenshot`,
+        // and `scene:speed_changed` (`Engine.time_scale`).
+        if version >= GodotVersion::V4_4 {
+            d.supports_embedded_input = true;
+            d.supports_rq_screenshot = true;
+            d.supports_speed_changed = true;
         }
         // Godot 4.5+: Native AccessKit UI exposed via `--accessibility always`, and batched
         // `scene:inspect_objects` replaces single `scene:inspect_object`.
@@ -605,6 +622,202 @@ pub const fn debug_draw_to_godot_enum(mode: DebugDrawMode) -> i64 {
         DebugDrawMode::Lighting => 2,
         DebugDrawMode::Overdraw => 3,
         DebugDrawMode::Wireframe => 4,
+    }
+}
+
+// Godot 4.4+ `core/input/input_event_codec.cpp` binary wire encoders for `embed:event`.
+// Works in pure C++ inside `DisplayServerEmbedded` (GDScript, C#, GDExtension — zero OS TCC).
+const INPUT_EVENT_TYPE_KEY: u8 = 0;
+const INPUT_EVENT_TYPE_MOUSE_BUTTON: u8 = 1;
+const INPUT_EVENT_TYPE_MOUSE_MOTION: u8 = 2;
+const INPUT_EVENT_TYPE_JOY_MOTION: u8 = 3;
+const INPUT_EVENT_TYPE_JOY_BUTTON: u8 = 4;
+
+const BOOL_SHIFT_SHIFT: u8 = 1 << 0;
+const BOOL_SHIFT_CTRL: u8 = 1 << 1;
+const BOOL_SHIFT_ALT: u8 = 1 << 2;
+const BOOL_SHIFT_META: u8 = 1 << 3;
+const BOOL_SHIFT_PRESSED: u8 = 1 << 5;
+
+/// Encode a Godot 4 `InputEventKey` (`encode_input_event_key`, 19 bytes).
+pub fn encode_godot_key_event(
+    keycode: u32,
+    unicode: u32,
+    pressed: bool,
+    mods: (bool, bool, bool, bool),
+) -> Vec<u8> {
+    let mut bools = 0u8;
+    if mods.0 {
+        bools |= BOOL_SHIFT_SHIFT;
+    }
+    if mods.1 {
+        bools |= BOOL_SHIFT_CTRL;
+    }
+    if mods.2 {
+        bools |= BOOL_SHIFT_ALT;
+    }
+    if mods.3 {
+        bools |= BOOL_SHIFT_META;
+    }
+    if pressed {
+        bools |= BOOL_SHIFT_PRESSED;
+    }
+    let mut out = Vec::with_capacity(19);
+    out.push(INPUT_EVENT_TYPE_KEY);
+    out.push(bools);
+    out.extend_from_slice(&keycode.to_le_bytes()); // keycode
+    out.extend_from_slice(&keycode.to_le_bytes()); // physical_keycode
+    out.extend_from_slice(&keycode.to_le_bytes()); // key_label
+    out.extend_from_slice(&unicode.to_le_bytes()); // unicode
+    out.push(0); // KeyLocation::UNSPECIFIED
+    out
+}
+
+/// Encode a Godot 4 `InputEventMouseButton` (`encode_input_event_mouse_button`, 12 bytes).
+pub fn encode_godot_mouse_button_event(
+    button_index: u8,
+    x: f32,
+    y: f32,
+    pressed: bool,
+    button_mask: u8,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    out.push(INPUT_EVENT_TYPE_MOUSE_BUTTON);
+    out.push(if pressed { BOOL_SHIFT_PRESSED } else { 0 });
+    out.push(button_index);
+    out.extend_from_slice(&x.to_le_bytes());
+    out.extend_from_slice(&y.to_le_bytes());
+    out.push(button_mask);
+    out
+}
+
+/// Encode a Godot 4 `InputEventMouseMotion` (`encode_input_event_mouse_motion`, 31 bytes).
+pub fn encode_godot_mouse_motion_event(
+    x: f32,
+    y: f32,
+    rel_x: f32,
+    rel_y: f32,
+    button_mask: u8,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(31);
+    out.push(INPUT_EVENT_TYPE_MOUSE_MOTION);
+    out.push(0); // modifiers
+    out.extend_from_slice(&x.to_le_bytes());
+    out.extend_from_slice(&y.to_le_bytes());
+    out.extend_from_slice(&0.0f32.to_le_bytes()); // pressure
+    out.extend_from_slice(&0.0f32.to_le_bytes()); // tilt.x
+    out.extend_from_slice(&0.0f32.to_le_bytes()); // tilt.y
+    out.extend_from_slice(&rel_x.to_le_bytes());
+    out.extend_from_slice(&rel_y.to_le_bytes());
+    out.push(button_mask);
+    out
+}
+
+/// Encode a Godot 4 `InputEventJoypadButton` (`encode_input_event_joypad_button`, 11 bytes).
+pub fn encode_godot_joy_button_event(device: u64, button_index: u8, pressed: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(11);
+    out.push(INPUT_EVENT_TYPE_JOY_BUTTON);
+    out.push(if pressed { BOOL_SHIFT_PRESSED } else { 0 });
+    out.extend_from_slice(&device.to_le_bytes());
+    out.push(button_index);
+    out
+}
+
+/// Encode a Godot 4 `InputEventJoypadMotion` (`encode_input_event_joypad_motion`, 14 bytes).
+pub fn encode_godot_joy_motion_event(device: u64, axis: u8, value: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(14);
+    out.push(INPUT_EVENT_TYPE_JOY_MOTION);
+    out.extend_from_slice(&device.to_le_bytes());
+    out.push(axis);
+    out.extend_from_slice(&value.to_le_bytes());
+    out
+}
+
+/// Map a normalized key name to Godot 4 `(Key enum u32, unicode char32_t)`.
+pub fn godot_keycode(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 1 {
+        let ch = trimmed.chars().next()?;
+        if ch.is_ascii_alphabetic() {
+            let upper = ch.to_ascii_uppercase() as u32;
+            return Some((upper, ch as u32));
+        }
+        if ch.is_ascii_digit() {
+            return Some((ch as u32, ch as u32));
+        }
+        if ch == ' ' {
+            return Some((32, 32));
+        }
+    }
+    const KEY_SPECIAL: u32 = 1 << 22; // Godot 4 `Key::SPECIAL = 0x400000`
+    match trimmed.to_ascii_lowercase().as_str() {
+        "space" => Some((32, 32)),
+        "escape" | "esc" => Some((KEY_SPECIAL | 0x01, 0)),
+        "tab" => Some((KEY_SPECIAL | 0x02, 0)),
+        "backspace" | "bksp" => Some((KEY_SPECIAL | 0x04, 0)),
+        "enter" | "return" => Some((KEY_SPECIAL | 0x05, 0)),
+        "insert" => Some((KEY_SPECIAL | 0x07, 0)),
+        "delete" | "del" => Some((KEY_SPECIAL | 0x08, 0)),
+        "home" => Some((KEY_SPECIAL | 0x0d, 0)),
+        "end" => Some((KEY_SPECIAL | 0x0e, 0)),
+        "left" | "arrowleft" => Some((KEY_SPECIAL | 0x0f, 0)),
+        "up" | "arrowup" => Some((KEY_SPECIAL | 0x10, 0)),
+        "right" | "arrowright" => Some((KEY_SPECIAL | 0x11, 0)),
+        "down" | "arrowdown" => Some((KEY_SPECIAL | 0x12, 0)),
+        "pageup" | "pgup" => Some((KEY_SPECIAL | 0x13, 0)),
+        "pagedown" | "pgdn" => Some((KEY_SPECIAL | 0x14, 0)),
+        "shift" | "lshift" | "rshift" => Some((KEY_SPECIAL | 0x15, 0)),
+        "ctrl" | "control" | "lctrl" | "rctrl" => Some((KEY_SPECIAL | 0x16, 0)),
+        "meta" | "cmd" | "command" | "super" => Some((KEY_SPECIAL | 0x17, 0)),
+        "alt" | "option" | "lalt" | "ralt" => Some((KEY_SPECIAL | 0x18, 0)),
+        "f1" => Some((KEY_SPECIAL | 0x20, 0)),
+        "f2" => Some((KEY_SPECIAL | 0x21, 0)),
+        "f3" => Some((KEY_SPECIAL | 0x22, 0)),
+        "f4" => Some((KEY_SPECIAL | 0x23, 0)),
+        "f5" => Some((KEY_SPECIAL | 0x24, 0)),
+        "f6" => Some((KEY_SPECIAL | 0x25, 0)),
+        "f7" => Some((KEY_SPECIAL | 0x26, 0)),
+        "f8" => Some((KEY_SPECIAL | 0x27, 0)),
+        "f9" => Some((KEY_SPECIAL | 0x28, 0)),
+        "f10" => Some((KEY_SPECIAL | 0x29, 0)),
+        "f11" => Some((KEY_SPECIAL | 0x2a, 0)),
+        "f12" => Some((KEY_SPECIAL | 0x2b, 0)),
+        _ => None,
+    }
+}
+
+/// Map a gamepad button name to Godot 4 `JoyButton` enum ID.
+pub fn godot_joy_button(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "a" | "south" | "cross" => Some(0),
+        "b" | "east" | "circle" => Some(1),
+        "x" | "west" | "square" => Some(2),
+        "y" | "north" | "triangle" => Some(3),
+        "back" | "select" | "view" | "share" => Some(4),
+        "guide" | "home" => Some(5),
+        "start" | "menu" | "options" => Some(6),
+        "ls" | "l3" | "leftstick" | "left_stick" => Some(7),
+        "rs" | "r3" | "rightstick" | "right_stick" => Some(8),
+        "lb" | "l1" | "leftshoulder" | "left_bumper" => Some(9),
+        "rb" | "r1" | "rightshoulder" | "right_bumper" => Some(10),
+        "dpad_up" | "up" => Some(11),
+        "dpad_down" | "down" => Some(12),
+        "dpad_left" | "left" => Some(13),
+        "dpad_right" | "right" => Some(14),
+        _ => None,
+    }
+}
+
+/// Map a gamepad axis name to Godot 4 `JoyAxis` enum ID.
+pub fn godot_joy_axis(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "lx" | "left_x" | "leftx" | "left_stick_x" => Some(0),
+        "ly" | "left_y" | "lefty" | "left_stick_y" => Some(1),
+        "rx" | "right_x" | "rightx" | "right_stick_x" => Some(2),
+        "ry" | "right_y" | "righty" | "right_stick_y" => Some(3),
+        "lt" | "l2" | "left_trigger" | "lefttrigger" => Some(4),
+        "rt" | "r2" | "right_trigger" | "righttrigger" => Some(5),
+        _ => None,
     }
 }
 

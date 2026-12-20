@@ -7,6 +7,7 @@ pub mod accessibility;
 pub mod capture;
 pub mod input;
 pub mod keymap;
+pub mod permissions;
 pub mod telemetry;
 
 #[cfg(target_os = "windows")]
@@ -15,6 +16,10 @@ mod win_hwnd;
 pub use accessibility::{AccessibilityProvider, NativeAccessibilityProvider};
 pub use capture::{CompositorCaptureProvider, GpuFrameHandle, NativeCompositorCaptureProvider};
 pub use input::{NativeOsInputProvider, OsInputProvider};
+pub use permissions::{
+    OsEnvironment, PermissionCheck, PermissionStatus, check_os_permissions, detect_os_environment,
+    open_settings_url, recheck_permission,
+};
 pub use telemetry::{NativeProcessTelemetryProvider, ProcessTelemetryProvider};
 
 use std::sync::Arc;

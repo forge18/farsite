@@ -321,6 +321,24 @@ pub enum GameCommand {
         #[command(subcommand)]
         op: SkillSubcommand,
     },
+    /// Check host OS permissions, installed engines, and optional project dev-protocol config.
+    Doctor {
+        /// Optional path to a Godot, Unity, or Unreal project directory / file to validate.
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Guided per-OS interactive walkthrough for enabling OS permissions and verifying engine setup.
+    Setup {
+        /// Optional path to a Godot, Unity, or Unreal project directory / file to validate.
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Automatically open each required OS settings pane (e.g. macOS System Settings).
+        #[arg(long)]
+        open: bool,
+        /// Print OS-specific instructions without prompting interactively.
+        #[arg(long)]
+        non_interactive: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

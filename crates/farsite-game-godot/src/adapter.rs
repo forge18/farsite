@@ -5,9 +5,11 @@
 
 use crate::protocol::{
     DebuggerMessage, EnvelopeFormat, GodotDialect, GodotVersion, apply_object_props,
-    apply_perf_message, debug_draw_to_godot_enum, parse_error_log, parse_inspect_object,
-    parse_inspect_objects, parse_scene_tree, read_debugger_message_buffered,
-    synthesize_ui_from_scene_entities, write_debugger_message,
+    apply_perf_message, debug_draw_to_godot_enum, encode_godot_joy_button_event,
+    encode_godot_joy_motion_event, encode_godot_key_event, encode_godot_mouse_button_event,
+    encode_godot_mouse_motion_event, godot_joy_axis, godot_joy_button, godot_keycode,
+    parse_error_log, parse_inspect_object, parse_inspect_objects, parse_scene_tree,
+    read_debugger_message_buffered, synthesize_ui_from_scene_entities, write_debugger_message,
 };
 use crate::variant::GodotVariant;
 use farsite_core::image_ops::decode_image_to_frame;
@@ -17,8 +19,8 @@ use farsite_game_adapter::{
 };
 use farsite_game_proto::{
     CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState, DebugDrawMode,
-    DiagnosticCode, GameDiagnostic, GameEngineKind, LaunchConfig, LogEntry, LogLevel, PerfMetrics,
-    TargetInfo, UiActionOp, UiNode, WorldEntity,
+    DiagnosticCode, GameDiagnostic, GameEngineKind, InputEvent, LaunchConfig, LogEntry, LogLevel,
+    PerfMetrics, TargetInfo, UiActionOp, UiNode, WorldEntity,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -37,6 +39,9 @@ pub struct GodotAdapter {
     child: Option<Child>,
     dialect: GodotDialect,
     movie_dir: Option<PathBuf>,
+    embedded_input: bool,
+    screenshot_req_id: i64,
+    last_mouse_pos: (f32, f32),
     target: Option<TargetInfo>,
     scene_name: String,
     scene_epoch: u64,
@@ -61,6 +66,9 @@ impl GodotAdapter {
             child: None,
             dialect: GodotDialect::default(),
             movie_dir: None,
+            embedded_input: false,
+            screenshot_req_id: 1,
+            last_mouse_pos: (0.0, 0.0),
             target: None,
             scene_name: "Main".into(),
             scene_epoch: 1,
@@ -159,6 +167,9 @@ impl GodotAdapter {
                 {
                     t.pid = Some(pid as u32);
                 }
+            }
+            "game_view:set_context_id" => {
+                self.embedded_input = true;
             }
             "window:title" => {
                 if let Some(title) = msg.data.first().and_then(GodotVariant::as_str)
@@ -306,13 +317,17 @@ impl EngineAdapter for GodotAdapter {
         CapabilitySet {
             lifecycle: CapabilitySource::EngineNative,
             scene: CapabilitySource::EngineNative,
-            ui: if self.dialect.use_accesskit_ui {
+            ui: if self.dialect.use_accesskit_ui && !self.embedded_input {
                 CapabilitySource::CoreDefault
             } else {
                 CapabilitySource::EngineNative
             },
-            input: CapabilitySource::CoreDefault,
-            renderer: if self.movie_dir.is_some() {
+            input: if self.embedded_input {
+                CapabilitySource::EngineNative
+            } else {
+                CapabilitySource::CoreDefault
+            },
+            renderer: if self.movie_dir.is_some() || self.dialect.supports_rq_screenshot {
                 CapabilitySource::EngineNative
             } else {
                 CapabilitySource::CoreDefault
@@ -380,13 +395,43 @@ impl EngineAdapter for GodotAdapter {
                 cmd.arg("--path").arg(&config.target_path);
             }
             cmd.arg("--remote-debug").arg(format!("tcp://{addr}"));
+            let use_embedded = {
+                #[cfg(target_os = "macos")]
+                {
+                    let has_explicit_display = config.args.iter().any(|a| {
+                        matches!(
+                            a.as_str(),
+                            "--display-driver"
+                                | "--headless"
+                                | "--windowed"
+                                | "-w"
+                                | "--fullscreen"
+                                | "-f"
+                                | "--maximized"
+                                | "-m"
+                        )
+                    });
+                    if self.dialect.supports_embedded_input && !has_explicit_display {
+                        cmd.args(["--embedded", "--display-driver", "embedded"]);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    false
+                }
+            };
             if config.enable_accessibility
+                && !use_embedded
                 && let Some((flag, val)) = self.dialect.accesskit_cli_args
                 && !config.args.iter().any(|a| a == flag)
             {
                 cmd.arg(flag).arg(val);
             }
             self.movie_dir = extract_write_movie_dir(&config.args);
+            self.embedded_input = use_embedded;
             cmd.args(&config.args);
 
             let child = cmd
@@ -643,8 +688,144 @@ impl EngineAdapter for GodotAdapter {
         })
     }
 
+    fn send_input(&mut self, event: &InputEvent) -> AdapterFuture<'_, AdapterResult<()>> {
+        let event = event.clone();
+        Box::pin(async move {
+            if !self.embedded_input || self.stream.is_none() {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            }
+            match event {
+                InputEvent::KeyPress { key, duration_ms } => {
+                    let Some((kc, uni)) = godot_keycode(&key) else {
+                        return Err(diag(DiagnosticCode::InvalidQuery, format!("unknown key '{key}'")));
+                    };
+                    let down = encode_godot_key_event(kc, uni, true, (false, false, false, false));
+                    self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(down)])
+                        .await?;
+                    if let Some(ms) = duration_ms.filter(|&d| d > 0) {
+                        tokio::time::sleep(Duration::from_millis(ms.min(5_000))).await;
+                    }
+                    let up = encode_godot_key_event(kc, 0, false, (false, false, false, false));
+                    self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(up)])
+                        .await?;
+                }
+                InputEvent::KeyChord { keys, duration_ms } => {
+                    let mut parsed = Vec::with_capacity(keys.len());
+                    for k in &keys {
+                        let Some(pair) = godot_keycode(k) else {
+                            return Err(diag(DiagnosticCode::InvalidQuery, format!("unknown key '{k}'")));
+                        };
+                        parsed.push(pair);
+                    }
+                    for &(kc, uni) in &parsed {
+                        let down = encode_godot_key_event(kc, uni, true, (false, false, false, false));
+                        self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(down)])
+                            .await?;
+                    }
+                    if let Some(ms) = duration_ms.filter(|&d| d > 0) {
+                        tokio::time::sleep(Duration::from_millis(ms.min(5_000))).await;
+                    }
+                    for &(kc, _) in parsed.iter().rev() {
+                        let up = encode_godot_key_event(kc, 0, false, (false, false, false, false));
+                        self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(up)])
+                            .await?;
+                    }
+                }
+                InputEvent::MouseClick { x, y, button } => {
+                    let (btn, mask) = match button.trim().to_ascii_lowercase().as_str() {
+                        "right" | "r" | "secondary" => (2u8, 2u8),
+                        "middle" | "m" | "wheel" => (3u8, 4u8),
+                        _ => (1u8, 1u8),
+                    };
+                    let (lx, ly) = self.last_mouse_pos;
+                    let mv = encode_godot_mouse_motion_event(x, y, x - lx, y - ly, 0);
+                    self.last_mouse_pos = (x, y);
+                    self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(mv)])
+                        .await?;
+                    let down = encode_godot_mouse_button_event(btn, x, y, true, mask);
+                    self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(down)])
+                        .await?;
+                    let up = encode_godot_mouse_button_event(btn, x, y, false, 0);
+                    self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(up)])
+                        .await?;
+                }
+                InputEvent::MouseDelta { dx, dy } => {
+                    let (lx, ly) = self.last_mouse_pos;
+                    let nx = lx + dx;
+                    let ny = ly + dy;
+                    let pkt = encode_godot_mouse_motion_event(nx, ny, dx, dy, 0);
+                    self.last_mouse_pos = (nx, ny);
+                    self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(pkt)])
+                        .await?;
+                }
+                InputEvent::GamepadButton {
+                    button,
+                    duration_ms,
+                } => {
+                    let lower = button.trim().to_ascii_lowercase();
+                    if matches!(lower.as_str(), "lt" | "l2" | "lefttrigger" | "left_trigger") {
+                        let down = encode_godot_joy_motion_event(0, 4, 1.0);
+                        self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(down)])
+                            .await?;
+                        tokio::time::sleep(Duration::from_millis(duration_ms.unwrap_or(50).min(5_000)))
+                            .await;
+                        let up = encode_godot_joy_motion_event(0, 4, 0.0);
+                        self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(up)])
+                            .await?;
+                    } else if matches!(lower.as_str(), "rt" | "r2" | "righttrigger" | "right_trigger") {
+                        let down = encode_godot_joy_motion_event(0, 5, 1.0);
+                        self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(down)])
+                            .await?;
+                        tokio::time::sleep(Duration::from_millis(duration_ms.unwrap_or(50).min(5_000)))
+                            .await;
+                        let up = encode_godot_joy_motion_event(0, 5, 0.0);
+                        self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(up)])
+                            .await?;
+                    } else {
+                        let Some(btn) = godot_joy_button(&lower) else {
+                            return Err(diag(
+                                DiagnosticCode::InvalidQuery,
+                                format!("unknown gamepad button '{button}'"),
+                            ));
+                        };
+                        let down = encode_godot_joy_button_event(0, btn, true);
+                        self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(down)])
+                            .await?;
+                        tokio::time::sleep(Duration::from_millis(duration_ms.unwrap_or(50).min(5_000)))
+                            .await;
+                        let up = encode_godot_joy_button_event(0, btn, false);
+                        self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(up)])
+                            .await?;
+                    }
+                }
+                InputEvent::GamepadAxis {
+                    axis,
+                    value,
+                    duration_ms,
+                } => {
+                    let Some(ax) = godot_joy_axis(&axis) else {
+                        return Err(diag(
+                            DiagnosticCode::InvalidQuery,
+                            format!("unknown gamepad axis '{axis}'"),
+                        ));
+                    };
+                    let set_pkt = encode_godot_joy_motion_event(0, ax, value.clamp(-1.0, 1.0));
+                    self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(set_pkt)])
+                        .await?;
+                    if let Some(ms) = duration_ms.filter(|&d| d > 0) {
+                        tokio::time::sleep(Duration::from_millis(ms.min(5_000))).await;
+                        let clr_pkt = encode_godot_joy_motion_event(0, ax, 0.0);
+                        self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(clr_pkt)])
+                            .await?;
+                    }
+                }
+            }
+            Ok(AdapterDispatch::Handled(()))
+        })
+    }
+
     fn ui_tree(&mut self) -> AdapterFuture<'_, AdapterResult<Vec<UiNode>>> {
-        let use_a11y = self.dialect.use_accesskit_ui;
+        let use_a11y = self.dialect.use_accesskit_ui && !self.embedded_input;
         let cmd = self.dialect.scene_tree_cmd;
         Box::pin(async move {
             if use_a11y {
@@ -693,9 +874,32 @@ impl EngineAdapter for GodotAdapter {
     }
 
     fn capture_frame(&mut self) -> AdapterFuture<'_, AdapterResult<FrameCapture>> {
-        let movie_res = self.read_latest_movie_frame();
         Box::pin(async move {
-            match movie_res {
+            if self.dialect.supports_rq_screenshot && self.stream.is_some() {
+                let req_id = self.screenshot_req_id;
+                self.screenshot_req_id = self.screenshot_req_id.wrapping_add(1).max(1);
+                if let Ok(reply) = self
+                    .request_reply_timeout(
+                        "scene:rq_screenshot",
+                        vec![GodotVariant::Int(req_id)],
+                        &["game_view:get_screenshot"],
+                        Duration::from_millis(1200),
+                    )
+                    .await
+                    && let Some(path) = reply.data.get(3).and_then(GodotVariant::as_str)
+                    && let Ok(bytes) = std::fs::read(path)
+                {
+                    let _ = std::fs::remove_file(path);
+                    if let Ok(frame) = decode_image_to_frame(&bytes) {
+                        return Ok(AdapterDispatch::Handled(FrameCapture::Rgba {
+                            width: frame.width,
+                            height: frame.height,
+                            bytes: frame.rgba,
+                        }));
+                    }
+                }
+            }
+            match self.read_latest_movie_frame() {
                 Some(Ok(frame)) => Ok(AdapterDispatch::Handled(frame)),
                 Some(Err(e)) => Err(e),
                 None => Ok(AdapterDispatch::UseCoreDefault),
@@ -752,10 +956,15 @@ impl EngineAdapter for GodotAdapter {
                     self.clock.tick += u64::from(frames);
                     self.clock.sim_time_secs += f64::from(frames) / 60.0;
                 }
-                ClockOp::TimeScale { .. } => {
-                    return Ok(AdapterDispatch::Unsupported(
-                        "Godot built-in SceneDebugger does not expose an Engine.time_scale setter".into(),
-                    ));
+                ClockOp::TimeScale { scale } => {
+                    if !self.dialect.supports_speed_changed {
+                        return Ok(AdapterDispatch::Unsupported(
+                            "Godot < 4.4 SceneDebugger does not expose scene:speed_changed".into(),
+                        ));
+                    }
+                    self.send_cmd("scene:speed_changed", vec![GodotVariant::Float(f64::from(scale))])
+                        .await?;
+                    self.clock.time_scale = scale;
                 }
                 ClockOp::Status => {}
             }

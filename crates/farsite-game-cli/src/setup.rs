@@ -1,0 +1,578 @@
+//! `farsite-game doctor` (diagnostic check) and `farsite-game setup` (guided per-OS
+//! interactive walkthrough for OS permissions and engine dev configurations).
+
+use farsite_game_platform::{
+    OsEnvironment, PermissionCheck, PermissionStatus, check_os_permissions, open_settings_url,
+    recheck_permission,
+};
+use serde::Serialize;
+use std::io::{self, IsTerminal as _, Write as _};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineInstallCheck {
+    pub engine: &'static str,
+    pub found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    pub hint: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectConfigCheck {
+    pub engine: String,
+    pub path: String,
+    pub ready: bool,
+    pub issues: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub os: OsEnvironment,
+    pub permissions: Vec<PermissionCheck>,
+    pub engines: Vec<EngineInstallCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectConfigCheck>,
+    pub all_permissions_granted: bool,
+}
+
+/// Run `farsite-game doctor`: inspect OS permissions, installed engines, and optional project config.
+pub fn run_doctor(project: Option<&Path>, json_out: bool) -> (String, i32) {
+    let report = collect_doctor_report(project);
+    if json_out {
+        let out = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
+        return (out, 0);
+    }
+    (format_doctor_report(&report), 0)
+}
+
+/// Run `farsite-game setup`: guided interactive per-OS walkthrough for permissions & engine config.
+pub fn run_setup(
+    project: Option<&Path>,
+    auto_open: bool,
+    non_interactive: bool,
+    json_out: bool,
+) -> (String, i32) {
+    if json_out {
+        return run_doctor(project, true);
+    }
+    let interactive = !non_interactive && io::stdin().is_terminal();
+    let (env, mut checks) = check_os_permissions();
+
+    if !interactive {
+        let report = DoctorReport {
+            all_permissions_granted: checks
+                .iter()
+                .all(|c| c.status != PermissionStatus::Denied),
+            os: env,
+            permissions: checks,
+            engines: detect_installed_engines(),
+            project: project.map(inspect_project_config),
+        };
+        return (format_doctor_report(&report), 0);
+    }
+
+    let mut stdout = io::stdout();
+    let stdin = io::stdin();
+    let app = env
+        .terminal_app
+        .as_deref()
+        .unwrap_or("your terminal app");
+    let _ = writeln!(
+        stdout,
+        "farsite-game setup — {} {} (session: {}, terminal: {})\n",
+        env.os,
+        env.version,
+        env.session_type.as_deref().unwrap_or("unknown"),
+        app
+    );
+    let _ = writeln!(
+        stdout,
+        "Note: Engine-native inspection (Godot, Unity SDB, Unreal RemoteControl, SDKs) works\nwithout OS permissions. Permissions below unlock OS-level input & screen capture fallbacks.\n"
+    );
+
+    for check in &mut checks {
+        if check.status == PermissionStatus::Granted {
+            let _ = writeln!(stdout, "[OK]       {} — {}", check.label, check.detail);
+            continue;
+        }
+        if check.status == PermissionStatus::Optional {
+            let _ = writeln!(stdout, "[OPTIONAL] {} — {}", check.label, check.detail);
+            continue;
+        }
+
+        let _ = writeln!(stdout, "\n[ACTION]   {}", check.label);
+        let _ = writeln!(stdout, "           Needed for: {}", check.required_for);
+        for (i, step) in check.steps.iter().enumerate() {
+            let _ = writeln!(stdout, "           {}. {step}", i + 1);
+        }
+        if let Some(ref cmd) = check.fix_command {
+            let _ = writeln!(stdout, "           Command: {cmd}");
+        }
+
+        if auto_open
+            && let Some(ref url) = check.settings_url
+        {
+            match open_settings_url(url) {
+                Ok(()) => {
+                    let _ = writeln!(stdout, "           Opened OS settings pane.");
+                }
+                Err(e) => {
+                    let _ = writeln!(stdout, "           Could not open settings automatically: {e}");
+                }
+            }
+        }
+
+        loop {
+            if check.settings_url.is_some() {
+                let _ = write!(
+                    stdout,
+                    "           Choose [o] open settings, [r] re-check, [s] skip (default: r): "
+                );
+            } else {
+                let _ = write!(stdout, "           Choose [r] re-check, [s] skip (default: s): ");
+            }
+            let _ = stdout.flush();
+
+            let mut line = String::new();
+            if stdin.read_line(&mut line).is_err() {
+                break;
+            }
+            let choice = line.trim().to_ascii_lowercase();
+            match choice.as_str() {
+                "o" | "open" => {
+                    if let Some(ref url) = check.settings_url {
+                        match open_settings_url(url) {
+                            Ok(()) => {
+                                let _ = writeln!(stdout, "           Opened settings pane. Toggle it on, then press Enter to re-check.");
+                            }
+                            Err(e) => {
+                                let _ = writeln!(stdout, "           Failed to open settings: {e}");
+                            }
+                        }
+                    }
+                }
+                "s" | "skip" => {
+                    let _ = writeln!(stdout, "           Skipped for now.");
+                    break;
+                }
+                "" if check.settings_url.is_none() => {
+                    let _ = writeln!(stdout, "           Skipped for now.");
+                    break;
+                }
+                _ => {
+                    let next = recheck_permission(&check.id);
+                    check.status = next;
+                    if next == PermissionStatus::Granted {
+                        let _ = writeln!(stdout, "           [OK] {} is now granted!", check.label);
+                        break;
+                    }
+                    let _ = writeln!(
+                        stdout,
+                        "           Still not detected (some OS changes require restarting \"{app}\"). Press 's' to skip or 'r' to re-check."
+                    );
+                }
+            }
+        }
+    }
+
+    let report = DoctorReport {
+        all_permissions_granted: checks
+            .iter()
+            .all(|c| c.status != PermissionStatus::Denied),
+        os: env,
+        permissions: checks,
+        engines: detect_installed_engines(),
+        project: project.map(inspect_project_config),
+    };
+    let _ = writeln!(stdout, "\n--- Summary ---");
+    (format_doctor_report(&report), 0)
+}
+
+pub fn collect_doctor_report(project: Option<&Path>) -> DoctorReport {
+    let (os, permissions) = check_os_permissions();
+    let all_permissions_granted = permissions
+        .iter()
+        .all(|c| c.status != PermissionStatus::Denied);
+    DoctorReport {
+        os,
+        permissions,
+        engines: detect_installed_engines(),
+        project: project.map(inspect_project_config),
+        all_permissions_granted,
+    }
+}
+
+fn format_doctor_report(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    let app = report
+        .os
+        .terminal_app
+        .as_deref()
+        .unwrap_or("unknown");
+    out.push_str(&format!(
+        "Host: {} {} (session={}, terminal={})\n\nOS Permissions:\n",
+        report.os.os,
+        report.os.version,
+        report.os.session_type.as_deref().unwrap_or("unknown"),
+        app
+    ));
+    for c in &report.permissions {
+        let tag = match c.status {
+            PermissionStatus::Granted => "[OK]      ",
+            PermissionStatus::Denied => "[ACTION]  ",
+            PermissionStatus::Optional => "[OPTIONAL]",
+            PermissionStatus::NotApplicable => "[N/A]     ",
+        };
+        out.push_str(&format!("  {tag} {} — {}\n", c.label, c.detail));
+        if c.status == PermissionStatus::Denied {
+            for (idx, step) in c.steps.iter().enumerate() {
+                out.push_str(&format!("             {}. {step}\n", idx + 1));
+            }
+            if let Some(ref cmd) = c.fix_command {
+                out.push_str(&format!("             Run: {cmd}\n"));
+            }
+        }
+    }
+
+    out.push_str("\nDetected Game Engines:\n");
+    for e in &report.engines {
+        if let Some(ref p) = e.binary_path {
+            out.push_str(&format!("  [OK]       {:<7} {}\n", e.engine, p));
+        } else {
+            out.push_str(&format!("  [MISSING]  {:<7} ({})\n", e.engine, e.hint));
+        }
+    }
+
+    if let Some(ref proj) = report.project {
+        out.push_str(&format!(
+            "\nProject Check ({} — {}):\n",
+            proj.engine, proj.path
+        ));
+        if proj.ready {
+            out.push_str("  [OK]       Dev protocol config looks ready.\n");
+        } else {
+            for issue in &proj.issues {
+                out.push_str(&format!("  [ACTION]   {issue}\n"));
+            }
+            if let Some(ref snippet) = proj.fix_snippet {
+                out.push_str("\n  Recommended config:\n");
+                for line in snippet.lines() {
+                    out.push_str(&format!("    {line}\n"));
+                }
+            }
+        }
+    }
+
+    if !report.all_permissions_granted {
+        out.push_str("\nTip: Run `farsite-game setup` for a guided walkthrough, or `farsite-game setup --open` to jump straight to OS Settings.\n");
+    }
+    out
+}
+
+fn detect_installed_engines() -> Vec<EngineInstallCheck> {
+    let godot = find_godot_binary();
+    let unity = find_unity_binary();
+    let unreal = find_unreal_binary();
+    vec![
+        EngineInstallCheck {
+            engine: "godot",
+            found: godot.is_some(),
+            binary_path: godot.map(|p| p.display().to_string()),
+            hint: "install Godot 4.0+ or set GODOT_BIN",
+        },
+        EngineInstallCheck {
+            engine: "unity",
+            found: unity.is_some(),
+            binary_path: unity.map(|p| p.display().to_string()),
+            hint: "install Unity 2022.3 LTS / Unity 6 or set UNITY_BIN",
+        },
+        EngineInstallCheck {
+            engine: "unreal",
+            found: unreal.is_some(),
+            binary_path: unreal.map(|p| p.display().to_string()),
+            hint: "install Unreal Engine 5.0+ or set UE_EDITOR_BIN",
+        },
+    ]
+}
+
+fn find_godot_binary() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("GODOT_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["godot", "godot4", "godot.exe", "godot4.exe"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for app in [
+            "/Applications/Godot.app/Contents/MacOS/Godot",
+            "/Applications/Godot_mono.app/Contents/MacOS/Godot",
+        ] {
+            let p = PathBuf::from(app);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn find_unity_binary() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("UNITY_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/Applications/Unity/Hub/Editor") {
+            let mut vers: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("Unity.app/Contents/MacOS/Unity"))
+                .filter(|p| p.is_file())
+                .collect();
+            vers.sort();
+            if let Some(latest) = vers.pop() {
+                return Some(latest);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\Unity\Hub\Editor") {
+            let mut vers: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join(r"Editor\Unity.exe"))
+                .filter(|p| p.is_file())
+                .collect();
+            vers.sort();
+            if let Some(latest) = vers.pop() {
+                return Some(latest);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME")
+            && let Ok(entries) = std::fs::read_dir(PathBuf::from(home).join("Unity/Hub/Editor"))
+        {
+            let mut vers: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("Editor/Unity"))
+                .filter(|p| p.is_file())
+                .collect();
+            vers.sort();
+            if let Some(latest) = vers.pop() {
+                return Some(latest);
+            }
+        }
+    }
+    None
+}
+
+fn find_unreal_binary() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("UE_EDITOR_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/Users/Shared/Epic Games") {
+            let mut vers: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| {
+                    e.path()
+                        .join("Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor")
+                })
+                .filter(|p| p.is_file())
+                .collect();
+            vers.sort();
+            if let Some(latest) = vers.pop() {
+                return Some(latest);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\Epic Games") {
+            let mut vers: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join(r"Engine\Binaries\Win64\UnrealEditor.exe"))
+                .filter(|p| p.is_file())
+                .collect();
+            vers.sort();
+            if let Some(latest) = vers.pop() {
+                return Some(latest);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join("UnrealEditor");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Inspect a Godot, Unity, or Unreal project path for required dev-protocol settings.
+pub fn inspect_project_config(path: &Path) -> ProjectConfigCheck {
+    let resolved = path.to_path_buf();
+
+    // Unreal Engine (.uproject file or directory containing one)
+    let uproject = if resolved.extension().and_then(|e| e.to_str()) == Some("uproject") {
+        Some(resolved.clone())
+    } else if resolved.is_dir() {
+        std::fs::read_dir(&resolved).ok().and_then(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|ext| ext.to_str()) == Some("uproject"))
+        })
+    } else {
+        None
+    };
+
+    if let Some(uproj) = uproject {
+        let proj_dir = uproj.parent().unwrap_or(Path::new("."));
+        let mut issues = Vec::new();
+        let uproj_text = std::fs::read_to_string(&uproj).unwrap_or_default();
+        if !uproj_text.contains("\"RemoteControl\"") {
+            issues.push("Enable the built-in \"RemoteControl\" plugin in your .uproject file.".into());
+        }
+        let rc_ini = proj_dir.join("Config/DefaultRemoteControl.ini");
+        let ini_text = std::fs::read_to_string(&rc_ini).unwrap_or_default();
+        if !ini_text.contains("bAllowAnyRemoteFunctionCall=True") {
+            issues.push(format!(
+                "UE 5.6+ requires bAllowAnyRemoteFunctionCall=True in {}",
+                rc_ini.display()
+            ));
+        }
+        if !ini_text.contains("bAllowConsoleCommandRemoteExecution=True") {
+            issues.push(format!(
+                "Add bRestrictServerAccess=True and bAllowConsoleCommandRemoteExecution=True in {} for HighResShot/slomo/viewmode.",
+                rc_ini.display()
+            ));
+        }
+        let fix_snippet = if issues.is_empty() {
+            None
+        } else {
+            Some(
+                "Config/DefaultRemoteControl.ini:\n\
+[/Script/RemoteControlCommon.RemoteControlSettings]\n\
+bAutoStartWebServer=True\n\
+RemoteControlHttpServerPort=30010\n\
+bAllowAnyRemoteFunctionCall=True\n\
+bRestrictServerAccess=True\n\
+bAllowConsoleCommandRemoteExecution=True\n\
+AllowlistedClients=(LowerBound=(ClassA=127,ClassB=0,ClassC=0,ClassD=1),UpperBound=(ClassA=127,ClassB=0,ClassC=0,ClassD=1))"
+                    .into(),
+            )
+        };
+        return ProjectConfigCheck {
+            engine: "unreal".into(),
+            path: uproj.display().to_string(),
+            ready: issues.is_empty(),
+            issues,
+            fix_snippet,
+        };
+    }
+
+    // Godot 4 (project.godot)
+    let godot_proj = if resolved.file_name().and_then(|n| n.to_str()) == Some("project.godot") {
+        Some(resolved.clone())
+    } else if resolved.join("project.godot").is_file() {
+        Some(resolved.join("project.godot"))
+    } else {
+        None
+    };
+    if let Some(gp) = godot_proj {
+        let text = std::fs::read_to_string(&gp).unwrap_or_default();
+        let mut issues = Vec::new();
+        if !text.contains("config_version=5") {
+            issues.push("project.godot does not declare config_version=5 (Godot 4.0+ required).".into());
+        }
+        return ProjectConfigCheck {
+            engine: "godot".into(),
+            path: gp.display().to_string(),
+            ready: issues.is_empty(),
+            issues,
+            fix_snippet: None,
+        };
+    }
+
+    // Unity (ProjectSettings/ProjectVersion.txt)
+    let unity_ver_file = resolved.join("ProjectSettings/ProjectVersion.txt");
+    if unity_ver_file.is_file() {
+        let ver_text = std::fs::read_to_string(&unity_ver_file).unwrap_or_default();
+        let ver_line = ver_text
+            .lines()
+            .find(|l| l.starts_with("m_EditorVersion:"))
+            .unwrap_or("unknown");
+        return ProjectConfigCheck {
+            engine: format!("unity ({})", ver_line.trim()),
+            path: resolved.display().to_string(),
+            ready: true,
+            issues: Vec::new(),
+            fix_snippet: Some(
+                "Build with Development Build + Script Debugging enabled (zero extra code/SDK required)."
+                    .into(),
+            ),
+        };
+    }
+
+    ProjectConfigCheck {
+        engine: "unknown".into(),
+        path: resolved.display().to_string(),
+        ready: false,
+        issues: vec![
+            "Could not detect a Godot (project.godot), Unity (ProjectSettings/ProjectVersion.txt), or Unreal (.uproject) project at this path.".into(),
+        ],
+        fix_snippet: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_report_runs_and_inspects_unreal_project_config() {
+        let tmp = std::env::temp_dir().join(format!("fg_doc_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let uproj = tmp.join("Demo.uproject");
+        std::fs::write(&uproj, r#"{"FileVersion":3,"Plugins":[]}"#).unwrap();
+
+        let check = inspect_project_config(&uproj);
+        assert_eq!(check.engine, "unreal");
+        assert!(!check.ready);
+        assert!(check.issues.len() >= 2);
+        assert!(check.fix_snippet.is_some());
+
+        let (json_out, code) = run_doctor(Some(&uproj), true);
+        assert_eq!(code, 0);
+        let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert!(v.get("os").is_some());
+        assert!(v.get("permissions").and_then(|p| p.as_array()).is_some());
+        assert!(v.get("engines").and_then(|e| e.as_array()).is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -17,7 +17,7 @@ use farsite_game_adapter::{
 use farsite_game_proto::{
     BufferKind, CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState, DebugDrawMode,
     DiagnosticCode, EntityRef, GameDiagnostic, GameEngineKind, InputEvent, LaunchConfig, LogEntry,
-    PerfMetrics, TargetInfo, Transform3D, Vec3, WorldEntity,
+    PerfMetrics, TargetInfo, Transform3D, UiActionOp, UiNode, UiState, Vec3, WorldEntity,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -40,6 +40,7 @@ pub struct UnrealAdapter {
     scene_epoch: u64,
     clock: ClockState,
     entities: Vec<WorldEntity>,
+    ui_nodes: Vec<UiNode>,
     camera: Option<CameraState>,
     perf: PerfMetrics,
 }
@@ -70,6 +71,7 @@ impl UnrealAdapter {
                 ..ClockState::default()
             },
             entities: Vec::new(),
+            ui_nodes: Vec::new(),
             camera: None,
             perf: PerfMetrics::default(),
         }
@@ -158,6 +160,17 @@ impl UnrealAdapter {
                 });
         }
         Ok(raw.to_string())
+    }
+
+    fn find_player_controller_path(&self) -> Option<String> {
+        self.entities
+            .iter()
+            .find(|e| {
+                e.kind.contains("PlayerController")
+                    || e.path.contains("PlayerController")
+                    || e.name.contains("PlayerController")
+            })
+            .map(|e| e.path.clone())
     }
 
     fn parse_world_payload(&mut self, payload: &Value) {
@@ -634,6 +647,20 @@ impl EngineAdapter for UnrealAdapter {
                                     }
                                 }
                             }),
+                            json!({
+                                "RequestId": 3,
+                                "URL": self.dialect.call_path,
+                                "Verb": "PUT",
+                                "Body": {
+                                    "objectPath": "/Script/UMG.Default__WidgetBlueprintLibrary",
+                                    "functionName": "GetAllWidgetsOfClass",
+                                    "parameters": {
+                                        "WorldContextObject": world_ctx,
+                                        "WidgetClass": "/Script/UMG.UserWidget",
+                                        "TopLevelOnly": false
+                                    }
+                                }
+                            }),
                         ],
                     )
                     .await
@@ -655,6 +682,42 @@ impl EngineAdapter for UnrealAdapter {
                             self.scene_epoch += 1;
                         }
                         self.scene_name = lvl.to_string();
+                    }
+                    if let Some(ui_resp) = responses
+                        .iter()
+                        .find(|r| r.get("RequestId").and_then(Value::as_i64) == Some(3))
+                        && ui_resp
+                            .get("ResponseCode")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|c| (200..300).contains(&c))
+                        && let Some(widgets) = ui_resp
+                            .pointer("/ResponseBody/FoundWidgets")
+                            .and_then(Value::as_array)
+                    {
+                        self.ui_nodes = widgets
+                            .iter()
+                            .filter_map(|w| w.as_str())
+                            .map(|wpath| {
+                                let id = self.ids.intern(wpath);
+                                let name = wpath.rsplit('.').next().unwrap_or(wpath).to_string();
+                                let role = infer_umg_role(&name);
+                                let actions = match role {
+                                    "textbox" => vec!["focus".into(), "set_value".into()],
+                                    "button" | "checkbox" => vec!["click".into(), "focus".into()],
+                                    _ => vec!["focus".into()],
+                                };
+                                UiNode {
+                                    id,
+                                    parent_id: None,
+                                    role: role.to_string(),
+                                    name: Some(name),
+                                    value: None,
+                                    rect: None,
+                                    states: vec![UiState::Visible, UiState::Enabled],
+                                    actions,
+                                }
+                            })
+                            .collect();
                     }
                     if let Some(first) = responses.first() {
                         let code = first
@@ -700,6 +763,63 @@ impl EngineAdapter for UnrealAdapter {
     fn scene_tree(&mut self) -> AdapterFuture<'_, AdapterResult<Vec<WorldEntity>>> {
         let ents = self.entities.clone();
         Box::pin(async move { Ok(AdapterDispatch::Handled(ents)) })
+    }
+
+    fn ui_tree(&mut self) -> AdapterFuture<'_, AdapterResult<Vec<UiNode>>> {
+        let nodes = self.ui_nodes.clone();
+        Box::pin(async move {
+            if nodes.is_empty() {
+                Ok(AdapterDispatch::UseCoreDefault)
+            } else {
+                Ok(AdapterDispatch::Handled(nodes))
+            }
+        })
+    }
+
+    fn ui_action(
+        &mut self,
+        ui_id: u64,
+        op: &UiActionOp,
+    ) -> AdapterFuture<'_, AdapterResult<()>> {
+        let op = op.clone();
+        Box::pin(async move {
+            if !self.ui_nodes.iter().any(|n| n.id == ui_id) {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            }
+            let Some(path) = self.ids.resolve(ui_id).map(str::to_string) else {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            };
+            let rc = self.require_rc()?;
+            match op {
+                UiActionOp::Focus => {
+                    let _ = rc
+                        .call_function(self.dialect.call_path, &path, "SetKeyboardFocus", json!({}))
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                }
+                UiActionOp::SetValue { value } => {
+                    let _ = rc
+                        .call_function(
+                            self.dialect.call_path,
+                            &path,
+                            "SetText",
+                            json!({ "InText": value }),
+                        )
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                }
+                UiActionOp::Click => {
+                    if rc
+                        .call_function(self.dialect.call_path, &path, "SetKeyboardFocus", json!({}))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(AdapterDispatch::UseCoreDefault);
+                    }
+                }
+            }
+            Ok(AdapterDispatch::Handled(()))
+        })
     }
 
     fn camera(&mut self) -> AdapterFuture<'_, AdapterResult<Option<CameraState>>> {
@@ -920,6 +1040,99 @@ impl EngineAdapter for UnrealAdapter {
                         )
                         .await
                         .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    Ok(AdapterDispatch::Handled(()))
+                }
+                InputEvent::KeyChord { keys, duration_ms } => {
+                    let rc = self.require_rc()?;
+                    let wc = self.world_context.clone();
+                    for k in &keys {
+                        let _ = rc
+                            .exec_console_with_world(
+                                self.dialect.call_path,
+                                wc.as_deref(),
+                                &format!("Input.+key {k}"),
+                            )
+                            .await
+                            .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    }
+                    if let Some(ms) = duration_ms.filter(|&d| d > 0) {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms.min(5_000))).await;
+                    }
+                    for k in keys.iter().rev() {
+                        let _ = rc
+                            .exec_console_with_world(
+                                self.dialect.call_path,
+                                wc.as_deref(),
+                                &format!("Input.-key {k}"),
+                            )
+                            .await
+                            .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    }
+                    Ok(AdapterDispatch::Handled(()))
+                }
+                InputEvent::MouseClick { x, y, button } => {
+                    let rc = self.require_rc()?;
+                    let wc = self.world_context.clone();
+                    if let Some(pc) = self.find_player_controller_path() {
+                        let _ = rc
+                            .call_function(
+                                self.dialect.call_path,
+                                &pc,
+                                "SetMouseLocation",
+                                json!({ "X": x.round() as i32, "Y": y.round() as i32 }),
+                            )
+                            .await;
+                    }
+                    let ue_btn = match button.trim().to_ascii_lowercase().as_str() {
+                        "right" | "r" | "secondary" => "RightMouseButton",
+                        "middle" | "m" | "wheel" => "MiddleMouseButton",
+                        _ => "LeftMouseButton",
+                    };
+                    let _ = rc
+                        .exec_console_with_world(
+                            self.dialect.call_path,
+                            wc.as_deref(),
+                            &format!("Input.+key {ue_btn}"),
+                        )
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    let _ = rc
+                        .exec_console_with_world(
+                            self.dialect.call_path,
+                            wc.as_deref(),
+                            &format!("Input.-key {ue_btn}"),
+                        )
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    Ok(AdapterDispatch::Handled(()))
+                }
+                InputEvent::MouseDelta { dx, dy } => {
+                    let rc = self.require_rc()?;
+                    let Some(pc) = self.find_player_controller_path() else {
+                        return Ok(AdapterDispatch::UseCoreDefault);
+                    };
+                    if dx.abs() > f32::EPSILON {
+                        let _ = rc
+                            .call_function(
+                                self.dialect.call_path,
+                                &pc,
+                                "AddYawInput",
+                                json!({ "Val": dx * 0.1 }),
+                            )
+                            .await
+                            .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    }
+                    if dy.abs() > f32::EPSILON {
+                        let _ = rc
+                            .call_function(
+                                self.dialect.call_path,
+                                &pc,
+                                "AddPitchInput",
+                                json!({ "Val": dy * 0.1 }),
+                            )
+                            .await
+                            .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    }
                     Ok(AdapterDispatch::Handled(()))
                 }
                 InputEvent::GamepadButton {
@@ -1316,5 +1529,22 @@ fn gamepad_button_to_ue_fkey(raw: &str) -> Option<&'static str> {
         "dpad_left" | "left" => Some("Gamepad_DPad_Left"),
         "dpad_right" | "right" => Some("Gamepad_DPad_Right"),
         _ => None,
+    }
+}
+
+fn infer_umg_role(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("button") || lower.contains("btn") {
+        "button"
+    } else if lower.contains("input") || lower.contains("textbox") || lower.contains("editable") {
+        "textbox"
+    } else if lower.contains("check") || lower.contains("toggle") {
+        "checkbox"
+    } else if lower.contains("slider") {
+        "slider"
+    } else if lower.contains("text") || lower.contains("label") {
+        "label"
+    } else {
+        "panel"
     }
 }

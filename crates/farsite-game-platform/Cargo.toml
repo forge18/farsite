@@ -12,6 +12,7 @@ workspace = true
 farsite-core = { workspace = true, features = ["image-ops"] }
 farsite-game-adapter.workspace = true
 farsite-game-proto.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
