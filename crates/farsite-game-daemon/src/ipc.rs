@@ -19,7 +19,9 @@ pub type GameWireRequest = WireEnvelope<GameIpcRequest>;
 
 pub struct GameDaemonServer {
     pub socket_path: PathBuf,
+    state: Arc<GameDaemonState>,
     ipc_handle: JoinHandle<()>,
+    reaper_handle: JoinHandle<()>,
     shutdown_rx: watch::Receiver<bool>,
     _socket_owner: File,
 }
@@ -42,10 +44,21 @@ impl GameDaemonServer {
             std::fs::remove_file(&socket_path)?;
         }
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let ipc_handle = spawn_listener(&socket_path, state, shutdown_tx).await?;
+        let ipc_handle = spawn_listener(&socket_path, Arc::clone(&state), shutdown_tx.clone()).await?;
+        let idle_secs: u64 = std::env::var("FARSITE_GAME_SESSION_IDLE_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1800);
+        let reaper_handle = spawn_session_reaper(
+            Arc::clone(&state),
+            shutdown_rx.clone(),
+            std::time::Duration::from_secs(idle_secs.max(5)),
+        );
         Ok(Self {
             socket_path,
+            state,
             ipc_handle,
+            reaper_handle,
             shutdown_rx,
             _socket_owner: socket_owner,
         })
@@ -55,13 +68,44 @@ impl GameDaemonServer {
         let mut rx = self.shutdown_rx.clone();
         let _ = rx.wait_for(|&done| done).await;
     }
+
+    /// Gracefully detach all active sessions before process exit.
+    pub async fn shutdown(&self) {
+        self.state.detach_all_sessions().await;
+    }
 }
 
 impl Drop for GameDaemonServer {
     fn drop(&mut self) {
         self.ipc_handle.abort();
+        self.reaper_handle.abort();
         let _ = std::fs::remove_file(&self.socket_path);
     }
+}
+
+fn spawn_session_reaper(
+    state: Arc<GameDaemonState>,
+    mut stop_rx: watch::Receiver<bool>,
+    idle_timeout: std::time::Duration,
+) -> JoinHandle<()> {
+    let sweep_interval = (idle_timeout / 6).clamp(
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(30),
+    );
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(sweep_interval);
+        ticker.tick().await;
+        loop {
+            let should_reap = tokio::select! {
+                _ = stop_rx.wait_for(|&d| d) => false,
+                _ = ticker.tick() => true,
+            };
+            if !should_reap {
+                break;
+            }
+            let _ = state.reap_stale_sessions(idle_timeout).await;
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -159,6 +203,7 @@ async fn serve_connection<R, W>(
         }
     }
     loop {
+        let mut trigger_shutdown = false;
         let response = match read_wire_line(&mut lines).await {
             Ok(WireLine::Eof) | Err(_) => break,
             Ok(WireLine::TooLarge) => ipc_err(
@@ -182,12 +227,10 @@ async fn serve_connection<R, W>(
                             ),
                         )
                     } else {
-                        let stop = matches!(wire.request.command, GameIpcCommand::DaemonStop);
-                        let resp = state.dispatch(wire.request).await;
-                        if stop {
-                            let _ = shutdown_tx.send(true);
-                        }
-                        resp
+                        trigger_shutdown = matches!(wire.request.command, GameIpcCommand::DaemonStop);
+                        state
+                            .dispatch_with_cwd(wire.request, wire.caller_cwd.as_deref())
+                            .await
                     }
                 }
                 Err(e) => ipc_err(DiagnosticCode::InvalidQuery, format!("malformed IPC: {e}")),
@@ -199,6 +242,11 @@ async fn serve_connection<R, W>(
             .await
             .is_err()
         {
+            break;
+        }
+        let _ = writer.flush().await;
+        if trigger_shutdown {
+            let _ = shutdown_tx.send(true);
             break;
         }
     }

@@ -2,18 +2,19 @@
 
 use crate::CliError;
 use crate::commands::{
-    AssertSubcommand, AuditSubcommand, ClockSubcommand, DaemonSubcommand, GameCli, GameCommand,
-    InputSubcommand, SessionSubcommand, TraceSubcommand, UiSubcommand,
+    AssertSubcommand, AuditSubcommand, CliDiffMode, ClockSubcommand, DaemonSubcommand, GameCli,
+    GameCommand, InputRecordSubcommand, InputSubcommand, SessionSubcommand, TraceSubcommand,
+    UiSubcommand,
 };
 use farsite_game_proto::{
-    ClockOp, EntityRef, FindGameQuery, GameAssertOp, GameIpcCommand, GameIpcRequest, GameProbeOp,
-    GameRequestOptions, InputEvent, LaunchConfig, UiActionOp, WaitCondition, WaitGameSpec,
-    ZoomScope,
+    BufferKind, ClockOp, CompareOp, EntityRef, FindGameQuery, GameAssertOp, GameIpcCommand,
+    GameIpcRequest, GameProbeOp, GameRequestOptions, InputEvent, LaunchConfig, Rect, UiActionOp,
+    WaitCondition, WaitGameSpec, ZoomScope,
 };
 use serde_json::Value;
 
 pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
-    let options = GameRequestOptions {
+    let mut options = GameRequestOptions {
         session: cli.session.clone(),
         engine: cli.engine.map(Into::into),
         timeout_ms: cli.timeout_ms,
@@ -23,12 +24,13 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
         GameCommand::Launch {
             target,
             accessibility,
+            no_accessibility,
             args,
         } => GameIpcCommand::Launch(LaunchConfig {
             engine: cli.engine.map(Into::into).unwrap_or_default(),
             target_path: target.clone(),
             args: args.clone(),
-            enable_accessibility: *accessibility,
+            enable_accessibility: *accessibility && !*no_accessibility,
         }),
         GameCommand::Attach { target } => GameIpcCommand::Attach {
             target: target.clone(),
@@ -95,37 +97,76 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                 },
             },
         },
-        GameCommand::Input { op } => GameIpcCommand::Input {
-            event: match op {
-                InputSubcommand::Key { key, for_ms } => InputEvent::KeyPress {
-                    key: key.clone(),
-                    duration_ms: *for_ms,
+        GameCommand::Input {
+            filmstrip,
+            watch,
+            op,
+        } => match op {
+            InputSubcommand::Record { op } => {
+                if *filmstrip || !watch.is_empty() {
+                    return Err(CliError::Usage(
+                        "--filmstrip and --watch are not supported on 'input record'".into(),
+                    ));
+                }
+                match op {
+                    InputRecordSubcommand::Start => GameIpcCommand::InputRecordStart,
+                    InputRecordSubcommand::Stop { out } => {
+                        GameIpcCommand::InputRecordStop { out: out.clone() }
+                    }
+                }
+            }
+            InputSubcommand::Replay { file } => {
+                if *filmstrip || !watch.is_empty() {
+                    return Err(CliError::Usage(
+                        "--filmstrip and --watch are not supported on 'input replay'".into(),
+                    ));
+                }
+                GameIpcCommand::InputReplay { file: file.clone() }
+            }
+            other => GameIpcCommand::Input {
+                event: match other {
+                    InputSubcommand::Key { key, for_ms } => InputEvent::KeyPress {
+                        key: key.clone(),
+                        duration_ms: *for_ms,
+                    },
+                    InputSubcommand::Hold { key, for_ms } => InputEvent::KeyPress {
+                        key: key.clone(),
+                        duration_ms: Some(*for_ms),
+                    },
+                    InputSubcommand::Chord { keys, for_ms } => InputEvent::KeyChord {
+                        keys: keys.clone(),
+                        duration_ms: *for_ms,
+                    },
+                    InputSubcommand::Click { x, y, button } => InputEvent::MouseClick {
+                        x: *x,
+                        y: *y,
+                        button: button.clone(),
+                    },
+                    InputSubcommand::Delta { dx, dy } => {
+                        InputEvent::MouseDelta { dx: *dx, dy: *dy }
+                    }
+                    InputSubcommand::GamepadAxis {
+                        axis,
+                        value,
+                        for_ms,
+                    } => InputEvent::GamepadAxis {
+                        axis: axis.clone(),
+                        value: *value,
+                        duration_ms: *for_ms,
+                    },
+                    InputSubcommand::GamepadButton { button, for_ms } => {
+                        InputEvent::GamepadButton {
+                            button: button.clone(),
+                            duration_ms: *for_ms,
+                        }
+                    }
+                    InputSubcommand::Record { .. } | InputSubcommand::Replay { .. } => {
+                        unreachable!()
+                    }
                 },
-                InputSubcommand::Chord { keys, for_ms } => InputEvent::KeyChord {
-                    keys: keys.clone(),
-                    duration_ms: *for_ms,
-                },
-                InputSubcommand::Click { x, y, button } => InputEvent::MouseClick {
-                    x: *x,
-                    y: *y,
-                    button: button.clone(),
-                },
-                InputSubcommand::Delta { dx, dy } => InputEvent::MouseDelta { dx: *dx, dy: *dy },
-                InputSubcommand::GamepadAxis {
-                    axis,
-                    value,
-                    for_ms,
-                } => InputEvent::GamepadAxis {
-                    axis: axis.clone(),
-                    value: *value,
-                    duration_ms: *for_ms,
-                },
-                InputSubcommand::GamepadButton { button, for_ms } => InputEvent::GamepadButton {
-                    button: button.clone(),
-                    duration_ms: *for_ms,
-                },
+                filmstrip: filmstrip.then(farsite_game_proto::FilmstripOptions::default),
+                watch: watch.clone(),
             },
-            filmstrip: None,
         },
         GameCommand::Clock { op } => GameIpcCommand::Clock(match op {
             ClockSubcommand::Pause => ClockOp::Pause,
@@ -138,6 +179,7 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
             scene,
             ui_text,
             entity,
+            props,
             error,
             ticks,
             any,
@@ -153,6 +195,9 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
             if let Some(name) = entity {
                 conditions.push(WaitCondition::EntityExists { name: name.clone() });
             }
+            for expr in props {
+                conditions.push(parse_wait_prop_expr(expr)?);
+            }
             if *error {
                 conditions.push(WaitCondition::ErrorLog);
             }
@@ -162,6 +207,12 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
             if conditions.is_empty() {
                 return Err(CliError::Usage("wait requires at least one condition".into()));
             }
+            if *timeout > 120_000 {
+                return Err(CliError::Usage(
+                    "wait --timeout exceeds maximum 120000ms".into(),
+                ));
+            }
+            options.timeout_ms = Some(options.timeout_ms.unwrap_or(0).max(*timeout));
             GameIpcCommand::Wait(WaitGameSpec {
                 conditions,
                 any: *any,
@@ -190,6 +241,16 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                 AssertSubcommand::Wiring => GameAssertOp::WiringHealthy,
                 AssertSubcommand::Fps { min } => GameAssertOp::FpsMin { min_fps: *min },
                 AssertSubcommand::Vram { max_mb } => GameAssertOp::VramMax { max_mb: *max_mb },
+                AssertSubcommand::DiffShot {
+                    baseline,
+                    crisp_ui,
+                    mode,
+                    threshold,
+                } => GameAssertOp::DiffShot {
+                    baseline: baseline.clone(),
+                    crisp_ui: *crisp_ui || matches!(mode, Some(CliDiffMode::CrispUi)),
+                    threshold: *threshold,
+                },
             },
         },
         GameCommand::Probe {
@@ -219,42 +280,79 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
         }
         GameCommand::Shot {
             annotate,
+            target,
             format,
             out,
             base64,
         } => GameIpcCommand::Shot {
             annotate: *annotate,
+            target: target.as_deref().map(parse_ref).transpose()?,
             format: (*format).into(),
             out: out.clone(),
             base64: *base64,
         },
-        GameCommand::Buffers { kinds } => GameIpcCommand::Buffers {
-            kinds: kinds.iter().copied().map(Into::into).collect(),
-        },
+        GameCommand::Buffers { list, kinds } => {
+            if *list
+                || kinds.is_empty()
+                || (kinds.len() == 1 && kinds[0].eq_ignore_ascii_case("list"))
+            {
+                GameIpcCommand::BuffersList
+            } else {
+                let slice = if kinds
+                    .first()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("capture"))
+                {
+                    &kinds[1..]
+                } else {
+                    &kinds[..]
+                };
+                let mut parsed = Vec::with_capacity(slice.len());
+                for raw in slice {
+                    parsed.push(parse_buffer_kind(raw)?);
+                }
+                GameIpcCommand::Buffers { kinds: parsed }
+            }
+        }
         GameCommand::DebugDraw { mode } => GameIpcCommand::DebugDraw {
             mode: (*mode).into(),
         },
         GameCommand::Filmstrip {
             duration_ms,
+            duration,
             frames,
+            roi,
             target,
             strip_out,
-        } => GameIpcCommand::Filmstrip(farsite_game_proto::FilmstripOptions {
-            duration_ms: *duration_ms,
-            frames: *frames,
-            roi: None,
-            target: target.as_deref().map(parse_ref).transpose()?,
-            strip_out: strip_out.clone(),
-        }),
+        } => {
+            let resolved_duration = match duration {
+                Some(raw) => parse_duration_ms(raw)?,
+                None => *duration_ms,
+            };
+            let (parsed_roi, parsed_target) = match (roi.as_deref(), target.as_deref()) {
+                (Some(r), t) if r.trim_start().starts_with('@') => {
+                    (None, Some(parse_ref(t.unwrap_or(r))?))
+                }
+                (Some(r), t) => (Some(parse_roi_rect(r)?), t.map(parse_ref).transpose()?),
+                (None, t) => (None, t.map(parse_ref).transpose()?),
+            };
+            GameIpcCommand::Filmstrip(farsite_game_proto::FilmstripOptions {
+                duration_ms: resolved_duration,
+                frames: *frames,
+                roi: parsed_roi,
+                target: parsed_target,
+                strip_out: strip_out.clone(),
+            })
+        }
         GameCommand::DiffShot {
             baseline,
             crisp_ui,
+            mode,
             threshold,
             out,
             base64,
         } => GameIpcCommand::DiffShot {
             baseline: baseline.clone(),
-            crisp_ui: *crisp_ui,
+            crisp_ui: *crisp_ui || matches!(mode, Some(CliDiffMode::CrispUi)),
             threshold: *threshold,
             out: out.clone(),
             base64: *base64,
@@ -317,4 +415,131 @@ fn parse_zoom_scope(raw: &str) -> Result<ZoomScope, CliError> {
 pub fn parse_scalar_or_json(raw: &str) -> Value {
     let trimmed = raw.trim();
     serde_json::from_str(trimmed).unwrap_or_else(|_| Value::String(trimmed.to_string()))
+}
+
+fn parse_wait_prop_expr(raw: &str) -> Result<WaitCondition, CliError> {
+    let bytes = raw.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut found: Option<(usize, usize, CompareOp)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && (in_single || in_double) {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            let rest = &raw[i..];
+            let matched = if rest.starts_with("==") {
+                Some((2, CompareOp::Eq))
+            } else if rest.starts_with("!=") {
+                Some((2, CompareOp::Ne))
+            } else if rest.starts_with("<=") {
+                Some((2, CompareOp::Le))
+            } else if rest.starts_with(">=") {
+                Some((2, CompareOp::Ge))
+            } else if rest.starts_with("~=") {
+                Some((2, CompareOp::Contains))
+            } else if rest.starts_with('<') {
+                Some((1, CompareOp::Lt))
+            } else if rest.starts_with('>') {
+                Some((1, CompareOp::Gt))
+            } else if rest.starts_with('=') {
+                Some((1, CompareOp::Eq))
+            } else {
+                None
+            };
+            if let Some((len, op)) = matched {
+                found = Some((i, len, op));
+                break;
+            }
+        }
+        i += 1;
+    }
+    let Some((pos, len, op)) = found else {
+        return Err(CliError::Usage(format!(
+            "invalid --prop '{raw}': expected @s<scene>:t<tick>:e<id>.<key><op><value>"
+        )));
+    };
+    let lhs = raw[..pos].trim();
+    let rhs = raw[pos + len..].trim();
+    let (ref_part, key_part) = lhs.rsplit_once('.').ok_or_else(|| {
+        CliError::Usage(format!(
+            "invalid --prop '{raw}': expected '@ref.key' before operator"
+        ))
+    })?;
+    Ok(WaitCondition::Prop {
+        target: parse_ref(ref_part)?,
+        key: key_part.trim().to_string(),
+        op,
+        value: parse_scalar_or_json(rhs),
+    })
+}
+
+fn parse_roi_rect(raw: &str) -> Result<Rect, CliError> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(CliError::Usage(format!(
+            "invalid --roi '{raw}': expected x,y,w,h"
+        )));
+    }
+    let parse_f = |s: &str| {
+        s.parse::<f32>()
+            .map_err(|_| CliError::Usage(format!("invalid --roi number '{s}'")))
+    };
+    Ok(Rect {
+        x: parse_f(parts[0])?,
+        y: parse_f(parts[1])?,
+        width: parse_f(parts[2])?,
+        height: parse_f(parts[3])?,
+    })
+}
+
+fn parse_duration_ms(raw: &str) -> Result<u64, CliError> {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(ms) = s.strip_suffix("ms") {
+        ms.trim()
+            .parse::<u64>()
+            .map_err(|_| CliError::Usage(format!("invalid --duration '{raw}'")))
+    } else if let Some(secs) = s.strip_suffix('s') {
+        let v = secs
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| CliError::Usage(format!("invalid --duration '{raw}'")))?;
+        Ok((v.max(0.0) * 1000.0).round() as u64)
+    } else {
+        s.parse::<u64>()
+            .map_err(|_| CliError::Usage(format!("invalid --duration '{raw}'")))
+    }
+}
+
+fn parse_buffer_kind(raw: &str) -> Result<BufferKind, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "color" => Ok(BufferKind::Color),
+        "depth" => Ok(BufferKind::Depth),
+        "normals" => Ok(BufferKind::Normals),
+        "basecolor" | "base_color" | "base-color" => Ok(BufferKind::BaseColor),
+        "roughness" => Ok(BufferKind::Roughness),
+        "customdepth" | "custom_depth" | "custom-depth" => Ok(BufferKind::CustomDepth),
+        "gbuffer" | "g_buffer" | "g-buffer" => Ok(BufferKind::GBuffer),
+        other => Err(CliError::Usage(format!("unknown buffer kind '{other}'"))),
+    }
 }

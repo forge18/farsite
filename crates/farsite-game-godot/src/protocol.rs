@@ -84,8 +84,8 @@ impl GodotDialect {
             use_accesskit_ui: false,
             scene_tree_cmd: "scene:request_scene_tree",
             inspect_object_cmd: "scene:inspect_object",
-            set_prop_cmd: "scene:live_set_node_property",
-            pick_point_cmd: Some("scene:pick_point"),
+            set_prop_cmd: "scene:set_object_property",
+            pick_point_cmd: None,
         };
 
         // Godot 4.1+: SceneDebuggerTree adds a 6th `view_flags` field per node (replacement).
@@ -96,10 +96,12 @@ impl GodotDialect {
         if version >= GodotVersion::V4_2 {
             d.envelope = EnvelopeFormat::V42Threaded;
         }
-        // Godot 4.5+: Native AccessKit UI exposed via `--accessibility always` (addition + UI switch).
+        // Godot 4.5+: Native AccessKit UI exposed via `--accessibility always`, and batched
+        // `scene:inspect_objects` replaces single `scene:inspect_object`.
         if version >= GodotVersion::V4_5 {
             d.accesskit_cli_args = Some(("--accessibility", "always"));
             d.use_accesskit_ui = true;
+            d.inspect_object_cmd = "scene:inspect_objects";
         }
 
         d
@@ -161,7 +163,8 @@ impl DebuggerMessage {
     }
 }
 
-/// Read one length-prefixed `Variant` packet from a Godot TCP stream.
+/// Read one length-prefixed `Variant` packet from a Godot TCP stream without over-reading
+/// subsequent pipelined frames.
 pub async fn read_debugger_message(stream: &mut TcpStream) -> Result<DebuggerMessage, String> {
     let mut len_buf = [0u8; 4];
     stream
@@ -178,8 +181,45 @@ pub async fn read_debugger_message(stream: &mut TcpStream) -> Result<DebuggerMes
         .await
         .map_err(|e| format!("read Godot packet payload: {e}"))?;
     let variant = decode_variant(&payload).map_err(|e: VariantError| e.to_string())?;
-    DebuggerMessage::from_variant(&variant)
-        .ok_or_else(|| "unexpected Godot Variant envelope (expected [msg, data] or [msg, tid, data])".into())
+    DebuggerMessage::from_variant(&variant).ok_or_else(|| {
+        "unexpected Godot Variant envelope (expected [msg, data] or [msg, tid, data])".into()
+    })
+}
+
+/// Cancel-safe buffered reader for Godot's length-prefixed `Variant` TCP stream.
+///
+/// Retains partial bytes in `rx_buf` across timeout cancellations so framing never desyncs.
+pub async fn read_debugger_message_buffered(
+    stream: &mut TcpStream,
+    rx_buf: &mut Vec<u8>,
+) -> Result<DebuggerMessage, String> {
+    loop {
+        if rx_buf.len() >= 4 {
+            let len = u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]) as usize;
+            if len == 0 || len > MAX_PACKET_BYTES {
+                rx_buf.clear();
+                return Err(format!("invalid Godot packet length: {len}"));
+            }
+            if rx_buf.len() >= 4 + len {
+                let payload = rx_buf[4..4 + len].to_vec();
+                rx_buf.drain(..4 + len);
+                let variant = decode_variant(&payload).map_err(|e: VariantError| e.to_string())?;
+                return DebuggerMessage::from_variant(&variant).ok_or_else(|| {
+                    "unexpected Godot Variant envelope (expected [msg, data] or [msg, tid, data])"
+                        .into()
+                });
+            }
+        }
+        let mut chunk = [0u8; 8192];
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("read Godot packet stream: {e}"))?;
+        if n == 0 {
+            return Err("Godot remote-debug stream closed (EOF)".into());
+        }
+        rx_buf.extend_from_slice(&chunk[..n]);
+    }
 }
 
 /// Write one length-prefixed `Variant` command packet to a Godot TCP stream.
@@ -239,14 +279,29 @@ pub fn parse_scene_tree(data: &[GodotVariant]) -> (String, Vec<WorldEntity>) {
         let scene_file = data[*idx + 4].as_str().unwrap_or("");
         *idx += 5;
 
-        // Godot 4.1+ appends a 6th `view_flags: Int` field per node; Godot 4.0 omits it.
+        // Godot 4.1+ appends a 6th `view_flags: Int` bitmask per node; Godot 4.0 omits it.
+        // Bit 0 = VIEW_VISIBLE, Bit 1 = VIEW_VISIBLE_IN_TREE. Non-visual nodes carry 0.
         let mut active = true;
+        let mut view_flags_opt: Option<i64> = None;
         if let Some(flags) = data.get(*idx).and_then(GodotVariant::as_i64) {
             let looks_like_next_node = data.get(*idx + 1).and_then(GodotVariant::as_str).is_some()
                 && data.get(*idx + 2).and_then(GodotVariant::as_str).is_some()
                 && data.get(*idx + 3).and_then(GodotVariant::as_u64).is_some();
             if !looks_like_next_node {
-                active = flags >= 0;
+                view_flags_opt = Some(flags);
+                let is_visual = class_name.contains("2D")
+                    || class_name.contains("3D")
+                    || class_name.contains("Control")
+                    || class_name.contains("CanvasItem")
+                    || class_name.contains("Sprite")
+                    || class_name.contains("Mesh")
+                    || class_name.contains("Button")
+                    || class_name.contains("Label");
+                active = if flags == 0 {
+                    !is_visual
+                } else {
+                    (flags & 0x03) != 0
+                };
                 *idx += 1;
             }
         }
@@ -268,6 +323,9 @@ pub fn parse_scene_tree(data: &[GodotVariant]) -> (String, Vec<WorldEntity>) {
         let mut properties = BTreeMap::new();
         if !scene_file.is_empty() {
             properties.insert("scene_file_path".into(), Value::String(scene_file.into()));
+        }
+        if let Some(vf) = view_flags_opt {
+            properties.insert("view_flags".into(), json!(vf));
         }
 
         out.push(WorldEntity {
@@ -306,8 +364,37 @@ pub fn parse_scene_tree(data: &[GodotVariant]) -> (String, Vec<WorldEntity>) {
     (root_scene, entities)
 }
 
+/// Parse `scene:inspect_object` (`[object_id, class_name, props]`) or Godot 4.5+ batched
+/// `scene:inspect_objects` (`[[object_id, class_name, props], ...]` or `[id, class, props, ...]`).
+pub fn parse_inspect_objects(data: &[GodotVariant]) -> Vec<(u64, String, BTreeMap<String, Value>)> {
+    if let Some(single) = parse_single_inspect(data) {
+        return vec![single];
+    }
+    let mut out = Vec::new();
+    // Godot 4.5+ `scene:inspect_objects` wraps one or more object tuples inside an array.
+    let items: &[GodotVariant] = if data.len() == 1
+        && let Some(inner) = data[0].as_array()
+    {
+        inner
+    } else {
+        data
+    };
+    for item in items {
+        if let Some(arr) = item.as_array()
+            && let Some(parsed) = parse_single_inspect(arr)
+        {
+            out.push(parsed);
+        }
+    }
+    out
+}
+
 /// Parse `scene:inspect_object` payload `[object_id, class_name, properties_array]`.
 pub fn parse_inspect_object(data: &[GodotVariant]) -> Option<(u64, String, BTreeMap<String, Value>)> {
+    parse_inspect_objects(data).into_iter().next()
+}
+
+fn parse_single_inspect(data: &[GodotVariant]) -> Option<(u64, String, BTreeMap<String, Value>)> {
     let id = data.first()?.as_u64()?;
     let class_name = data.get(1).and_then(GodotVariant::as_str).unwrap_or("").to_string();
     let prop_arr = data.get(2)?.as_array()?;

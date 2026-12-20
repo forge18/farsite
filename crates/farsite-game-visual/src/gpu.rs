@@ -68,19 +68,40 @@ impl TileGridSummary {
         let sum: u64 = self.tiles.iter().map(|t| u64::from(t.flicker_changed)).sum();
         (sum as f32 / self.roi_pixels as f32) * 100.0
     }
+}
 
+/// Which per-tile counter `TileGridSummary::dirty_boxes_for` merges into bounding boxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirtyMetric {
+    AdjacentOrFlicker,
+    FlickerOnly,
+    Anchor,
+}
+
+impl TileGridSummary {
     /// Merge adjacent dirty 64x64 tiles into compact screen-space bounding boxes.
     pub fn dirty_boxes(&self, min_tile_pixels: u32, flicker_only: bool) -> Vec<Rect> {
+        let metric = if flicker_only {
+            DirtyMetric::FlickerOnly
+        } else {
+            DirtyMetric::AdjacentOrFlicker
+        };
+        self.dirty_boxes_for(min_tile_pixels, metric)
+    }
+
+    pub fn dirty_boxes_for(&self, min_tile_pixels: u32, metric: DirtyMetric) -> Vec<Rect> {
         let tx = self.tiles_x as usize;
         let ty = self.tiles_y as usize;
         let mut visited = vec![false; tx * ty];
         let mut boxes = Vec::new();
         let is_dirty = |idx: usize| {
             let t = self.tiles[idx];
-            if flicker_only {
-                t.flicker_changed >= min_tile_pixels
-            } else {
-                t.adjacent_changed >= min_tile_pixels || t.flicker_changed >= min_tile_pixels
+            match metric {
+                DirtyMetric::FlickerOnly => t.flicker_changed >= min_tile_pixels,
+                DirtyMetric::Anchor => t.anchor_changed >= min_tile_pixels,
+                DirtyMetric::AdjacentOrFlicker => {
+                    t.adjacent_changed >= min_tile_pixels || t.flicker_changed >= min_tile_pixels
+                }
             }
         };
         for y in 0..ty {
@@ -273,23 +294,31 @@ impl GpuTileDiffEngine {
         self.queue.submit(Some(encoder.finish()));
     }
 
-    /// Push raw RGBA8 pixels into the GPU ring and compute 64x64 tile deltas, reading back
-    /// only the tiny tile summary buffer (~12 bytes per 64x64 tile).
-    pub fn push_rgba_and_diff(
+    /// Push RGBA8 pixels (including padded GPU surface strides like `IOSurface` / DXGI)
+    /// into the GPU ring and compute 64x64 tile deltas, reading back only ~12 bytes per tile.
+    pub fn push_strided_rgba_and_diff(
         &mut self,
         rgba: &[u8],
+        bytes_per_row: u32,
         roi: Option<Rect>,
         delta_threshold: f32,
         flicker_epsilon: f32,
     ) -> Result<TileGridSummary, String> {
-        let expected_len = (self.width as usize) * (self.height as usize) * 4;
-        if rgba.len() != expected_len {
+        let min_bpr = self.width * 4;
+        if bytes_per_row < min_bpr {
             return Err(format!(
-                "frame byte length {} != expected {} ({}x{})",
+                "bytes_per_row {bytes_per_row} < minimum row size {min_bpr}"
+            ));
+        }
+        let expected_len = (bytes_per_row as usize) * (self.height as usize);
+        if rgba.len() < expected_len {
+            return Err(format!(
+                "frame byte length {} < expected {} ({}x{}, stride {})",
                 rgba.len(),
                 expected_len,
                 self.width,
-                self.height
+                self.height,
+                bytes_per_row
             ));
         }
         let curr_idx = self.ring_cursor;
@@ -303,14 +332,14 @@ impl GpuTileDiffEngine {
         };
         let layout = wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(self.width * 4),
+            bytes_per_row: Some(bytes_per_row),
             rows_per_image: Some(self.height),
         };
         self.queue
-            .write_texture(self.ring[curr_idx].as_image_copy(), rgba, layout, extent);
+            .write_texture(self.ring[curr_idx].as_image_copy(), &rgba[..expected_len], layout, extent);
         if self.frames_pushed == 0 {
             self.queue
-                .write_texture(self.anchor.as_image_copy(), rgba, layout, extent);
+                .write_texture(self.anchor.as_image_copy(), &rgba[..expected_len], layout, extent);
             self.ring_cursor = (self.ring_cursor + 1) % 3;
             self.frames_pushed = 1;
             let count = (self.tiles_x as usize) * (self.tiles_y as usize);
@@ -338,6 +367,97 @@ impl GpuTileDiffEngine {
         self.ring_cursor = (self.ring_cursor + 1) % 3;
         self.frames_pushed += 1;
         Ok(summary)
+    }
+
+    /// Push tightly packed RGBA8 pixels into the GPU ring and compute 64x64 tile deltas.
+    pub fn push_rgba_and_diff(
+        &mut self,
+        rgba: &[u8],
+        roi: Option<Rect>,
+        delta_threshold: f32,
+        flicker_epsilon: f32,
+    ) -> Result<TileGridSummary, String> {
+        let expected_len = (self.width as usize) * (self.height as usize) * 4;
+        if rgba.len() != expected_len {
+            return Err(format!(
+                "frame byte length {} != expected {} ({}x{})",
+                rgba.len(),
+                expected_len,
+                self.width,
+                self.height
+            ));
+        }
+        self.push_strided_rgba_and_diff(rgba, self.width * 4, roi, delta_threshold, flicker_epsilon)
+    }
+
+    /// Download the most recently submitted GPU ring slot via `map_async` (called ONLY on
+    /// triggered keyframes, keeping steady-state filmstrip frames GPU-resident).
+    pub fn readback_current_rgba(&self) -> Result<farsite_core::image_ops::RenderedFrame, String> {
+        if self.frames_pushed == 0 {
+            return Err("no GPU frame pushed yet".into());
+        }
+        let curr_idx = (self.ring_cursor + 2) % 3;
+        let unpadded_bpr = self.width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let buf_size = u64::from(padded_bpr) * u64::from(self.height);
+
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("keyframe-readback"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("keyframe-copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            self.ring[curr_idx].as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|e| format!("keyframe channel error: {e}"))?
+            .map_err(|e| format!("keyframe map_async error: {e}"))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| format!("keyframe mapped range error: {e}"))?;
+
+        let mut rgba = vec![0u8; (unpadded_bpr as usize) * (self.height as usize)];
+        for y in 0..(self.height as usize) {
+            let src_start = y * (padded_bpr as usize);
+            let dst_start = y * (unpadded_bpr as usize);
+            rgba[dst_start..dst_start + (unpadded_bpr as usize)]
+                .copy_from_slice(&mapped[src_start..src_start + (unpadded_bpr as usize)]);
+        }
+        drop(mapped);
+        staging.unmap();
+        Ok(farsite_core::image_ops::RenderedFrame {
+            width: self.width,
+            height: self.height,
+            rgba,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -543,6 +663,6 @@ fn block_on_once<F: std::future::Future>(fut: F) -> F::Output {
         if let Poll::Ready(val) = fut.as_mut().poll(&mut cx) {
             return val;
         }
-        std::hint::spin_loop();
+        std::thread::yield_now();
     }
 }

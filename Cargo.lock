@@ -938,6 +938,7 @@ dependencies = [
  "farsite-game-proto",
  "serde",
  "serde_json",
+ "socket2",
  "thiserror",
  "tokio",
 ]
@@ -949,10 +950,13 @@ dependencies = [
  "farsite-core",
  "farsite-game-adapter",
  "farsite-game-proto",
+ "futures-util",
  "serde",
  "serde_json",
+ "socket2",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

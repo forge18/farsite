@@ -36,9 +36,13 @@ namespace FarsiteGame
         private readonly List<Dictionary<string, object?>> _entities = new();
         private readonly List<Dictionary<string, object?>> _ui = new();
         private readonly List<Dictionary<string, object?>> _logs = new();
+        private readonly List<TcpClient> _clients = new();
 
         public event Action<ulong, string, string?>? OnUiAction;
         public event Action<ulong, string, JsonElement>? OnSetProp;
+        public Func<string, string, JsonElement, object?>? OnInvoke;
+        public Func<float, float, List<Dictionary<string, object?>>>? OnRaycast;
+        public Func<Dictionary<string, object?>?>? OnCaptureFrame;
 
         public int Port { get; }
         public string Endpoint => $"sdk://127.0.0.1:{Port}";
@@ -161,37 +165,166 @@ namespace FarsiteGame
             }
         }
 
-        private void ServeClient(TcpClient client)
-        {
-            using var _ = client;
-            using var stream = client.GetStream();
-            using var reader = new StreamReader(stream, Encoding.UTF8);
-            using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+        private const int MaxLineChars = 4 * 1024 * 1024;
 
-            while (_running)
+        private static string? ReadBoundedLine(StreamReader reader)
+        {
+            var sb = new StringBuilder(256);
+            while (true)
             {
-                var line = reader.ReadLine();
-                if (line is null) break;
-                if (string.IsNullOrWhiteSpace(line)) continue;
-                var reply = Dispatch(line);
-                writer.WriteLine(JsonSerializer.Serialize(reply));
+                int ch = reader.Read();
+                if (ch == -1) return sb.Length > 0 ? sb.ToString() : null;
+                if (ch == '\n') return sb.ToString();
+                if (ch == '\r') continue;
+                if (sb.Length >= MaxLineChars) throw new IOException("RPC line exceeded 4 MiB limit");
+                sb.Append((char)ch);
             }
         }
 
-        private Dictionary<string, object?> Dispatch(string rawLine)
+        private void ServeClient(TcpClient client)
+        {
+            lock (_gate) { _clients.Add(client); }
+            try
+            {
+                using var _ = client;
+                using var stream = client.GetStream();
+                using var reader = new StreamReader(stream, Encoding.UTF8);
+                using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+
+                while (_running)
+                {
+                    var line = ReadBoundedLine(reader);
+                    if (line is null) break;
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    string replyJson;
+                    int drainLogs = 0;
+                    try
+                    {
+                        (replyJson, drainLogs) = DispatchAndSerialize(line);
+                    }
+                    catch (Exception ex)
+                    {
+                        replyJson = JsonSerializer.Serialize(new Dictionary<string, object?>
+                        {
+                            ["id"] = 0,
+                            ["error"] = new Dictionary<string, object?> { ["code"] = -32700, ["message"] = ex.Message }
+                        });
+                    }
+                    writer.WriteLine(replyJson);
+                    if (drainLogs > 0)
+                    {
+                        lock (_gate)
+                        {
+                            var count = Math.Min(drainLogs, _logs.Count);
+                            if (count > 0) _logs.RemoveRange(0, count);
+                        }
+                    }
+                }
+            }
+            catch (IOException) { }
+            catch (SocketException) { }
+            catch (ObjectDisposedException) { }
+            finally
+            {
+                lock (_gate) { _clients.Remove(client); }
+            }
+        }
+
+        private static ulong TryU64(JsonElement obj, string prop, ulong fallback = 0)
+            => obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(prop, out var el) && el.TryGetUInt64(out var v) ? v : fallback;
+
+        private static float TryF32(JsonElement obj, string prop, float fallback = 0f)
+            => obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(prop, out var el) && el.TryGetSingle(out var v) ? v : fallback;
+
+        private (string Json, int DrainLogs) DispatchAndSerialize(string rawLine)
         {
             using var doc = JsonDocument.Parse(rawLine);
             var root = doc.RootElement;
-            var id = root.TryGetProperty("id", out var idEl) ? idEl.GetUInt64() : 0UL;
-            var method = root.TryGetProperty("method", out var mEl) ? mEl.GetString() ?? "" : "";
+            if (root.ValueKind != JsonValueKind.Object)
+                return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = 0, ["error"] = new Dictionary<string, object?> { ["code"] = -32600, ["message"] = "expected object" } }), 0);
+            var id = TryU64(root, "id", 0UL);
+            var method = root.TryGetProperty("method", out var mEl) && mEl.ValueKind == JsonValueKind.String ? mEl.GetString() ?? "" : "";
             root.TryGetProperty("params", out var prms);
+
+            // Callback-bearing RPCs release `_gate` before invoking user delegates to prevent deadlock.
+            if (method == "ui_action")
+            {
+                var uiId = TryU64(prms, "id", 0UL);
+                var opName = prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("op", out var opEl) && opEl.ValueKind == JsonValueKind.Object && opEl.TryGetProperty("op", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() ?? "click" : "click";
+                string? val = prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("op", out var opEl2) && opEl2.ValueKind == JsonValueKind.Object && opEl2.TryGetProperty("value", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+                Action<ulong, string, string?>? cb;
+                lock (_gate)
+                {
+                    if (opName == "set_value" && val != null)
+                    {
+                        var uiItem = _ui.Find(n => n.TryGetValue("id", out var x) && x is ulong uid && uid == uiId);
+                        if (uiItem != null) uiItem["value"] = val;
+                    }
+                    cb = OnUiAction;
+                }
+                cb?.Invoke(uiId, opName, val);
+                return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["result"] = new Dictionary<string, object?> { ["ok"] = true } }), 0);
+            }
+            if (method == "set_prop")
+            {
+                var eid = TryU64(prms, "id", 0UL);
+                var key = prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("key", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() ?? "" : "";
+                JsonElement? clonedVal = prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("value", out var val) ? val.Clone() : null;
+                Action<ulong, string, JsonElement>? cb;
+                lock (_gate)
+                {
+                    if (clonedVal.HasValue)
+                    {
+                        var ent = _entities.Find(x => x.TryGetValue("id", out var v) && v is ulong u && u == eid);
+                        if (ent != null && ent.TryGetValue("properties", out var po) && po is Dictionary<string, object?> dict)
+                        {
+                            dict[key] = JsonSerializer.Deserialize<object?>(clonedVal.Value.GetRawText());
+                        }
+                    }
+                    cb = OnSetProp;
+                }
+                if (clonedVal.HasValue) cb?.Invoke(eid, key, clonedVal.Value);
+                return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["result"] = new Dictionary<string, object?> { ["ok"] = true } }), 0);
+            }
+            if (method == "invoke")
+            {
+                var tgt = prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("target", out var tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() ?? "" : "";
+                var mth = prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("method", out var mEl2) && mEl2.ValueKind == JsonValueKind.String ? mEl2.GetString() ?? "" : "";
+                var argsEl = prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("args", out var aEl) ? aEl.Clone() : default;
+                Func<string, string, JsonElement, object?>? cb;
+                lock (_gate) { cb = OnInvoke; }
+                object? invRes = cb != null ? cb(tgt, mth, argsEl) : new Dictionary<string, object?> { ["invoked"] = mth, ["target"] = tgt };
+                return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["result"] = invRes }), 0);
+            }
+            if (method == "raycast")
+            {
+                var rx = TryF32(prms, "x", 0f);
+                var ry = TryF32(prms, "y", 0f);
+                Func<float, float, List<Dictionary<string, object?>>>? cb;
+                lock (_gate) { cb = OnRaycast; }
+                var hits = cb != null ? cb(rx, ry) : new List<Dictionary<string, object?>>();
+                return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["result"] = hits }), 0);
+            }
+            if (method == "capture_frame")
+            {
+                Func<Dictionary<string, object?>?>? cb;
+                lock (_gate) { cb = OnCaptureFrame; }
+                var framePayload = cb?.Invoke();
+                if (framePayload != null)
+                    return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["result"] = framePayload }), 0);
+                return (JsonSerializer.Serialize(new Dictionary<string, object?>
+                {
+                    ["id"] = id,
+                    ["error"] = new Dictionary<string, object?> { ["code"] = -32000, ["message"] = "capture_frame unsupported" }
+                }), 0);
+            }
 
             lock (_gate)
             {
                 switch (method)
                 {
                     case "handshake":
-                        return new Dictionary<string, object?>
+                        return (JsonSerializer.Serialize(new Dictionary<string, object?>
                         {
                             ["id"] = id,
                             ["result"] = new Dictionary<string, object?>
@@ -201,16 +334,16 @@ namespace FarsiteGame
                                 ["capabilities"] = new Dictionary<string, object?>
                                 {
                                     ["lifecycle"] = "sdk", ["scene"] = "sdk", ["ui"] = "sdk",
-                                    ["input"] = "core_default", ["renderer"] = "core_default",
+                                    ["input"] = "core_default",
+                                    ["renderer"] = OnCaptureFrame != null ? "sdk" : "core_default",
                                     ["clock"] = "sdk", ["telemetry"] = "sdk",
                                     ["invoke"] = true, ["single_step"] = true
                                 }
                             }
-                        };
+                        }), 0);
                     case "snapshot":
-                        var drained = new List<Dictionary<string, object?>>(_logs);
-                        _logs.Clear();
-                        return new Dictionary<string, object?>
+                        var logCount = _logs.Count;
+                        var snapJson = JsonSerializer.Serialize(new Dictionary<string, object?>
                         {
                             ["id"] = id,
                             ["result"] = new Dictionary<string, object?>
@@ -221,30 +354,32 @@ namespace FarsiteGame
                                     ["tick"] = _tick, ["sim_time_secs"] = _simTimeSecs,
                                     ["paused"] = _paused, ["time_scale"] = _timeScale
                                 },
-                                ["entities"] = new List<Dictionary<string, object?>>(_entities),
-                                ["ui"] = new List<Dictionary<string, object?>>(_ui),
+                                ["entities"] = _entities,
+                                ["ui"] = _ui,
                                 ["perf"] = new Dictionary<string, object?> { ["fps"] = _fps, ["frame_time_ms"] = _frameTimeMs },
-                                ["logs"] = drained
+                                ["logs"] = _logs
                             }
-                        };
+                        });
+                        return (snapJson, logCount);
                     case "clock_op":
-                        if (prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("op", out var opObj))
+                        if (prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("op", out var opObj) && opObj.ValueKind == JsonValueKind.Object)
                         {
-                            var op = opObj.TryGetProperty("op", out var k) ? k.GetString() : null;
+                            var op = opObj.TryGetProperty("op", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() : null;
                             if (op == "pause") _paused = true;
                             else if (op == "resume") _paused = false;
                             else if (op == "step")
                             {
-                                var frames = opObj.TryGetProperty("frames", out var f) ? f.GetUInt32() : 1u;
-                                _pendingSteps += frames;
+                                var frames = (uint)Math.Min(uint.MaxValue, Math.Max(1UL, TryU64(opObj, "frames", 1UL)));
+                                _pendingSteps = uint.MaxValue - _pendingSteps < frames ? uint.MaxValue : _pendingSteps + frames;
                                 _tick += frames;
                             }
-                            else if (op == "time_scale" && opObj.TryGetProperty("scale", out var s))
+                            else if (op == "time_scale")
                             {
-                                _timeScale = s.GetSingle();
+                                var sc = TryF32(opObj, "scale", _timeScale);
+                                if (float.IsFinite(sc)) _timeScale = sc;
                             }
                         }
-                        return new Dictionary<string, object?>
+                        return (JsonSerializer.Serialize(new Dictionary<string, object?>
                         {
                             ["id"] = id,
                             ["result"] = new Dictionary<string, object?>
@@ -252,26 +387,18 @@ namespace FarsiteGame
                                 ["tick"] = _tick, ["sim_time_secs"] = _simTimeSecs,
                                 ["paused"] = _paused, ["time_scale"] = _timeScale
                             }
-                        };
-                    case "ui_action":
-                        if (prms.ValueKind == JsonValueKind.Object)
-                        {
-                            var uiId = prms.TryGetProperty("id", out var u) ? u.GetUInt64() : 0UL;
-                            var opName = prms.TryGetProperty("op", out var opEl) && opEl.TryGetProperty("op", out var k) ? k.GetString() ?? "click" : "click";
-                            string? val = prms.TryGetProperty("op", out var opEl2) && opEl2.TryGetProperty("value", out var v) ? v.GetString() : null;
-                            OnUiAction?.Invoke(uiId, opName, val);
-                        }
-                        return new Dictionary<string, object?> { ["id"] = id, ["result"] = new Dictionary<string, object?> { ["ok"] = true } };
-                    case "set_prop":
-                        if (prms.ValueKind == JsonValueKind.Object)
-                        {
-                            var eid = prms.TryGetProperty("id", out var e) ? e.GetUInt64() : 0UL;
-                            var key = prms.TryGetProperty("key", out var k) ? k.GetString() ?? "" : "";
-                            if (prms.TryGetProperty("value", out var val)) OnSetProp?.Invoke(eid, key, val.Clone());
-                        }
-                        return new Dictionary<string, object?> { ["id"] = id, ["result"] = new Dictionary<string, object?> { ["ok"] = true } };
+                        }), 0);
+                    case "get_props":
+                        var gid = TryU64(prms, "id", 0UL);
+                        var found = _entities.Find(e => e.TryGetValue("id", out var v) && v is ulong u && u == gid);
+                        var props = found != null && found.TryGetValue("properties", out var p) ? p : new Dictionary<string, object?>();
+                        return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["result"] = props }), 0);
                     default:
-                        return new Dictionary<string, object?> { ["id"] = id, ["result"] = new Dictionary<string, object?> { ["ok"] = true } };
+                        return (JsonSerializer.Serialize(new Dictionary<string, object?>
+                        {
+                            ["id"] = id,
+                            ["error"] = new Dictionary<string, object?> { ["code"] = -32601, ["message"] = "method not found" }
+                        }), 0);
                 }
             }
         }
@@ -280,6 +407,16 @@ namespace FarsiteGame
         {
             _running = false;
             _listener.Stop();
+            List<TcpClient> active;
+            lock (_gate)
+            {
+                active = new List<TcpClient>(_clients);
+                _clients.Clear();
+            }
+            foreach (var c in active)
+            {
+                try { c.Close(); } catch { }
+            }
         }
     }
 }

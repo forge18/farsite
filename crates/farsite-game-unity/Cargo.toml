@@ -18,5 +18,6 @@ farsite-game-adapter.workspace = true
 farsite-game-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2 = "0.6"
 thiserror.workspace = true
 tokio.workspace = true

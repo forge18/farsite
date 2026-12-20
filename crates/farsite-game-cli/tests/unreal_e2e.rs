@@ -147,6 +147,7 @@ async fn unreal_e2e_covers_auto_infer_uproperty_call_buffers_input_and_nonfatal_
         accessibility: Some(Arc::new(FailingA11y)),
         os_input: None,
         compositor: None,
+        telemetry: None,
     };
     let state = Arc::new(GameDaemonState::with_registry(providers, registry));
     let _server = GameDaemonServer::start(&sock, state).await.unwrap();
@@ -165,7 +166,7 @@ async fn unreal_e2e_covers_auto_infer_uproperty_call_buffers_input_and_nonfatal_
         let hero_ref = parsed["value"]["hits"][0]["ref"].as_str().unwrap().to_string();
 
         assert_eq!(run_cmd(&tx, &["set", &hero_ref, "Health=42"]).0, 0);
-        assert_eq!(run_cmd(&tx, &["call", &hero_ref, "TriggerAbility", "1"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["call", &hero_ref, "TriggerAbility", r#"{"Slot":1}"#]).0, 0);
         assert_eq!(run_cmd(&tx, &["input", "key", "W"]).0, 0);
         assert_eq!(run_cmd(&tx, &["debug-draw", "wireframe"]).0, 0);
         let (c, buf_out) = run_cmd(&tx, &["--json", "buffers", "depth", "basecolor"]);
@@ -181,7 +182,7 @@ async fn unreal_e2e_covers_auto_infer_uproperty_call_buffers_input_and_nonfatal_
     let st = ue_state.lock().unwrap();
     assert_eq!(st.hp, 42);
     assert!(st.calls.iter().any(|c| c == "TriggerAbility"));
-    assert!(st.console_cmds.iter().any(|c| c == "Input.Key W"));
+    assert!(st.console_cmds.iter().any(|c| c == "Input.+key W"));
     assert!(st.console_cmds.iter().any(|c| c == "viewmode wireframe"));
 }
 

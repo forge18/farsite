@@ -1,22 +1,198 @@
--- farsite_game_sdk.lua — Engine-agnostic dev-only Lua SDK binding for `farsite-game`.
--- Uses LuaSocket over localhost TCP. Load only in dev builds.
+-- farsite_game_sdk.lua — Engine-agnostic dev-only Lua (5.1..5.5 / LuaJIT) SDK binding for `farsite-game`.
+-- Uses LuaSocket over localhost TCP (`sdk://127.0.0.1:9911`). Load only in dev builds.
 
 local socket = require("socket")
 
 local M = {
-  title = "Love2D Game",
+  title = "LuaGame",
   scene = "Main",
   tick = 1,
+  sim_time_secs = 0.0,
   paused = false,
+  time_scale = 1.0,
+  pending_steps = 0,
+  fps = 60.0,
+  frame_time_ms = 16.6,
   entities = {},
+  entity_props = {},
   ui = {},
   logs = {},
   server = nil,
   client = nil,
+  rx_buf = "",
+  on_ui_action = nil,
+  on_set_prop = nil,
+  on_invoke = nil,
+  on_raycast = nil,
+  on_capture_frame = nil,
 }
 
+local MAX_RX_BYTES = 1024 * 1024
+
+local function is_finite(x)
+  return type(x) == "number" and x == x and x ~= math.huge and x ~= -math.huge
+end
+
+local function finite_or(x, fallback)
+  return is_finite(x) and x or fallback
+end
+
+local function fmt_id(v)
+  if type(v) == "number" and is_finite(v) and v >= 0 then
+    return string.format("%.0f", math.floor(v))
+  end
+  local s = tostring(v or "0"):match("^%d+$")
+  return s or "0"
+end
+
 local function json_str(s)
-  return '"' .. tostring(s):gsub('\\', '\\\\'):gsub('"', '\\"') .. '"'
+  local escaped = tostring(s or "")
+    :gsub('\\', '\\\\')
+    :gsub('"', '\\"')
+    :gsub('\n', '\\n')
+    :gsub('\r', '\\r')
+    :gsub('\t', '\\t')
+    :gsub('[%z\1-\31]', '')
+  return '"' .. escaped .. '"'
+end
+
+local function skip_json_str(s, pos)
+  local i = pos + 1
+  local n = #s
+  while i <= n do
+    local b = s:byte(i)
+    if b == 92 then i = i + 2
+    elseif b == 34 then return i + 1
+    else i = i + 1 end
+  end
+  return n + 1
+end
+
+local function skip_json_val(s, pos)
+  local n = #s
+  if pos > n then return n + 1 end
+  local b = s:byte(pos)
+  if b == 34 then return skip_json_str(s, pos) end
+  if b == 123 or b == 91 then
+    local depth = 0
+    local i = pos
+    while i <= n do
+      local c = s:byte(i)
+      if c == 34 then i = skip_json_str(s, i)
+      elseif c == 123 or c == 91 then depth = depth + 1; i = i + 1
+      elseif c == 125 or c == 93 then
+        depth = depth - 1
+        if depth == 0 then return i + 1 end
+        i = i + 1
+      else i = i + 1 end
+    end
+    return n + 1
+  end
+  local i = pos
+  while i <= n do
+    local c = s:byte(i)
+    if c == 44 or c == 125 or c == 93 then break end
+    i = i + 1
+  end
+  return i
+end
+
+local function utf8_encode(cp)
+  if cp < 0x80 then
+    return string.char(cp)
+  elseif cp < 0x800 then
+    return string.char(0xC0 + math.floor(cp / 64), 0x80 + (cp % 64))
+  else
+    return string.char(
+      0xE0 + math.floor(cp / 4096),
+      0x80 + (math.floor(cp / 64) % 64),
+      0x80 + (cp % 64)
+    )
+  end
+end
+
+local function unescape_json(s)
+  local out = {}
+  local i = 1
+  local n = #s
+  while i <= n do
+    local ch = s:sub(i, i)
+    if ch == "\\" and i < n then
+      local nxt = s:sub(i + 1, i + 1)
+      if nxt == "n" then out[#out + 1] = "\n"; i = i + 2
+      elseif nxt == "r" then out[#out + 1] = "\r"; i = i + 2
+      elseif nxt == "t" then out[#out + 1] = "\t"; i = i + 2
+      elseif nxt == "b" then out[#out + 1] = "\b"; i = i + 2
+      elseif nxt == "f" then out[#out + 1] = "\f"; i = i + 2
+      elseif nxt == "u" and i + 5 <= n then
+        local cp = tonumber(s:sub(i + 2, i + 5), 16)
+        if cp then
+          out[#out + 1] = utf8_encode(cp)
+          i = i + 6
+        else
+          out[#out + 1] = nxt; i = i + 2
+        end
+      else
+        out[#out + 1] = nxt; i = i + 2
+      end
+    else
+      out[#out + 1] = ch
+      i = i + 1
+    end
+  end
+  return table.concat(out)
+end
+
+local function extract_top_field(json, key)
+  if not json then return nil end
+  local i = json:find("{", 1, true)
+  if not i then return nil end
+  i = i + 1
+  local n = #json
+  while i <= n do
+    local ws = json:match("^[%s,]*()", i)
+    i = ws or i
+    if i > n or json:byte(i) == 125 then return nil end
+    if json:byte(i) ~= 34 then return nil end
+    local k_end = skip_json_str(json, i) - 1
+    local k = unescape_json(json:sub(i + 1, k_end - 1))
+    i = k_end + 1
+    local colon = json:match("^%s*:()", i)
+    if not colon then return nil end
+    i = json:match("^%s*()", colon)
+    local v_end = skip_json_val(json, i)
+    if k == key then
+      return json:sub(i, v_end - 1):match("^%s*(.-)%s*$")
+    end
+    i = v_end
+  end
+  return nil
+end
+
+local function parse_json_str_val(raw, fallback)
+  if not raw or #raw < 2 or raw:byte(1) ~= 34 or raw:byte(#raw) ~= 34 then return fallback end
+  return unescape_json(raw:sub(2, #raw - 1))
+end
+
+local function send_all(client, data)
+  local sent = 0
+  local len = #data
+  local waits = 0
+  while sent < len do
+    local ok, err, partial = client:send(data, sent + 1, len)
+    if ok then
+      sent = ok
+      waits = 0
+    elseif err == "timeout" and waits < 5 then
+      sent = partial or sent
+      local _, writable = socket.select(nil, { client }, 0.01)
+      if not writable or #writable == 0 then return false end
+      waits = waits + 1
+    else
+      return false
+    end
+  end
+  return true
 end
 
 function M.init(port, title)
@@ -25,54 +201,175 @@ function M.init(port, title)
   M.server:settimeout(0)
 end
 
-function M.begin_frame(scene, tick)
+function M.close()
+  if M.client then M.client:close(); M.client = nil end
+  if M.server then M.server:close(); M.server = nil end
+  M.rx_buf = ""
+end
+
+function M.begin_frame(scene, tick, sim_time_secs)
   M.scene = scene or M.scene
   M.tick = tick or (M.tick + 1)
+  M.sim_time_secs = sim_time_secs or (M.tick / 60.0)
   M.entities = {}
+  M.entity_props = {}
   M.ui = {}
 end
 
-function M.entity(id, name, kind, x, y)
+function M.entity(id, name, kind, x, y, z, props_json)
+  local props = (props_json and props_json ~= "") and props_json or "{}"
+  local id_str = fmt_id(id)
+  M.entity_props[id_str] = props
   table.insert(M.entities, string.format(
-    '{"id":%d,"name":%s,"kind":%s,"path":%s,"active":true,"in_frustum":true,"transform":{"position":{"x":%.2f,"y":%.2f,"z":0}}}',
-    id, json_str(name), json_str(kind), json_str("/" .. name), x or 0, y or 0
+    '{"id":%s,"name":%s,"kind":%s,"path":%s,"active":true,"in_frustum":true,"transform":{"position":{"x":%.3f,"y":%.3f,"z":%.3f}},"properties":%s}',
+    id_str, json_str(name), json_str(kind), json_str("/" .. tostring(name)),
+    finite_or(x, 0), finite_or(y, 0), finite_or(z, 0), props
   ))
 end
 
-function M.ui_node(id, role, name, x, y, w, h)
+function M.ui_node(id, role, name, x, y, w, h, value, visible, enabled)
+  local val_field = value ~= nil and json_str(value) or "null"
+  local vis = (visible ~= false) and '"visible"' or '"offscreen"'
+  local en = (enabled ~= false) and ',"enabled"' or ''
   table.insert(M.ui, string.format(
-    '{"id":%d,"role":%s,"name":%s,"rect":{"x":%.1f,"y":%.1f,"width":%.1f,"height":%.1f},"states":["visible","enabled"],"actions":["click"]}',
-    id, json_str(role), json_str(name), x or 0, y or 0, w or 0, h or 0
+    '{"id":%s,"role":%s,"name":%s,"value":%s,"rect":{"x":%.1f,"y":%.1f,"width":%.1f,"height":%.1f},"states":[%s%s],"actions":["click","focus","set_value"]}',
+    fmt_id(id), json_str(role), json_str(name), val_field,
+    finite_or(x, 0), finite_or(y, 0), finite_or(w, 0), finite_or(h, 0), vis, en
   ))
+end
+
+function M.log(level, message)
+  table.insert(M.logs, string.format('{"level":%s,"message":%s}', json_str(level or "info"), json_str(message or "")))
+end
+
+function M.set_perf(fps, frame_time_ms)
+  M.fps = fps or M.fps
+  M.frame_time_ms = frame_time_ms or M.frame_time_ms
+end
+
+function M.consume_step()
+  if M.pending_steps <= 0 then return false end
+  M.pending_steps = M.pending_steps - 1
+  return true
+end
+
+local function dispatch_line(line)
+  local req_id = fmt_id(extract_top_field(line, "id") or "1")
+  local method = parse_json_str_val(extract_top_field(line, "method"), "")
+  local params = extract_top_field(line, "params") or "{}"
+
+  if method == "handshake" then
+    local ren = M.on_capture_frame and "sdk" or "core_default"
+    return string.format(
+      '{"id":%s,"result":{"title":%s,"capabilities":{"lifecycle":"sdk","scene":"sdk","ui":"sdk","input":"core_default","renderer":"%s","clock":"sdk","telemetry":"sdk","invoke":true,"single_step":true}}}\n',
+      req_id, json_str(M.title), ren
+    ), false
+  elseif method == "snapshot" then
+    local log_arr = table.concat(M.logs, ",")
+    return string.format(
+      '{"id":%s,"result":{"scene":%s,"clock":{"tick":%s,"sim_time_secs":%.3f,"paused":%s,"time_scale":%.3f},"perf":{"fps":%.2f,"frame_time_ms":%.2f},"entities":[%s],"ui":[%s],"logs":[%s]}}\n',
+      req_id, json_str(M.scene), fmt_id(M.tick), finite_or(M.sim_time_secs, 0),
+      M.paused and "true" or "false", finite_or(M.time_scale, 1.0),
+      finite_or(M.fps, 60.0), finite_or(M.frame_time_ms, 16.6),
+      table.concat(M.entities, ","), table.concat(M.ui, ","), log_arr
+    ), true
+  elseif method == "get_props" then
+    local eid_str = fmt_id(extract_top_field(params, "id") or "0")
+    return string.format('{"id":%s,"result":%s}\n', req_id, M.entity_props[eid_str] or "{}"), false
+  elseif method == "set_prop" then
+    local eid = tonumber(extract_top_field(params, "id")) or 0
+    local key = parse_json_str_val(extract_top_field(params, "key"), "")
+    local val = extract_top_field(params, "value") or "null"
+    if M.on_set_prop then M.on_set_prop(eid, key, val) end
+    return string.format('{"id":%s,"result":{"ok":true}}\n', req_id), false
+  elseif method == "ui_action" then
+    local uid = tonumber(extract_top_field(params, "id")) or 0
+    local op_obj = extract_top_field(params, "op") or "{}"
+    local op_name = parse_json_str_val(extract_top_field(op_obj, "op"), "click")
+    local val = parse_json_str_val(extract_top_field(op_obj, "value"), nil)
+    if M.on_ui_action then M.on_ui_action(uid, op_name, val) end
+    return string.format('{"id":%s,"result":{"ok":true}}\n', req_id), false
+  elseif method == "clock_op" then
+    local op_obj = extract_top_field(params, "op") or "{}"
+    local op_name = parse_json_str_val(extract_top_field(op_obj, "op"), "")
+    if op_name == "pause" then
+      M.paused = true
+    elseif op_name == "resume" then
+      M.paused = false
+    elseif op_name == "step" then
+      local raw_f = tonumber(extract_top_field(op_obj, "frames"))
+      local frames = (is_finite(raw_f) and raw_f >= 1) and math.floor(raw_f) or 1
+      M.pending_steps = M.pending_steps + frames
+      M.tick = M.tick + frames
+    elseif op_name == "time_scale" then
+      local scale = tonumber(extract_top_field(op_obj, "scale"))
+      if is_finite(scale) then M.time_scale = scale end
+    end
+    return string.format(
+      '{"id":%s,"result":{"tick":%s,"sim_time_secs":%.3f,"paused":%s,"time_scale":%.3f}}\n',
+      req_id, fmt_id(M.tick), finite_or(M.sim_time_secs, 0),
+      M.paused and "true" or "false", finite_or(M.time_scale, 1.0)
+    ), false
+  elseif method == "invoke" then
+    local target = parse_json_str_val(extract_top_field(params, "target"), "")
+    local imethod = parse_json_str_val(extract_top_field(params, "method"), "")
+    local args = extract_top_field(params, "args") or "[]"
+    local res = M.on_invoke and M.on_invoke(target, imethod, args)
+      or string.format('{"invoked":%s,"target":%s,"args":%s}', json_str(imethod), json_str(target), args)
+    return string.format('{"id":%s,"result":%s}\n', req_id, res), false
+  elseif method == "raycast" then
+    local rx = finite_or(tonumber(extract_top_field(params, "x")), 0)
+    local ry = finite_or(tonumber(extract_top_field(params, "y")), 0)
+    local hits = M.on_raycast and M.on_raycast(rx, ry) or "[]"
+    return string.format('{"id":%s,"result":%s}\n', req_id, hits), false
+  elseif method == "capture_frame" then
+    local payload = M.on_capture_frame and M.on_capture_frame() or nil
+    if payload then
+      return string.format('{"id":%s,"result":%s}\n', req_id, payload), false
+    end
+    return string.format('{"id":%s,"error":{"code":-32000,"message":"capture_frame unsupported"}}\n', req_id), false
+  end
+  return string.format('{"id":%s,"error":{"code":-32601,"message":"method not found"}}\n', req_id), false
 end
 
 function M.poll()
   if not M.server then return end
   if not M.client then
     local c = M.server:accept()
-    if c then c:settimeout(0); M.client = c end
+    if c then c:settimeout(0); M.client = c; M.rx_buf = "" end
   end
   if not M.client then return end
-  local line, err = M.client:receive("*l")
-  if err == "closed" then M.client = nil; return end
-  if not line then return end
-  local req_id = tonumber(line:match('"id"%s*:%s*(%d+)')) or 1
-  if line:find('"handshake"') then
-    M.client:send(string.format('{"id":%d,"result":{"title":%s}}\n', req_id, json_str(M.title)))
-  elseif line:find('"snapshot"') then
-    M.client:send(string.format(
-      '{"id":%d,"result":{"scene":%s,"clock":{"tick":%d,"sim_time_secs":%.3f,"paused":%s,"time_scale":1.0},"entities":[%s],"ui":[%s],"logs":[]}}\n',
-      req_id, json_str(M.scene), M.tick, M.tick / 60.0, M.paused and "true" or "false",
-      table.concat(M.entities, ","), table.concat(M.ui, ",")
-    ))
-  elseif line:find('"clock_op"') then
-    if line:find('"pause"') then M.paused = true elseif line:find('"resume"') then M.paused = false end
-    M.client:send(string.format(
-      '{"id":%d,"result":{"tick":%d,"sim_time_secs":%.3f,"paused":%s,"time_scale":1.0}}\n',
-      req_id, M.tick, M.tick / 60.0, M.paused and "true" or "false"
-    ))
-  else
-    M.client:send(string.format('{"id":%d,"result":{"ok":true}}\n', req_id))
+
+  while true do
+    local line, err, partial = M.client:receive("*l")
+    if line then
+      if #M.rx_buf + #line > MAX_RX_BYTES then
+        M.client:close(); M.client = nil; M.rx_buf = ""
+        return
+      end
+      local full = M.rx_buf .. line
+      M.rx_buf = ""
+      if full:match("%S") then
+        local reply, drain_logs = dispatch_line(full)
+        if not send_all(M.client, reply) then
+          M.client:close(); M.client = nil; M.rx_buf = ""
+          return
+        end
+        if drain_logs then M.logs = {} end
+      end
+    elseif err == "timeout" then
+      if partial and #partial > 0 then
+        if #M.rx_buf + #partial > MAX_RX_BYTES then
+          M.client:close(); M.client = nil; M.rx_buf = ""
+          return
+        end
+        M.rx_buf = M.rx_buf .. partial
+      end
+      return
+    else
+      M.client:close(); M.client = nil; M.rx_buf = ""
+      return
+    end
   end
 end
 

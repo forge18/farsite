@@ -4,11 +4,18 @@
  * Compile with -DFARSITE_GAME_DEV to enable a local loopback JSON-RPC endpoint (default 127.0.0.1:9911)
  * that feeds directly into `farsite-game --engine sdk attach sdk://127.0.0.1:9911`.
  * Without FARSITE_GAME_DEV, every API compiles down to an empty inline no-op for release builds.
+ *
+ * Multi-TU builds:
+ *   - C++17+: state `g_fg` is automatically shared across all TUs (`inline FgState g_fg`).
+ *   - C multi-TU: define `FARSITE_GAME_SDK_EXTERN` in headers and `FARSITE_GAME_SDK_IMPLEMENTATION`
+ *     in exactly one `.c` file. Single-TU C files work with zero extra defines.
+ *   - Shared library / LuaJIT FFI: compile one `.c` file with `-DFARSITE_GAME_DEV -DFARSITE_GAME_SDK_EXPORT_ABI`.
  */
 #ifndef FARSITE_GAME_SDK_H
 #define FARSITE_GAME_SDK_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -21,30 +28,49 @@ typedef struct FgRect {
 
 typedef void (*FgUiActionCb)(uint64_t ui_id, const char* op, const char* value, void* user_data);
 typedef void (*FgSetPropCb)(uint64_t entity_id, const char* key, const char* value_json, void* user_data);
+typedef void (*FgInvokeCb)(const char* target, const char* method, const char* args_json, char* out_json, size_t out_cap, void* user_data);
+typedef void (*FgRaycastCb)(float x, float y, char* out_hits_json, size_t out_cap, void* user_data);
+typedef bool (*FgCaptureFrameCb)(char* out_payload_json, size_t out_cap, void* user_data);
+
+#ifdef FARSITE_GAME_SDK_EXPORT_ABI
+  #ifdef _WIN32
+    #define FG_API __declspec(dllexport)
+  #else
+    #define FG_API __attribute__((visibility("default")))
+  #endif
+#else
+  #define FG_API static inline
+#endif
 
 #ifndef FARSITE_GAME_DEV
 
-static inline bool fg_init(uint16_t port, const char* title) { (void)port; (void)title; return true; }
-static inline void fg_shutdown(void) {}
-static inline void fg_set_scene(const char* name) { (void)name; }
-static inline void fg_begin_frame(uint64_t tick, double sim_time_secs) { (void)tick; (void)sim_time_secs; }
-static inline void fg_register_entity(uint64_t id, const char* name, const char* kind, float x, float y, float z, const char* props_json) {
+FG_API bool fg_init(uint16_t port, const char* title) { (void)port; (void)title; return true; }
+FG_API void fg_shutdown(void) {}
+FG_API void fg_set_scene(const char* name) { (void)name; }
+FG_API void fg_begin_frame(uint64_t tick, double sim_time_secs) { (void)tick; (void)sim_time_secs; }
+FG_API void fg_register_entity(uint64_t id, const char* name, const char* kind, float x, float y, float z, const char* props_json) {
     (void)id; (void)name; (void)kind; (void)x; (void)y; (void)z; (void)props_json;
 }
-static inline void fg_register_ui(uint64_t id, const char* role, const char* name, const char* value, FgRect rect, bool visible, bool enabled) {
+FG_API void fg_register_ui(uint64_t id, const char* role, const char* name, const char* value, FgRect rect, bool visible, bool enabled) {
     (void)id; (void)role; (void)name; (void)value; (void)rect; (void)visible; (void)enabled;
 }
-static inline void fg_log(const char* level, const char* message) { (void)level; (void)message; }
-static inline void fg_set_perf(float fps, float frame_time_ms) { (void)fps; (void)frame_time_ms; }
-static inline void fg_set_callbacks(FgUiActionCb ui_cb, FgSetPropCb prop_cb, void* user_data) {
+FG_API void fg_log(const char* level, const char* message) { (void)level; (void)message; }
+FG_API void fg_set_perf(float fps, float frame_time_ms) { (void)fps; (void)frame_time_ms; }
+FG_API void fg_set_callbacks(FgUiActionCb ui_cb, FgSetPropCb prop_cb, void* user_data) {
     (void)ui_cb; (void)prop_cb; (void)user_data;
 }
-static inline void fg_poll(void) {}
-static inline bool fg_is_paused(void) { return false; }
-static inline bool fg_consume_step(void) { return false; }
+FG_API void fg_set_ext_callbacks(FgInvokeCb invoke_cb, FgRaycastCb raycast_cb, FgCaptureFrameCb capture_cb, void* user_data) {
+    (void)invoke_cb; (void)raycast_cb; (void)capture_cb; (void)user_data;
+}
+FG_API void fg_poll(void) {}
+FG_API bool fg_is_paused(void) { return false; }
+FG_API bool fg_consume_step(void) { return false; }
+FG_API float fg_time_scale(void) { return 1.0f; }
 
 #else /* FARSITE_GAME_DEV */
 
+#include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,6 +85,7 @@ static inline bool fg_consume_step(void) { return false; }
   #include <arpa/inet.h>
   #include <fcntl.h>
   #include <netinet/in.h>
+  #include <sys/select.h>
   #include <sys/socket.h>
   #include <unistd.h>
   typedef int fg_socket_t;
@@ -69,13 +96,15 @@ static inline bool fg_consume_step(void) { return false; }
 #define FG_MAX_ENTITIES 256
 #define FG_MAX_UI 256
 #define FG_MAX_LOGS 64
+#define FG_RX_BUF_CAP 16384
+#define FG_MAX_CLIENTS 4
 
 typedef struct {
     uint64_t id;
     char name[64];
     char kind[64];
     float x, y, z;
-    char props_json[256];
+    char props_json[512];
 } FgEntitySlot;
 
 typedef struct {
@@ -94,13 +123,21 @@ typedef struct {
 } FgLogSlot;
 
 typedef struct {
+    fg_socket_t fd;
+    char rx_buf[FG_RX_BUF_CAP];
+    size_t rx_len;
+} FgClientSlot;
+
+typedef struct {
+    bool initialized;
     fg_socket_t listen_fd;
-    fg_socket_t client_fd;
+    FgClientSlot clients[FG_MAX_CLIENTS];
     char title[64];
     char scene[64];
     uint64_t tick;
     double sim_time;
     bool paused;
+    float time_scale;
     uint32_t pending_steps;
     float fps;
     float frame_time_ms;
@@ -112,10 +149,22 @@ typedef struct {
     size_t log_count;
     FgUiActionCb ui_cb;
     FgSetPropCb prop_cb;
+    FgInvokeCb invoke_cb;
+    FgRaycastCb raycast_cb;
+    FgCaptureFrameCb capture_cb;
     void* user_data;
+    void* ext_user_data;
 } FgState;
 
-static FgState g_fg = { FG_INVALID_SOCK, FG_INVALID_SOCK, "CustomGame", "Main", 1, 0.0, false, 0, 60.0f, 16.6f };
+#if (defined(__cplusplus) && __cplusplus >= 201703L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201703L)
+inline FgState g_fg;
+#elif defined(FARSITE_GAME_SDK_IMPLEMENTATION) || defined(FARSITE_GAME_SDK_EXPORT_ABI)
+FgState g_fg;
+#elif defined(FARSITE_GAME_SDK_EXTERN)
+extern FgState g_fg;
+#else
+static FgState g_fg;
+#endif
 
 static inline void fg_set_nonblocking(fg_socket_t fd) {
 #ifdef _WIN32
@@ -124,15 +173,38 @@ static inline void fg_set_nonblocking(fg_socket_t fd) {
 #else
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  #ifdef SO_NOSIGPIPE
+    int nosig = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+  #endif
 #endif
 }
 
-static inline bool fg_init(uint16_t port, const char* title) {
+static inline bool fg_sock_would_block(void) {
+#ifdef _WIN32
+    int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
+FG_API bool fg_init(uint16_t port, const char* title) {
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
+    memset(&g_fg, 0, sizeof(g_fg));
+    g_fg.listen_fd = FG_INVALID_SOCK;
+    for (size_t i = 0; i < FG_MAX_CLIENTS; ++i) {
+        g_fg.clients[i].fd = FG_INVALID_SOCK;
+    }
+    g_fg.tick = 1;
+    g_fg.time_scale = 1.0f;
+    g_fg.fps = 60.0f;
+    g_fg.frame_time_ms = 16.6f;
     snprintf(g_fg.title, sizeof(g_fg.title), "%s", title ? title : "CustomGame");
+    snprintf(g_fg.scene, sizeof(g_fg.scene), "%s", "Main");
     g_fg.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (g_fg.listen_fd == FG_INVALID_SOCK) return false;
     int opt = 1;
@@ -142,42 +214,55 @@ static inline bool fg_init(uint16_t port, const char* title) {
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port ? port : 9911);
-    if (bind(g_fg.listen_fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(g_fg.listen_fd, 2) != 0) {
+    if (bind(g_fg.listen_fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(g_fg.listen_fd, 4) != 0) {
         fg_close_sock(g_fg.listen_fd);
         g_fg.listen_fd = FG_INVALID_SOCK;
         return false;
     }
     fg_set_nonblocking(g_fg.listen_fd);
+    g_fg.initialized = true;
     return true;
 }
 
-static inline void fg_shutdown(void) {
-    if (g_fg.client_fd != FG_INVALID_SOCK) { fg_close_sock(g_fg.client_fd); g_fg.client_fd = FG_INVALID_SOCK; }
+FG_API void fg_shutdown(void) {
+    if (!g_fg.initialized) return;
+    for (size_t i = 0; i < FG_MAX_CLIENTS; ++i) {
+        if (g_fg.clients[i].fd != FG_INVALID_SOCK) {
+            fg_close_sock(g_fg.clients[i].fd);
+            g_fg.clients[i].fd = FG_INVALID_SOCK;
+            g_fg.clients[i].rx_len = 0;
+        }
+    }
     if (g_fg.listen_fd != FG_INVALID_SOCK) { fg_close_sock(g_fg.listen_fd); g_fg.listen_fd = FG_INVALID_SOCK; }
+    g_fg.initialized = false;
 }
 
-static inline void fg_set_scene(const char* name) {
+FG_API void fg_set_scene(const char* name) {
     snprintf(g_fg.scene, sizeof(g_fg.scene), "%s", name ? name : "Main");
 }
 
-static inline void fg_begin_frame(uint64_t tick, double sim_time_secs) {
+FG_API void fg_begin_frame(uint64_t tick, double sim_time_secs) {
     g_fg.tick = tick;
     g_fg.sim_time = sim_time_secs;
     g_fg.entity_count = 0;
     g_fg.ui_count = 0;
 }
 
-static inline void fg_register_entity(uint64_t id, const char* name, const char* kind, float x, float y, float z, const char* props_json) {
+FG_API void fg_register_entity(uint64_t id, const char* name, const char* kind, float x, float y, float z, const char* props_json) {
     if (g_fg.entity_count >= FG_MAX_ENTITIES) return;
     FgEntitySlot* e = &g_fg.entities[g_fg.entity_count++];
     e->id = id;
     snprintf(e->name, sizeof(e->name), "%s", name ? name : "Entity");
     snprintf(e->kind, sizeof(e->kind), "%s", kind ? kind : "Entity");
     e->x = x; e->y = y; e->z = z;
-    snprintf(e->props_json, sizeof(e->props_json), "%s", props_json ? props_json : "{}");
+    if (props_json && props_json[0] && strlen(props_json) < sizeof(e->props_json)) {
+        memcpy(e->props_json, props_json, strlen(props_json) + 1);
+    } else {
+        snprintf(e->props_json, sizeof(e->props_json), "{}");
+    }
 }
 
-static inline void fg_register_ui(uint64_t id, const char* role, const char* name, const char* value, FgRect rect, bool visible, bool enabled) {
+FG_API void fg_register_ui(uint64_t id, const char* role, const char* name, const char* value, FgRect rect, bool visible, bool enabled) {
     if (g_fg.ui_count >= FG_MAX_UI) return;
     FgUiSlot* u = &g_fg.ui[g_fg.ui_count++];
     u->id = id;
@@ -187,123 +272,516 @@ static inline void fg_register_ui(uint64_t id, const char* role, const char* nam
     u->rect = rect; u->visible = visible; u->enabled = enabled;
 }
 
-static inline void fg_log(const char* level, const char* message) {
+FG_API void fg_log(const char* level, const char* message) {
     if (g_fg.log_count >= FG_MAX_LOGS) return;
     FgLogSlot* l = &g_fg.logs[g_fg.log_count++];
     snprintf(l->level, sizeof(l->level), "%s", level ? level : "info");
     snprintf(l->message, sizeof(l->message), "%s", message ? message : "");
 }
 
-static inline void fg_set_perf(float fps, float frame_time_ms) {
+FG_API void fg_set_perf(float fps, float frame_time_ms) {
     g_fg.fps = fps;
     g_fg.frame_time_ms = frame_time_ms;
 }
 
-static inline void fg_set_callbacks(FgUiActionCb ui_cb, FgSetPropCb prop_cb, void* user_data) {
+FG_API void fg_set_callbacks(FgUiActionCb ui_cb, FgSetPropCb prop_cb, void* user_data) {
     g_fg.ui_cb = ui_cb;
     g_fg.prop_cb = prop_cb;
     g_fg.user_data = user_data;
 }
 
-static inline bool fg_is_paused(void) { return g_fg.paused; }
-static inline bool fg_consume_step(void) {
+FG_API void fg_set_ext_callbacks(FgInvokeCb invoke_cb, FgRaycastCb raycast_cb, FgCaptureFrameCb capture_cb, void* user_data) {
+    g_fg.invoke_cb = invoke_cb;
+    g_fg.raycast_cb = raycast_cb;
+    g_fg.capture_cb = capture_cb;
+    g_fg.ext_user_data = user_data;
+}
+
+FG_API bool fg_is_paused(void) { return g_fg.paused; }
+FG_API float fg_time_scale(void) { return g_fg.time_scale; }
+FG_API bool fg_consume_step(void) {
     if (g_fg.pending_steps > 0) { g_fg.pending_steps--; return true; }
     return false;
 }
 
-static inline void fg_send_str(fg_socket_t fd, const char* s) {
-    send(fd, s, (int)strlen(s), 0);
+static inline float fg_finite_f(float v, float fallback) {
+    return isfinite(v) ? v : fallback;
 }
 
-static inline void fg_handle_rpc_line(fg_socket_t fd, const char* line) {
-    unsigned long long req_id = 1;
-    const char* id_pos = strstr(line, "\"id\":");
-    if (id_pos) req_id = strtoull(id_pos + 5, NULL, 10);
+static inline double fg_finite_d(double v, double fallback) {
+    return isfinite(v) ? v : fallback;
+}
 
-    if (strstr(line, "\"handshake\"")) {
-        char buf[512];
+static inline bool fg_wait_writable(fg_socket_t fd, int timeout_ms) {
+#ifndef _WIN32
+    if (fd < 0 || fd >= FD_SETSIZE) return false;
+#endif
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET(fd, &wfds);
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+#ifdef _WIN32
+    int ready = select(0, NULL, &wfds, NULL, &tv);
+#else
+    int ready = select(fd + 1, NULL, &wfds, NULL, &tv);
+#endif
+    return ready > 0;
+}
+
+static inline bool fg_send_all(fg_socket_t fd, const char* data, size_t len) {
+    size_t sent = 0;
+    int waits = 0;
+#ifdef MSG_NOSIGNAL
+    int flags = MSG_NOSIGNAL;
+#else
+    int flags = 0;
+#endif
+    while (sent < len) {
+        int n = (int)send(fd, data + sent, (int)(len - sent), flags);
+        if (n > 0) {
+            sent += (size_t)n;
+            waits = 0;
+        } else if (n < 0 && fg_sock_would_block() && waits < 5) {
+            if (!fg_wait_writable(fd, 10)) return false;
+            waits++;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline void fg_drop_client(FgClientSlot* slot) {
+    if (slot->fd != FG_INVALID_SOCK) {
+        fg_close_sock(slot->fd);
+        slot->fd = FG_INVALID_SOCK;
+    }
+    slot->rx_len = 0;
+}
+
+static inline bool fg_send_str(FgClientSlot* slot, const char* s) {
+    if (!s || slot->fd == FG_INVALID_SOCK) return false;
+    if (!fg_send_all(slot->fd, s, strlen(s))) {
+        fg_drop_client(slot);
+        return false;
+    }
+    return true;
+}
+
+static inline void fg_escape_json(const char* src, char* dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return;
+    size_t w = 0;
+    if (src) {
+        for (const unsigned char* p = (const unsigned char*)src; *p && w + 6 < dst_cap; ++p) {
+            if (*p == '"' || *p == '\\') { dst[w++] = '\\'; dst[w++] = (char)*p; }
+            else if (*p == '\n') { dst[w++] = '\\'; dst[w++] = 'n'; }
+            else if (*p == '\r') { dst[w++] = '\\'; dst[w++] = 'r'; }
+            else if (*p == '\t') { dst[w++] = '\\'; dst[w++] = 't'; }
+            else if (*p < 0x20) { /* skip control bytes */ }
+            else { dst[w++] = (char)*p; }
+        }
+    }
+    dst[w] = '\0';
+}
+
+/* Locate a key ONLY at depth 1 of the JSON object `obj_start` (avoids nested key hijacking). */
+static inline const char* fg_find_obj_field(const char* obj_start, const char* key) {
+    if (!obj_start || !key) return NULL;
+    const char* p = obj_start;
+    while (*p && *p != '{') ++p;
+    if (*p != '{') return NULL;
+    ++p;
+    int depth = 1;
+    size_t key_len = strlen(key);
+    while (*p && depth > 0) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') ++p;
+        if (*p == '}') break;
+        if (depth == 1 && *p == '"') {
+            const char* kstart = p + 1;
+            const char* kend = kstart;
+            while (*kend && *kend != '"') {
+                if (*kend == '\\' && kend[1]) kend += 2;
+                else ++kend;
+            }
+            if (*kend != '"') return NULL;
+            const char* after = kend + 1;
+            while (*after == ' ' || *after == '\t') ++after;
+            if (*after == ':') {
+                ++after;
+                while (*after == ' ' || *after == '\t') ++after;
+                if ((size_t)(kend - kstart) == key_len && memcmp(kstart, key, key_len) == 0) {
+                    return after;
+                }
+                p = after;
+                /* Skip this field's value at depth 1. */
+                int vdepth = 0;
+                bool in_str = false;
+                while (*p) {
+                    if (in_str) {
+                        if (*p == '\\' && p[1]) { p += 2; continue; }
+                        if (*p == '"') in_str = false;
+                        ++p;
+                        continue;
+                    }
+                    if (*p == '"') { in_str = true; ++p; continue; }
+                    if (*p == '{' || *p == '[') { vdepth++; ++p; continue; }
+                    if (*p == '}' || *p == ']') {
+                        if (vdepth == 0) break;
+                        vdepth--;
+                        ++p;
+                        continue;
+                    }
+                    if (*p == ',' && vdepth == 0) { ++p; break; }
+                    ++p;
+                }
+                continue;
+            }
+        }
+        if (*p == '{' || *p == '[') depth++;
+        else if (*p == '}' || *p == ']') depth--;
+        ++p;
+    }
+    return NULL;
+}
+
+static inline int fg_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static inline bool fg_parse_json_str_at(const char* p, char* out, size_t out_cap) {
+    if (!p || *p != '"' || !out || out_cap == 0) return false;
+    ++p;
+    size_t w = 0;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) {
+            ++p;
+            if (*p == 'n') { if (w + 1 >= out_cap) { out[0] = '\0'; return false; } out[w++] = '\n'; ++p; }
+            else if (*p == 'r') { if (w + 1 >= out_cap) { out[0] = '\0'; return false; } out[w++] = '\r'; ++p; }
+            else if (*p == 't') { if (w + 1 >= out_cap) { out[0] = '\0'; return false; } out[w++] = '\t'; ++p; }
+            else if (*p == 'b') { if (w + 1 >= out_cap) { out[0] = '\0'; return false; } out[w++] = '\b'; ++p; }
+            else if (*p == 'f') { if (w + 1 >= out_cap) { out[0] = '\0'; return false; } out[w++] = '\f'; ++p; }
+            else if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
+                int h0 = fg_hex_val(p[1]), h1 = fg_hex_val(p[2]), h2 = fg_hex_val(p[3]), h3 = fg_hex_val(p[4]);
+                if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) { out[0] = '\0'; return false; }
+                unsigned int cp = (unsigned int)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                p += 5;
+                if (cp < 0x80) {
+                    if (w + 1 >= out_cap) { out[0] = '\0'; return false; }
+                    out[w++] = (char)cp;
+                } else if (cp < 0x800) {
+                    if (w + 2 >= out_cap) { out[0] = '\0'; return false; }
+                    out[w++] = (char)(0xC0 | (cp >> 6));
+                    out[w++] = (char)(0x80 | (cp & 0x3F));
+                } else {
+                    if (w + 3 >= out_cap) { out[0] = '\0'; return false; }
+                    out[w++] = (char)(0xE0 | (cp >> 12));
+                    out[w++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    out[w++] = (char)(0x80 | (cp & 0x3F));
+                }
+            } else {
+                if (w + 1 >= out_cap) { out[0] = '\0'; return false; }
+                out[w++] = *p++;
+            }
+        } else {
+            if (w + 1 >= out_cap) { out[0] = '\0'; return false; }
+            out[w++] = *p++;
+        }
+    }
+    if (*p != '"') { out[0] = '\0'; return false; }
+    out[w] = '\0';
+    return true;
+}
+
+static inline bool fg_extract_obj_str(const char* obj, const char* key, char* out, size_t out_cap) {
+    return fg_parse_json_str_at(fg_find_obj_field(obj, key), out, out_cap);
+}
+
+static inline bool fg_extract_obj_raw(const char* obj, const char* key, char* out, size_t out_cap) {
+    const char* p = fg_find_obj_field(obj, key);
+    if (!p || !out || out_cap == 0) return false;
+    size_t w = 0;
+    int depth = 0;
+    bool in_str = false;
+    while (*p && w + 1 < out_cap) {
+        char c = *p;
+        if (in_str) {
+            out[w++] = c;
+            if (c == '\\' && p[1] && w + 1 < out_cap) { out[w++] = *++p; }
+            else if (c == '"') in_str = false;
+            ++p;
+            continue;
+        }
+        if (c == '"') { in_str = true; out[w++] = c; ++p; continue; }
+        if (c == '{' || c == '[') depth++;
+        else if (c == '}' || c == ']') {
+            if (depth == 0) break;
+            depth--;
+        } else if (c == ',' && depth == 0) {
+            break;
+        }
+        out[w++] = c;
+        ++p;
+    }
+    out[w] = '\0';
+    /* Reject truncated container values so we never emit broken JSON. */
+    if (in_str || depth != 0) { out[0] = '\0'; return false; }
+    return w > 0;
+}
+
+static inline uint64_t fg_extract_obj_u64(const char* obj, const char* key, uint64_t fallback) {
+    const char* p = fg_find_obj_field(obj, key);
+    if (!p || *p == '-') return fallback;
+    return (uint64_t)strtoull(p, NULL, 10);
+}
+
+static inline float fg_extract_obj_f32(const char* obj, const char* key, float fallback) {
+    const char* p = fg_find_obj_field(obj, key);
+    if (!p) return fallback;
+    return strtof(p, NULL);
+}
+
+static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
+    unsigned long long req_id = (unsigned long long)fg_extract_obj_u64(line, "id", 1);
+    const char* params = fg_find_obj_field(line, "params");
+    if (!params) params = "{}";
+    char method[64] = {0};
+    fg_extract_obj_str(line, "method", method, sizeof(method));
+
+    if (strcmp(method, "handshake") == 0) {
+        char esc_title[160];
+        fg_escape_json(g_fg.title, esc_title, sizeof(esc_title));
+        char buf[640];
         snprintf(buf, sizeof(buf),
-            "{\"id\":%llu,\"result\":{\"title\":\"%s\",\"capabilities\":{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"core_default\",\"renderer\":\"core_default\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"single_step\":true}}}\n",
-            req_id, g_fg.title);
-        fg_send_str(fd, buf);
-    } else if (strstr(line, "\"snapshot\"")) {
+            "{\"id\":%llu,\"result\":{\"title\":\"%s\",\"capabilities\":{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"core_default\",\"renderer\":\"%s\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"invoke\":true,\"single_step\":true}}}\n",
+            req_id, esc_title, g_fg.capture_cb ? "sdk" : "core_default");
+        return fg_send_str(slot, buf);
+    } else if (strcmp(method, "snapshot") == 0) {
+        char esc_scene[160];
+        fg_escape_json(g_fg.scene, esc_scene, sizeof(esc_scene));
         char head[512];
         snprintf(head, sizeof(head),
-            "{\"id\":%llu,\"result\":{\"scene\":\"%s\",\"clock\":{\"tick\":%llu,\"sim_time_secs\":%.3f,\"paused\":%s,\"time_scale\":1.0},\"perf\":{\"fps\":%.2f,\"frame_time_ms\":%.2f},\"entities\":[",
-            req_id, g_fg.scene, (unsigned long long)g_fg.tick, g_fg.sim_time,
-            g_fg.paused ? "true" : "false", g_fg.fps, g_fg.frame_time_ms);
-        fg_send_str(fd, head);
+            "{\"id\":%llu,\"result\":{\"scene\":\"%s\",\"clock\":{\"tick\":%llu,\"sim_time_secs\":%.3f,\"paused\":%s,\"time_scale\":%.3f},\"perf\":{\"fps\":%.2f,\"frame_time_ms\":%.2f},\"entities\":[",
+            req_id, esc_scene, (unsigned long long)g_fg.tick, fg_finite_d(g_fg.sim_time, 0.0),
+            g_fg.paused ? "true" : "false", fg_finite_f(g_fg.time_scale, 1.0f),
+            fg_finite_f(g_fg.fps, 60.0f), fg_finite_f(g_fg.frame_time_ms, 16.6f));
+        if (!fg_send_str(slot, head)) return false;
         for (size_t i = 0; i < g_fg.entity_count; ++i) {
             FgEntitySlot* e = &g_fg.entities[i];
-            char item[768];
+            char en[160], ek[160], item[2048];
+            fg_escape_json(e->name, en, sizeof(en));
+            fg_escape_json(e->kind, ek, sizeof(ek));
             snprintf(item, sizeof(item),
                 "%s{\"id\":%llu,\"name\":\"%s\",\"kind\":\"%s\",\"path\":\"/%s\",\"active\":true,\"in_frustum\":true,\"transform\":{\"position\":{\"x\":%.3f,\"y\":%.3f,\"z\":%.3f}},\"properties\":%s}",
-                i ? "," : "", (unsigned long long)e->id, e->name, e->kind, e->name, e->x, e->y, e->z, e->props_json);
-            fg_send_str(fd, item);
+                i ? "," : "", (unsigned long long)e->id, en, ek, en,
+                fg_finite_f(e->x, 0.0f), fg_finite_f(e->y, 0.0f), fg_finite_f(e->z, 0.0f), e->props_json);
+            if (!fg_send_str(slot, item)) return false;
         }
-        fg_send_str(fd, "],\"ui\":[");
+        if (!fg_send_str(slot, "],\"ui\":[")) return false;
         for (size_t i = 0; i < g_fg.ui_count; ++i) {
             FgUiSlot* u = &g_fg.ui[i];
-            char item[512];
+            char ur[80], un[200], uv[200], item[1024];
+            fg_escape_json(u->role, ur, sizeof(ur));
+            fg_escape_json(u->name, un, sizeof(un));
+            fg_escape_json(u->value, uv, sizeof(uv));
             snprintf(item, sizeof(item),
-                "%s{\"id\":%llu,\"role\":\"%s\",\"name\":\"%s\",\"value\":\"%s\",\"rect\":{\"x\":%.1f,\"y\":%.1f,\"width\":%.1f,\"height\":%.1f},\"states\":[%s%s],\"actions\":[\"click\",\"focus\"]}",
-                i ? "," : "", (unsigned long long)u->id, u->role, u->name, u->value,
-                u->rect.x, u->rect.y, u->rect.width, u->rect.height,
+                "%s{\"id\":%llu,\"role\":\"%s\",\"name\":\"%s\",\"value\":\"%s\",\"rect\":{\"x\":%.1f,\"y\":%.1f,\"width\":%.1f,\"height\":%.1f},\"states\":[%s%s],\"actions\":[\"click\",\"focus\",\"set_value\"]}",
+                i ? "," : "", (unsigned long long)u->id, ur, un, uv,
+                fg_finite_f(u->rect.x, 0.0f), fg_finite_f(u->rect.y, 0.0f),
+                fg_finite_f(u->rect.width, 0.0f), fg_finite_f(u->rect.height, 0.0f),
                 u->visible ? "\"visible\"" : "\"offscreen\"",
                 u->enabled ? ",\"enabled\"" : "");
-            fg_send_str(fd, item);
+            if (!fg_send_str(slot, item)) return false;
         }
-        fg_send_str(fd, "],\"logs\":[");
+        if (!fg_send_str(slot, "],\"logs\":[")) return false;
         for (size_t i = 0; i < g_fg.log_count; ++i) {
-            char item[320];
-            snprintf(item, sizeof(item), "%s{\"level\":\"%s\",\"message\":\"%s\"}",
-                i ? "," : "", g_fg.logs[i].level, g_fg.logs[i].message);
-            fg_send_str(fd, item);
+            char ll[40], lm[520], item[768];
+            fg_escape_json(g_fg.logs[i].level, ll, sizeof(ll));
+            fg_escape_json(g_fg.logs[i].message, lm, sizeof(lm));
+            snprintf(item, sizeof(item), "%s{\"level\":\"%s\",\"message\":\"%s\"}", i ? "," : "", ll, lm);
+            if (!fg_send_str(slot, item)) return false;
         }
+        if (!fg_send_str(slot, "]}}\n")) return false;
         g_fg.log_count = 0;
-        fg_send_str(fd, "]}}\n");
-    } else if (strstr(line, "\"clock_op\"")) {
-        if (strstr(line, "\"pause\"")) g_fg.paused = true;
-        else if (strstr(line, "\"resume\"")) g_fg.paused = false;
-        else if (strstr(line, "\"step\"")) { g_fg.pending_steps += 1; g_fg.tick += 1; }
-        char buf[256];
-        snprintf(buf, sizeof(buf),
-            "{\"id\":%llu,\"result\":{\"tick\":%llu,\"sim_time_secs\":%.3f,\"paused\":%s,\"time_scale\":1.0}}\n",
-            req_id, (unsigned long long)g_fg.tick, g_fg.sim_time, g_fg.paused ? "true" : "false");
-        fg_send_str(fd, buf);
-    } else {
-        if (strstr(line, "\"ui_action\"") && g_fg.ui_cb) {
-            const char* idp = strstr(line, "\"params\":{\"id\":");
-            uint64_t target_id = idp ? strtoull(idp + 15, NULL, 10) : 0;
-            g_fg.ui_cb(target_id, "click", "", g_fg.user_data);
+        return true;
+    } else if (strcmp(method, "get_props") == 0) {
+        uint64_t eid = fg_extract_obj_u64(params, "id", 0);
+        const char* props = "{}";
+        for (size_t i = 0; i < g_fg.entity_count; ++i) {
+            if (g_fg.entities[i].id == eid) { props = g_fg.entities[i].props_json; break; }
+        }
+        char buf[768];
+        snprintf(buf, sizeof(buf), "{\"id\":%llu,\"result\":%s}\n", req_id, props);
+        return fg_send_str(slot, buf);
+    } else if (strcmp(method, "set_prop") == 0) {
+        uint64_t eid = fg_extract_obj_u64(params, "id", 0);
+        char key[128] = {0};
+        char val_raw[512] = {0};
+        if (!fg_extract_obj_str(params, "key", key, sizeof(key)) ||
+            !fg_extract_obj_raw(params, "value", val_raw, sizeof(val_raw))) {
+            char err[192];
+            snprintf(err, sizeof(err), "{\"id\":%llu,\"error\":{\"code\":-32602,\"message\":\"invalid or truncated set_prop params\"}}\n", req_id);
+            return fg_send_str(slot, err);
+        }
+        if (g_fg.prop_cb) {
+            g_fg.prop_cb(eid, key, val_raw, g_fg.user_data);
         }
         char buf[128];
         snprintf(buf, sizeof(buf), "{\"id\":%llu,\"result\":{\"ok\":true}}\n", req_id);
-        fg_send_str(fd, buf);
+        return fg_send_str(slot, buf);
+    } else if (strcmp(method, "ui_action") == 0) {
+        uint64_t target_id = fg_extract_obj_u64(params, "id", 0);
+        char op_name[32] = "click";
+        char val_str[192] = "";
+        const char* op_obj = fg_find_obj_field(params, "op");
+        if (op_obj) {
+            fg_extract_obj_str(op_obj, "op", op_name, sizeof(op_name));
+            fg_extract_obj_str(op_obj, "value", val_str, sizeof(val_str));
+        }
+        if (strcmp(op_name, "set_value") == 0) {
+            for (size_t i = 0; i < g_fg.ui_count; ++i) {
+                if (g_fg.ui[i].id == target_id) {
+                    snprintf(g_fg.ui[i].value, sizeof(g_fg.ui[i].value), "%s", val_str);
+                    break;
+                }
+            }
+        }
+        if (g_fg.ui_cb) g_fg.ui_cb(target_id, op_name, val_str, g_fg.user_data);
+        char buf[128];
+        snprintf(buf, sizeof(buf), "{\"id\":%llu,\"result\":{\"ok\":true}}\n", req_id);
+        return fg_send_str(slot, buf);
+    } else if (strcmp(method, "clock_op") == 0) {
+        const char* op_obj = fg_find_obj_field(params, "op");
+        char op_name[32] = {0};
+        if (op_obj) fg_extract_obj_str(op_obj, "op", op_name, sizeof(op_name));
+        if (strcmp(op_name, "pause") == 0) g_fg.paused = true;
+        else if (strcmp(op_name, "resume") == 0) g_fg.paused = false;
+        else if (strcmp(op_name, "step") == 0) {
+            uint64_t raw_frames = fg_extract_obj_u64(op_obj, "frames", 1);
+            if (raw_frames == 0) raw_frames = 1;
+            uint32_t frames = raw_frames > UINT32_MAX ? UINT32_MAX : (uint32_t)raw_frames;
+            if (UINT32_MAX - g_fg.pending_steps < frames) g_fg.pending_steps = UINT32_MAX;
+            else g_fg.pending_steps += frames;
+            g_fg.tick += frames;
+        } else if (strcmp(op_name, "time_scale") == 0) {
+            float sc = fg_extract_obj_f32(op_obj, "scale", g_fg.time_scale);
+            if (isfinite(sc)) g_fg.time_scale = sc;
+        }
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+            "{\"id\":%llu,\"result\":{\"tick\":%llu,\"sim_time_secs\":%.3f,\"paused\":%s,\"time_scale\":%.3f}}\n",
+            req_id, (unsigned long long)g_fg.tick, fg_finite_d(g_fg.sim_time, 0.0),
+            g_fg.paused ? "true" : "false", fg_finite_f(g_fg.time_scale, 1.0f));
+        return fg_send_str(slot, buf);
+    } else if (strcmp(method, "invoke") == 0) {
+        char target[128] = {0}, imethod[128] = {0}, args_raw[1024] = "[]";
+        fg_extract_obj_str(params, "target", target, sizeof(target));
+        fg_extract_obj_str(params, "method", imethod, sizeof(imethod));
+        if (!fg_extract_obj_raw(params, "args", args_raw, sizeof(args_raw))) {
+            snprintf(args_raw, sizeof(args_raw), "[]");
+        }
+        if (g_fg.invoke_cb) {
+            char out_json[1024] = "{\"ok\":true}";
+            g_fg.invoke_cb(target, imethod, args_raw, out_json, sizeof(out_json), g_fg.ext_user_data);
+            char head[64];
+            snprintf(head, sizeof(head), "{\"id\":%llu,\"result\":", req_id);
+            return fg_send_str(slot, head) && fg_send_str(slot, out_json) && fg_send_str(slot, "}\n");
+        } else {
+            char et[260], em[260], head[640];
+            fg_escape_json(target, et, sizeof(et));
+            fg_escape_json(imethod, em, sizeof(em));
+            snprintf(head, sizeof(head), "{\"id\":%llu,\"result\":{\"invoked\":\"%s\",\"target\":\"%s\",\"args\":", req_id, em, et);
+            return fg_send_str(slot, head) && fg_send_str(slot, args_raw) && fg_send_str(slot, "}}\n");
+        }
+    } else if (strcmp(method, "raycast") == 0) {
+        char hits_json[2048] = "[]";
+        if (g_fg.raycast_cb) {
+            float x = fg_finite_f(fg_extract_obj_f32(params, "x", 0.0f), 0.0f);
+            float y = fg_finite_f(fg_extract_obj_f32(params, "y", 0.0f), 0.0f);
+            g_fg.raycast_cb(x, y, hits_json, sizeof(hits_json), g_fg.ext_user_data);
+        }
+        char head[64];
+        snprintf(head, sizeof(head), "{\"id\":%llu,\"result\":", req_id);
+        return fg_send_str(slot, head) && fg_send_str(slot, hits_json) && fg_send_str(slot, "}\n");
+    } else if (strcmp(method, "capture_frame") == 0) {
+        char payload_json[1024] = {0};
+        if (g_fg.capture_cb && g_fg.capture_cb(payload_json, sizeof(payload_json), g_fg.ext_user_data)) {
+            char head[64];
+            snprintf(head, sizeof(head), "{\"id\":%llu,\"result\":", req_id);
+            return fg_send_str(slot, head) && fg_send_str(slot, payload_json) && fg_send_str(slot, "}\n");
+        } else {
+            char buf[192];
+            snprintf(buf, sizeof(buf), "{\"id\":%llu,\"error\":{\"code\":-32000,\"message\":\"capture_frame unsupported\"}}\n", req_id);
+            return fg_send_str(slot, buf);
+        }
+    } else {
+        char buf[192];
+        snprintf(buf, sizeof(buf), "{\"id\":%llu,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\n", req_id);
+        return fg_send_str(slot, buf);
     }
 }
 
-static inline void fg_poll(void) {
-    if (g_fg.listen_fd == FG_INVALID_SOCK) return;
-    if (g_fg.client_fd == FG_INVALID_SOCK) {
+FG_API void fg_poll(void) {
+    if (!g_fg.initialized || g_fg.listen_fd == FG_INVALID_SOCK) return;
+    /* Accept pending clients into free slots (allows targets() probes alongside live sessions). */
+    for (;;) {
+        size_t free_idx = FG_MAX_CLIENTS;
+        for (size_t i = 0; i < FG_MAX_CLIENTS; ++i) {
+            if (g_fg.clients[i].fd == FG_INVALID_SOCK) { free_idx = i; break; }
+        }
+        if (free_idx == FG_MAX_CLIENTS) break;
         fg_socket_t c = accept(g_fg.listen_fd, NULL, NULL);
-        if (c != FG_INVALID_SOCK) {
-            fg_set_nonblocking(c);
-            g_fg.client_fd = c;
-        }
+        if (c == FG_INVALID_SOCK) break;
+        fg_set_nonblocking(c);
+        g_fg.clients[free_idx].fd = c;
+        g_fg.clients[free_idx].rx_len = 0;
     }
-    if (g_fg.client_fd == FG_INVALID_SOCK) return;
-    char buf[4096];
-    int n = (int)recv(g_fg.client_fd, buf, sizeof(buf) - 1, 0);
-    if (n > 0) {
-        buf[n] = '\0';
-        char* save = NULL;
-        for (char* line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-            fg_handle_rpc_line(g_fg.client_fd, line);
+
+    for (size_t i = 0; i < FG_MAX_CLIENTS; ++i) {
+        FgClientSlot* slot = &g_fg.clients[i];
+        if (slot->fd == FG_INVALID_SOCK) continue;
+        for (;;) {
+            size_t avail = (FG_RX_BUF_CAP - 1) - slot->rx_len;
+            if (avail == 0) {
+                fg_drop_client(slot);
+                break;
+            }
+            int n = (int)recv(slot->fd, slot->rx_buf + slot->rx_len, (int)avail, 0);
+            if (n > 0) {
+                slot->rx_len += (size_t)n;
+                slot->rx_buf[slot->rx_len] = '\0';
+                char* start = slot->rx_buf;
+                char* nl = NULL;
+                bool ok = true;
+                while ((nl = strchr(start, '\n')) != NULL) {
+                    *nl = '\0';
+                    if (nl > start && *(nl - 1) == '\r') *(nl - 1) = '\0';
+                    if (*start != '\0') {
+                        if (!fg_handle_rpc_line(slot, start)) { ok = false; break; }
+                    }
+                    start = nl + 1;
+                }
+                if (!ok || slot->fd == FG_INVALID_SOCK) break;
+                size_t remaining = (size_t)(slot->rx_buf + slot->rx_len - start);
+                if (remaining > 0 && start != slot->rx_buf) {
+                    memmove(slot->rx_buf, start, remaining);
+                }
+                slot->rx_len = remaining;
+                slot->rx_buf[slot->rx_len] = '\0';
+            } else if (n == 0) {
+                fg_drop_client(slot);
+                break;
+            } else {
+                if (!fg_sock_would_block()) {
+                    fg_drop_client(slot);
+                }
+                break;
+            }
         }
-    } else if (n == 0) {
-        fg_close_sock(g_fg.client_fd);
-        g_fg.client_fd = FG_INVALID_SOCK;
     }
 }
 

@@ -3,8 +3,8 @@
 use crate::providers::CoreProviders;
 use farsite_game_adapter::{AdapterDispatch, EngineAdapter};
 use farsite_game_proto::{
-    GameDiagnostic, LogEntry, LogLevel, TargetInfo, TraceBundle, TraceStep, WorldDiff,
-    WorldSnapshot,
+    ClockState, FilmstripReport, GameDiagnostic, InputEvent, LogEntry, LogLevel, TargetInfo,
+    TraceBundle, TraceStep, WorldDiff, WorldSnapshot,
 };
 
 pub struct GameSession {
@@ -12,24 +12,48 @@ pub struct GameSession {
     pub target: Option<TargetInfo>,
     pub snapshot: WorldSnapshot,
     pub last_diff: Option<WorldDiff>,
+    pub last_input_diff: Option<WorldDiff>,
     pub last_log_seq: u64,
     pub had_input: bool,
     pub active_trace: Option<TraceBundle>,
+    pub recorded_inputs: Option<Vec<(u64, InputEvent)>>,
+    pub last_activity: tokio::time::Instant,
+    created_at: tokio::time::Instant,
+    wall_tick: u64,
     a11y_warned: bool,
 }
 
 impl GameSession {
     pub fn new(adapter: Box<dyn EngineAdapter>) -> Self {
+        let now = tokio::time::Instant::now();
         Self {
             adapter,
             target: None,
             snapshot: WorldSnapshot::empty("unattached", 0, 0),
             last_diff: None,
+            last_input_diff: None,
             last_log_seq: 0,
             had_input: false,
             active_trace: None,
+            recorded_inputs: None,
+            last_activity: now,
+            created_at: now,
+            wall_tick: 0,
             a11y_warned: false,
         }
+    }
+
+    pub fn wall_clock_state(&self) -> ClockState {
+        ClockState {
+            tick: self.wall_tick,
+            sim_time_secs: self.created_at.elapsed().as_secs_f64(),
+            paused: false,
+            time_scale: 1.0,
+        }
+    }
+
+    pub fn touch(&mut self) {
+        self.last_activity = tokio::time::Instant::now();
     }
 
     pub fn record_trace_step(
@@ -38,6 +62,7 @@ impl GameSession {
         passed: bool,
         summary: String,
         diff: Option<WorldDiff>,
+        filmstrip: Option<FilmstripReport>,
         errors: Vec<String>,
     ) {
         if let Some(ref mut trace) = self.active_trace {
@@ -50,6 +75,7 @@ impl GameSession {
                 passed,
                 summary,
                 diff,
+                filmstrip,
                 errors,
             });
         }
@@ -68,8 +94,13 @@ impl GameSession {
             self.snapshot.scene = scene;
             self.snapshot.scene_epoch = epoch;
         }
-        if let AdapterDispatch::Handled(clock) = self.adapter.clock_state().await? {
-            self.snapshot.clock = clock;
+        match self.adapter.clock_state().await? {
+            AdapterDispatch::Handled(clock) => self.snapshot.clock = clock,
+            AdapterDispatch::UseCoreDefault => {
+                self.wall_tick += 1;
+                self.snapshot.clock = self.wall_clock_state();
+            }
+            AdapterDispatch::Unsupported(_) => {}
         }
         if let AdapterDispatch::Handled(camera) = self.adapter.camera().await? {
             if let Some(ref cam) = camera {
@@ -108,14 +139,44 @@ impl GameSession {
             }
             AdapterDispatch::Unsupported(_) => self.snapshot.ui.clear(),
         }
-        if let AdapterDispatch::Handled(logs) = self.adapter.drain_logs(self.last_log_seq).await? {
-            if let Some(max_seq) = logs.iter().map(|l| l.seq).max() {
-                self.last_log_seq = self.last_log_seq.max(max_seq);
+        match self.adapter.drain_logs(self.last_log_seq).await? {
+            AdapterDispatch::Handled(logs) => {
+                if let Some(max_seq) = logs.iter().map(|l| l.seq).max() {
+                    self.last_log_seq = self.last_log_seq.max(max_seq);
+                }
+                self.snapshot.telemetry.logs.extend(logs);
+                if self.snapshot.telemetry.logs.len() > 2000 {
+                    let drop_n = self.snapshot.telemetry.logs.len() - 2000;
+                    self.snapshot.telemetry.logs.drain(..drop_n);
+                }
             }
-            self.snapshot.telemetry.logs.extend(logs);
+            AdapterDispatch::UseCoreDefault => {
+                if let (Some(telemetry), Some(pid)) = (&providers.telemetry, self.target_pid()) {
+                    let logs = telemetry.drain_process_logs(pid, self.last_log_seq);
+                    if let Some(max_seq) = logs.iter().map(|l| l.seq).max() {
+                        self.last_log_seq = self.last_log_seq.max(max_seq);
+                    }
+                    self.snapshot.telemetry.logs.extend(logs);
+                    if self.snapshot.telemetry.logs.len() > 2000 {
+                        let drop_n = self.snapshot.telemetry.logs.len() - 2000;
+                        self.snapshot.telemetry.logs.drain(..drop_n);
+                    }
+                }
+            }
+            AdapterDispatch::Unsupported(_) => {}
         }
-        if let AdapterDispatch::Handled(perf) = self.adapter.perf_metrics().await? {
-            self.snapshot.telemetry.perf = perf;
+        match self.adapter.perf_metrics().await? {
+            AdapterDispatch::Handled(perf) => {
+                self.snapshot.telemetry.perf = perf;
+            }
+            AdapterDispatch::UseCoreDefault => {
+                if let (Some(telemetry), Some(pid)) = (&providers.telemetry, self.target_pid())
+                    && let Ok(perf) = telemetry.sample_process_metrics(pid)
+                {
+                    self.snapshot.telemetry.perf = perf;
+                }
+            }
+            AdapterDispatch::Unsupported(_) => {}
         }
         Ok(())
     }

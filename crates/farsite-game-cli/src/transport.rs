@@ -90,9 +90,14 @@ impl GameSocketTransport {
             .map_err(|e| CliError::Transport(format!("flush request: {e}")))?;
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        reader
+        let n = reader
             .read_line(&mut line)
             .map_err(|e| CliError::Transport(format!("read response: {e}")))?;
+        if n == 0 {
+            return Err(CliError::Transport(
+                "daemon closed connection before sending a response".into(),
+            ));
+        }
         serde_json::from_str(&line)
             .map_err(|e| CliError::Transport(format!("parse response: {e}")))
     }

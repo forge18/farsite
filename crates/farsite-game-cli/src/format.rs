@@ -35,9 +35,27 @@ pub fn format_response(resp: &GameIpcResponse, as_json: bool, fields: &[String])
         GameIpcResponse::Map(map) => format_map_compact(map),
         GameIpcResponse::Zoom(view) => format_zoom_compact(view),
         GameIpcResponse::Diff {
-            diff, diagnostic, ..
+            diff,
+            filmstrip,
+            diagnostic,
         } => {
             let mut out = format_diff_compact(diff);
+            if let Some(fs) = filmstrip {
+                out.push_str(&format!(
+                    "filmstrip: {} frames ({}ms, gpu={}) intervals={} keyframes={}\n",
+                    fs.frames_analyzed,
+                    fs.duration_ms,
+                    fs.used_gpu_compute,
+                    fs.intervals.len(),
+                    fs.keyframes.len()
+                ));
+                for iv in &fs.intervals {
+                    out.push_str(&format!(
+                        "  [{:?}] {}..{}ms peak={:.1}%\n",
+                        iv.kind, iv.start_ms, iv.end_ms, iv.peak_changed_pct
+                    ));
+                }
+            }
             if let Some(d) = diagnostic {
                 out.push_str(&format!("diagnostic [{:?}]: {}\n", d.code, d.message));
             }

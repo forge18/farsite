@@ -15,8 +15,25 @@ pub fn audit_ui(snap: &WorldSnapshot) -> UiAuditReport {
     let visible: Vec<_> = snap
         .ui
         .iter()
-        .filter(|n| n.states.is_empty() || n.states.contains(&UiState::Visible))
+        .filter(|n| {
+            n.states.is_empty()
+                || n.states.contains(&UiState::Visible)
+                || n.states.contains(&UiState::Offscreen)
+                || n.states.contains(&UiState::Enabled)
+        })
         .collect();
+    let parent_map: std::collections::HashMap<u64, Option<u64>> =
+        snap.ui.iter().map(|n| (n.id, n.parent_id)).collect();
+    let is_ancestor = |anc: u64, mut cur: Option<u64>| -> bool {
+        for _ in 0..64 {
+            match cur {
+                Some(p) if p == anc => return true,
+                Some(p) => cur = parent_map.get(&p).copied().flatten(),
+                None => return false,
+            }
+        }
+        false
+    };
 
     for node in &visible {
         let target = snap.entity_ref(node.id);
@@ -72,7 +89,10 @@ pub fn audit_ui(snap: &WorldSnapshot) -> UiAuditReport {
             continue;
         };
         for b in &visible[(i + 1)..] {
-            if a.parent_id != b.parent_id || !is_interactive_ui(b) {
+            if !is_interactive_ui(b)
+                || is_ancestor(a.id, b.parent_id)
+                || is_ancestor(b.id, a.parent_id)
+            {
                 continue;
             }
             let Some(rb) = b.rect else { continue };

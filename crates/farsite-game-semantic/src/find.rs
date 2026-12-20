@@ -70,6 +70,11 @@ pub fn find_targets(
             {
                 continue;
             }
+            if let Some(near_ref) = query.near
+                && entity.id == near_ref.entity_id
+            {
+                continue;
+            }
             let dist = if let Some(origin) = near_pos {
                 let d = origin.distance_to(entity.transform.position);
                 if query.within.is_some_and(|max_d| d > max_d) {
@@ -77,7 +82,13 @@ pub fn find_targets(
                 }
                 Some(d)
             } else {
-                entity.distance_to_camera
+                let d = entity.distance_to_camera;
+                if let Some(max_d) = query.within
+                    && d.is_none_or(|dist_cam| dist_cam > max_d)
+                {
+                    continue;
+                }
+                d
             };
             let score = score_text(&q_lower, &entity.name, &entity.kind, None, &entity.tags);
             if !q_lower.is_empty() && score <= 0 {

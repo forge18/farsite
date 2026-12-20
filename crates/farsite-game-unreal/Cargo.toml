@@ -16,7 +16,10 @@ live-unreal = []
 farsite-core = { workspace = true, features = ["image-ops"] }
 farsite-game-adapter.workspace = true
 farsite-game-proto.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2 = "0.6"
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true

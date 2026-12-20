@@ -99,8 +99,15 @@ async fn start_mock_godot_peer(
                     if six_field_tree { tree.push(GodotVariant::Int(3)); }
                     let _ = write_debugger_message(&mut stream, envelope, "scene:scene_tree", tree).await;
                 }
-                "scene:inspect_object" => {
-                    let id = msg.data.first().and_then(GodotVariant::as_i64).unwrap_or(101);
+                "scene:inspect_object" | "scene:inspect_objects" => {
+                    let id = msg
+                        .data
+                        .first()
+                        .and_then(|v| {
+                            v.as_i64()
+                                .or_else(|| v.as_array().and_then(|a| a.first()).and_then(GodotVariant::as_i64))
+                        })
+                        .unwrap_or(101);
                     let props = props_bg.lock().unwrap().clone();
                     let items: Vec<GodotVariant> = props
                         .into_iter()
@@ -109,11 +116,11 @@ async fn start_mock_godot_peer(
                     let _ = write_debugger_message(
                         &mut stream,
                         envelope,
-                        "scene:inspect_object",
+                        &msg.name,
                         vec![GodotVariant::Int(id), GodotVariant::String("Node".into()), GodotVariant::Array(items)],
                     ).await;
                 }
-                "scene:live_set_node_property" => {
+                "scene:set_object_property" | "scene:live_set_node_property" => {
                     if let (Some(k), Some(v)) = (msg.data.get(1).and_then(GodotVariant::as_str), msg.data.get(2)) {
                         props_bg.lock().unwrap().insert(k.to_string(), v.clone());
                     }
@@ -178,6 +185,7 @@ async fn godot_4_0_legacy_protocol_supports_scene_tree_control_ui_set_clock_and_
         assert_eq!(run_cmd(&tx, &["inspect", "@s1:t1:e101"]).0, 0);
         assert_eq!(run_cmd(&tx, &["set", "@s1:t1:e101", "hp=55"]).0, 0);
         assert_eq!(run_cmd(&tx, &["ui", "set", "@s1:t1:e102", "Alice"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["clock", "pause"]).0, 0);
         assert_eq!(run_cmd(&tx, &["clock", "step", "1"]).0, 0);
         assert_eq!(run_cmd(&tx, &["debug-draw", "wireframe"]).0, 0);
         let (c, diag_out) = run_cmd(&tx, &["--json", "diag"]);
@@ -200,6 +208,7 @@ async fn godot_4_5_threaded_protocol_supports_six_field_tree_raycast_and_core_fa
         accessibility: Some(Arc::new(FakeAccessKit)),
         os_input: None,
         compositor: Some(Arc::new(FakeComp)),
+        telemetry: None,
     };
     let state = Arc::new(GameDaemonState::new(
         providers,
@@ -210,12 +219,13 @@ async fn godot_4_5_threaded_protocol_supports_six_field_tree_raycast_and_core_fa
 
     tokio::task::spawn_blocking(move || {
         let tx = GameSocketTransport::new(&sock_c, false);
-        let (c, out) = run_cmd(&tx, &["--engine", "godot", "attach", &peer]);
+        let peer_with_pid = format!("{peer}?pid=1");
+        let (c, out) = run_cmd(&tx, &["--engine", "godot", "attach", &peer_with_pid]);
         assert_eq!(c, 0);
         assert!(out.contains("scene: Dungeon"));
-        let (c, probe_out) = run_cmd(&tx, &["--json", "probe", "--at", "64,48"]);
+        let (c, probe_out) = run_cmd(&tx, &["--json", "probe", "--at", "64,30"]);
         assert_eq!(c, 0);
-        assert!(probe_out.contains("Hero"));
+        assert!(probe_out.contains("Start Game"));
         let (c, find_out) = run_cmd(&tx, &["--json", "find", "Hero", "--world"]);
         assert_eq!(c, 0);
         assert!(find_out.contains("CharacterBody3D"));

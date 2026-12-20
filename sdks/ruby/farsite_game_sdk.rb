@@ -7,8 +7,10 @@ require "socket"
 
 module FarsiteGame
   class Sdk
+    MAX_LINE_BYTES = 4 * 1024 * 1024
+
     attr_reader :port
-    attr_accessor :on_ui_action, :on_set_prop
+    attr_accessor :on_ui_action, :on_set_prop, :on_invoke, :on_raycast, :on_capture_frame
 
     def initialize(title: "RubyGame", port: 9911)
       @mutex = Mutex.new
@@ -24,6 +26,7 @@ module FarsiteGame
       @entities = []
       @ui = []
       @logs = []
+      @clients = []
       @running = true
       @server = TCPServer.new("127.0.0.1", port)
       @port = @server.addr[1]
@@ -57,6 +60,7 @@ module FarsiteGame
     end
 
     def register_entity(id:, name:, kind:, x:, y:, z: 0.0, properties: {})
+      stringified = properties.is_a?(Hash) ? properties.transform_keys(&:to_s) : {}
       @mutex.synchronize do
         @entities << {
           id: id,
@@ -66,7 +70,7 @@ module FarsiteGame
           active: true,
           in_frustum: true,
           transform: { position: { x: x, y: y, z: z } },
-          properties: properties
+          properties: stringified
         }
       end
     end
@@ -101,6 +105,8 @@ module FarsiteGame
     def close
       @running = false
       @server.close unless @server.closed?
+      active = @mutex.synchronize { c = @clients.dup; @clients.clear; c }
+      active.each { |s| s.close unless s.closed? }
     end
 
     private
@@ -117,26 +123,85 @@ module FarsiteGame
     end
 
     def serve_client(sock)
-      while @running && (line = sock.gets)
+      @mutex.synchronize { @clients << sock }
+      while @running && (line = sock.gets("\n", MAX_LINE_BYTES + 1))
+        break if line.bytesize > MAX_LINE_BYTES && !line.end_with?("\n")
         next if line.strip.empty?
-        req = JSON.parse(line)
-        resp = dispatch(req)
-        sock.write("#{JSON.generate(resp)}\n")
+        drain_logs = 0
+        encoded = begin
+          req = JSON.parse(line)
+          if req.is_a?(Hash)
+            encoded_reply, drain_logs = dispatch_json(req)
+            encoded_reply
+          else
+            JSON.generate({ id: 0, error: { code: -32600, message: "expected json object" } })
+          end
+        rescue StandardError => e
+          JSON.generate({ id: 0, error: { code: -32700, message: e.message } })
+        end
+        sock.write("#{encoded}\n")
         sock.flush
+        if drain_logs > 0
+          @mutex.synchronize { @logs.shift([drain_logs, @logs.length].min) }
+        end
       end
-    rescue IOError, JSON::ParserError
+    rescue SystemCallError, IOError
       nil
     ensure
+      @mutex.synchronize { @clients.delete(sock) }
       sock.close unless sock.closed?
     end
 
-    def dispatch(req)
+    def dispatch_json(req)
       req_id = req["id"] || 0
       method = req["method"].to_s
-      params = req["params"] || {}
+      params = req["params"].is_a?(Hash) ? req["params"] : {}
+
+      case method
+      when "ui_action"
+        uid = params["id"].to_i
+        op = params["op"].is_a?(Hash) ? params["op"] : {}
+        cb = @mutex.synchronize do
+          if op["op"] == "set_value" && op.key?("value")
+            node = @ui.find { |u| u[:id] == uid }
+            node[:value] = op["value"].to_s if node
+          end
+          @on_ui_action
+        end
+        cb&.call(uid, op)
+        return [JSON.generate({ id: req_id, result: { ok: true } }), 0]
+      when "set_prop"
+        eid = params["id"].to_i
+        key = params["key"].to_s
+        cb = @mutex.synchronize do
+          ent = @entities.find { |e| e[:id] == eid }
+          ent[:properties][key] = params["value"] if ent && ent[:properties].is_a?(Hash)
+          @on_set_prop
+        end
+        cb&.call(eid, key, params["value"])
+        return [JSON.generate({ id: req_id, result: { ok: true } }), 0]
+      when "invoke"
+        tgt = params["target"].to_s
+        mth = params["method"].to_s
+        args = params["args"].is_a?(Array) ? params["args"] : []
+        cb = @mutex.synchronize { @on_invoke }
+        res = cb ? cb.call(tgt, mth, args) : { invoked: mth, target: tgt, args: args }
+        return [JSON.generate({ id: req_id, result: res }), 0]
+      when "raycast"
+        cb = @mutex.synchronize { @on_raycast }
+        hits = cb ? cb.call(params["x"].to_f, params["y"].to_f) : []
+        return [JSON.generate({ id: req_id, result: hits }), 0]
+      when "capture_frame"
+        cb = @mutex.synchronize { @on_capture_frame }
+        payload = cb&.call
+        return [JSON.generate(
+          payload ? { id: req_id, result: payload } : { id: req_id, error: { code: -32000, message: "capture_frame unsupported" } }
+        ), 0]
+      end
 
       @mutex.synchronize do
-        case method
+        drain_logs = 0
+        resp = case method
         when "handshake"
           {
             id: req_id,
@@ -145,50 +210,51 @@ module FarsiteGame
               pid: Process.pid,
               capabilities: {
                 lifecycle: "sdk", scene: "sdk", ui: "sdk",
-                input: "core_default", renderer: "core_default",
+                input: "core_default", renderer: @on_capture_frame ? "sdk" : "core_default",
                 clock: "sdk", telemetry: "sdk", invoke: true, single_step: true
               }
             }
           }
         when "snapshot"
-          drained = @logs.dup
-          @logs.clear
+          drain_logs = @logs.length
           {
             id: req_id,
             result: {
               scene: @scene,
               clock: { tick: @tick, sim_time_secs: @sim_time_secs, paused: @paused, time_scale: @time_scale },
               perf: { fps: @fps, frame_time_ms: @frame_time_ms },
-              entities: @entities.dup,
-              ui: @ui.dup,
-              logs: drained
+              entities: @entities,
+              ui: @ui,
+              logs: @logs.dup
             }
           }
         when "clock_op"
-          op = params["op"] || {}
+          op = params["op"].is_a?(Hash) ? params["op"] : {}
           case op["op"]
           when "pause" then @paused = true
           when "resume" then @paused = false
           when "step"
-            frames = (op["frames"] || 1).to_i
+            frames = [1, (op["frames"] || 1).to_i].max
             @pending_steps += frames
             @tick += frames
           when "time_scale"
-            @time_scale = op["scale"].to_f if op["scale"]
+            if op["scale"]
+              sc = op["scale"].to_f
+              @time_scale = sc if sc.finite?
+            end
           end
           {
             id: req_id,
             result: { tick: @tick, sim_time_secs: @sim_time_secs, paused: @paused, time_scale: @time_scale }
           }
-        when "ui_action"
-          @on_ui_action&.call(params["id"].to_i, params["op"] || {})
-          { id: req_id, result: { ok: true } }
-        when "set_prop"
-          @on_set_prop&.call(params["id"].to_i, params["key"].to_s, params["value"])
-          { id: req_id, result: { ok: true } }
+        when "get_props"
+          eid = params["id"].to_i
+          ent = @entities.find { |e| e[:id] == eid }
+          { id: req_id, result: ent ? (ent[:properties] || {}) : {} }
         else
-          { id: req_id, result: { ok: true } }
+          { id: req_id, error: { code: -32601, message: "method not found" } }
         end
+        [JSON.generate(resp), drain_logs]
       end
     end
   end

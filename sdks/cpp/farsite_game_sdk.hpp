@@ -10,6 +10,7 @@
 #include "../c/farsite_game_sdk.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -33,15 +34,28 @@ class Sdk {
 public:
     using UiActionHandler = std::function<void(uint64_t ui_id, std::string_view op, std::string_view value)>;
     using SetPropHandler = std::function<void(uint64_t entity_id, std::string_view key, std::string_view value_json)>;
+    using InvokeHandler = std::function<std::string(std::string_view target, std::string_view method, std::string_view args_json)>;
+    using RaycastHandler = std::function<std::string(float x, float y)>;
+    using CaptureFrameHandler = std::function<std::string()>;
 
-    explicit Sdk(uint16_t port = 9911, std::string title = "CustomGame")
-        : active_(fg_init(port, title.c_str())) {
-        fg_set_callbacks(&Sdk::ui_trampoline, &Sdk::prop_trampoline, this);
+    explicit Sdk(uint16_t port = 9911, std::string_view title = "CustomGame") {
+#ifdef FARSITE_GAME_DEV
+        std::string t(title);
+        active_ = fg_init(port, t.c_str());
+        if (active_) {
+            fg_set_callbacks(&Sdk::ui_trampoline, &Sdk::prop_trampoline, this);
+        }
+#else
+        (void)port;
+        (void)title;
+        active_ = true;
+#endif
     }
 
     ~Sdk() {
         if (active_) {
             fg_set_callbacks(nullptr, nullptr, nullptr);
+            fg_set_ext_callbacks(nullptr, nullptr, nullptr, nullptr);
             fg_shutdown();
         }
     }
@@ -52,8 +66,12 @@ public:
     bool is_active() const noexcept { return active_; }
 
     void set_scene(std::string_view scene) {
+#ifdef FARSITE_GAME_DEV
         std::string s(scene);
         fg_set_scene(s.c_str());
+#else
+        (void)scene;
+#endif
     }
 
     void begin_frame(uint64_t tick, double sim_time_secs) {
@@ -67,10 +85,14 @@ public:
         Vec3 pos,
         std::string_view props_json = "{}"
     ) {
+#ifdef FARSITE_GAME_DEV
         std::string n(name);
         std::string k(kind);
         std::string p(props_json);
         fg_register_entity(id, n.c_str(), k.c_str(), pos.x, pos.y, pos.z, p.c_str());
+#else
+        (void)id; (void)name; (void)kind; (void)pos; (void)props_json;
+#endif
     }
 
     void register_ui(
@@ -82,16 +104,24 @@ public:
         bool visible = true,
         bool enabled = true
     ) {
+#ifdef FARSITE_GAME_DEV
         std::string r(role);
         std::string n(name);
         std::string v(value);
         fg_register_ui(id, r.c_str(), n.c_str(), v.c_str(), FgRect{rect.x, rect.y, rect.width, rect.height}, visible, enabled);
+#else
+        (void)id; (void)role; (void)name; (void)rect; (void)value; (void)visible; (void)enabled;
+#endif
     }
 
     void log(std::string_view level, std::string_view message) {
+#ifdef FARSITE_GAME_DEV
         std::string l(level);
         std::string m(message);
         fg_log(l.c_str(), m.c_str());
+#else
+        (void)level; (void)message;
+#endif
     }
 
     void set_perf(float fps, float frame_time_ms) { fg_set_perf(fps, frame_time_ms); }
@@ -99,28 +129,112 @@ public:
     void on_ui_action(UiActionHandler handler) { ui_handler_ = std::move(handler); }
     void on_set_prop(SetPropHandler handler) { prop_handler_ = std::move(handler); }
 
+    void on_invoke(InvokeHandler handler) {
+        invoke_handler_ = std::move(handler);
+        sync_ext_callbacks();
+    }
+
+    void on_raycast(RaycastHandler handler) {
+        raycast_handler_ = std::move(handler);
+        sync_ext_callbacks();
+    }
+
+    void on_capture_frame(CaptureFrameHandler handler) {
+        capture_handler_ = std::move(handler);
+        sync_ext_callbacks();
+    }
+
     void poll() { fg_poll(); }
     bool is_paused() const noexcept { return fg_is_paused(); }
     bool consume_step() noexcept { return fg_consume_step(); }
+    float time_scale() const noexcept { return fg_time_scale(); }
 
 private:
-    static void ui_trampoline(uint64_t ui_id, const char* op, const char* val, void* ud) {
-        auto* self = static_cast<Sdk*>(ud);
-        if (self && self->ui_handler_) {
-            self->ui_handler_(ui_id, op ? op : "", val ? val : "");
+    void sync_ext_callbacks() {
+        if (!active_) return;
+        fg_set_ext_callbacks(
+            invoke_handler_ ? &Sdk::invoke_trampoline : nullptr,
+            raycast_handler_ ? &Sdk::raycast_trampoline : nullptr,
+            capture_handler_ ? &Sdk::capture_trampoline : nullptr,
+            this
+        );
+    }
+
+    static void ui_trampoline(uint64_t ui_id, const char* op, const char* val, void* ud) noexcept {
+        try {
+            auto* self = static_cast<Sdk*>(ud);
+            if (self && self->ui_handler_) {
+                self->ui_handler_(ui_id, op ? op : "", val ? val : "");
+            }
+        } catch (...) {
         }
     }
 
-    static void prop_trampoline(uint64_t id, const char* key, const char* val_json, void* ud) {
-        auto* self = static_cast<Sdk*>(ud);
-        if (self && self->prop_handler_) {
-            self->prop_handler_(id, key ? key : "", val_json ? val_json : "");
+    static void prop_trampoline(uint64_t id, const char* key, const char* val_json, void* ud) noexcept {
+        try {
+            auto* self = static_cast<Sdk*>(ud);
+            if (self && self->prop_handler_) {
+                self->prop_handler_(id, key ? key : "", val_json ? val_json : "");
+            }
+        } catch (...) {
         }
+    }
+
+    static void invoke_trampoline(const char* target, const char* method, const char* args_json, char* out, size_t cap, void* ud) noexcept {
+        try {
+            auto* self = static_cast<Sdk*>(ud);
+            if (self && self->invoke_handler_) {
+                std::string res = self->invoke_handler_(target ? target : "", method ? method : "", args_json ? args_json : "[]");
+                if (res.empty()) {
+                    std::snprintf(out, cap, "null");
+                } else if (res.size() < cap) {
+                    std::snprintf(out, cap, "%s", res.c_str());
+                } else {
+                    std::snprintf(out, cap, "{\"error\":\"response too large\"}");
+                }
+            }
+        } catch (...) {
+            std::snprintf(out, cap, "{\"error\":\"invoke callback threw exception\"}");
+        }
+    }
+
+    static void raycast_trampoline(float x, float y, char* out, size_t cap, void* ud) noexcept {
+        try {
+            auto* self = static_cast<Sdk*>(ud);
+            if (self && self->raycast_handler_) {
+                std::string res = self->raycast_handler_(x, y);
+                if (!res.empty() && res.size() < cap) {
+                    std::snprintf(out, cap, "%s", res.c_str());
+                } else {
+                    std::snprintf(out, cap, "[]");
+                }
+            }
+        } catch (...) {
+            std::snprintf(out, cap, "[]");
+        }
+    }
+
+    static bool capture_trampoline(char* out, size_t cap, void* ud) noexcept {
+        try {
+            auto* self = static_cast<Sdk*>(ud);
+            if (self && self->capture_handler_) {
+                std::string res = self->capture_handler_();
+                if (!res.empty() && res.size() < cap) {
+                    std::snprintf(out, cap, "%s", res.c_str());
+                    return true;
+                }
+            }
+        } catch (...) {
+        }
+        return false;
     }
 
     bool active_ = false;
     UiActionHandler ui_handler_;
     SetPropHandler prop_handler_;
+    InvokeHandler invoke_handler_;
+    RaycastHandler raycast_handler_;
+    CaptureFrameHandler capture_handler_;
 };
 
 } // namespace farsite::game

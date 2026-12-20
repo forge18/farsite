@@ -12,8 +12,17 @@ pub fn diff_snapshots(before: &WorldSnapshot, after: &WorldSnapshot, move_epsilo
     let scene_changed = (before.scene != after.scene)
         .then(|| (before.scene.clone(), after.scene.clone()));
 
-    let before_entities: HashMap<u64, _> = before.entities.iter().map(|e| (e.id, e)).collect();
-    let after_entities: HashMap<u64, _> = after.entities.iter().map(|e| (e.id, e)).collect();
+    let same_epoch = before.scene_epoch == after.scene_epoch;
+    let before_entities: HashMap<u64, _> = if same_epoch {
+        before.entities.iter().map(|e| (e.id, e)).collect()
+    } else {
+        HashMap::new()
+    };
+    let after_entities: HashMap<u64, _> = if same_epoch {
+        after.entities.iter().map(|e| (e.id, e)).collect()
+    } else {
+        HashMap::new()
+    };
 
     let mut spawned = Vec::new();
     let mut despawned = Vec::new();
@@ -65,7 +74,16 @@ pub fn diff_snapshots(before: &WorldSnapshot, after: &WorldSnapshot, move_epsilo
         }
     }
 
-    let before_ui: HashMap<u64, _> = before.ui.iter().map(|u| (u.id, u)).collect();
+    let before_ui: HashMap<u64, _> = if same_epoch {
+        before.ui.iter().map(|u| (u.id, u)).collect()
+    } else {
+        HashMap::new()
+    };
+    let after_ui: HashMap<u64, _> = if same_epoch {
+        after.ui.iter().map(|u| (u.id, u)).collect()
+    } else {
+        HashMap::new()
+    };
     let mut ui_changes = Vec::new();
     for u in &after.ui {
         let r = after.entity_ref(u.id);
@@ -105,18 +123,49 @@ pub fn diff_snapshots(before: &WorldSnapshot, after: &WorldSnapshot, move_epsilo
                         after: json!(u.states),
                     });
                 }
+                if rects_differ(prev.rect, u.rect, move_epsilon) {
+                    ui_changes.push(UiChange {
+                        r#ref: r,
+                        role: u.role.clone(),
+                        field: "rect".into(),
+                        before: json!(prev.rect),
+                        after: json!(u.rect),
+                    });
+                }
             }
+        }
+    }
+    for u in &before.ui {
+        if !after_ui.contains_key(&u.id) {
+            ui_changes.push(UiChange {
+                r#ref: before.entity_ref(u.id),
+                role: u.role.clone(),
+                field: "removed".into(),
+                before: json!(u.name.as_deref().unwrap_or("")),
+                after: Value::Null,
+            });
         }
     }
 
     let max_before_seq = before.telemetry.logs.iter().map(|l| l.seq).max().unwrap_or(0);
-    let errors_appeared: Vec<_> = after
-        .telemetry
-        .logs
-        .iter()
-        .filter(|l| l.seq > max_before_seq && l.level == LogLevel::Error)
-        .cloned()
-        .collect();
+    let errors_appeared: Vec<_> = if max_before_seq > 0 {
+        after
+            .telemetry
+            .logs
+            .iter()
+            .filter(|l| l.seq > max_before_seq && l.level == LogLevel::Error)
+            .cloned()
+            .collect()
+    } else {
+        after
+            .telemetry
+            .logs
+            .iter()
+            .skip(before.telemetry.logs.len())
+            .filter(|l| l.level == LogLevel::Error)
+            .cloned()
+            .collect()
+    };
 
     let no_effect = scene_changed.is_none()
         && spawned.is_empty()
@@ -177,9 +226,18 @@ pub fn format_diff_compact(diff: &WorldDiff) -> String {
 
 /// Evaluate a typed comparison predicate used by `wait` and `assert`.
 pub fn compare_value(actual: &Value, op: CompareOp, expected: &Value) -> bool {
+    let eq_vals = |a: &Value, b: &Value| -> bool {
+        if a == b {
+            return true;
+        }
+        if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
+            return (fa - fb).abs() <= f64::EPSILON * fa.abs().max(fb.abs()).max(1.0);
+        }
+        false
+    };
     match op {
-        CompareOp::Eq => actual == expected,
-        CompareOp::Ne => actual != expected,
+        CompareOp::Eq => eq_vals(actual, expected),
+        CompareOp::Ne => !eq_vals(actual, expected),
         CompareOp::Contains => match (actual.as_str(), expected.as_str()) {
             (Some(a), Some(e)) => a.to_ascii_lowercase().contains(&e.to_ascii_lowercase()),
             _ => false,
@@ -196,5 +254,22 @@ pub fn compare_value(actual: &Value, op: CompareOp, expected: &Value) -> bool {
                 _ => false,
             }
         }
+    }
+}
+
+fn rects_differ(
+    a: Option<farsite_game_proto::Rect>,
+    b: Option<farsite_game_proto::Rect>,
+    eps: f32,
+) -> bool {
+    match (a, b) {
+        (None, None) => false,
+        (Some(ra), Some(rb)) => {
+            (ra.x - rb.x).abs() > eps
+                || (ra.y - rb.y).abs() > eps
+                || (ra.width - rb.width).abs() > eps
+                || (ra.height - rb.height).abs() > eps
+        }
+        _ => true,
     }
 }
