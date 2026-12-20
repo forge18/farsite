@@ -80,24 +80,44 @@ pub fn analyze_pcm_i16(pcm_le_bytes: &[u8]) -> (f32, bool, usize) {
     }
 }
 
-fn find_in_path(bin: &str) -> bool {
-    let Ok(path_var) = std::env::var("PATH") else {
-        return false;
-    };
+fn resolve_in_path(bin: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     let exts: &[&str] = &["", ".exe", ".cmd", ".bat"];
     #[cfg(not(windows))]
     let exts: &[&str] = &[""];
 
+    if bin.contains('/') || bin.contains('\\') {
+        for ext in exts {
+            let cand = PathBuf::from(format!("{bin}{ext}"));
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
+
+    let path_var = std::env::var("PATH").ok()?;
     for dir in std::env::split_paths(&path_var) {
         for ext in exts {
             let cand = dir.join(format!("{bin}{ext}"));
             if cand.is_file() {
-                return true;
+                return Some(cand);
             }
         }
     }
-    false
+    None
+}
+
+fn stt_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 /// Parse an STT command template into `(program, args)` without invoking a shell (`sh -c` / `cmd /C`).
@@ -200,9 +220,9 @@ pub fn transcribe_wav_file(
         .filter(|s| !s.trim().is_empty())
     {
         let (prog, args) = parse_stt_command_argv(&template, &wav_str)?;
-        let out = Command::new(&prog)
+        let bin = resolve_in_path(&prog).unwrap_or_else(|| PathBuf::from(&prog));
+        let out = stt_command(&bin)
             .args(&args)
-            .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("failed to run STT command '{prog}': {e}"))?;
         if !out.status.success() {
@@ -213,10 +233,9 @@ pub fn transcribe_wav_file(
         return Ok(if text.is_empty() { None } else { Some(text) });
     }
 
-    if find_in_path("whisper-cli") {
-        let out = Command::new("whisper-cli")
+    if let Some(bin) = resolve_in_path("whisper-cli") {
+        let out = stt_command(&bin)
             .args(["-f", &wav_str, "--no-timestamps"])
-            .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("whisper-cli failed: {e}"))?;
         if out.status.success() {
@@ -225,10 +244,9 @@ pub fn transcribe_wav_file(
         }
     }
 
-    if find_in_path("mlx_whisper") {
-        let out = Command::new("mlx_whisper")
+    if let Some(bin) = resolve_in_path("mlx_whisper") {
+        let out = stt_command(&bin)
             .args([&wav_str, "--output-format", "txt"])
-            .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("mlx_whisper failed: {e}"))?;
         if out.status.success() {
@@ -237,10 +255,10 @@ pub fn transcribe_wav_file(
         }
     }
 
-    if find_in_path("whisper") {
+    if let Some(bin) = resolve_in_path("whisper") {
         let out_dir = std::env::temp_dir().join(format!("farsite-stt-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&out_dir);
-        let out = Command::new("whisper")
+        let out = stt_command(&bin)
             .args([
                 &wav_str,
                 "--output_format",
@@ -248,7 +266,6 @@ pub fn transcribe_wav_file(
                 "--output_dir",
                 &out_dir.display().to_string(),
             ])
-            .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("whisper failed: {e}"))?;
         if out.status.success() {
@@ -443,5 +460,23 @@ pub fn attach_listen_to_response(resp: IpcResponse, listen: serde_json::Value) -
         IpcResponse::Text { content } => IpcResponse::Json {
             value: json!({ "text": content, "listen": listen }),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_stt_command_preserves_quoted_windows_paths_and_blocks_shells() {
+        let (prog, args) = parse_stt_command_argv(
+            r#""C:\Program Files\Whisper\whisper.cmd" --file {wav}"#,
+            r"C:\Users\test dir\clip.wav",
+        )
+        .unwrap();
+        assert_eq!(prog, r"C:\Program Files\Whisper\whisper.cmd");
+        assert_eq!(args, vec!["--file", r"C:\Users\test dir\clip.wav"]);
+        assert!(parse_stt_command_argv("cmd.exe /C echo hi", "a.wav").is_err());
+        assert!(parse_stt_command_argv("whisper {wav} && whoami", "a.wav").is_err());
     }
 }

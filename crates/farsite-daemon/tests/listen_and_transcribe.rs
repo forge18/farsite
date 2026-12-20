@@ -11,6 +11,16 @@ use farsite_testkit::TestSandbox;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+fn stt_echo_cmd(sandbox: &TestSandbox, prefix: &str) -> String {
+    if cfg!(windows) {
+        let stub = sandbox.file(&format!("stt-stub-{prefix}.cmd"));
+        std::fs::write(&stub, format!("@echo off\r\necho {prefix}:%~1\r\n")).unwrap();
+        format!("\"{}\" {{wav}}", stub.display())
+    } else {
+        format!("echo {prefix}:{{wav}}")
+    }
+}
+
 async fn start_audio_test_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -149,7 +159,7 @@ async fn listen_captures_speech_audio_and_stt_on_chrome() {
                     out: Some(chrome_wav.display().to_string()),
                     base64: false,
                     transcribe: true,
-                    transcribe_cmd: Some("echo STT_CUSTOM_OK:{wav}".into()),
+                    transcribe_cmd: Some(stt_echo_cmd(&sandbox, "STT_CUSTOM_OK")),
                 }),
                 ..Default::default()
             },
@@ -281,7 +291,7 @@ async fn listen_captures_webaudio_pcm_speech_and_stt_on_live_chrome() {
                     out: Some(chrome_wav.display().to_string()),
                     base64: false,
                     transcribe: true,
-                    transcribe_cmd: Some("echo CHROME_VOICE_OK:{wav}".into()),
+                    transcribe_cmd: Some(stt_echo_cmd(&sandbox, "CHROME_VOICE_OK")),
                 }),
                 ..Default::default()
             },

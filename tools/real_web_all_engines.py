@@ -12,7 +12,8 @@ FARSITE = (
     or shutil.which("farsite")
     or str(Path.home() / ".cargo" / "bin" / ("farsite.exe" if os.name == "nt" else "farsite"))
 )
-WORKDIR = Path(tempfile.mkdtemp(prefix="farsite-all-engines-"))
+WORKDIR_PREFIX = os.environ.get("FARSITE_WORKDIR_PREFIX", "farsite-all-engines-")
+WORKDIR = Path(tempfile.mkdtemp(prefix=WORKDIR_PREFIX))
 SOCK = WORKDIR / "farsite.sock"
 VAULT = WORKDIR / "vault.json"
 ENV = os.environ.copy()
@@ -22,7 +23,15 @@ RESULTS = []  # (engine, mode, group, name, ok, ms, detail)
 
 def cli(args, timeout=60):
     t0 = time.monotonic()
-    p = subprocess.run([FARSITE, "--socket", str(SOCK)] + args, env=ENV, capture_output=True, text=True, timeout=timeout)
+    p = subprocess.run(
+        [FARSITE, "--socket", str(SOCK)] + args,
+        env=ENV,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
     ms = int((time.monotonic() - t0) * 1000)
     return p.returncode, ms, p.stdout, p.stderr
 
@@ -70,6 +79,10 @@ def detect_engines():
     installed = [b["engine"] for b in inv if b.get("installed")]
     if os.environ.get("FARSITE_SKIP_WEBKIT") == "1":
         installed = [e for e in installed if e != "webkit"]
+    only = os.environ.get("FARSITE_ENGINES", "").strip()
+    if only:
+        wanted = {x.strip().lower() for x in only.split(",") if x.strip()}
+        installed = [e for e in installed if e in wanted]
     ordered = [e for e in ["native", "chrome", "firefox", "webkit"] if e in installed]
     print(f"Detected engines on {platform.system()} ({platform.machine()}): {ordered}", flush=True)
     return ordered
@@ -293,7 +306,7 @@ try:
                     must_json(eng_args(e, s) + ["memory", "--set-baseline"])
                     har_p = WORKDIR / f"trace-{e}.har"
                     must_ok(eng_args(e, s) + ["har", "--scrub-pii", str(har_p)])
-                    har = json.loads(har_p.read_text())
+                    har = json.loads(har_p.read_text(encoding="utf-8"))
                     assert "log" in har and "entries" in har["log"]
                     return f"a11y={a11y.get('summary', {}).get('total', 'ok')} sec={sec.get('grade', '?')} har_entries={len(har['log']['entries'])}"
                 finally:
@@ -516,51 +529,52 @@ try:
     # =========================================================================
     # 4. NATIVE DEEP SUITE
     # =========================================================================
-    def t_native_http_auth_and_net():
-        try:
-            must_ok(["--session", "n-auth", "--http-auth", "user:s3cr3tpass", "open", "https://httpbin.org/basic-auth/user/s3cr3tpass"])
-            txt = must_ok(["--session", "n-auth", "read", "--format", "text"])
-            assert "authenticated" in txt and "true" in txt, txt[:200]
-            nl = must_ok(["--session", "n-auth", "net", "list"])
-            ni = must_ok(["--session", "n-auth", "net", "inspect", "1"])
-            assert "dXNlcjpzM2NyM3RwYXNz" not in nl and "dXNlcjpzM2NyM3RwYXNz" not in ni, "Basic auth token leaked!"
-            assert "[REDACTED]" in ni, f"Expected Authorization [REDACTED] in inspect: {ni[:200]}"
-            must_ok(["--session", "n-net", "net", "headers", "set", "X-Farsite-Header: native-ok"])
-            must_ok(["--session", "n-net", "open", "https://httpbin.org/headers"])
-            htxt = must_ok(["--session", "n-net", "read", "--format", "text"])
-            assert "native-ok" in htxt, htxt[:200]
-            must_ok(["--session", "n-net", "net", "intercept", "*/json*", "--stage", "response", "--action", "continue", "--patch-json", '{"patched":true}'])
-            r = must_json(["--session", "n-net", "req", "GET", "https://httpbin.org/json"])["value"]
-            parsed = json.loads(r["body"])
-            assert parsed.get("patched") is True and "slideshow" in parsed, parsed
-            return "native --http-auth + redaction + headers + live response patch-json"
-        finally:
-            close_session_safe("native", "n-auth")
-            close_session_safe("native", "n-net")
-    check("native", "headless", "NetAuth", "http-auth + headers + live response patch-json", t_native_http_auth_and_net)
+    if "native" in ENGINES:
+        def t_native_http_auth_and_net():
+            try:
+                must_ok(["--session", "n-auth", "--http-auth", "user:s3cr3tpass", "open", "https://httpbin.org/basic-auth/user/s3cr3tpass"])
+                txt = must_ok(["--session", "n-auth", "read", "--format", "text"])
+                assert "authenticated" in txt and "true" in txt, txt[:200]
+                nl = must_ok(["--session", "n-auth", "net", "list"])
+                ni = must_ok(["--session", "n-auth", "net", "inspect", "1"])
+                assert "dXNlcjpzM2NyM3RwYXNz" not in nl and "dXNlcjpzM2NyM3RwYXNz" not in ni, "Basic auth token leaked!"
+                assert "[REDACTED]" in ni, f"Expected Authorization [REDACTED] in inspect: {ni[:200]}"
+                must_ok(["--session", "n-net", "net", "headers", "set", "X-Farsite-Header: native-ok"])
+                must_ok(["--session", "n-net", "open", "https://httpbin.org/headers"])
+                htxt = must_ok(["--session", "n-net", "read", "--format", "text"])
+                assert "native-ok" in htxt, htxt[:200]
+                must_ok(["--session", "n-net", "net", "intercept", "*/json*", "--stage", "response", "--action", "continue", "--patch-json", '{"patched":true}'])
+                r = must_json(["--session", "n-net", "req", "GET", "https://httpbin.org/json"])["value"]
+                parsed = json.loads(r["body"])
+                assert parsed.get("patched") is True and "slideshow" in parsed, parsed
+                return "native --http-auth + redaction + headers + live response patch-json"
+            finally:
+                close_session_safe("native", "n-auth")
+                close_session_safe("native", "n-net")
+        check("native", "headless", "NetAuth", "http-auth + headers + live response patch-json", t_native_http_auth_and_net)
 
-    def t_native_crawl_batch_trace_recipe():
-        try:
-            must_ok(["--session", "n-tr", "trace", "start"])
-            must_ok(["--session", "n-tr", "open", "https://quotes.toscrape.com/"])
-            lnk = must_json(["--session", "n-tr", "find", "--css", ".quote a", "--limit", "3"])["value"]["hits"][0]["ref"]
-            must_ok(["--session", "n-tr", "act", lnk, "focus"])
-            cr = must_json(["--session", "n-tr", "crawl", "https://quotes.toscrape.com/", "--max-depth", "1", "--max-pages", "3"])["value"]
-            assert len(cr.get("pages", [])) >= 2, cr
-            tr_p = WORKDIR / "native-trace.json"
-            must_ok(["--session", "n-tr", "trace", "stop", str(tr_p)])
-            assert tr_p.exists() and tr_p.stat().st_size > 20
-            rec_p = WORKDIR / "native-recipe.json"
-            must_ok(["--session", "n-tr", "export", "--recipe", str(rec_p)])
-            assert rec_p.exists()
-            bf = WORKDIR / "batch.txt"
-            bf.write_text('open https://example.com\nassert text "Example Domain"\n')
-            must_ok(["--session", "n-bat", "batch", "--file", str(bf)])
-            return f"crawl={len(cr['pages'])} pages + trace + export recipe + batch ok"
-        finally:
-            close_session_safe("native", "n-tr")
-            close_session_safe("native", "n-bat")
-    check("native", "headless", "Workflow", "crawl + trace + recipe + batch", t_native_crawl_batch_trace_recipe)
+        def t_native_crawl_batch_trace_recipe():
+            try:
+                must_ok(["--session", "n-tr", "trace", "start"])
+                must_ok(["--session", "n-tr", "open", "https://quotes.toscrape.com/"])
+                lnk = must_json(["--session", "n-tr", "find", "--css", ".quote a", "--limit", "3"])["value"]["hits"][0]["ref"]
+                must_ok(["--session", "n-tr", "act", lnk, "focus"])
+                cr = must_json(["--session", "n-tr", "crawl", "https://quotes.toscrape.com/", "--max-depth", "1", "--max-pages", "3"])["value"]
+                assert len(cr.get("pages", [])) >= 2, cr
+                tr_p = WORKDIR / "native-trace.json"
+                must_ok(["--session", "n-tr", "trace", "stop", str(tr_p)])
+                assert tr_p.exists() and tr_p.stat().st_size > 20
+                rec_p = WORKDIR / "native-recipe.json"
+                must_ok(["--session", "n-tr", "export", "--recipe", str(rec_p)])
+                assert rec_p.exists()
+                bf = WORKDIR / "batch.txt"
+                bf.write_text('open https://example.com\nassert text "Example Domain"\n')
+                must_ok(["--session", "n-bat", "batch", "--file", str(bf)])
+                return f"crawl={len(cr['pages'])} pages + trace + export recipe + batch ok"
+            finally:
+                close_session_safe("native", "n-tr")
+                close_session_safe("native", "n-bat")
+        check("native", "headless", "Workflow", "crawl + trace + recipe + batch", t_native_crawl_batch_trace_recipe)
 
     # =========================================================================
     # 5. DIVERSE LARGE PUBLIC SITES ACROSS ALL ENGINES
