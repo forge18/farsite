@@ -1,6 +1,7 @@
-use farsite_bidi::{BidiConnection, BidiError};
+use farsite_bidi::{BidiConnection, BidiError, FirefoxTab};
 #[cfg(feature = "live-firefox")]
 use farsite_bidi::{FirefoxLaunchOptions, FirefoxProcess, find_firefox_binary};
+use farsite_proto::HttpPolicy;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -69,6 +70,123 @@ async fn bidi_websocket_multiplexes_commands_errors_and_events() {
 
     let err = bidi.send("bad.method", json!({})).await.unwrap_err();
     assert!(matches!(err, BidiError::Protocol { .. }));
+}
+
+#[tokio::test]
+async fn bidi_context_retry_recovers_from_discarded_browsing_context() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = accept_async(stream).await else {
+            return;
+        };
+        let mut attempts = 0usize;
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            attempts += 1;
+            let resp = if attempts <= 2 {
+                json!({
+                    "type": "error",
+                    "id": id,
+                    "error": "no such frame",
+                    "message": "DiscardedBrowsingContextError: BrowsingContext does no longer exist"
+                })
+            } else {
+                json!({
+                    "type": "success",
+                    "id": id,
+                    "result": { "type": "string", "value": "recovered" }
+                })
+            };
+            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+        }
+    });
+    let bidi = BidiConnection::connect(&format!("ws://{addr}/session"))
+        .await
+        .unwrap();
+    let res = bidi
+        .send_context_retry("script.evaluate", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(res["value"], "recovered");
+}
+
+#[tokio::test]
+async fn firefox_tab_open_recreates_context_when_initial_context_is_discarded() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = accept_async(stream).await else {
+            return;
+        };
+        let mut ctx_seq = 0u64;
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap_or("");
+            let resp = match method {
+                "browser.createUserContext" => {
+                    json!({ "type": "success", "id": id, "result": { "userContext": format!("uc-{ctx_seq}") } })
+                }
+                "browsingContext.create" => {
+                    ctx_seq += 1;
+                    json!({ "type": "success", "id": id, "result": { "context": format!("ctx-{ctx_seq}") } })
+                }
+                "browsingContext.navigate" if req["params"]["context"] == "ctx-1" => json!({
+                    "type": "error",
+                    "id": id,
+                    "error": "no such frame",
+                    "message": "DiscardedBrowsingContextError: BrowsingContext does no longer exist"
+                }),
+                "script.evaluate" => {
+                    let expr = req["params"]["expression"].as_str().unwrap_or("");
+                    let result = if expr.contains("__farsiteCollectSnapshot") {
+                        let snap = json!({
+                            "url": "https://example.test/",
+                            "title": "Recovered",
+                            "viewport": [1280, 720],
+                            "nodes": [],
+                            "dirty_ids": [],
+                            "removed_refs": [],
+                            "iframe_rects": []
+                        });
+                        json!({ "type": "success", "result": { "type": "string", "value": snap.to_string() } })
+                    } else if expr.contains("__farsiteLastMutationAgeMs") {
+                        json!({ "type": "success", "result": { "type": "number", "value": 100 } })
+                    } else {
+                        json!({ "type": "success", "result": { "type": "string", "value": "ok" } })
+                    };
+                    json!({ "type": "success", "id": id, "result": result })
+                }
+                _ => json!({ "type": "success", "id": id, "result": {} }),
+            };
+            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+        }
+    });
+    let bidi = BidiConnection::connect(&format!("ws://{addr}/session"))
+        .await
+        .unwrap();
+    let tab = FirefoxTab::open(
+        bidi,
+        1,
+        "https://example.test/",
+        (1280, 720),
+        false,
+        HttpPolicy::default(),
+        Vec::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(tab.context_id(), "ctx-2");
+    assert_eq!(tab.title(), "Recovered");
 }
 
 #[cfg(feature = "live-firefox")]

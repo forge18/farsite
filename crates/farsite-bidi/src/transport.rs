@@ -27,6 +27,18 @@ pub enum BidiError {
     Install(String),
 }
 
+impl BidiError {
+    /// True when Gecko transiently discarded a BrowsingContext during a cross-process
+    /// Fission navigation swap (`no such frame` / `DiscardedBrowsingContextError`).
+    pub fn is_transient_context_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Protocol { error, message }
+                if error == "no such frame" || message.contains("DiscardedBrowsingContextError")
+        )
+    }
+}
+
 impl From<JsonRpcWsError> for BidiError {
     fn from(err: JsonRpcWsError) -> Self {
         match err {
@@ -88,5 +100,27 @@ impl BidiConnection {
             .send_with_timeout(None, method, params, timeout)
             .await
             .map_err(BidiError::from)
+    }
+
+    /// Send a BiDi command targeting a BrowsingContext, retrying transient Fission
+    /// `DiscardedBrowsingContextError` / `no such frame` errors while a navigation swap settles.
+    pub async fn send_context_retry(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, BidiError> {
+        const MAX_ATTEMPTS: usize = 6;
+        let mut last_err = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            match self.send(method, params.clone()).await {
+                Ok(val) => return Ok(val),
+                Err(err) if err.is_transient_context_error() && attempt + 1 < MAX_ATTEMPTS => {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or(BidiError::Closed))
     }
 }

@@ -630,7 +630,10 @@ impl FirefoxTab {
                 "height": r.height.max(1.0)
             });
         }
-        let res = self.bidi.send("browsingContext.captureScreenshot", params).await?;
+        let res = self
+            .bidi
+            .send_context_retry("browsingContext.captureScreenshot", params)
+            .await?;
         let b64 = res["data"].as_str().ok_or_else(|| BidiError::Protocol {
             error: "missing_data".into(),
             message: "captureScreenshot returned no base64 data".into(),

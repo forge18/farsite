@@ -42,7 +42,7 @@ pub async fn ensure_preload_in_context(
     context_id: &str,
 ) -> Result<(), BidiError> {
     let _ = bidi
-        .send(
+        .send_context_retry(
             "script.evaluate",
             json!({
                 "expression": PRELOAD_SCRIPT,
@@ -207,7 +207,7 @@ async fn eval_context_snapshot(
 ) -> Result<(FrameSnapshotPayload, String), BidiError> {
     let expr = collect_snapshot_expr(frame_id, offset_x, offset_y, generation, id_base);
     let res = bidi
-        .send(
+        .send_context_retry(
             "script.evaluate",
             json!({
                 "expression": expr,
