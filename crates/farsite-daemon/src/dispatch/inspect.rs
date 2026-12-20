@@ -464,7 +464,7 @@ pub(super) async fn dispatch_inspect_cmd(
             region,
             format,
             schema,
-            ..
+            out,
         } => {
             let mut tab = match EngineTab::from_session(session, engine) {
                 Ok(t) => t,
@@ -491,19 +491,68 @@ pub(super) async fn dispatch_inspect_cmd(
                 (None, Some(g)) => (&base_snap, g),
                 (None, None) => (&base_snap, tab.graph()),
             };
-            if let Some(schema_json) = schema {
-                return Some(
-                    match extract_with_schema(snap, graph, *region, schema_json) {
-                        Ok(report) => IpcResponse::Json {
-                            value: serde_json::to_value(report).unwrap_or_default(),
-                        },
-                        Err(e) => IpcResponse::Error {
-                            diagnostic: diag(DiagnosticCode::Detached, e),
-                        },
+            let response = if let Some(schema_json) = schema {
+                match extract_with_schema(snap, graph, *region, schema_json) {
+                    Ok(report) => IpcResponse::Json {
+                        value: serde_json::to_value(report).unwrap_or_default(),
                     },
-                );
+                    Err(e) => IpcResponse::Error {
+                        diagnostic: diag(DiagnosticCode::Detached, e),
+                    },
+                }
+            } else {
+                extract_region(snap, graph, *region, *format)
+            };
+            if matches!(response, IpcResponse::Error { .. }) {
+                return Some(response);
             }
-            Some(extract_region(snap, graph, *region, *format))
+            let export_format = match format {
+                farsite_proto::ExtractFormat::Csv => farsite_proto::ExportFormat::Csv,
+                farsite_proto::ExtractFormat::Jsonl => farsite_proto::ExportFormat::Jsonl,
+                farsite_proto::ExtractFormat::Json => farsite_proto::ExportFormat::Json,
+                _ => farsite_proto::ExportFormat::Auto,
+            };
+            if out.is_none()
+                && !matches!(format, farsite_proto::ExtractFormat::Csv | farsite_proto::ExtractFormat::Jsonl)
+            {
+                return Some(response);
+            }
+            let rows_from_value = |value: &Value| -> Vec<Value> {
+                if let (Some(headers), Some(table_rows)) = (value["headers"].as_array(), value["rows"].as_array()) {
+                    return table_rows.iter().map(|row| {
+                        let mut object = serde_json::Map::new();
+                        if let Some(cells) = row.as_array() {
+                            for (header, cell) in headers.iter().zip(cells) {
+                                if let Some(header) = header.as_str() { object.insert(header.to_owned(), cell.clone()); }
+                            }
+                        }
+                        Value::Object(object)
+                    }).collect();
+                }
+                if let Some(data) = value.get("data") {
+                    return match data { Value::Array(rows) => rows.clone(), Value::Object(_) => vec![data.clone()], _ => vec![json!({"value": data})] };
+                }
+                if let Some(text) = value.get("text").and_then(Value::as_str) {
+                    return text.lines().map(|line| json!({"text": line})).collect();
+                }
+                match value { Value::Array(rows) => rows.clone(), Value::Object(_) => vec![value.clone()], _ => vec![json!({"value": value})] }
+            };
+            let rows = match &response {
+                IpcResponse::Json { value } => rows_from_value(value),
+                IpcResponse::Text { content } => content.lines().map(|line| json!({"text": line})).collect(),
+                _ => Vec::new(),
+            };
+            if let Some(path) = out {
+                let format = crate::export::infer_export_format(path, Some(export_format));
+                return Some(match crate::export::write_rows_export(path, &rows, format, schema.as_deref()) {
+                    Ok(value) => IpcResponse::Json { value },
+                    Err(diagnostic) => IpcResponse::Error { diagnostic },
+                });
+            }
+            Some(match crate::export::serialize_rows(&rows, export_format) {
+                Ok(content) => IpcResponse::Text { content },
+                Err(message) => IpcResponse::Error { diagnostic: diag(DiagnosticCode::InvalidQuery, message) },
+            })
         }
         IpcCommand::DomInspect {
             target,

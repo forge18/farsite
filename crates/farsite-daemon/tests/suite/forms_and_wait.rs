@@ -1,8 +1,10 @@
 //! Phase 9 shard 1: hover/dblclick/rightclick/check/drag-to/focus/tab/blur inputs + racing `wait --any`.
 
 
-use crate::common::{find_first_ref, shared_daemon, req};
+use crate::common::{eval_text, find_first_ref, shared_daemon, req};
 use farsite_proto::{ActionOp, DiagnosticCode, IpcCommand, IpcResponse, RequestOptions, WaitSpec};
+use farsite_proto::RegionKind;
+use farsite_testkit::{TestSandbox, start_html_server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -222,4 +224,25 @@ async fn chrome_wait_any_races_and_diagnoses_timeout() {
     assert!(diagnostic.message.contains("last_failed_http="), "{}", diagnostic.message);
     assert!(diagnostic.message.contains("500"), "{}", diagnostic.message);
     assert!(diagnostic.message.contains("checkout failed"), "{}", diagnostic.message);
+}
+
+#[tokio::test]
+async fn chrome_wait_region_changed_settles_after_last_update() {
+    let _sandbox = TestSandbox::new("changed-wait");
+    let mut daemon = shared_daemon("changed-wait").await;
+    let url = start_html_server(r#"<main><button id="status">Initial</button></main>
+      <script>window.startChanges=()=>{const statusNode=document.getElementById('status');
+      setTimeout(()=>statusNode.textContent='first update',100);
+      setTimeout(()=>statusNode.textContent='settled update',180);};</script>"#).await;
+    let opts = RequestOptions::default();
+    let IpcResponse::Map(map) = daemon.handle_request(req(IpcCommand::Open { url, headed: false }, opts.clone())).await else { panic!("expected map"); };
+    let region = map.regions.iter().find(|entry| entry.kind == RegionKind::Main).unwrap().id;
+    eval_text(&mut daemon, &opts, "window.startChanges()").await;
+    let response = daemon.handle_request(req(IpcCommand::Wait(WaitSpec {
+        region: Some(region), changed: true, settle_ms: 200, timeout_ms: 3000, ..WaitSpec::default()
+    }), opts)).await;
+    let IpcResponse::Json { value } = response else { panic!("expected settled wait: {response:?}"); };
+    assert_eq!(value["satisfied"], true);
+    assert!(value["changed_at_ms"].is_number());
+    assert!(value["diff"]["updated"].as_array().unwrap().iter().any(|node| node["name"] == "settled update"), "{value}");
 }

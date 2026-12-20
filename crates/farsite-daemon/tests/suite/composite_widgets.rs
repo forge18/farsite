@@ -2,8 +2,9 @@
 
 
 use crate::common::shared_corpus_url;
-use crate::common::{eval_text, shared_daemon, session_req};
-use farsite_proto::{IpcCommand, IpcResponse, RegionKind, RequestOptions};
+use crate::common::{assert_owner_only, eval_text, shared_daemon, session_req};
+use farsite_proto::{ExtractFormat, IpcCommand, IpcResponse, RegionKind, RequestOptions};
+use farsite_testkit::{TestSandbox, start_html_server};
 
 #[tokio::test]
 async fn clear_overlays_dismisses_cookie_banner_on_open() {
@@ -135,4 +136,35 @@ async fn collect_traverses_all_pages_of_paginated_list() {
     assert_eq!(value["count"], 15);
     assert!(value["items"][0].as_str().unwrap().contains("Widget #1"));
     assert!(value["items"][14].as_str().unwrap().contains("Widget #15"));
+}
+
+#[tokio::test]
+async fn collect_and_extract_write_compact_private_exports() {
+    let sandbox = TestSandbox::new("rows-exports");
+    let mut daemon = shared_daemon("rows-exports").await;
+    let url = start_html_server(r#"<main>
+      <ul aria-label="Products"><li>Alpha</li><li>Beta</li><li>Gamma</li><li>Delta</li></ul>
+      <table><thead><tr><th>Product</th><th>Price</th></tr></thead><tbody>
+        <tr><td>Widget</td><td>10</td></tr><tr><td>Gadget</td><td>20</td></tr>
+      </tbody></table></main>"#).await;
+    let opts = RequestOptions::default();
+    let IpcResponse::Map(map) = daemon.handle_request(crate::common::req(IpcCommand::Open { url, headed: false }, opts.clone())).await else { panic!("expected map"); };
+    let list = map.regions.iter().find(|entry| entry.kind == RegionKind::List).unwrap().id;
+    let table = map.regions.iter().find(|entry| entry.kind == RegionKind::Table).unwrap().id;
+    let csv = sandbox.path().join("rows.csv");
+    let jsonl = sandbox.path().join("table.jsonl");
+    let response = daemon.handle_request(crate::common::req(IpcCommand::Collect { list, limit: Some(10), out: Some(csv.to_string_lossy().into_owned()), format: None, schema: None }, opts.clone())).await;
+    let IpcResponse::Json { value } = response else { panic!("expected collect summary: {response:?}"); };
+    assert!(value.get("items").is_none());
+    assert!(value["sample"].as_array().unwrap().len() <= 3);
+    assert_owner_only(&csv);
+    let csv_text = std::fs::read_to_string(&csv).unwrap();
+    assert!(csv_text.starts_with("value\r\n") && csv_text.contains("Alpha"), "{csv_text}");
+    let response = daemon.handle_request(crate::common::req(IpcCommand::Extract { region: table, format: ExtractFormat::Jsonl, schema: None, out: Some(jsonl.to_string_lossy().into_owned()) }, opts)).await;
+    let IpcResponse::Json { value } = response else { panic!("expected extract summary: {response:?}"); };
+    assert!(value.get("items").is_none());
+    assert!(value["sample"].as_array().unwrap().len() <= 3);
+    assert_owner_only(&jsonl);
+    let jsonl_text = std::fs::read_to_string(&jsonl).unwrap();
+    assert!(jsonl_text.contains("Widget") && jsonl_text.contains("Gadget") && jsonl_text.lines().count() == 2, "{jsonl_text}");
 }

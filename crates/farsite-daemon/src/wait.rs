@@ -4,11 +4,99 @@ use crate::engine_tab::EngineTab;
 use crate::session_state::Session;
 use farsite_proto::{
     ActionDiagnostic, DiagnosticCode, EngineKind, IpcResponse, NodeState, PageSnapshot, RegionKind,
-    SnapshotRef, WaitElementState, WaitSpec,
+    RegionId, SnapshotRef, WaitElementState, WaitSpec,
 };
 use farsite_semantic::{SemanticGraph, SemanticOptions};
 use serde_json::json;
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeStatus {
+    WaitingForChange,
+    Settling { changed_at: Instant, remaining_ms: u64 },
+    Settled { changed_at: Instant },
+}
+
+pub struct RegionChangeTracker {
+    region: Option<RegionId>,
+    baseline_fp: u64,
+    last_fp: u64,
+    changed_at: Option<Instant>,
+    stable_since: Option<Instant>,
+    pub baseline_graph: SemanticGraph,
+    pub baseline_url: String,
+}
+
+impl RegionChangeTracker {
+    pub fn new(region: Option<RegionId>, snapshot: &PageSnapshot, graph: &SemanticGraph) -> Self {
+        let baseline_fp = region_fingerprint(region, snapshot, graph);
+        Self {
+            region,
+            baseline_fp,
+            last_fp: baseline_fp,
+            changed_at: None,
+            stable_since: None,
+            baseline_graph: graph.clone(),
+            baseline_url: snapshot.url.clone(),
+        }
+    }
+
+    pub fn observe(&mut self, now: Instant, snap: &PageSnapshot, graph: &SemanticGraph, settle_ms: u64) -> ChangeStatus {
+        let fp = region_fingerprint(self.region, snap, graph);
+        if fp == self.baseline_fp && self.changed_at.is_none() {
+            return ChangeStatus::WaitingForChange;
+        }
+        if self.changed_at.is_none() {
+            self.changed_at = Some(now);
+            self.last_fp = fp;
+            self.stable_since = Some(now);
+        } else if fp != self.last_fp {
+            self.last_fp = fp;
+            self.stable_since = Some(now);
+        }
+        let changed_at = self.changed_at.expect("change timestamp set above");
+        let stable_since = self.stable_since.expect("stable timestamp set above");
+        let elapsed = now.saturating_duration_since(stable_since);
+        let settle = Duration::from_millis(settle_ms);
+        if elapsed >= settle {
+            ChangeStatus::Settled { changed_at }
+        } else {
+            ChangeStatus::Settling {
+                changed_at,
+                remaining_ms: settle.saturating_sub(elapsed).as_millis() as u64,
+            }
+        }
+    }
+}
+
+fn region_fingerprint(region: Option<RegionId>, snapshot: &PageSnapshot, graph: &SemanticGraph) -> u64 {
+    let region_ids = region.and_then(|id| graph.region_entry(id)).map(|entry| {
+        let mut ids = HashSet::from([entry.raw_node_id]);
+        loop {
+            let before = ids.len();
+            for node in &snapshot.nodes {
+                if node.parent_id.is_some_and(|parent| ids.contains(&parent)) { ids.insert(node.id); }
+            }
+            if before == ids.len() { break; }
+        }
+        ids
+    });
+    let mut nodes: Vec<_> = snapshot.nodes.iter().filter(|node| {
+        match &region_ids {
+            Some(ids) => ids.contains(&node.id),
+            None => region.is_none() && !node.states.contains(&NodeState::Hidden),
+        }
+    }).collect();
+    nodes.sort_by_key(|node| node.id);
+    let content: Vec<_> = nodes.iter().map(|node| (
+        node.id, &node.tag, &node.role, &node.name, &node.value, &node.text, &node.states,
+    )).collect();
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(&content).unwrap_or_default().hash(&mut hasher);
+    hasher.finish()
+}
 
 pub struct WaitProbe<'a> {
     pub snapshot: &'a PageSnapshot,
@@ -30,10 +118,16 @@ pub struct WaitEval {
 /// When `spec.any` is true, any single satisfied condition wins (race mode).
 /// When `spec.any` is false, all configured conditions must hold simultaneously.
 pub fn evaluate_wait(spec: &WaitSpec, probe: &WaitProbe<'_>) -> WaitEval {
-    evaluate_wait_with_idle(spec, probe, probe.in_flight_requests == 0, probe.network_events)
+    evaluate_wait_with_idle(spec, probe, probe.in_flight_requests == 0, probe.network_events, None)
 }
 
-fn evaluate_wait_with_idle(spec: &WaitSpec, probe: &WaitProbe<'_>, idle: bool, response_events: &[(String, u16)]) -> WaitEval {
+fn evaluate_wait_with_idle(
+    spec: &WaitSpec,
+    probe: &WaitProbe<'_>,
+    idle: bool,
+    response_events: &[(String, u16)],
+    change_status: Option<&ChangeStatus>,
+) -> WaitEval {
     let mut matched = Vec::new();
     let mut pending = Vec::new();
     let mut total = 0usize;
@@ -117,6 +211,17 @@ fn evaluate_wait_with_idle(spec: &WaitSpec, probe: &WaitProbe<'_>, idle: bool, r
         }
     }
 
+    if spec.changed {
+        total += 1;
+        match change_status {
+            Some(ChangeStatus::Settled { .. }) => matched.push("changed".to_string()),
+            Some(ChangeStatus::Settling { remaining_ms, .. }) => {
+                pending.push(format!("changed:settling(remaining_ms={remaining_ms})"));
+            }
+            Some(ChangeStatus::WaitingForChange) | None => pending.push("changed:waiting".to_string()),
+        }
+    }
+
     let satisfied = if total == 0 {
         false
     } else if spec.any {
@@ -154,7 +259,8 @@ pub(crate) async fn dispatch_wait_in_frame(
         || spec.response_status.is_some() && spec.response_url.is_none()
         || [&spec.url, &spec.text, &spec.fn_expr, &spec.request_url, &spec.response_url]
             .into_iter().flatten().any(|value| value.trim().is_empty())
-        || spec.timeout_ms == 0;
+        || spec.timeout_ms == 0
+        || (spec.region.is_some() || spec.settle_ms > 0) && !spec.changed;
     if invalid {
         return IpcResponse::Error {
             diagnostic: crate::dispatch::diag(DiagnosticCode::InvalidQuery, "invalid wait conditions"),
@@ -221,6 +327,7 @@ async fn poll_wait(
         && !spec.network_idle
         && spec.request_url.is_none()
         && spec.response_url.is_none()
+        && !spec.changed
     {
         return IpcResponse::Error {
             diagnostic: ActionDiagnostic {
@@ -247,6 +354,14 @@ async fn poll_wait(
         };
     }
     let frame = frame.or_else(|| target.map(|target| farsite_runtime::split_frame_node_id(target.node_id).0));
+    let mut baseline_snapshot = initial.clone();
+    if let Some(frame) = frame {
+        if let Some(info) = baseline_snapshot.frames.iter().find(|info| info.frame_id == frame) {
+            baseline_snapshot.url = info.url.clone();
+        }
+        baseline_snapshot.nodes.retain(|node| node.frame_id == frame);
+    }
+    let mut change_tracker = RegionChangeTracker::new(spec.region, &baseline_snapshot, tab.graph());
     // Use the highest existing request ID as the cursor because browser histories
     // are bounded and can drop their first entry as a new request is recorded.
     let initial_records = tab.network_event_records().await;
@@ -329,15 +444,32 @@ async fn poll_wait(
             in_flight_requests,
             network_events: &network_events,
         };
-        let eval = evaluate_wait_with_idle(&current_spec, &probe, idle, &response_events);
+        let change_status = spec.changed.then(|| change_tracker.observe(now, &snapshot, tab.graph(), spec.settle_ms));
+        let eval = evaluate_wait_with_idle(&current_spec, &probe, idle, &response_events, change_status.as_ref());
         if eval.satisfied {
-            return IpcResponse::Json {
-                value: json!({
+            let mut value = json!({
                     "satisfied": true, "any": spec.any, "matched_by": eval.matched_by,
                     "elapsed_ms": now.duration_since(start).as_millis() as u64,
                     "url": snapshot.url, "generation": tab.generation(),
-                }),
-            };
+                });
+            if let Some(ChangeStatus::Settled { changed_at }) = change_status.as_ref() {
+                value["changed_at_ms"] = json!(changed_at.saturating_duration_since(start).as_millis() as u64);
+                let diff = farsite_semantic::compute_diff_from_snapshot(
+                    &snapshot, &change_tracker.baseline_graph, tab.graph(), &change_tracker.baseline_url,
+                );
+                let mut added = diff.added;
+                let mut updated = diff.updated;
+                let mut removed = diff.removed;
+                if let Some(region) = spec.region {
+                    added.retain(|node| node.region_id == region);
+                    updated.retain(|node| node.region_id == region);
+                    let ids: HashSet<_> = change_tracker.baseline_graph.region_entry(region)
+                        .into_iter().flat_map(|entry| entry.nodes.iter().map(|node| node.r#ref.node_id)).collect();
+                    removed.retain(|target| ids.contains(&target.node_id));
+                }
+                value["diff"] = json!({"added": added, "updated": updated, "removed": removed, "no_effect": diff.no_effect});
+            }
+            return IpcResponse::Json { value };
         }
         *last_pending = eval.pending.clone();
         *deadline_diagnostic = build_wait_timeout_diagnostic(
@@ -515,5 +647,31 @@ mod tests {
         assert!(url_matches_glob("https://app.test/checkout/done?id=9", "**/checkout/done*"));
         assert!(url_matches_glob("https://app.test/dashboard", "/dashboard"));
         assert!(!url_matches_glob("https://app.test/login", "**/checkout/*"));
+    }
+
+    fn snapshot_with_text(text: &str) -> PageSnapshot {
+        serde_json::from_value(json!({
+            "url":"https://example.test/", "title":"", "generation":1, "tab_id":1, "doc_epoch":1,
+            "engine":"chrome", "viewport":[800,600], "nodes":[{
+                "id":1, "parent_id":null, "frame_id":0, "tag":"div", "role":"generic",
+                "name":null, "value":null, "attrs":[], "text":text, "states":[], "rect":null,
+                "occluded_by":null, "listeners":[], "opacity":1.0, "offscreen":false, "untrusted_content":false
+            }]
+        })).unwrap()
+    }
+
+    #[test]
+    fn region_change_waits_resets_settle_timer_and_then_settles() {
+        let before = snapshot_with_text("before");
+        let graph = SemanticGraph::from_snapshot(&before, SemanticOptions::default());
+        let mut tracker = RegionChangeTracker::new(None, &before, &graph);
+        let start = Instant::now();
+        assert_eq!(tracker.observe(start, &before, &graph, 100), ChangeStatus::WaitingForChange);
+        let first = snapshot_with_text("first");
+        assert!(matches!(tracker.observe(start + Duration::from_millis(10), &first, &graph, 100), ChangeStatus::Settling { remaining_ms: 100, .. }));
+        let second = snapshot_with_text("settled");
+        assert!(matches!(tracker.observe(start + Duration::from_millis(90), &second, &graph, 100), ChangeStatus::Settling { remaining_ms: 100, .. }));
+        assert!(matches!(tracker.observe(start + Duration::from_millis(189), &second, &graph, 100), ChangeStatus::Settling { remaining_ms: 1, .. }));
+        assert!(matches!(tracker.observe(start + Duration::from_millis(190), &second, &graph, 100), ChangeStatus::Settled { changed_at } if changed_at == start + Duration::from_millis(10)));
     }
 }
