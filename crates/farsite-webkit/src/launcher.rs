@@ -2,22 +2,104 @@
 //! System WebDriver is available for explicitly requested desktop automation.
 
 use crate::inspector::{self, Browser};
-#[cfg(unix)]
 use crate::pipe;
 use crate::pipe::transport;
 use crate::transport::{WebDriverClient, WebKitError};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebKitLaunchOptions {
     pub viewport: (u32, u32),
     pub headed: bool,
     pub proxy: Option<String>,
     pub ignore_https_errors: bool,
+}
+
+impl std::fmt::Debug for WebKitLaunchOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WebKitLaunchOptions")
+            .field("viewport", &self.viewport)
+            .field("headed", &self.headed)
+            .field("proxy", &self.proxy.as_ref().map(|_| "[redacted]"))
+            .field("ignore_https_errors", &self.ignore_https_errors)
+            .finish()
+    }
+}
+
+pub(crate) struct ProxySettings {
+    pub server: String,
+    pub credentials: Option<(String, String)>,
+    pub authorization: Option<String>,
+}
+
+pub(crate) fn parse_proxy(proxy: Option<&str>) -> Result<Option<ProxySettings>, WebKitError> {
+    let Some(proxy) = proxy else { return Ok(None) };
+    let source = if proxy.contains("://") {
+        proxy.to_string()
+    } else {
+        format!("http://{proxy}")
+    };
+    let mut url = reqwest::Url::parse(&source).map_err(|e| transport(e.to_string()))?;
+    let credentials = if !url.username().is_empty() || url.password().is_some() {
+        Some((
+            decode_userinfo(url.username())?,
+            decode_userinfo(url.password().unwrap_or(""))?,
+        ))
+    } else {
+        None
+    };
+    url.set_username("")
+        .map_err(|_| transport("invalid proxy username"))?;
+    url.set_password(None)
+        .map_err(|_| transport("invalid proxy password"))?;
+    let authorization = credentials.as_ref().map(|(user, password)| {
+        use base64::Engine as _;
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+        )
+    });
+    Ok(Some(ProxySettings {
+        server: url.to_string(),
+        credentials,
+        authorization,
+    }))
+}
+
+fn decode_userinfo(value: &str) -> Result<String, WebKitError> {
+    let mut decoded = Vec::with_capacity(value.len());
+    let mut bytes = value.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = bytes.next().and_then(hex_value);
+            let low = bytes.next().and_then(hex_value);
+            let (Some(high), Some(low)) = (high, low) else {
+                return Err(transport("invalid percent-encoded proxy credentials"));
+            };
+            decoded.push(high * 16 + low);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| transport("proxy credentials are not valid UTF-8"))
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn redact_proxy_authorization(headers: &mut Vec<(String, String)>) {
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("proxy-authorization"));
 }
 
 impl Default for WebKitLaunchOptions {
@@ -86,10 +168,50 @@ pub fn find_webkit_driver() -> Option<PathBuf> {
 
 /// Managed `safaridriver` / `WebKitWebDriver` child process killed cleanly on Drop.
 pub struct WebKitProcess {
-    child: Child,
+    child: WebKitChild,
     base_url: String,
     driver_path: PathBuf,
     browser: Option<Arc<Browser>>,
+}
+
+enum WebKitChild {
+    Standard(Child),
+    #[cfg(windows)]
+    Inspector(pipe::WindowsChild),
+}
+
+impl WebKitChild {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Standard(child) => child.id(),
+            #[cfg(windows)]
+            Self::Inspector(child) => child.id(),
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        match self {
+            Self::Standard(child) => child.try_wait(),
+            #[cfg(windows)]
+            Self::Inspector(child) => child.try_wait(),
+        }
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Standard(child) => child.kill(),
+            #[cfg(windows)]
+            Self::Inspector(child) => child.kill(),
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        match self {
+            Self::Standard(child) => child.wait(),
+            #[cfg(windows)]
+            Self::Inspector(child) => child.wait(),
+        }
+    }
 }
 
 impl WebKitProcess {
@@ -113,7 +235,6 @@ impl WebKitProcess {
         Self::launch_inspector(opts, download_dir).await
     }
 
-    #[cfg(unix)]
     async fn launch_inspector(
         opts: WebKitLaunchOptions,
         download_dir: PathBuf,
@@ -124,11 +245,14 @@ impl WebKitProcess {
             )
         })?;
         std::fs::create_dir_all(&download_dir).map_err(|e| transport(e.to_string()))?;
+        #[cfg(unix)]
         let mut cmd = Command::new(&binary);
+        #[cfg(unix)]
         cmd.args(["--inspector-pipe", "--no-startup-window"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(unix)]
         if !opts.headed {
             cmd.arg("--headless");
         }
@@ -139,7 +263,21 @@ impl WebKitProcess {
         }
         #[cfg(target_os = "linux")]
         cmd.env("WEBKIT_FORCE_COMPLEX_TEXT", "1");
+        #[cfg(unix)]
         let (child, reader, writer) = pipe::spawn(&mut cmd)?;
+        #[cfg(windows)]
+        let (child, reader, writer) = pipe::spawn(
+            &binary,
+            if opts.headed {
+                &["--inspector-pipe", "--no-startup-window"]
+            } else {
+                &["--inspector-pipe", "--no-startup-window", "--headless"]
+            },
+        )?;
+        #[cfg(unix)]
+        let child = WebKitChild::Standard(child);
+        #[cfg(windows)]
+        let child = WebKitChild::Inspector(child);
         let (pipe, events) = pipe::Pipe::connect(reader, writer);
         let browser = Browser::new(pipe, events, download_dir);
         let base_url = format!("inspector-pipe://{}", child.id());
@@ -155,14 +293,6 @@ impl WebKitProcess {
             .await?;
         inspector::register(proc.base_url.clone(), &browser);
         Ok(proc)
-    }
-
-    #[cfg(not(unix))]
-    async fn launch_inspector(
-        _opts: WebKitLaunchOptions,
-        _download_dir: PathBuf,
-    ) -> Result<Self, WebKitError> {
-        Err(WebKitError::Launch("inspector pipe unavailable on this platform; set FARSITE_WEBKIT_WEBDRIVER=1 for WebDriver".into()))
     }
 
     fn launch_webdriver_command(driver: &Path, port: u16) -> Command {
@@ -203,7 +333,7 @@ impl WebKitProcess {
             .map_err(|e| WebKitError::Launch(format!("spawn {}: {e}", driver.display())))?;
 
         let proc = Self {
-            child,
+            child: WebKitChild::Standard(child),
             base_url: base_url.clone(),
             driver_path: driver,
             browser: None,
@@ -807,6 +937,7 @@ fn webkit_cache_dirs() -> Result<Vec<PathBuf>, WebKitError> {
 #[cfg(test)]
 mod security_tests {
     use super::{
+        WebKitLaunchOptions, parse_proxy, redact_proxy_authorization,
         resolve_linux_webkit_platform, validate_webkit_download_url, validate_zip_entries,
     };
 
@@ -911,5 +1042,36 @@ mod security_tests {
         let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         assert!(super::verify_sha256(b"abc", expected).is_ok());
         assert!(super::verify_sha256(b"abc", &"0".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn proxy_credentials_are_stripped_and_redacted() {
+        let proxy = parse_proxy(Some("http://user%40example:p%3Ass@proxy.test:8080"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(proxy.server, "http://proxy.test:8080/");
+        assert!(!proxy.server.contains("user"));
+        assert_eq!(
+            proxy
+                .credentials
+                .as_ref()
+                .map(|(u, p)| (u.as_str(), p.as_str())),
+            Some(("user@example", "p:ss"))
+        );
+        assert_eq!(
+            proxy.authorization.as_deref(),
+            Some("Basic dXNlckBleGFtcGxlOnA6c3M=")
+        );
+        let launch = WebKitLaunchOptions {
+            proxy: Some("http://user:p%3Ass@proxy.test:8080".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{launch:?}").contains("p%3Ass"));
+        let mut headers = vec![
+            ("Proxy-Authorization".into(), "private".into()),
+            ("Accept".into(), "*/*".into()),
+        ];
+        redact_proxy_authorization(&mut headers);
+        assert_eq!(headers, [("Accept".into(), "*/*".into())]);
     }
 }

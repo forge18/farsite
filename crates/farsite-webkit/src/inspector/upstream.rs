@@ -70,6 +70,9 @@ impl Page {
         original_url: &str,
     ) -> Result<Value, WebKitError> {
         let mut request_headers = req["headers"].clone();
+        if let Some(headers) = request_headers.as_object_mut() {
+            headers.retain(|name, _| !name.eq_ignore_ascii_case("proxy-authorization"));
+        }
         let mut method = req["method"]
             .as_str()
             .unwrap_or("GET")
@@ -146,6 +149,7 @@ impl Page {
                 if let Some(map) = request_headers.as_object_mut() {
                     map.retain(|key, _| {
                         !key.eq_ignore_ascii_case("cookie")
+                            && !key.eq_ignore_ascii_case("proxy-authorization")
                             && !(url.origin() != next.origin()
                                 && ["authorization", "proxy-authorization", "referer"]
                                     .iter()
@@ -157,6 +161,9 @@ impl Page {
                 continue;
             }
             let mut final_request = req.clone();
+            if let Some(headers) = final_request["headers"].as_object_mut() {
+                headers.retain(|name, _| !name.eq_ignore_ascii_case("proxy-authorization"));
+            }
             final_request["method"] = json!(method.as_str());
             final_request["url"] = json!(url.as_str());
             let rule = self.match_upstream_response(&final_request, url.as_str(), original_url);

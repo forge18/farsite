@@ -15,10 +15,13 @@ use farsite_proto::{DialogAction, EmulateConfig, HttpPolicy};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
-#[derive(Debug, Clone)]
+static WORKER_EVAL_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
 pub(crate) struct PageSettings {
     pub viewport: (u32, u32),
     pub bootstrap: String,
@@ -29,6 +32,28 @@ pub(crate) struct PageSettings {
     pub upstream: reqwest::Client,
     pub dialog: (DialogAction, Option<String>),
     pub emulation: EmulateConfig,
+}
+
+impl std::fmt::Debug for PageSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let header_names = self
+            .headers
+            .iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        formatter
+            .debug_struct("PageSettings")
+            .field("viewport", &self.viewport)
+            .field("bootstrap", &self.bootstrap)
+            .field("policy", &self.policy)
+            .field("routes", &self.routes)
+            .field("headers", &header_names)
+            .field("auth_origin", &self.auth_origin)
+            .field("upstream", &"[configured]")
+            .field("dialog", &self.dialog)
+            .field("emulation", &self.emulation)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -161,6 +186,103 @@ impl Page {
         let target = self.state.lock().unwrap().target.clone();
         self.evaluate_on_target(&target, expr, context, by_value)
             .await
+    }
+
+    pub(crate) async fn eval_worker_value(
+        &self,
+        id: &str,
+        expression: &str,
+    ) -> Result<String, WebKitError> {
+        let worker = self
+            .state
+            .lock()
+            .unwrap()
+            .workers
+            .get(id)
+            .cloned()
+            .ok_or_else(|| transport(format!("unknown worker {id}")))?;
+        if worker.worker_id == worker.target {
+            return self.eval_worker(id, expression).await;
+        }
+        let slot = format!(
+            "__farsite_worker_eval_{}",
+            WORKER_EVAL_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let slot_js = json!(slot);
+        let source = format!(
+            "(()=>{{const stringify=r=>typeof r==='string'?r:r===undefined?'undefined':JSON.stringify(r);const r=(0,eval)({});if(r&&typeof r.then==='function'){{globalThis[{slot_js}]=Promise.resolve(r).then(stringify);return {{promise:true}}}}return {{value:stringify(r)}}}})()",
+            json!(expression)
+        );
+        let result = self
+            .pipe
+            .worker(
+                &self.id,
+                &worker.target,
+                &worker.worker_id,
+                "Runtime.evaluate",
+                json!({"expression":source,"returnByValue":true,"awaitPromise":true}),
+            )
+            .await?;
+        if result["wasThrown"] == true {
+            return Err(transport(format!(
+                "JavaScript: {}",
+                result["result"]["description"]
+            )));
+        }
+        if result["result"]["value"]["promise"] == true {
+            let promise = self
+                .pipe
+                .worker(
+                    &self.id,
+                    &worker.target,
+                    &worker.worker_id,
+                    "Runtime.evaluate",
+                    json!({"expression":format!("globalThis[{slot_js}]"),"returnByValue":false}),
+                )
+                .await;
+            let awaited = match promise {
+                Ok(promise) => match promise["result"]["objectId"].as_str() {
+                    Some(object_id) => {
+                        self.pipe
+                            .worker(
+                                &self.id,
+                                &worker.target,
+                                &worker.worker_id,
+                                "Runtime.awaitPromise",
+                                json!({"promiseObjectId":object_id,"returnByValue":true}),
+                            )
+                            .await
+                    }
+                    None => Err(transport("worker promise handle is unavailable")),
+                },
+                Err(error) => Err(error),
+            };
+            let _ = self
+                .pipe
+                .worker(
+                    &self.id,
+                    &worker.target,
+                    &worker.worker_id,
+                    "Runtime.evaluate",
+                    json!({"expression":format!("delete globalThis[{slot_js}]"),"returnByValue":true}),
+                )
+                .await;
+            let result = awaited?;
+            if result["wasThrown"] == true {
+                return Err(transport(format!(
+                    "JavaScript: {}",
+                    result["result"]["description"]
+                )));
+            }
+            return Ok(result["result"]["value"]
+                .as_str()
+                .unwrap_or("undefined")
+                .to_string());
+        }
+        Ok(result["result"]["value"]["value"]
+            .as_str()
+            .unwrap_or("undefined")
+            .to_string())
     }
 
     pub async fn evaluate_on_target(

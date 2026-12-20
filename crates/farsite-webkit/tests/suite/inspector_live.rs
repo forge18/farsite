@@ -260,19 +260,49 @@ async fn inspector_dialogs_and_popup_adoption() {
 }
 
 #[tokio::test]
+async fn inspector_worker_inspection_evaluates_promises() {
+    let Some(client) = isolated_client().await else {
+        return;
+    };
+    let server = inspector_server().await;
+    let mut tab = open(client.clone(), 5, &server, &[], None).await;
+    tab.eval("window.worker = new Worker(URL.createObjectURL(new Blob(['onmessage = e => postMessage(e.data)'], {type:'text/javascript'})))")
+        .await
+        .unwrap();
+    let workers = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let workers = tab.list_workers().await;
+            if !workers.is_empty() {
+                break workers;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker creation event");
+    let worker_id = workers[0]["worker_id"].as_str().unwrap();
+    assert_eq!(
+        tab.eval_in_worker(worker_id, "Promise.resolve(42)")
+            .await
+            .unwrap(),
+        "42"
+    );
+    tab.close().await;
+    client.close_context().await.unwrap();
+}
+
+#[tokio::test]
 async fn inspector_restores_storage_before_document_and_deletes_cookie() {
     let Some(client) = isolated_client().await else {
         return;
     };
     let server = inspector_server().await;
-    let storage = WebKitStorageState {
-        origin: server.clone(),
-        cookies: vec![
-            json!({"name":"private","value":"secret","domain":"127.0.0.1","path":"/","httpOnly":true,"sameSite":"Strict"}),
-        ],
-        local_storage: std::collections::BTreeMap::from([("startup".into(), "restored".into())]),
-        ..Default::default()
-    };
+    let storage: WebKitStorageState = serde_json::from_value(json!({
+        "origin": server.clone(),
+        "cookies": [{"name":"private","value":"secret","domain":"127.0.0.1","path":"/","httpOnly":true,"sameSite":"Strict"}],
+        "local_storage": {"startup":"restored"},
+        "origins": [{"origin": server.clone(), "indexed_db": [{"name":"state-db","version":1,"stores":[{"name":"items","key_path":null,"auto_increment":false,"entries":[{"key":"one","value":{"text":"restored"}}]}]}]}]
+    })).unwrap();
     let mut restored = open(client.clone(), 4, &server, &[], Some(&storage)).await;
     assert!(
         restored
@@ -285,6 +315,17 @@ async fn inspector_restores_storage_before_document_and_deletes_cookie() {
     assert_eq!(
         restored.eval("window.restoredEarly").await.unwrap(),
         "restored"
+    );
+    assert_eq!(restored.eval("(async()=>{const db=await new Promise((resolve,reject)=>{const r=indexedDB.open('state-db');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});const value=await new Promise((resolve,reject)=>{const r=db.transaction('items').objectStore('items').get('one');r.onsuccess=()=>resolve(r.result.text);r.onerror=()=>reject(r.error)});db.close();return value})()").await.unwrap(), "restored");
+    let saved = restored.save_storage_state().await.unwrap();
+    assert!(
+        saved.origins.iter().any(
+            |origin| origin.indexed_db.iter().any(|db| db.name == "state-db"
+                && db.stores.iter().any(|store| store
+                    .entries
+                    .iter()
+                    .any(|entry| entry.value["text"] == "restored")))
+        )
     );
     restored.delete_cookie("private").await.unwrap();
     assert!(

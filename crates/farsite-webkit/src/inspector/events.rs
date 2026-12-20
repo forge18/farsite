@@ -310,7 +310,7 @@ impl Page {
                 &self.id,
                 target,
                 "Network.setExtraHTTPHeaders",
-                json!({"headers":headers_object(&settings.headers.iter().filter(|(k,_)|!k.eq_ignore_ascii_case("authorization")).cloned().collect::<Vec<_>>())}),
+                json!({"headers":headers_object(&settings.headers.iter().filter(|(k,_)|!k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("proxy-authorization")).cloned().collect::<Vec<_>>())}),
             )
             .await?;
         self.apply_target_emulation(target, &settings.emulation)
