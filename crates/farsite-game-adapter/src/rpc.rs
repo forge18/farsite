@@ -1,0 +1,154 @@
+//! Shared line-delimited JSON-RPC 2.0 client powering both `SdkAdapter` (TCP loopback)
+//! and `ExternalPluginAdapter` (out-of-process stdio or TCP plugin bridge).
+
+use farsite_game_proto::{
+    DiagnosticCode, GameDiagnostic, PluginRpcRequest, PluginRpcResponse,
+};
+use serde_json::Value;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum RpcTransport {
+    Tcp {
+        reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+        writer: tokio::net::tcp::OwnedWriteHalf,
+    },
+    Stdio {
+        child: Box<Child>,
+        reader: BufReader<ChildStdout>,
+        writer: ChildStdin,
+    },
+}
+
+/// Shared newline-delimited JSON-RPC peer over TCP or child stdio.
+pub struct JsonRpcClient {
+    transport: RpcTransport,
+    next_id: u64,
+}
+
+impl JsonRpcClient {
+    pub async fn connect_tcp(addr: &str) -> Result<Self, GameDiagnostic> {
+        let host_port = addr
+            .trim()
+            .trim_start_matches("sdk://")
+            .trim_start_matches("plugin://")
+            .trim_start_matches("tcp://");
+        let stream = tokio::time::timeout(RPC_TIMEOUT, TcpStream::connect(host_port))
+            .await
+            .map_err(|_| rpc_err(DiagnosticCode::Timeout, format!("timeout connecting to {host_port}")))?
+            .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("connect {host_port}: {e}")))?;
+        let (r, w) = stream.into_split();
+        Ok(Self {
+            transport: RpcTransport::Tcp {
+                reader: BufReader::new(r),
+                writer: w,
+            },
+            next_id: 1,
+        })
+    }
+
+    pub fn spawn_stdio(command: &str, args: &[String]) -> Result<Self, GameDiagnostic> {
+        let mut child = Command::new(command)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| rpc_err(DiagnosticCode::EngineError, format!("spawn plugin '{command}': {e}")))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| rpc_err(DiagnosticCode::TransportError, "plugin stdin unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| rpc_err(DiagnosticCode::TransportError, "plugin stdout unavailable"))?;
+        Ok(Self {
+            transport: RpcTransport::Stdio {
+                child: Box::new(child),
+                reader: BufReader::new(stdout),
+                writer: stdin,
+            },
+            next_id: 1,
+        })
+    }
+
+    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, GameDiagnostic> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = PluginRpcRequest {
+            id,
+            method: method.to_string(),
+            params,
+        };
+        let mut encoded = serde_json::to_string(&req)
+            .map_err(|e| rpc_err(DiagnosticCode::InvalidQuery, e.to_string()))?;
+        encoded.push('\n');
+
+        let mut line = String::new();
+        match &mut self.transport {
+            RpcTransport::Tcp { reader, writer } => {
+                writer
+                    .write_all(encoded.as_bytes())
+                    .await
+                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("write rpc '{method}': {e}")))?;
+                writer
+                    .flush()
+                    .await
+                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, e.to_string()))?;
+                let n = tokio::time::timeout(RPC_TIMEOUT, reader.read_line(&mut line))
+                    .await
+                    .map_err(|_| rpc_err(DiagnosticCode::Timeout, format!("rpc '{method}' timed out")))?
+                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("read rpc '{method}': {e}")))?;
+                if n == 0 {
+                    return Err(rpc_err(DiagnosticCode::Detached, "JSON-RPC peer closed connection"));
+                }
+            }
+            RpcTransport::Stdio { reader, writer, .. } => {
+                writer
+                    .write_all(encoded.as_bytes())
+                    .await
+                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("write plugin '{method}': {e}")))?;
+                writer
+                    .flush()
+                    .await
+                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, e.to_string()))?;
+                let n = tokio::time::timeout(RPC_TIMEOUT, reader.read_line(&mut line))
+                    .await
+                    .map_err(|_| rpc_err(DiagnosticCode::Timeout, format!("plugin rpc '{method}' timed out")))?
+                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("read plugin '{method}': {e}")))?;
+                if n == 0 {
+                    return Err(rpc_err(DiagnosticCode::Detached, "external plugin process exited"));
+                }
+            }
+        }
+
+        let resp: PluginRpcResponse = serde_json::from_str(&line)
+            .map_err(|e| rpc_err(DiagnosticCode::EngineError, format!("invalid rpc response: {e}")))?;
+        if let Some(err) = resp.error {
+            return Err(rpc_err(
+                DiagnosticCode::EngineError,
+                format!("rpc '{method}' error ({}): {}", err.code, err.message),
+            ));
+        }
+        Ok(resp.result.unwrap_or(Value::Null))
+    }
+
+    pub async fn shutdown(&mut self) {
+        if let RpcTransport::Stdio { child, .. } = &mut self.transport {
+            let _ = child.kill().await;
+        }
+    }
+}
+
+fn rpc_err(code: DiagnosticCode, message: impl Into<String>) -> GameDiagnostic {
+    GameDiagnostic {
+        code,
+        message: message.into(),
+        target: None,
+    }
+}

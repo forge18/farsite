@@ -2,7 +2,10 @@
 
 use crate::providers::CoreProviders;
 use farsite_game_adapter::{AdapterDispatch, EngineAdapter};
-use farsite_game_proto::{GameDiagnostic, LogEntry, LogLevel, TargetInfo, WorldDiff, WorldSnapshot};
+use farsite_game_proto::{
+    GameDiagnostic, LogEntry, LogLevel, TargetInfo, TraceBundle, TraceStep, WorldDiff,
+    WorldSnapshot,
+};
 
 pub struct GameSession {
     pub adapter: Box<dyn EngineAdapter>,
@@ -11,6 +14,7 @@ pub struct GameSession {
     pub last_diff: Option<WorldDiff>,
     pub last_log_seq: u64,
     pub had_input: bool,
+    pub active_trace: Option<TraceBundle>,
     a11y_warned: bool,
 }
 
@@ -23,7 +27,31 @@ impl GameSession {
             last_diff: None,
             last_log_seq: 0,
             had_input: false,
+            active_trace: None,
             a11y_warned: false,
+        }
+    }
+
+    pub fn record_trace_step(
+        &mut self,
+        command: &str,
+        passed: bool,
+        summary: String,
+        diff: Option<WorldDiff>,
+        errors: Vec<String>,
+    ) {
+        if let Some(ref mut trace) = self.active_trace {
+            let index = trace.steps.len();
+            trace.steps.push(TraceStep {
+                index,
+                command: command.to_string(),
+                scene: self.snapshot.scene.clone(),
+                tick: self.snapshot.clock.tick,
+                passed,
+                summary,
+                diff,
+                errors,
+            });
         }
     }
 

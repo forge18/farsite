@@ -22,9 +22,11 @@ members = [
     "crates/farsite-game-platform",
     "crates/farsite-game-godot",
     "crates/farsite-game-unreal",
+    "crates/farsite-game-unity",
     "crates/farsite-game-daemon",
     "crates/farsite-game-cli",
     "crates/farsite-game-testkit",
+    "sdks/rust/farsite-game-sdk",
     "tools/bench-runner",
 ]
 
@@ -63,8 +65,10 @@ farsite-game-visual = { version = "0.1.0", path = "crates/farsite-game-visual" }
 farsite-game-platform = { version = "0.1.0", path = "crates/farsite-game-platform" }
 farsite-game-godot = { version = "0.1.0", path = "crates/farsite-game-godot" }
 farsite-game-unreal = { version = "0.1.0", path = "crates/farsite-game-unreal" }
+farsite-game-unity = { version = "0.1.0", path = "crates/farsite-game-unity" }
 farsite-game-daemon = { version = "0.1.0", path = "crates/farsite-game-daemon" }
 farsite-game-testkit = { version = "0.1.0", path = "crates/farsite-game-testkit" }
+farsite-game-sdk = { version = "0.1.0", path = "sdks/rust/farsite-game-sdk" }
 
 # Core utilities
 base64 = "0.22"

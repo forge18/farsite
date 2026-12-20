@@ -1,0 +1,9 @@
+{
+  "name": "farsite-game-sdk",
+  "version": "0.1.0",
+  "description": "Engine-agnostic dev-only TypeScript/JavaScript SDK binding for farsite-game",
+  "type": "module",
+  "main": "farsite_game_sdk.ts",
+  "types": "farsite_game_sdk.ts",
+  "license": "MIT OR Apache-2.0"
+}

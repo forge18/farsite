@@ -17,6 +17,12 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 
+pub mod json_rpc_adapter;
+pub mod rpc;
+
+pub use json_rpc_adapter::{ExternalPluginAdapter, JsonRpcEngineAdapter, SdkAdapter};
+pub use rpc::JsonRpcClient;
+
 /// Object-safe boxed future used by [`EngineAdapter`] methods.
 pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

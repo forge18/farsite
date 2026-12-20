@@ -3,7 +3,7 @@
 use crate::CliError;
 use crate::commands::{
     AssertSubcommand, AuditSubcommand, ClockSubcommand, DaemonSubcommand, GameCli, GameCommand,
-    InputSubcommand, SessionSubcommand, UiSubcommand,
+    InputSubcommand, SessionSubcommand, TraceSubcommand, UiSubcommand,
 };
 use farsite_game_proto::{
     ClockOp, EntityRef, FindGameQuery, GameAssertOp, GameIpcCommand, GameIpcRequest, GameProbeOp,
@@ -264,6 +264,14 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
             AuditSubcommand::Wiring => GameIpcCommand::AuditWiring,
         },
         GameCommand::Diag => GameIpcCommand::Diag,
+        GameCommand::Trace { op } => match op {
+            TraceSubcommand::Start => GameIpcCommand::TraceStart,
+            TraceSubcommand::Stop { out } => GameIpcCommand::TraceStop { out: out.clone() },
+            TraceSubcommand::Inspect { file, failures } => GameIpcCommand::TraceInspect {
+                file: file.clone(),
+                failures_only: *failures,
+            },
+        },
         GameCommand::Session { op } => match op {
             SessionSubcommand::List => GameIpcCommand::SessionList,
             SessionSubcommand::Close { name } => {

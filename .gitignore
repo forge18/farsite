@@ -4,3 +4,5 @@
 .env
 *.sock
 *.pid
+__pycache__/
+*.pyc

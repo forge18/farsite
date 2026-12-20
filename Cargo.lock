@@ -826,6 +826,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -839,8 +840,10 @@ dependencies = [
  "farsite-game-godot",
  "farsite-game-platform",
  "farsite-game-proto",
+ "farsite-game-sdk",
  "farsite-game-semantic",
  "farsite-game-testkit",
+ "farsite-game-unity",
  "farsite-game-unreal",
  "serde",
  "serde_json",
@@ -898,6 +901,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "farsite-game-sdk"
+version = "0.1.0"
+dependencies = [
+ "farsite-game-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "farsite-game-semantic"
 version = "0.1.0"
 dependencies = [
@@ -915,6 +927,19 @@ dependencies = [
  "farsite-game-adapter",
  "farsite-game-proto",
  "serde_json",
+]
+
+[[package]]
+name = "farsite-game-unity"
+version = "0.1.0"
+dependencies = [
+ "farsite-core",
+ "farsite-game-adapter",
+ "farsite-game-proto",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

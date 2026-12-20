@@ -10,7 +10,7 @@ use farsite_game_adapter::{AdapterDispatch, FrameCapture};
 use farsite_game_proto::{
     ClockOp, DiagnosticCode, EntityRef, GameAssertOp, GameAssertReport, GameDiagnostic,
     GameEngineKind, GameIpcCommand, GameIpcRequest, GameIpcResponse, GameProbeOp,
-    GAME_IPC_PROTOCOL_VERSION, LogLevel, WaitCondition, WaitGameSpec,
+    GAME_IPC_PROTOCOL_VERSION, LogLevel, TraceBundle, TraceDigest, WaitCondition, WaitGameSpec,
 };
 use farsite_game_semantic::{
     audit_ui, audit_wiring, build_world_map, compare_value, diff_snapshots, find_targets,
@@ -121,6 +121,10 @@ impl GameDaemonState {
                     value: json!({ "ok": true, "completed": results.len(), "steps": results }),
                 }
             }
+            GameIpcCommand::TraceInspect {
+                file,
+                failures_only,
+            } => handle_trace_inspect(&file, failures_only),
             cmd => self.dispatch_session(&session_name, engine, cmd).await,
         }
     }
@@ -183,7 +187,12 @@ impl GameDaemonState {
             );
         };
 
-        match cmd {
+        let cmd_label = command_label(&cmd);
+        let is_trace_ctrl = matches!(
+            cmd,
+            GameIpcCommand::TraceStart | GameIpcCommand::TraceStop { .. }
+        );
+        let resp = match cmd {
             GameIpcCommand::Targets => match session.adapter.targets().await {
                 Ok(targets) => GameIpcResponse::Json {
                     value: json!({ "targets": targets, "count": targets.len() }),
@@ -518,12 +527,170 @@ impl GameDaemonState {
                     }),
                 }
             }
+            GameIpcCommand::TraceStart => {
+                session.active_trace = Some(TraceBundle {
+                    session: session_name.to_string(),
+                    engine: format!("{:?}", session.adapter.engine_kind()),
+                    steps: Vec::new(),
+                });
+                GameIpcResponse::Json {
+                    value: json!({ "tracing": true, "session": session_name }),
+                }
+            }
+            GameIpcCommand::TraceStop { out } => {
+                let Some(bundle) = session.active_trace.take() else {
+                    return err_resp(
+                        DiagnosticCode::InvalidQuery,
+                        "no active trace on this session; run trace start first",
+                    );
+                };
+                let p = normalize_os_path(&out);
+                let serialized = match serde_json::to_vec_pretty(&bundle) {
+                    Ok(b) => b,
+                    Err(e) => return err_resp(DiagnosticCode::EngineError, e.to_string()),
+                };
+                if let Err(e) = std::fs::write(&p, serialized) {
+                    return err_resp(DiagnosticCode::EngineError, format!("write trace: {e}"));
+                }
+                let digest = build_trace_digest(
+                    &bundle,
+                    true,
+                    Some(farsite_core::format_display_path(&p)),
+                );
+                GameIpcResponse::Json {
+                    value: serde_json::to_value(&digest).unwrap_or_default(),
+                }
+            }
             GameIpcCommand::DaemonStatus
             | GameIpcCommand::DaemonStop
             | GameIpcCommand::SessionList
             | GameIpcCommand::SessionClose { .. }
-            | GameIpcCommand::Batch { .. } => unreachable!(),
+            | GameIpcCommand::Batch { .. }
+            | GameIpcCommand::TraceInspect { .. } => unreachable!(),
+        };
+        if !is_trace_ctrl && session.active_trace.is_some() {
+            record_response_into_trace(session, cmd_label, &resp);
         }
+        resp
+    }
+}
+
+fn command_label(cmd: &GameIpcCommand) -> &'static str {
+    match cmd {
+        GameIpcCommand::Targets => "targets",
+        GameIpcCommand::Launch(_) => "launch",
+        GameIpcCommand::Attach { .. } => "attach",
+        GameIpcCommand::Detach => "detach",
+        GameIpcCommand::Map => "map",
+        GameIpcCommand::Zoom(_) => "zoom",
+        GameIpcCommand::Find(_) => "find",
+        GameIpcCommand::Inspect { .. } => "inspect",
+        GameIpcCommand::SetProp { .. } => "set",
+        GameIpcCommand::Call { .. } => "call",
+        GameIpcCommand::UiAction { .. } => "ui",
+        GameIpcCommand::Input { .. } => "input",
+        GameIpcCommand::Clock(_) => "clock",
+        GameIpcCommand::Wait(_) => "wait",
+        GameIpcCommand::Assert { .. } => "assert",
+        GameIpcCommand::Probe(_) => "probe",
+        GameIpcCommand::Shot { .. } => "shot",
+        GameIpcCommand::Buffers { .. } => "buffers",
+        GameIpcCommand::DebugDraw { .. } => "debug-draw",
+        GameIpcCommand::Filmstrip(_) => "filmstrip",
+        GameIpcCommand::DiffShot { .. } => "diff-shot",
+        GameIpcCommand::AuditUi => "audit-ui",
+        GameIpcCommand::AuditWiring => "audit-wiring",
+        GameIpcCommand::Diag => "diag",
+        _ => "other",
+    }
+}
+
+fn record_response_into_trace(
+    session: &mut GameSession,
+    cmd_label: &str,
+    resp: &GameIpcResponse,
+) {
+    let (passed, summary, diff, errors) = match resp {
+        GameIpcResponse::Diff { diff, .. } => {
+            let errs: Vec<String> = diff
+                .errors_appeared
+                .iter()
+                .map(|e| e.message.clone())
+                .collect();
+            let sum = format!(
+                "tick {}->{} moved={} props={} ui={} errs={}",
+                diff.from_tick,
+                diff.to_tick,
+                diff.moved.len(),
+                diff.property_changes.len(),
+                diff.ui_changes.len(),
+                errs.len()
+            );
+            (errs.is_empty(), sum, Some((**diff).clone()), errs)
+        }
+        GameIpcResponse::Error { diagnostic } => (
+            false,
+            diagnostic.message.clone(),
+            None,
+            vec![diagnostic.message.clone()],
+        ),
+        GameIpcResponse::Json { value } => {
+            let failed = value.get("passed").and_then(Value::as_bool) == Some(false)
+                || value.get("healthy").and_then(Value::as_bool) == Some(false)
+                || value.get("ok").and_then(Value::as_bool) == Some(false);
+            let sum = value
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| if failed { "check failed".into() } else { "ok".into() });
+            let errs = if failed { vec![sum.clone()] } else { Vec::new() };
+            (!failed, sum, None, errs)
+        }
+        _ => (true, "ok".into(), None, Vec::new()),
+    };
+    session.record_trace_step(cmd_label, passed, summary, diff, errors);
+}
+
+fn build_trace_digest(
+    bundle: &TraceBundle,
+    failures_only: bool,
+    out_path: Option<String>,
+) -> TraceDigest {
+    let failed_steps = bundle.steps.iter().filter(|s| !s.passed).count();
+    let highlights = if failures_only {
+        bundle
+            .steps
+            .iter()
+            .filter(|s| !s.passed)
+            .take(10)
+            .cloned()
+            .collect()
+    } else {
+        bundle.steps.iter().take(20).cloned().collect()
+    };
+    TraceDigest {
+        session: bundle.session.clone(),
+        engine: bundle.engine.clone(),
+        total_steps: bundle.steps.len(),
+        failed_steps,
+        out_path,
+        highlights,
+    }
+}
+
+fn handle_trace_inspect(file: &str, failures_only: bool) -> GameIpcResponse {
+    let p = normalize_os_path(file);
+    let raw = match std::fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) => return err_resp(DiagnosticCode::InvalidQuery, format!("read trace {file}: {e}")),
+    };
+    let bundle: TraceBundle = match serde_json::from_str(&raw) {
+        Ok(b) => b,
+        Err(e) => return err_resp(DiagnosticCode::InvalidQuery, format!("parse trace {file}: {e}")),
+    };
+    let digest = build_trace_digest(&bundle, failures_only, Some(farsite_core::format_display_path(&p)));
+    GameIpcResponse::Json {
+        value: serde_json::to_value(&digest).unwrap_or_default(),
     }
 }
 

@@ -274,6 +274,10 @@ pub enum GameCommand {
         op: AuditSubcommand,
     },
     Diag,
+    Trace {
+        #[command(subcommand)]
+        op: TraceSubcommand,
+    },
     Batch {
         #[arg(long)]
         file: Option<PathBuf>,
@@ -375,6 +379,19 @@ pub enum AssertSubcommand {
 pub enum AuditSubcommand {
     Ui,
     Wiring,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TraceSubcommand {
+    Start,
+    Stop {
+        out: String,
+    },
+    Inspect {
+        file: String,
+        #[arg(long)]
+        failures: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
