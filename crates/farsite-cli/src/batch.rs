@@ -243,7 +243,7 @@ fn restore_variables(value: &mut Value, replacements: &[(String, String)]) {
     }
 }
 
-fn split_batch_line(line: &str) -> Result<Vec<String>, CliError> {
+pub(crate) fn split_batch_line(line: &str) -> Result<Vec<String>, CliError> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote = None;

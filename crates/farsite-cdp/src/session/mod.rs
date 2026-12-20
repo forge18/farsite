@@ -362,42 +362,24 @@ impl ChromeTab {
         };
 
         let initialized = async {
-            tab.enable_downloads().await?;
-            // Enable target discovery so popups opened via window.open / target="_blank" are captured.
-            let _ = tab
-                .cdp
-                .send(
-                    None,
-                    "Target.setDiscoverTargets",
-                    json!({ "discover": true }),
-                )
-                .await;
-
-            // Enable Page, Network, and auto-attach to OOPIFs WITHOUT calling Runtime.enable!
-            tab.cdp
-                .send(Some(&tab.session_id), "Page.enable", json!({}))
-                .await?;
-            tab.cdp
-                .send(Some(&tab.session_id), "Network.enable", json!({}))
-                .await?;
-            if needs_fetch {
-                let has_response_mocks = tab.shared.interceptor.lock().await.has_response_rules();
-                tab.ensure_fetch_enabled(has_response_mocks).await?;
-            }
-            tab.cdp
-                .send(
-                    Some(&tab.session_id),
+            let cdp = tab.cdp.clone();
+            let sid = tab.session_id.clone();
+            let (downloads, _discover, page_en, net_en, auto_attach, metrics, preload) = tokio::join!(
+                tab.enable_downloads(),
+                cdp.send(None, "Target.setDiscoverTargets", json!({ "discover": true })),
+                cdp.send(Some(&sid), "Page.enable", json!({})),
+                cdp.send(Some(&sid), "Network.enable", json!({})),
+                cdp.send(
+                    Some(&sid),
                     "Target.setAutoAttach",
                     json!({
                         "autoAttach": true,
                         "waitForDebuggerOnStart": true,
                         "flatten": true
                     }),
-                )
-                .await?;
-            tab.cdp
-                .send(
-                    Some(&tab.session_id),
+                ),
+                cdp.send(
+                    Some(&sid),
                     "Emulation.setDeviceMetricsOverride",
                     json!({
                         "width": viewport.0,
@@ -405,15 +387,23 @@ impl ChromeTab {
                         "deviceScaleFactor": 1.0,
                         "mobile": false
                     }),
-                )
-                .await?;
-            tab.cdp
-                .send(
-                    Some(&tab.session_id),
+                ),
+                cdp.send(
+                    Some(&sid),
                     "Page.addScriptToEvaluateOnNewDocument",
                     json!({ "source": PRELOAD_SCRIPT }),
-                )
-                .await?;
+                ),
+            );
+            downloads?;
+            page_en?;
+            net_en?;
+            auto_attach?;
+            metrics?;
+            preload?;
+            if needs_fetch {
+                let has_response_mocks = tab.shared.interceptor.lock().await.has_response_rules();
+                tab.ensure_fetch_enabled(has_response_mocks).await?;
+            }
 
             if let Some(state) = initial_storage {
                 tab.restore_storage_for_url(state, url).await?;
@@ -598,7 +588,6 @@ impl ChromeTab {
         }
         .await;
         navigation?;
-        self.wait_for_document_ready(settle_timeout).await;
         let _ = self.settle(settle_timeout).await;
         self.generation += 1;
         self.refresh_snapshot(options).await?;
@@ -719,17 +708,42 @@ impl ChromeTab {
     /// Event-driven settling: waits until Chrome's in-flight network count reaches zero
     /// AND the preload `MutationObserver` has been quiet for at least 25ms.
     pub async fn settle(&self, timeout: Duration) -> Result<(), ActionDiagnostic> {
+        const QUIET_MS: u64 = 25;
         let deadline = Instant::now() + timeout;
         let mut preload_checked = false;
         loop {
             let in_flight = self.in_flight_count();
+            if in_flight > 0 {
+                if Instant::now() >= deadline {
+                    return Err(ActionDiagnostic {
+                        code: DiagnosticCode::SettleTimeout,
+                        message: format!(
+                            "Chrome tab did not settle within {}ms (in_flight={in_flight}, quiet_ms=0)",
+                            timeout.as_millis()
+                        ),
+                        target: None,
+                        blocking_ref: None,
+                        suggested_ref: None,
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(10, 100) as u64;
+            let expression = format!(
+                "typeof globalThis.__farsiteWaitQuiet === 'function' ? globalThis.__farsiteWaitQuiet({QUIET_MS}, {remaining_ms}) : JSON.stringify({{ready: document.readyState === 'complete', installed: typeof globalThis.__farsiteLastMutationAgeMs === 'function', quiet: typeof globalThis.__farsiteLastMutationAgeMs === 'function' ? globalThis.__farsiteLastMutationAgeMs() : 100}})"
+            );
             let eval_res = self
                 .cdp
                 .send_with_timeout(
                     Some(&self.session_id),
                     "Runtime.evaluate",
                     json!({
-                        "expression": "JSON.stringify({ready: document.readyState === 'complete', installed: typeof globalThis.__farsiteLastMutationAgeMs === 'function', quiet: typeof globalThis.__farsiteLastMutationAgeMs === 'function' ? globalThis.__farsiteLastMutationAgeMs() : 100})",
+                        "expression": expression,
+                        "awaitPromise": true,
                         "returnByValue": true
                     }),
                     Duration::from_secs(2),
@@ -742,7 +756,7 @@ impl ChromeTab {
             let (doc_ready, installed, quiet_ms) = match eval_res {
                 Some(obj) => (
                     obj["ready"].as_bool().unwrap_or(false),
-                    obj["installed"].as_bool().unwrap_or(false),
+                    obj["installed"].as_bool().unwrap_or(true),
                     obj["quiet"].as_u64().unwrap_or(0),
                 ),
                 // Evaluation can fail transiently while Chrome swaps execution contexts mid-navigation.
@@ -755,14 +769,15 @@ impl ChromeTab {
                 continue;
             }
 
-            if in_flight == 0 && doc_ready && quiet_ms >= 25 {
+            let in_flight_after = self.in_flight_count();
+            if in_flight_after == 0 && doc_ready && quiet_ms >= QUIET_MS {
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(ActionDiagnostic {
                     code: DiagnosticCode::SettleTimeout,
                     message: format!(
-                        "Chrome tab did not settle within {}ms (in_flight={in_flight}, quiet_ms={quiet_ms})",
+                        "Chrome tab did not settle within {}ms (in_flight={in_flight_after}, quiet_ms={quiet_ms})",
                         timeout.as_millis()
                     ),
                     target: None,

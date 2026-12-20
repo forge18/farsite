@@ -432,6 +432,32 @@ impl<'a> EngineTab<'a> {
         }
     }
 
+    pub async fn navigate_to(
+        &mut self,
+        url: &str,
+        settle_timeout: Duration,
+        sem_opts: SemanticOptions,
+    ) -> Result<RegionMap, ActionDiagnostic> {
+        match self {
+            Self::Chrome(t) => t
+                .navigate(url, settle_timeout, sem_opts)
+                .await
+                .map(|()| t.graph().region_map())
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::Firefox(t) => t
+                .navigate(url, settle_timeout, sem_opts)
+                .await
+                .map(|()| t.graph().region_map())
+                .map_err(|e| diag(DiagnosticCode::Detached, e.to_string())),
+            Self::WebKit(t) => {
+                t.navigate_to(url, sem_opts)
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::Detached, e.to_string()))?;
+                Ok(t.graph().region_map())
+            }
+        }
+    }
+
     pub async fn navigate_history(
         &mut self,
         delta: i8,

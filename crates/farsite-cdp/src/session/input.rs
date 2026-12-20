@@ -130,17 +130,19 @@ impl ChromeTab {
         let before_graph = self.graph.clone();
         let prev_url = self.last_snapshot.url.clone();
 
-        let _ = target_route
-            .evaluate(
-                &self.cdp,
-                "globalThis.__farsiteClearDirty && globalThis.__farsiteClearDirty()",
-                true,
-            )
-            .await;
         let upload = matches!(
             action,
             ActionOp::Upload { .. } | ActionOp::UploadFiles { .. }
         );
+        if upload {
+            let _ = target_route
+                .evaluate(
+                    &self.cdp,
+                    "globalThis.__farsiteClearDirty && globalThis.__farsiteClearDirty()",
+                    true,
+                )
+                .await;
+        }
         if let ActionOp::DragTo {
             target: destination,
         } = action
@@ -158,7 +160,10 @@ impl ChromeTab {
                         _ => None,
                     },
                 ));
-            let mut expr = farsite_runtime::prepare_action_js(local_id, force, offset);
+            let mut expr = format!(
+                "(globalThis.__farsiteClearDirty&&globalThis.__farsiteClearDirty(),{})",
+                farsite_runtime::prepare_action_js(local_id, force, offset)
+            );
             if matches!(action, ActionOp::Hover) {
                 expr = format!(
                     r#"({expr}).then(raw => {{
@@ -242,7 +247,14 @@ impl ChromeTab {
             Value::Null
         } else {
             let res = target_route
-                .evaluate(&self.cdp, &farsite_runtime::locate_node_js(local_id), true)
+                .evaluate(
+                    &self.cdp,
+                    &format!(
+                        "(globalThis.__farsiteClearDirty&&globalThis.__farsiteClearDirty(),{})",
+                        farsite_runtime::locate_node_js(local_id)
+                    ),
+                    true,
+                )
                 .await
                 .map_err(detached)?;
             let loc: Value =

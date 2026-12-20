@@ -1109,6 +1109,33 @@ impl ChromeTab {
         Ok(())
     }
 
+    /// Capture a viewport PNG directly from Chrome without decoding or re-encoding pixels.
+    pub async fn capture_encoded_png(&self) -> Result<(Vec<u8>, u32, u32), CdpError> {
+        let res = self
+            .cdp
+            .send(
+                Some(&self.session_id),
+                "Page.captureScreenshot",
+                json!({ "format": "png", "captureBeyondViewport": false }),
+            )
+            .await?;
+        let b64 = res["data"].as_str().ok_or_else(|| CdpError::Protocol {
+            code: -1,
+            message: "missing screenshot data".into(),
+        })?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| CdpError::Protocol {
+                code: -1,
+                message: format!("decode screenshot base64: {e}"),
+            })?;
+        let (width, height) = png_dimensions(&bytes).ok_or_else(|| CdpError::Protocol {
+            code: -1,
+            message: "invalid PNG header in Chrome screenshot".into(),
+        })?;
+        Ok((bytes, width, height))
+    }
+
     /// Capture a PNG screenshot directly from Chrome and decode into [`RenderedFrame`]
     /// so `annotate_frame`, `optimize_frame`, `compose_filmstrip`, and `diff_frames` work identically.
     pub async fn capture_frame(
@@ -1390,6 +1417,15 @@ fn print_pdf_params(opts: &PdfOptions) -> Value {
         }
     }
     params
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 #[cfg(test)]
