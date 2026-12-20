@@ -44,6 +44,8 @@ pub struct BidiNetworkEntry {
     pub request_headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_error: Option<String>,
     #[serde(skip)]
     request_bytes: Option<Vec<u8>>,
     pub response_headers: Vec<(String, String)>,
@@ -54,10 +56,10 @@ pub struct BidiNetworkEntry {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_base64: Option<String>,
-    #[serde(skip)]
-    context: String,
-    #[serde(skip)]
-    realm: Option<String>,
+    #[serde(default)]
+    pub context: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realm: Option<String>,
 }
 
 pub type FirefoxStorageState = farsite_runtime::BrowserStorageState;
@@ -70,6 +72,10 @@ struct SharedBidiState {
     active_requests: Mutex<HashSet<String>>,
     next_net_id: AtomicU64,
     network_history: Mutex<Vec<BidiNetworkEntry>>,
+    history_evicted: AtomicU64,
+    events_lost: AtomicU64,
+    network_errors: Mutex<Vec<Value>>,
+    auth_attempts: Mutex<HashSet<String>>,
     http_policy: Mutex<HttpPolicy>,
     interceptor: Mutex<RouteInterceptor>,
     extra_headers: Mutex<Vec<(String, String)>>,
@@ -78,6 +84,7 @@ struct SharedBidiState {
     file_chooser_paths: Mutex<Option<Vec<String>>>,
     intercept_id: Mutex<Option<String>>,
     response_intercept_id: Mutex<Option<String>>,
+    auth_intercept_id: Mutex<Option<String>>,
     request_collector: Mutex<Option<String>>,
     response_collector: Mutex<Option<String>>,
     console: Mutex<Vec<Value>>,
@@ -101,6 +108,7 @@ pub struct FirefoxTab {
     owns_context: bool,
     init_script_ids: Vec<String>,
     emulate_state: EmulateConfig,
+    granted_permissions: BTreeMap<String, HashSet<String>>,
     pub attached: bool,
     viewport: (u32, u32),
     generation: u64,
@@ -252,6 +260,10 @@ impl FirefoxTab {
             active_requests: Mutex::new(HashSet::new()),
             next_net_id: AtomicU64::new(1),
             network_history: Mutex::new(Vec::new()),
+            history_evicted: AtomicU64::new(0),
+            events_lost: AtomicU64::new(0),
+            network_errors: Mutex::new(Vec::new()),
+            auth_attempts: Mutex::new(HashSet::new()),
             http_policy: Mutex::new(http_policy),
             interceptor: Mutex::new(RouteInterceptor::from_rules(mocks)),
             extra_headers: Mutex::new(extra_headers.to_vec()),
@@ -260,6 +272,7 @@ impl FirefoxTab {
             file_chooser_paths: Mutex::new(None),
             intercept_id: Mutex::new(None),
             response_intercept_id: Mutex::new(None),
+            auth_intercept_id: Mutex::new(None),
             request_collector: Mutex::new(None),
             response_collector: Mutex::new(None),
             console: Mutex::new(Vec::new()),
@@ -271,7 +284,7 @@ impl FirefoxTab {
             pending_popups: Mutex::new(Vec::new()),
             offline: AtomicBool::new(false),
             throttle_latency_ms: AtomicU64::new(0),
-            auth_origin: Mutex::new(farsite_runtime::url_origin(url)),
+            auth_origin: Mutex::new(crate::transport::http_origin(url)),
         });
 
         let rx = bidi.subscribe();
@@ -300,6 +313,7 @@ impl FirefoxTab {
             context_id,
             owns_context: true,
             init_script_ids: Vec::new(),
+            granted_permissions: BTreeMap::new(),
             emulate_state: EmulateConfig {
                 viewport: Some(viewport),
                 dpr: Some(1.0),
@@ -378,6 +392,7 @@ impl FirefoxTab {
         self.install_storage_observer().await;
         self.configure_downloads().await;
         self.install_collectors().await;
+        self.ensure_auth_intercept().await?;
         if !self.shared.http_policy.lock().await.is_empty()
             || !self.shared.interceptor.lock().await.is_empty()
             || !self.shared.extra_headers.lock().await.is_empty()
@@ -711,6 +726,10 @@ impl FirefoxTab {
             active_requests: Mutex::new(HashSet::new()),
             next_net_id: AtomicU64::new(1),
             network_history: Mutex::new(Vec::new()),
+            history_evicted: AtomicU64::new(0),
+            events_lost: AtomicU64::new(0),
+            network_errors: Mutex::new(Vec::new()),
+            auth_attempts: Mutex::new(HashSet::new()),
             http_policy: Mutex::new(http_policy),
             interceptor: Mutex::new(RouteInterceptor::from_rules(mocks)),
             extra_headers: Mutex::new(Vec::new()),
@@ -719,6 +738,7 @@ impl FirefoxTab {
             file_chooser_paths: Mutex::new(None),
             intercept_id: Mutex::new(None),
             response_intercept_id: Mutex::new(None),
+            auth_intercept_id: Mutex::new(None),
             request_collector: Mutex::new(None),
             response_collector: Mutex::new(None),
             console: Mutex::new(Vec::new()),
@@ -757,6 +777,7 @@ impl FirefoxTab {
             context_id,
             owns_context: false,
             init_script_ids: Vec::new(),
+            granted_permissions: BTreeMap::new(),
             emulate_state: EmulateConfig {
                 viewport: Some(viewport),
                 ..Default::default()

@@ -21,7 +21,10 @@ pub(super) fn spawn_bidi_watcher(
         loop {
             let ev = match rx.recv().await {
                 Ok(ev) => ev,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    shared.events_lost.fetch_add(n, Ordering::Relaxed);
+                    continue;
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             };
             if ev.method == "browsingContext.contextCreated" {
@@ -45,7 +48,10 @@ pub(super) fn spawn_bidi_watcher(
                 }
                 continue;
             }
-            let ctx = ev.params["context"].as_str().unwrap_or("");
+            let ctx = ev.params["context"]
+                .as_str()
+                .or_else(|| ev.params["source"]["context"].as_str())
+                .unwrap_or("");
             if ev.method == "script.realmCreated" {
                 track_realm(&bidi, &shared, ev.params).await;
                 continue;
@@ -90,10 +96,10 @@ pub(super) fn spawn_bidi_watcher(
             let blocked = ev.params["isBlocked"].as_bool().unwrap_or(false);
             // The intercept ID also identifies requests from frames whose creation event was missed.
             if blocked && let Some(intercepts) = ev.params["intercepts"].as_array() {
-                let slot = if ev.method == "network.responseStarted" {
-                    &shared.response_intercept_id
-                } else {
-                    &shared.intercept_id
+                let slot = match ev.method.as_str() {
+                    "network.responseStarted" => &shared.response_intercept_id,
+                    "network.authRequired" => &shared.auth_intercept_id,
+                    _ => &shared.intercept_id,
                 };
                 let intercept_id = slot.lock().await;
                 if !intercept_id
@@ -115,7 +121,13 @@ pub(super) fn spawn_bidi_watcher(
                 );
                 let known_download = ev.method == "browsingContext.downloadEnd"
                     && shared.downloads.lock().await.contains(&ev.params);
+                let owned_realm = if let Some(realm) = event_realm(&ev.params) {
+                    shared.realms.lock().await.contains_key(realm)
+                } else {
+                    false
+                };
                 if !known_download
+                    && !owned_realm
                     && (!completion
                         || !shared
                             .network_history
@@ -142,6 +154,9 @@ pub(super) fn spawn_bidi_watcher(
                             .await;
                     }
                 }
+                "network.authRequired" if blocked => {
+                    handle_auth(&bidi, &shared, &ev.params).await;
+                }
                 "network.beforeRequestSent" => {
                     before_request(&bidi, &shared, &ev.params).await;
                 }
@@ -154,6 +169,7 @@ pub(super) fn spawn_bidi_watcher(
                     if !req_id.is_empty() {
                         let mut active = shared.active_requests.lock().await;
                         active.remove(req_id);
+                        shared.auth_attempts.lock().await.remove(req_id);
                         shared.in_flight.store(active.len(), Ordering::SeqCst);
                     } else {
                         farsite_runtime::sat_dec_atomic(&shared.in_flight);
@@ -164,6 +180,7 @@ pub(super) fn spawn_bidi_watcher(
                     if !req_id.is_empty() {
                         let mut active = shared.active_requests.lock().await;
                         active.remove(req_id);
+                        shared.auth_attempts.lock().await.remove(req_id);
                         shared.in_flight.store(active.len(), Ordering::SeqCst);
                     }
                     let mut hist = shared.network_history.lock().await;
@@ -180,7 +197,7 @@ pub(super) fn spawn_bidi_watcher(
                         let mut entry = request_entry(&shared, &ev.params);
                         entry.failed = true;
                         entry.error_text = ev.params["errorText"].as_str().map(str::to_owned);
-                        push_entry(&mut hist, entry);
+                        push_entry(&shared, &mut hist, entry);
                     }
                 }
                 "browsingContext.downloadWillBegin" | "browsingContext.downloadEnd" => {
@@ -208,6 +225,81 @@ pub(super) fn spawn_bidi_watcher(
             }
         }
     })
+}
+
+fn event_realm(params: &Value) -> Option<&str> {
+    params["realm"]
+        .as_str()
+        .or_else(|| params["source"]["realm"].as_str())
+        .or_else(|| params["initiator"]["realm"].as_str())
+        .or_else(|| params["request"]["realm"].as_str())
+}
+
+pub(super) async fn record_network_error(shared: &SharedBidiState, error: String) {
+    let mut errors = shared.network_errors.lock().await;
+    if errors.len() >= 100 {
+        errors.remove(0);
+    }
+    errors.push(json!(error));
+}
+
+async fn handle_auth(bidi: &BidiConnection, shared: &SharedBidiState, params: &Value) {
+    let id = params["request"]["request"].as_str().unwrap_or("");
+    let origin = crate::transport::http_origin(params["request"]["url"].as_str().unwrap_or(""));
+    let credentials = if params["response"]["status"] == 407 {
+        // A 407 challenges the session's configured proxy, never the destination origin.
+        bidi.proxy_credentials
+            .as_deref()
+            .filter(|credentials| {
+                params["response"]["authChallenges"]
+                    .as_array()
+                    .is_none_or(|challenges| {
+                        challenges.iter().all(|challenge| {
+                            challenge["origin"].as_str().is_none_or(|origin| {
+                                crate::transport::http_origin(origin) == credentials.origin
+                            })
+                        })
+                    })
+            })
+            .map(|credentials| (credentials.username.clone(), credentials.password.clone()))
+    } else if !origin.is_empty() && origin != "null" && origin == *shared.auth_origin.lock().await {
+        shared
+            .extra_headers
+            .lock()
+            .await
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, header)| basic_credentials(header))
+    } else {
+        None
+    };
+    let mut command = json!({"request":id,"action":"default"});
+    if let Some((username, password)) = credentials {
+        let mut attempts = shared.auth_attempts.lock().await;
+        if attempts.len() < 10000 && attempts.insert(id.to_owned()) {
+            command["action"] = json!("provideCredentials");
+            command["credentials"] =
+                json!({"type":"password","username":username,"password":password});
+        } else {
+            command["action"] = json!("cancel");
+        }
+    }
+    resolve(bidi, shared, "network.continueWithAuth", command).await;
+}
+
+fn basic_credentials(header: &str) -> Option<(String, String)> {
+    let (scheme, data) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .ok()?,
+    )
+    .ok()?;
+    let (username, password) = decoded.split_once(':')?;
+    Some((username.to_owned(), password.to_owned()))
 }
 
 fn extract_bidi_headers(val: &Value) -> Vec<(String, String)> {
@@ -314,6 +406,7 @@ fn request_entry(shared: &SharedBidiState, params: &Value) -> BidiNetworkEntry {
         mime_type: None,
         request_headers: extract_bidi_headers(&request["headers"]),
         request_body: None,
+        request_body_error: None,
         request_bytes: None,
         response_headers: Vec::new(),
         failed: false,
@@ -322,16 +415,24 @@ fn request_entry(shared: &SharedBidiState, params: &Value) -> BidiNetworkEntry {
         body_base64: None,
         context: params["context"]
             .as_str()
+            .or_else(|| params["source"]["context"].as_str())
             .unwrap_or(&shared.context_id)
             .to_owned(),
-        realm: None,
+        realm: event_realm(params).map(str::to_owned),
     }
 }
 
-fn push_entry(history: &mut Vec<BidiNetworkEntry>, entry: BidiNetworkEntry) {
+fn push_entry(
+    shared: &SharedBidiState,
+    history: &mut Vec<BidiNetworkEntry>,
+    entry: BidiNetworkEntry,
+) {
     if history.len() >= 500 {
         let overflow = history.len() + 1 - 500;
         history.drain(..overflow);
+        shared
+            .history_evicted
+            .fetch_add(overflow as u64, Ordering::Relaxed);
     }
     history.push(entry);
 }
@@ -387,7 +488,17 @@ async fn resolve(
         Ok(_) => true,
         Err(error) => {
             record_intercept_error(shared, request, format!("{method}: {error}")).await;
-            if method != "network.failRequest" {
+            if method == "network.continueWithAuth" {
+                if let Err(error) = bidi
+                    .send(
+                        "network.continueWithAuth",
+                        json!({"request": request,"action":"cancel"}),
+                    )
+                    .await
+                {
+                    record_network_error(shared, format!("cancel authentication: {error}")).await;
+                }
+            } else if method != "network.failRequest" {
                 let _ = bidi
                     .send("network.failRequest", json!({"request": request}))
                     .await;
@@ -406,33 +517,53 @@ async fn before_request(bidi: &BidiConnection, shared: &Arc<SharedBidiState>, pa
     } else {
         shared.in_flight.fetch_add(1, Ordering::SeqCst);
     }
-    entry.realm = shared
-        .realms
-        .lock()
-        .await
-        .values()
-        .find(|realm| {
-            realm["type"] == "window"
-                && realm["context"] == entry.context
-                && realm["sandbox"].is_null()
-        })
-        .and_then(|realm| realm["realm"].as_str().map(str::to_owned));
+    if entry.realm.is_none() {
+        entry.realm = shared
+            .realms
+            .lock()
+            .await
+            .values()
+            .find(|realm| {
+                realm["type"] == "window"
+                    && realm["context"] == entry.context
+                    && realm["sandbox"].is_null()
+            })
+            .and_then(|realm| realm["realm"].as_str().map(str::to_owned));
+    }
     let req_id = entry.request_id.clone();
     let collector = shared.request_collector.lock().await.clone();
-    let body = match decode_bytes(&params["request"]["body"]) {
+    let mut body = match decode_bytes(&params["request"]["body"]) {
         Some(body) => Some(body),
         None if params["request"]["bodySize"].as_u64().unwrap_or(0) > 0 => {
             collected_body(bidi, collector.as_deref(), &req_id, "request", true).await
         }
         _ => None,
     };
+    let body_size = params["request"]["bodySize"].as_u64().unwrap_or(0);
+    let inline_body = params["request"].get("body").is_some_and(|value| !value.is_null());
+    if (body_size > 0 && body.as_ref().is_none_or(|b| (b.len() as u64) < body_size))
+        || (inline_body && body.is_none())
+    {
+        let error = format!(
+            "request {} body unavailable or truncated ({body_size} bytes)",
+            entry.id
+        );
+        record_network_error(shared, error.clone()).await;
+        entry.request_body_error = Some(error);
+        // A partial body cannot be matched reliably against body-filtered mocks.
+        body = None;
+    }
     entry.request_body = body
         .as_ref()
         .and_then(|b| String::from_utf8(b.clone()).ok());
     if entry.request_body.is_none() {
         entry.request_bytes = body.clone();
     }
-    push_entry(&mut *shared.network_history.lock().await, entry.clone());
+    push_entry(
+        shared,
+        &mut *shared.network_history.lock().await,
+        entry.clone(),
+    );
     if params["isBlocked"] != true {
         return;
     }
@@ -550,9 +681,11 @@ async fn before_request(bidi: &BidiConnection, shared: &Arc<SharedBidiState>, pa
             return;
         }
         additions.retain(|(k, _)| {
-            !k.eq_ignore_ascii_case("authorization")
-                || (!auth_origin.is_empty()
-                    && farsite_runtime::url_origin(final_url).eq_ignore_ascii_case(&auth_origin))
+            !k.eq_ignore_ascii_case("proxy-authorization")
+                && (!k.eq_ignore_ascii_case("authorization")
+                    || (!auth_origin.is_empty()
+                        && crate::transport::http_origin(final_url)
+                            .eq_ignore_ascii_case(&auth_origin)))
         });
         merge_headers(&mut headers, &additions);
         if let Some(rule) = &rule {

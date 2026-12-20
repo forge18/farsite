@@ -194,7 +194,6 @@ impl FirefoxTab {
 
     pub(super) async fn capture_before_navigation(&self) {
         let _ = self.capture_live_origins().await;
-        self.capture_preload_bodies().await;
     }
 
     pub async fn export_storage_state(&self) -> Result<FirefoxStorageState, BidiError> {
@@ -241,7 +240,7 @@ impl FirefoxTab {
                         .is_some_and(|suffix| path.ends_with('/') || suffix.starts_with('/')))
                 && (cookie["secure"] != true || url.scheme() == "https")
                 && cookie["expiry"].as_f64().is_none_or(|expiry| expiry > now)
-                && cookie.get("partitionKey").is_none()
+                && cookie["partitionKey"]["sourceOrigin"].is_null()
         });
         cookies
             .sort_by_key(|cookie| std::cmp::Reverse(cookie["path"].as_str().unwrap_or("/").len()));

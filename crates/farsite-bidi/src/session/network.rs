@@ -12,7 +12,7 @@ use farsite_proto::{
 use farsite_runtime::split_frame_node_id;
 use farsite_semantic::validate_target_in_snapshot;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 impl FirefoxTab {
@@ -92,6 +92,13 @@ impl FirefoxTab {
         headers: &[(String, String)],
     ) -> Result<(), BidiError> {
         *self.shared.extra_headers.lock().await = headers.to_vec();
+        {
+            let mut origin = self.shared.auth_origin.lock().await;
+            if origin.is_empty() || origin.as_str() == "null" {
+                *origin = crate::transport::http_origin(self.url());
+            }
+        }
+        self.ensure_auth_intercept().await?;
         if !headers.is_empty() {
             self.ensure_intercept().await?;
         }
@@ -157,10 +164,22 @@ impl FirefoxTab {
             .await?;
         let mut cookies = res["cookies"].as_array().cloned().unwrap_or_default();
         for cookie in &mut cookies {
-            if cookie["value"]["type"] == "string"
-                && let Some(value) = cookie["value"]["value"].as_str()
-            {
-                cookie["value"] = json!(value);
+            if cookie["value"]["type"] == "string" {
+                cookie["value"] = json!(cookie["value"]["value"].as_str().unwrap_or(""));
+            } else if cookie["value"]["type"] == "base64" {
+                let raw = cookie["value"]["value"].as_str().unwrap_or("");
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(raw)
+                    .map_err(|e| BidiError::Protocol {
+                        error: "invalid cookie".into(),
+                        message: e.to_string(),
+                    })?;
+                if let Ok(text) = String::from_utf8(bytes) {
+                    cookie["value"] = json!(text);
+                }
+            }
+            if res["partitionKey"].is_object() && cookie.get("partitionKey").is_none() {
+                cookie["partitionKey"] = res["partitionKey"].clone();
             }
         }
         Ok(cookies)
@@ -168,16 +187,22 @@ impl FirefoxTab {
 
     pub(super) async fn set_cookie_raw(&self, cookie: &Value) -> Result<(), BidiError> {
         let mut cookie = cookie.clone();
+        let mut partition = json!({"type":"storageKey", "userContext":self.user_context});
+        // A restored checkpoint can belong to a new user context.
+        if let Some(key) = cookie
+            .as_object_mut()
+            .and_then(|obj| obj.remove("partitionKey"))
+            && let Some(origin) = key["sourceOrigin"].as_str()
+        {
+            partition["sourceOrigin"] = json!(origin);
+        }
         if let Some(value) = cookie["value"].as_str() {
             cookie["value"] = json!({ "type": "string", "value": value });
         }
         self.bidi
             .send(
                 "storage.setCookie",
-                json!({
-                    "cookie": cookie,
-                    "partition": { "type": "storageKey", "userContext": self.user_context }
-                }),
+                json!({"cookie":cookie,"partition":partition}),
             )
             .await?;
         Ok(())
@@ -233,7 +258,18 @@ impl FirefoxTab {
         html: bool,
         listeners: bool,
     ) -> Result<Value, ActionDiagnostic> {
-        let raw_node = validate_target_in_snapshot(&self.last_snapshot, target)?;
+        if !target.matches_snapshot(&self.last_snapshot) {
+            return Err(diag_err(
+                DiagnosticCode::StaleRef,
+                format!("stale ref {target}"),
+            ));
+        }
+        let raw_node = self
+            .last_snapshot
+            .nodes
+            .iter()
+            .find(|n| n.id == target.node_id)
+            .ok_or_else(|| diag_err(DiagnosticCode::Detached, format!("detached ref {target}")))?;
         let (_, local_id) = split_frame_node_id(target.node_id);
         let ctx = self
             .resolve_frame_context(raw_node.frame_id)
@@ -247,6 +283,12 @@ impl FirefoxTab {
             .await
             .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
         let mut parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+        if !parsed.is_object() || parsed.get("tag").is_none() {
+            return Err(diag_err(
+                DiagnosticCode::Detached,
+                format!("detached ref {target}"),
+            ));
+        }
         parsed["ref"] = Value::String(target.to_string());
         if !listeners && let Some(obj) = parsed.as_object_mut() {
             obj.remove("listeners");
@@ -296,11 +338,13 @@ impl FirefoxTab {
                 )
                 .await?;
             self.viewport = (w, h);
+            state.viewport = Some((w, h));
+            self.emulate_state.viewport = state.viewport;
+            self.emulate_state.dpr = state.dpr;
+            self.emulate_state.landscape = state.landscape;
         }
-        self.emulate_state = state;
         if let Some((lat, lon)) = cfg.geolocation {
-            let _ = self
-                .bidi
+            self.bidi
                 .send(
                     "emulation.setGeolocationOverride",
                     json!({
@@ -308,34 +352,35 @@ impl FirefoxTab {
                         "coordinates": { "latitude": lat, "longitude": lon, "accuracy": 10 }
                     }),
                 )
-                .await;
+                .await?;
+            self.emulate_state.geolocation = state.geolocation;
         }
         if let Some(ref tz) = cfg.timezone {
-            let _ = self
-                .bidi
+            self.bidi
                 .send(
                     "emulation.setTimezoneOverride",
                     json!({ "contexts": [self.context_id], "timezone": tz }),
                 )
-                .await;
+                .await?;
+            self.emulate_state.timezone = state.timezone.clone();
         }
         if let Some(ref loc) = cfg.locale {
-            let _ = self
-                .bidi
+            self.bidi
                 .send(
                     "emulation.setLocaleOverride",
                     json!({ "contexts": [self.context_id], "locale": loc }),
                 )
-                .await;
+                .await?;
+            self.emulate_state.locale = state.locale.clone();
         }
         if let Some(ref ua) = cfg.user_agent {
-            let _ = self
-                .bidi
+            self.bidi
                 .send(
                     "emulation.setUserAgentOverride",
                     json!({ "contexts": [self.context_id], "userAgent": ua }),
                 )
-                .await;
+                .await?;
+            self.emulate_state.user_agent = state.user_agent.clone();
         }
         if let Some(offline) = cfg.offline {
             let previous = self.shared.offline.swap(offline, Ordering::SeqCst);
@@ -344,6 +389,7 @@ impl FirefoxTab {
                 self.emulate_state.offline = previous_offline;
                 return Err(err);
             }
+            self.emulate_state.offline = state.offline;
         }
         if let Some(ref throttle) = cfg.throttle {
             let latency_ms = match throttle.to_ascii_lowercase().as_str() {
@@ -353,45 +399,107 @@ impl FirefoxTab {
                 "none" | "off" => 0,
                 other => other.parse::<u64>().unwrap_or(0),
             };
+            if latency_ms > 0 {
+                self.ensure_intercept().await?;
+            }
             self.shared
                 .throttle_latency_ms
                 .store(latency_ms, Ordering::SeqCst);
-            if latency_ms > 0 {
-                let _ = self.ensure_intercept().await;
-            }
+            self.emulate_state.throttle = state.throttle.clone();
         }
         if !cfg.grant_permissions.is_empty() {
             let origin = origin_from_url(&self.last_snapshot.url);
             for perm in &cfg.grant_permissions {
-                let _ = self
-                    .bidi
+                self.bidi
                     .send(
                         "permissions.setPermission",
                         json!({
-                            "descriptor": { "name": perm },
-                            "state": "granted",
-                            "origin": origin,
-                            "userContext": self.user_context,
+                            "descriptor":{"name":perm}, "state":"granted",
+                            "origin":origin, "userContext":self.user_context
                         }),
                     )
-                    .await;
+                    .await?;
+                self.granted_permissions
+                    .entry(origin.clone())
+                    .or_default()
+                    .insert(perm.clone());
             }
         }
         if cfg.clear_permissions {
+            // Include standard permission descriptors and any additional names granted on
+            // this tab, across all origins on which the tab previously granted permissions.
             let origin = origin_from_url(self.url());
-            for perm in ["notifications", "geolocation", "microphone", "camera", "clipboard-read", "clipboard-write"] {
-                let _ = self
-                    .bidi
-                    .send(
-                        "permissions.setPermission",
-                        json!({
-                            "descriptor": { "name": perm },
-                            "state": "prompt",
-                            "origin": origin,
-                            "userContext": self.user_context
-                        }),
-                    )
-                    .await;
+            let names = self.granted_permissions.entry(origin).or_default();
+            names.extend(
+                [
+                    "accelerometer",
+                    "ambient-light-sensor",
+                    "background-sync",
+                    "camera",
+                    "clipboard-read",
+                    "clipboard-write",
+                    "display-capture",
+                    "geolocation",
+                    "gyroscope",
+                    "magnetometer",
+                    "microphone",
+                    "midi",
+                    "notifications",
+                    "payment-handler",
+                    "persistent-storage",
+                    "push",
+                    "screen-wake-lock",
+                    "storage-access",
+                    "top-level-storage-access",
+                    "window-management",
+                    "local-fonts",
+                    "speaker-selection",
+                    "idle-detection",
+                    "periodic-background-sync",
+                    "bluetooth",
+                    "nfc",
+                    "xr-spatial-tracking",
+                    "fullscreen",
+                    "serial",
+                    "usb",
+                    "hid",
+                    "compute-pressure",
+                    "publickey-credentials-create",
+                    "publickey-credentials-get",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+            let mut errors = Vec::new();
+            for (origin, names) in &mut self.granted_permissions {
+                let mut reset = Vec::new();
+                for perm in names.iter() {
+                    match self
+                        .bidi
+                        .send(
+                            "permissions.setPermission",
+                            json!({
+                                "descriptor":{"name":perm}, "state":"prompt",
+                                "origin":origin, "userContext":self.user_context
+                            }),
+                        )
+                        .await
+                    {
+                        Ok(_) => reset.push(perm.clone()),
+                        Err(err) => errors.push(format!("{perm}: {err}")),
+                    }
+                }
+                for perm in reset {
+                    names.remove(&perm);
+                }
+            }
+            self.granted_permissions
+                .retain(|_, names| !names.is_empty());
+            if !errors.is_empty() {
+                return Err(BidiError::Protocol {
+                    error: "permission reset failed".into(),
+                    message: errors.join("; "),
+                });
             }
         }
         if cfg.is_mobile.is_some()
@@ -404,14 +512,8 @@ impl FirefoxTab {
             || cfg.cpu_throttle.is_some()
             || cfg.offline.is_some()
         {
-            let patch_config = EmulateConfig {
-                grant_permissions: cfg.grant_permissions.clone(),
-                clear_permissions: cfg.clear_permissions,
-                ..self.emulate_state.clone()
-            };
-            let patch = farsite_runtime::build_browser_emulation_js(&patch_config);
-            let _ = self
-                .bidi
+            let patch = farsite_runtime::build_browser_emulation_js(&state);
+            self.bidi
                 .send(
                     "script.addPreloadScript",
                     json!({
@@ -419,8 +521,16 @@ impl FirefoxTab {
                         "contexts": [self.context_id]
                     }),
                 )
-                .await;
-            let _ = self.eval_in_context(&self.context_id, &patch).await;
+                .await?;
+            self.eval_in_context(&self.context_id, &patch).await?;
+            self.emulate_state.is_mobile = state.is_mobile;
+            self.emulate_state.has_touch = state.has_touch;
+            self.emulate_state.color_scheme = state.color_scheme;
+            self.emulate_state.reduced_motion = state.reduced_motion;
+            self.emulate_state.prefers_contrast = state.prefers_contrast;
+            self.emulate_state.forced_colors = state.forced_colors;
+            self.emulate_state.media = state.media;
+            self.emulate_state.cpu_throttle = state.cpu_throttle;
         }
         Ok(())
     }
@@ -561,6 +671,29 @@ impl FirefoxTab {
             .await
     }
 
+    pub(super) async fn ensure_auth_intercept(&self) -> Result<(), BidiError> {
+        let has_auth = self
+            .shared
+            .extra_headers
+            .lock()
+            .await
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+        if (!has_auth && self.bidi.proxy_credentials.is_none())
+            || self.shared.auth_intercept_id.lock().await.is_some()
+        {
+            return Ok(());
+        }
+        self.bidi
+            .send(
+                "session.subscribe",
+                json!({"events":["network.authRequired"]}),
+            )
+            .await?;
+        self.install_intercept("authRequired", &self.shared.auth_intercept_id)
+            .await
+    }
+
     async fn install_intercept(
         &self,
         phase: &str,
@@ -596,18 +729,16 @@ impl FirefoxTab {
             ("request", &self.shared.request_collector),
             ("response", &self.shared.response_collector),
         ] {
-            if let Ok(result) = self
-                .bidi
-                .send(
-                    "network.addDataCollector",
-                    json!({
-                        "dataTypes": [kind], "maxEncodedDataSize": 262144,
-                        "contexts": [self.context_id]
-                    }),
-                )
-                .await
-            {
-                *slot.lock().await = result["collector"].as_str().map(str::to_owned);
+            match self.bidi.send("network.addDataCollector", json!({
+                "dataTypes":[kind], "maxEncodedDataSize":262144, "contexts":[self.context_id]
+            })).await {
+                Ok(result) if result["collector"].is_string() => {
+                    *slot.lock().await = result["collector"].as_str().map(str::to_owned);
+                }
+                result => {
+                    super::events::record_network_error(&self.shared,
+                        format!("{kind} body collector unavailable: {result:?}")).await;
+                }
             }
         }
     }
@@ -734,6 +865,8 @@ impl FirefoxTab {
             })
             .collect();
         val["failed_requests"] = Value::Array(failed);
+        val["network_history_metadata"] = self.network_history_metadata().await;
+        val["network_errors"] = json!(*self.shared.network_errors.lock().await);
         val
     }
 
@@ -748,13 +881,19 @@ impl FirefoxTab {
         .unwrap_or_default()
     }
 
+    pub async fn network_history_metadata(&self) -> Value {
+        use std::sync::atomic::Ordering;
+        json!({
+            "evicted": self.shared.history_evicted.load(Ordering::Relaxed),
+            "events_lost": self.shared.events_lost.load(Ordering::Relaxed),
+        })
+    }
+
     pub async fn network_history(&self) -> Vec<BidiNetworkEntry> {
         self.shared.network_history.lock().await.clone()
     }
 
     /// Retrieve the response body for a recorded Firefox BiDi network request ID.
-    /// Uses (1) mocked response body if fulfilled locally, (2) preload `fetch`/`XHR` body cache,
-    /// or (3) `document.documentElement.outerHTML` fallback for the active document request.
     pub async fn get_response_body(&self, id: u64) -> Result<String, BidiError> {
         let entry = {
             let hist = self.shared.network_history.lock().await;
@@ -769,87 +908,10 @@ impl FirefoxTab {
         if let Some(body) = entry.body.or(entry.body_base64) {
             return Ok(body);
         }
-        let url_js = serde_json::to_string(&entry.url).unwrap_or_else(|_| "\"\"".into());
-        let method_js = serde_json::to_string(&entry.method).unwrap_or_else(|_| "\"GET\"".into());
-        let expr = format!(
-            "globalThis.__farsiteGetNetBody ? globalThis.__farsiteGetNetBody({url_js}, {method_js}) : JSON.stringify({{found:false,body:''}})"
-        );
-        let target = entry.realm.as_ref().map_or_else(
-            || json!({"context": entry.context}),
-            |realm| json!({"realm": realm}),
-        );
-        if let Ok(raw) = self.eval_in_target(target, &expr).await
-            && let Ok(val) = serde_json::from_str::<Value>(&raw)
-            && val["found"].as_bool() == Some(true)
-        {
-            return Ok(val["body"].as_str().unwrap_or("").to_string());
-        }
-        let entry_base = entry.url.split('#').next().unwrap_or(&entry.url);
-        let tab_base = self.url().split('#').next().unwrap_or(self.url());
-        if entry_base == tab_base
-            && let Ok(html) = self
-                .eval_in_context(
-                    &self.context_id,
-                    "document.documentElement ? document.documentElement.outerHTML : ''",
-                )
-                .await
-            && !html.is_empty()
-        {
-            return Ok(html);
-        }
         Err(BidiError::Protocol {
             error: "unavailable".into(),
-            message: format!(
-                "response body for request {id} ({}) is unavailable in Firefox BiDi",
-                entry.url
-            ),
+            message: format!("response body for request {id} is unavailable in Firefox BiDi"),
         })
-    }
-
-    // The shared preload provides bounded text bodies on Firefox versions without collectors.
-    pub(super) async fn capture_preload_bodies(&self) {
-        if self.shared.response_collector.lock().await.is_some() {
-            return;
-        }
-        let entries = self.network_history().await;
-        let realms = self.shared.realms.lock().await.clone();
-        let mut seen = HashSet::new();
-        for entry in entries.iter().rev() {
-            let Some(realm) = &entry.realm else {
-                continue;
-            };
-            // A URL-keyed preload cache only identifies its latest response.
-            if !seen.insert((realm, &entry.url, &entry.method))
-                || !realms.contains_key(realm)
-                || entry.status == 0
-                || entry.body.is_some()
-                || entry.body_base64.is_some()
-                || !super::events::text_mime(entry.mime_type.as_deref().unwrap_or(""))
-            {
-                continue;
-            }
-            let expr = format!(
-                "globalThis.__farsiteGetNetBody ? globalThis.__farsiteGetNetBody({}, {}) : '{{}}'",
-                json!(entry.url),
-                json!(entry.method)
-            );
-            if let Ok(raw) = self.eval_in_target(json!({"realm": realm}), &expr).await
-                && let Ok(value) = serde_json::from_str::<Value>(&raw)
-                && value["found"] == true
-                && value["truncated"] != true
-                && let Some(body) = value["body"].as_str()
-                && body.len() <= 262144
-                && let Some(current) = self
-                    .shared
-                    .network_history
-                    .lock()
-                    .await
-                    .iter_mut()
-                    .find(|e| e.id == entry.id)
-            {
-                current.body = Some(body.to_owned());
-            }
-        }
     }
 
     pub async fn har_json(&self) -> Value {
@@ -857,7 +919,6 @@ impl FirefoxTab {
     }
 
     pub async fn export_har(&self) -> Value {
-        self.capture_preload_bodies().await;
         let entries: Vec<farsite_runtime::HarNetEntry> = self
             .network_history()
             .await

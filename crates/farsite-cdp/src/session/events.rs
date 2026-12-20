@@ -24,7 +24,10 @@ pub(super) fn spawn_event_watcher(
         loop {
             let ev = match rx.recv().await {
                 Ok(ev) => ev,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    shared.events_lost.fetch_add(n, Ordering::Relaxed);
+                    continue;
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             };
             if ev.method.starts_with("Browser.download") {
@@ -70,6 +73,11 @@ pub(super) fn spawn_event_watcher(
                         .lock()
                         .unwrap()
                         .retain(|(session, _)| session != child_sid);
+                    shared
+                        .auth_attempts
+                        .lock()
+                        .await
+                        .retain(|(session, _), _| session != child_sid);
                 }
                 continue;
             }
@@ -105,7 +113,17 @@ pub(super) fn spawn_event_watcher(
                         .unwrap_or("")
                         .to_string();
                     if !child_sid.is_empty() && matches!(target_type, "worker" | "shared_worker") {
-                        track_worker(&cdp, &shared, child_sid, &ev.params["targetInfo"]).await;
+                        track_worker(&cdp, &shared, child_sid.clone(), &ev.params["targetInfo"])
+                            .await;
+                        if shared
+                            .workers
+                            .lock()
+                            .await
+                            .iter()
+                            .any(|w| w.session_id == child_sid)
+                        {
+                            resume_target(&cdp, &shared, &child_sid).await;
+                        }
                     } else if !child_sid.is_empty() && target_type == "iframe" {
                         if let Some(id) = ev.params["targetInfo"]["targetId"].as_str() {
                             shared.frame_ids.lock().await.insert(id.to_owned());
@@ -121,62 +139,76 @@ pub(super) fn spawn_event_watcher(
                                 .to_string(),
                             parent_session_id: sid.clone(),
                         });
-                        // Synchronize with policy/mock changes installing Fetch on existing sessions.
+                        // Keep the OOPIF paused until network interception and preloads are installed.
+                        let enabled = shared.fetch_enabled.lock().await;
+                        let response_enabled = shared.fetch_response_enabled.lock().await;
+                        record_protocol_result(
+                            &shared,
+                            "Network.enable",
+                            cdp.send(Some(&child_sid), "Network.enable", json!({}))
+                                .await,
+                        )
+                        .await;
+                        let has_response_mocks =
+                            shared.interceptor.lock().await.has_response_rules();
+                        if let Err(err) = enable_fetch_for_session(
+                            &cdp,
+                            &child_sid,
+                            *response_enabled || has_response_mocks,
+                        )
+                        .await
                         {
-                            let enabled = shared.fetch_enabled.lock().await;
-                            let response_enabled = shared.fetch_response_enabled.lock().await;
-                            let _ = cdp
-                                .send(Some(&child_sid), "Network.enable", json!({}))
+                            record_network_error(&shared, format!("child Fetch.enable: {err}"))
                                 .await;
-                            let (has_mocks, has_response_mocks) = {
-                                let interceptor = shared.interceptor.lock().await;
-                                (!interceptor.is_empty(), interceptor.has_response_rules())
-                            };
-                            if *enabled || !shared.http_policy.lock().await.is_empty() || has_mocks
-                            {
-                                let _ = enable_fetch_for_session(
-                                    &cdp,
-                                    &child_sid,
-                                    *response_enabled || has_response_mocks,
-                                )
-                                .await;
-                            }
+                            // Resuming here would bypass the tab's HTTP policy.
+                            continue;
                         }
+                        drop(response_enabled);
+                        drop(enabled);
+                        for (method, params) in [
+                            (
+                                "Target.setAutoAttach",
+                                json!({"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}),
+                            ),
+                            ("Page.enable", json!({})),
+                            (
+                                "Page.addScriptToEvaluateOnNewDocument",
+                                json!({"source": PRELOAD_SCRIPT, "runImmediately":true}),
+                            ),
+                        ] {
+                            record_protocol_result(
+                                &shared,
+                                method,
+                                cdp.send(Some(&child_sid), method, params).await,
+                            )
+                            .await;
+                        }
+                        if shared.file_chooser_paths.lock().await.is_some() {
+                            record_protocol_result(
+                                &shared,
+                                "Page.setInterceptFileChooserDialog",
+                                cdp.send(
+                                    Some(&child_sid),
+                                    "Page.setInterceptFileChooserDialog",
+                                    json!({"enabled":true}),
+                                )
+                                .await,
+                            )
+                            .await;
+                        }
+                        for error in super::storage::install_child_restore_scripts(&cdp, &shared, &child_sid).await {
+                            record_network_error(&shared, format!("child storage preload: {error}")).await;
+                        }
+                        resume_target(&cdp, &shared, &child_sid).await;
                         let cdp_c = cdp.clone();
                         let state = shared.clone();
                         tokio::spawn(async move {
-                            let _ = cdp_c
-                                .send(
-                                    Some(&child_sid),
-                                    "Target.setAutoAttach",
-                                    json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
-                                )
-                                .await;
-                            let _ = cdp_c.send(Some(&child_sid), "Page.enable", json!({})).await;
-                            let armed = state.file_chooser_paths.lock().await;
-                            if armed.is_some() {
-                                let _ = cdp_c
-                                    .send(
-                                        Some(&child_sid),
-                                        "Page.setInterceptFileChooserDialog",
-                                        json!({"enabled":true}),
-                                    )
-                                    .await;
+                            if let Err(err) = ensure_preload_installed(&cdp_c, &child_sid).await {
+                                record_network_error(&state, format!("child preload: {err}")).await;
                             }
-                            drop(armed);
-                            let _ = cdp_c
-                                .send(
-                                    Some(&child_sid),
-                                    "Page.addScriptToEvaluateOnNewDocument",
-                                    json!({ "source": PRELOAD_SCRIPT }),
-                                )
-                                .await;
-                            let _ = ensure_preload_installed(&cdp_c, &child_sid).await;
-                            super::storage::install_child_restore_scripts(
-                                &cdp_c, &state, &child_sid,
-                            )
-                            .await;
                         });
+                    } else if !child_sid.is_empty() {
+                        resume_target(&cdp, &shared, &child_sid).await;
                     }
                 }
                 "Page.frameAttached" | "Page.frameNavigated" => {
@@ -247,9 +279,27 @@ pub(super) fn spawn_event_watcher(
                         .map(ToString::to_string);
                     let id = shared.next_net_id.fetch_add(1, Ordering::SeqCst);
                     let mut hist = shared.network_history.lock().await;
+                    if let Some(response) = ev.params.get("redirectResponse")
+                        && let Some(previous) = hist
+                            .iter_mut()
+                            .rev()
+                            .find(|e| e.request_id == req_id && e.session_id == *sid)
+                    {
+                        previous.status = response["status"].as_u64().unwrap_or(0) as u16;
+                        previous.http_version =
+                            response["protocol"].as_str().unwrap_or("").to_owned();
+                        previous.mime_type = response["mimeType"].as_str().map(str::to_owned);
+                        previous.response_headers = extract_headers_map(&response["headers"]);
+                        previous.failed = previous.status >= 400;
+                        previous.redirected = true;
+                        previous.completed = true;
+                    }
                     if hist.len() >= 500 {
                         let overflow = hist.len() + 1 - 500;
                         hist.drain(0..overflow);
+                        shared
+                            .history_evicted
+                            .fetch_add(overflow as u64, Ordering::Relaxed);
                     }
                     hist.push(CdpNetworkEntry {
                         id,
@@ -265,6 +315,8 @@ pub(super) fn spawn_event_watcher(
                         request_body: req_body,
                         response_headers: Vec::new(),
                         failed: false,
+                        transport_failed: false,
+                        redirected: false,
                         mocked: false,
                     });
                 }
@@ -297,6 +349,13 @@ pub(super) fn spawn_event_watcher(
                 "Network.loadingFinished" => {
                     let req_id = ev.params["requestId"].as_str().unwrap_or("");
                     shared
+                        .auth_attempts
+                        .lock()
+                        .await
+                        .retain(|(session, _), attempt| {
+                            session != sid || attempt.network_id.as_deref() != Some(req_id)
+                        });
+                    shared
                         .in_flight
                         .lock()
                         .unwrap()
@@ -315,6 +374,13 @@ pub(super) fn spawn_event_watcher(
                 "Network.loadingFailed" => {
                     let req_id = ev.params["requestId"].as_str().unwrap_or("");
                     shared
+                        .auth_attempts
+                        .lock()
+                        .await
+                        .retain(|(session, _), attempt| {
+                            session != sid || attempt.network_id.as_deref() != Some(req_id)
+                        });
+                    shared
                         .in_flight
                         .lock()
                         .unwrap()
@@ -326,6 +392,7 @@ pub(super) fn spawn_event_watcher(
                         .find(|e| e.request_id == req_id && e.session_id == *sid)
                     {
                         entry.failed = true;
+                        entry.transport_failed = true;
                         entry.status = 0;
                         entry.completed = false;
                     }
@@ -365,6 +432,46 @@ pub(super) fn spawn_event_watcher(
                             .await;
                     });
                 }
+                "Network.webSocketCreated"
+                | "Network.webSocketWillSendHandshakeRequest"
+                | "Network.webSocketHandshakeResponseReceived"
+                | "Network.webSocketFrameSent"
+                | "Network.webSocketFrameReceived"
+                | "Network.webSocketFrameError"
+                | "Network.webSocketClosed" => {
+                    let mut params = ev.params;
+                    // Handshake headers can include credentials, so redact them before exposing events.
+                    for field in ["request", "response"] {
+                        if let Some(obj) = params.get_mut(field).and_then(Value::as_object_mut) {
+                            if let Some(headers) = obj.get_mut("headers") {
+                                *headers = Value::Object(
+                                    super::redact_headers(&extract_headers_map(headers))
+                                        .into_iter()
+                                        .map(|(name, value)| (name, json!(value)))
+                                        .collect(),
+                                );
+                            }
+                            obj.remove("headersText");
+                            obj.remove("requestHeadersText");
+                            obj.remove("requestHeaders");
+                            if let Some(payload) = obj.get_mut("payloadData")
+                                && let Some(data) = payload.as_str()
+                                && data.len() > 262144
+                            {
+                                *payload = json!(&data[..data.floor_char_boundary(262144)]);
+                                obj.insert("payloadTruncated".into(), json!(true));
+                            }
+                        }
+                    }
+                    push_log(
+                        &mut *shared.websocket_events.lock().await,
+                        json!({"method":ev.method,"session_id":sid,"params":params}),
+                        500,
+                    );
+                }
+                "Fetch.authRequired" => {
+                    handle_auth(&cdp, &shared, sid, &ev.params).await;
+                }
                 "Fetch.requestPaused" => {
                     handle_request_paused(&cdp, &shared, sid, ev.params).await;
                 }
@@ -372,6 +479,120 @@ pub(super) fn spawn_event_watcher(
             }
         }
     })
+}
+
+async fn record_network_error(shared: &SharedTabState, message: String) {
+    push_log(
+        &mut *shared.network_errors.lock().await,
+        json!(message),
+        100,
+    );
+}
+
+async fn record_protocol_result(
+    shared: &SharedTabState,
+    method: &str,
+    result: Result<Value, crate::transport::CdpError>,
+) {
+    if let Err(error) = result {
+        record_network_error(shared, format!("{method}: {error}")).await;
+    }
+}
+
+async fn resume_target(cdp: &CdpConnection, shared: &SharedTabState, sid: &str) {
+    record_protocol_result(
+        shared,
+        "Runtime.runIfWaitingForDebugger",
+        cdp.send(Some(sid), "Runtime.runIfWaitingForDebugger", json!({}))
+            .await,
+    )
+    .await;
+}
+
+async fn resolve_fetch(
+    cdp: &CdpConnection,
+    shared: &SharedTabState,
+    sid: &str,
+    method: &str,
+    params: Value,
+) {
+    let request = params["requestId"].clone();
+    if let Err(error) = cdp.send(Some(sid), method, params).await {
+        record_network_error(shared, format!("{method}: {error}")).await;
+        if method != "Fetch.failRequest" {
+            record_protocol_result(
+                shared,
+                "Fetch.failRequest",
+                cdp.send(
+                    Some(sid),
+                    "Fetch.failRequest",
+                    json!({"requestId":request,"errorReason":"Failed"}),
+                )
+                .await,
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_auth(cdp: &CdpConnection, shared: &SharedTabState, sid: &str, params: &Value) {
+    let request = params["requestId"].as_str().unwrap_or("");
+    let challenge = &params["authChallenge"];
+    let origin = crate::transport::http_origin(challenge["origin"].as_str().unwrap_or(""));
+    let credentials = if challenge["source"] == "Proxy" {
+        cdp.proxy_credentials
+            .as_deref()
+            .filter(|credentials| credentials.origin == origin)
+            .map(|credentials| (credentials.username.clone(), credentials.password.clone()))
+    } else if !origin.is_empty()
+        && origin == *shared.auth_origin.lock().await
+        && origin == crate::transport::http_origin(params["request"]["url"].as_str().unwrap_or(""))
+    {
+        shared
+            .scoped_auth_header
+            .lock()
+            .await
+            .as_deref()
+            .and_then(basic_credentials)
+    } else {
+        None
+    };
+    let mut response = json!({"response":"Default"});
+    if let Some((username, password)) = credentials {
+        let mut attempts = shared.auth_attempts.lock().await;
+        let key = (sid.to_owned(), request.to_owned());
+        let capacity = attempts.len() < 10000 || attempts.contains_key(&key);
+        if capacity && !attempts.entry(key.clone()).or_default().provided {
+            attempts.entry(key).or_default().provided = true;
+            response =
+                json!({"response":"ProvideCredentials","username":username,"password":password});
+        } else {
+            response = json!({"response":"CancelAuth"});
+        }
+    }
+    resolve_fetch(
+        cdp,
+        shared,
+        sid,
+        "Fetch.continueWithAuth",
+        json!({"requestId":request,"authChallengeResponse":response}),
+    )
+    .await;
+}
+
+fn basic_credentials(header: &str) -> Option<(String, String)> {
+    let (scheme, data) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .ok()?,
+    )
+    .ok()?;
+    let (username, password) = decoded.split_once(':')?;
+    Some((username.to_owned(), password.to_owned()))
 }
 
 fn extract_headers_map(val: &Value) -> Vec<(String, String)> {
@@ -441,16 +662,27 @@ async fn track_worker(cdp: &CdpConnection, shared: &SharedTabState, sid: String,
     if workers.iter().any(|w| w.session_id == sid) {
         return;
     }
-    let _ = cdp.send(Some(&sid), "Runtime.enable", json!({})).await;
-    let _ = cdp.send(Some(&sid), "Network.enable", json!({})).await;
-    if *enabled {
-        let _ = enable_fetch_for_session(cdp, &sid, *response_enabled).await;
+    record_protocol_result(
+        shared,
+        "Runtime.enable",
+        cdp.send(Some(&sid), "Runtime.enable", json!({})).await,
+    )
+    .await;
+    record_protocol_result(
+        shared,
+        "Network.enable",
+        cdp.send(Some(&sid), "Network.enable", json!({})).await,
+    )
+    .await;
+    if *enabled && let Err(err) = enable_fetch_for_session(cdp, &sid, *response_enabled).await {
+        record_network_error(shared, format!("worker Fetch.enable: {err}")).await;
+        return;
     }
     let _ = cdp
         .send(
             Some(&sid),
             "Target.setAutoAttach",
-            json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
+            json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
         )
         .await;
     workers.push(worker);
@@ -530,13 +762,24 @@ async fn handle_download_event(shared: &SharedTabState, ev: &CdpEvent) {
 
 async fn handle_request_paused(
     cdp: &CdpConnection,
-    shared: &SharedTabState,
+    shared: &Arc<SharedTabState>,
     sid: &str,
     event: Value,
 ) {
     let method = event["request"]["method"].as_str().unwrap_or("GET");
     let url = event["request"]["url"].as_str().unwrap_or("");
     let request_id = event["requestId"].as_str().unwrap_or("").to_owned();
+    if (cdp.proxy_credentials.is_some() || shared.scoped_auth_header.lock().await.is_some())
+        && let Some(network_id) = event["networkId"].as_str()
+    {
+        let mut attempts = shared.auth_attempts.lock().await;
+        if attempts.len() < 10000 {
+            attempts
+                .entry((sid.to_owned(), request_id.clone()))
+                .or_default()
+                .network_id = Some(network_id.to_owned());
+        }
+    }
     let mut body = event["request"]["postData"]
         .as_str()
         .map(|s| s.as_bytes().to_vec());
@@ -573,6 +816,7 @@ async fn handle_request_paused(
             let history = shared.network_history.lock().await;
             history
                 .iter()
+                .rev()
                 .find(|e| {
                     e.session_id == sid
                         && Some(e.request_id.as_str()) == event["networkId"].as_str()
@@ -590,9 +834,10 @@ async fn handle_request_paused(
             original_url,
             body.as_deref().or(original_body),
         );
+        let shared = shared.clone();
         tokio::spawn(async move {
             let (command, params) = response_command(&cdp, &sid, &request_id, &event, rule).await;
-            let _ = cdp.send(Some(&sid), command, params).await;
+            resolve_fetch(&cdp, &shared, &sid, command, params).await;
         });
         return;
     }
@@ -630,7 +875,7 @@ async fn handle_request_paused(
         params["errorReason"] = json!("BlockedByClient");
     } else {
         let mut headers_changed = false;
-        let mut effective_origin = farsite_runtime::url_origin(url);
+        let mut effective_origin = crate::transport::http_origin(url);
         if let Some(rule) = rule.as_ref() {
             delay_ms = rule.delay_ms;
             match rule.action {
@@ -669,7 +914,7 @@ async fn handle_request_paused(
                         } else {
                             if rewritten.is_some() {
                                 params["url"] = json!(final_url);
-                                let new_origin = farsite_runtime::url_origin(final_url);
+                                let new_origin = crate::transport::http_origin(final_url);
                                 if effective_origin != new_origin {
                                     // Keep the same cross-origin header boundary as NetClient.
                                     headers.retain(|(k, _)| {
@@ -737,11 +982,12 @@ async fn handle_request_paused(
     {
         entry.mocked = true;
     }
+    let shared = shared.clone();
     tokio::spawn(async move {
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
-        let _ = cdp.send(Some(&sid), command, params).await;
+        resolve_fetch(&cdp, &shared, &sid, command, params).await;
     });
 }
 

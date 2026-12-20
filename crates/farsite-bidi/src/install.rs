@@ -5,8 +5,36 @@ use crate::transport::BidiError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const FIREFOX_VERSIONS_URL: &str =
-    "https://product-details.mozilla.org/1.0/firefox_versions.json";
+const FIREFOX_VERSIONS_URL: &str = "https://product-details.mozilla.org/1.0/firefox_versions.json";
+
+fn validate_release_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 64
+        && !v.starts_with('.')
+        && !v.ends_with('.')
+        && !v.contains("..")
+        && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn safe_archive_entry(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name.contains('\\')
+        && !name
+            .split('/')
+            .any(|part| part.trim_end_matches(' ') == ".." || part.contains(':'))
+}
+
+fn validate_archive_listing(output: std::process::Output) -> Result<(), BidiError> {
+    let listing = std::str::from_utf8(&output.stdout)
+        .map_err(|_| BidiError::Install("non-UTF-8 archive listing".into()))?;
+    if !output.status.success() || listing.is_empty() || !listing.lines().all(safe_archive_entry) {
+        return Err(BidiError::Install(
+            "unsafe or unreadable archive entries".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledFirefox {
@@ -63,6 +91,8 @@ pub async fn resolve_firefox_download() -> Result<(String, String), BidiError> {
         .send()
         .await
         .map_err(|e| BidiError::Install(format!("fetch Firefox versions: {e}")))?
+        .error_for_status()
+        .map_err(|e| BidiError::Install(format!("manifest HTTP status: {e}")))?
         .text()
         .await
         .map_err(|e| BidiError::Install(format!("read Firefox versions: {e}")))?;
@@ -72,6 +102,9 @@ pub async fn resolve_firefox_download() -> Result<(String, String), BidiError> {
         .as_str()
         .ok_or_else(|| BidiError::Install("missing LATEST_FIREFOX_VERSION".into()))?
         .to_string();
+    if !validate_release_version(&version) {
+        return Err(BidiError::Install("invalid release version".into()));
+    }
 
     let url = match std::env::consts::OS {
         "macos" => format!(
@@ -122,6 +155,8 @@ pub async fn ensure_firefox(force_download: bool) -> Result<InstalledFirefox, Bi
         .send()
         .await
         .map_err(|e| BidiError::Install(format!("download Firefox {version}: {e}")))?
+        .error_for_status()
+        .map_err(|e| BidiError::Install(format!("download HTTP status: {e}")))?
         .bytes()
         .await
         .map_err(|e| BidiError::Install(format!("read Firefox download: {e}")))?;
@@ -130,6 +165,12 @@ pub async fn ensure_firefox(force_download: bool) -> Result<InstalledFirefox, Bi
         let tar_path = target_dir.join("firefox.tar.xz");
         std::fs::write(&tar_path, &bytes)
             .map_err(|e| BidiError::Install(format!("write tarball: {e}")))?;
+        let listing = std::process::Command::new("tar")
+            .args(["-P", "-tf"])
+            .arg(&tar_path)
+            .output()
+            .map_err(|e| BidiError::Install(format!("list tarball: {e}")))?;
+        validate_archive_listing(listing)?;
         let status = std::process::Command::new("tar")
             .args([
                 "-xf",
@@ -215,4 +256,49 @@ pub async fn ensure_firefox(force_download: bool) -> Result<InstalledFirefox, Bi
         executable_path: bin.display().to_string(),
         source: "mozilla_release".to_string(),
     })
+}
+
+// Reject remote metadata and archive paths that could escape the browser cache.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_version_validation() {
+        for valid in ["1", "123.0.4", &"1".repeat(64)] {
+            assert!(validate_release_version(valid));
+        }
+        for invalid in [
+            "",
+            ".1",
+            "1.",
+            "1..2",
+            "../1",
+            "1/2",
+            "1;whoami",
+            "１",
+            &"1".repeat(65),
+        ] {
+            assert!(!validate_release_version(invalid));
+        }
+    }
+
+    #[test]
+    fn archive_entry_validation() {
+        for valid in ["chrome/", "./firefox/file", "dir/file..txt"] {
+            assert!(safe_archive_entry(valid));
+        }
+        for invalid in [
+            "../x",
+            "a/../x",
+            "a/.. /x",
+            "/etc/passwd",
+            "\\root",
+            "C:/x",
+            "a/C:x",
+            "a\\..\\x",
+        ] {
+            assert!(!safe_archive_entry(invalid));
+        }
+    }
 }

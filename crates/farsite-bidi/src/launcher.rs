@@ -252,7 +252,7 @@ user_pref("media.navigator.permission.disabled", true);
             format!("{}/session", ws_base.trim_end_matches('/'))
         };
 
-        let bidi = BidiConnection::connect(&ws_url)
+        let mut bidi = BidiConnection::connect(&ws_url)
             .await?
             .with_download_dir(download_dir);
 
@@ -268,6 +268,9 @@ user_pref("media.navigator.permission.disabled", true);
             always_match.insert("acceptInsecureCerts".into(), json!(true));
         }
         if let Some(ref proxy) = opts.proxy_server {
+            let (server, credentials) = crate::transport::proxy_settings(proxy);
+            bidi.proxy_credentials = credentials;
+            let proxy = &server;
             let host_port = proxy
                 .split("://")
                 .nth(1)

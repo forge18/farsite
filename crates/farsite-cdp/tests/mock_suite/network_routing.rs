@@ -165,6 +165,67 @@ async fn har_contains_real_bodies_headers_and_loading_failure_status() {
     );
     assert_eq!(entries[1]["response"]["content"]["text"], "hello");
     assert_eq!(entries[2]["response"]["status"], 0);
-    assert!(tab.network_history().await[2].failed);
+    assert!(tab.network_history().await[2].transport_failed);
+    assert_eq!(tab.get_response_body_encoded(1).await.unwrap(), json!({"body":"AP+A","base64Encoded":true}));
+    assert!(tab.get_response_body(1).await.is_err());
+    tab.close().await;
+}
+
+#[tokio::test]
+async fn redirect_hops_remain_distinct_and_http_status_is_not_transport_failure() {
+    let mut mock = MockCdp::new(None).await;
+    let tab = mock.open(None).await;
+    let mut redirect = request("same");
+    redirect["params"]["redirectResponse"] = json!({"status":302,"headers":{"Location":"/next"}});
+    redirect["params"]["request"]["url"] = json!("https://example.test/next");
+    mock.emit_and_sync(vec![
+        request("same"), redirect,
+        event("main","Network.responseReceived",json!({"requestId":"same","response":{"status":404}})),
+        event("main","Network.loadingFinished",json!({"requestId":"same"})),
+        event("main","Network.webSocketCreated",json!({"requestId":"ws","url":"wss://example.test/"})),
+        event("main","Network.webSocketFrameReceived",json!({"requestId":"ws","response":{"opcode":1,"payloadData":"hello"}})),
+    ]).await;
+    let entries = tab.network_history().await;
+    assert_eq!(entries.len(), 2);
+    assert_ne!(entries[0].id, entries[1].id);
+    assert_eq!(entries[0].status, 302);
+    assert!(entries[0].redirected);
+    assert!(tab.get_response_body(entries[0].id).await.is_err());
+    assert_eq!(entries[1].status, 404);
+    assert!(!entries[1].transport_failed);
+    assert_eq!(tab.diagnostics().await["websocket_events"][1]["params"]["response"]["payloadData"], "hello");
+    tab.close().await;
+}
+
+#[tokio::test]
+async fn failed_fetch_resolution_falls_back_to_abort() {
+    let mut mock = MockCdp::new(Some("Fetch.continueResponse")).await;
+    let rule = MockRule::new("*", 200, "", vec![])
+        .with_stage(InterceptStage::Response).with_action(InterceptAction::Continue);
+    let tab = mock.attach("", HttpPolicy::default(), vec![rule]).await.unwrap();
+    mock.emit(vec![paused("response", true)]).await;
+    let call = mock.wait_for("Fetch.failRequest", "main").await;
+    assert_eq!(call["params"]["requestId"], "response");
+    assert!(tab.diagnostics().await["network_errors"].to_string().contains("Fetch.continueResponse"));
+    tab.close().await;
+}
+
+#[tokio::test]
+async fn basic_auth_is_origin_scoped_and_retries_are_canceled() {
+    let mut mock = MockCdp::new(None).await;
+    let tab = mock.open(None).await;
+    tab.set_extra_headers(&[("Authorization".into(), "Basic dTpw".into())]).await.unwrap();
+    let challenge = |origin: &str, id: &str| event("main", "Fetch.authRequired", json!({
+        "requestId":id,"request":{"url":origin},
+        "authChallenge":{"source":"Server","origin":origin,"scheme":"basic"}
+    }));
+    mock.emit(vec![challenge("https://example.test","one"),challenge("https://example.test","one"),
+        challenge("https://foreign.test","two")]).await;
+    let first = mock.wait_for("Fetch.continueWithAuth","main").await;
+    assert_eq!(first["params"]["authChallengeResponse"],json!({"response":"ProvideCredentials","username":"u","password":"p"}));
+    let retry = mock.wait_for("Fetch.continueWithAuth","main").await;
+    assert_eq!(retry["params"]["authChallengeResponse"]["response"],"CancelAuth");
+    let foreign = mock.wait_for("Fetch.continueWithAuth","main").await;
+    assert_eq!(foreign["params"]["authChallengeResponse"],json!({"response":"Default"}));
     tab.close().await;
 }

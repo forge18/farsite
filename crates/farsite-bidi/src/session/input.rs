@@ -9,7 +9,6 @@ use farsite_proto::{
 use farsite_runtime::{KeyDispatchMode, split_frame_node_id};
 use farsite_semantic::{
     SemanticOptions, compute_diff_from_snapshot, validate_action_target_in_snapshot,
-    validate_target_in_snapshot,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -22,6 +21,40 @@ impl FirefoxTab {
         action: &ActionOp,
         settle_timeout: Duration,
         options: SemanticOptions,
+    ) -> Result<SemanticDiff, ActionDiagnostic> {
+        self.act_impl(target, action, settle_timeout, options, false)
+            .await
+    }
+
+    /// Explicitly insert text through the runtime's IME composition path.
+    pub async fn type_composed(
+        &mut self,
+        target: SnapshotRef,
+        text: &str,
+        clear: bool,
+        settle_timeout: Duration,
+        options: SemanticOptions,
+    ) -> Result<SemanticDiff, ActionDiagnostic> {
+        self.act_impl(
+            target,
+            &ActionOp::Type {
+                text: text.to_owned(),
+                clear,
+            },
+            settle_timeout,
+            options,
+            true,
+        )
+        .await
+    }
+
+    async fn act_impl(
+        &mut self,
+        target: SnapshotRef,
+        action: &ActionOp,
+        settle_timeout: Duration,
+        options: SemanticOptions,
+        compose: bool,
     ) -> Result<SemanticDiff, ActionDiagnostic> {
         let click_options = match action {
             ActionOp::Click {
@@ -56,7 +89,21 @@ impl FirefoxTab {
             )),
             _ => None,
         };
-        let raw_node = if click_options.is_some() {
+        let live_pointer = click_options.is_some()
+            || matches!(
+                action,
+                ActionOp::DoubleClick
+                    | ActionOp::RightClick
+                    | ActionOp::Hover
+                    | ActionOp::Type { .. }
+                    | ActionOp::Check
+                    | ActionOp::Uncheck
+                    | ActionOp::Drag { .. }
+                    | ActionOp::DragTo { .. }
+                    | ActionOp::Tap
+                    | ActionOp::Swipe { .. }
+            );
+        let raw_node = if live_pointer {
             if !target.matches_snapshot(&self.last_snapshot) {
                 return Err(diag_err(
                     DiagnosticCode::StaleRef,
@@ -93,8 +140,80 @@ impl FirefoxTab {
             action,
             ActionOp::Upload { .. } | ActionOp::UploadFiles { .. }
         );
-        let loc = if let Some((_, force, trial, _, _, offset)) = click_options {
-            let expr = farsite_runtime::prepare_action_js(local_id, force, offset);
+        if let ActionOp::DragTo {
+            target: destination,
+        } = action
+        {
+            self.locate_ref_center(*destination).await?;
+        }
+        let loc = if live_pointer {
+            let (force, trial, offset) = click_options
+                .map(|(_, f, t, _, _, o)| (f, t, o))
+                .unwrap_or((
+                    false,
+                    false,
+                    match action {
+                        ActionOp::Drag { from_x, from_y, .. } => Some((*from_x, *from_y)),
+                        _ => None,
+                    },
+                ));
+            let mut expr = farsite_runtime::prepare_action_js(local_id, force, offset);
+            if matches!(action, ActionOp::Hover) {
+                expr = format!(
+                    r#"({expr}).then(raw => {{
+                    const result = JSON.parse(raw);
+                    if (result.reason !== "disabled") return raw;
+                    const el = globalThis.__farsiteResolveElement({local_id});
+                    if (!el?.isConnected) return JSON.stringify({{ok:false,reason:"detached"}});
+                    const styles = getComputedStyle(el);
+                    if (el.getAttribute("aria-hidden") === "true" || styles.visibility !== "visible" ||
+                        styles.display === "none" || styles.contentVisibility === "hidden") {{
+                        return JSON.stringify({{ok:false,reason:"hidden"}});
+                    }}
+                    function contains(ancestor, node) {{
+                        for (let current = node; current; current = current.assignedSlot || current.parentNode || current.host) {{
+                            if (ancestor === current) return true;
+                        }}
+                        return false;
+                    }}
+                    for (const rect of el.getClientRects()) {{
+                        const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+                        const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+                        if (right <= left || bottom <= top) continue;
+                        const x = (left + right)/2, y = (top + bottom)/2;
+                        let root = el.getRootNode();
+                        let hit = root.elementFromPoint(x,y);
+                        if (!contains(el, hit)) continue;
+                        let covered = false;
+                        while (root.host) {{
+                            const host = root.host;
+                            root = host.getRootNode();
+                            if (!contains(host, root.elementFromPoint(x,y))) {{ covered = true; break; }}
+                        }}
+                        if (!covered) return JSON.stringify({{...result,ok:true,reason:null,x,y}});
+                    }}
+                    return JSON.stringify({{ok:false,reason:"occluded"}});
+                }})"#
+                );
+            }
+            if matches!(action, ActionOp::Type { .. }) {
+                expr = format!(
+                    r#"({expr}).then(raw => {{
+                    const r = JSON.parse(raw);
+                    if (!r.ok) return raw;
+                    const el = globalThis.__farsiteResolveElement({local_id});
+                    if (!el || !el.isConnected) return JSON.stringify({{ok:false,reason:"detached"}});
+                    const type = el.tagName === "INPUT" ? el.type : "";
+                    if (el.readOnly || el.closest('[aria-readonly="true"]') ||
+                        !(el.isContentEditable || el.tagName === "TEXTAREA" ||
+                            ["text","search","email","url","tel","password","date","time","datetime-local","month","week","range","color","number"].includes(type))) {{
+                        return JSON.stringify({{ok:false,reason:"readonly"}});
+                    }}
+                    r.inputType = type;
+                    return JSON.stringify(r);
+                }})"#
+                );
+            }
             let deadline = tokio::time::Instant::now() + settle_timeout;
             let value = loop {
                 let raw = self
@@ -189,23 +308,18 @@ impl FirefoxTab {
                     .await
                     .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
             }
-            ActionOp::Check => {
-                let _ = self
+            ActionOp::Check | ActionOp::Uncheck => {
+                let result = self
                     .eval_in_context(
                         &target_ctx,
-                        &farsite_runtime::set_checked_js(local_id, true),
+                        &farsite_runtime::check_toggle_js(
+                            local_id,
+                            matches!(action, ActionOp::Check),
+                        ),
                     )
                     .await
-                    .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
-            }
-            ActionOp::Uncheck => {
-                let _ = self
-                    .eval_in_context(
-                        &target_ctx,
-                        &farsite_runtime::set_checked_js(local_id, false),
-                    )
-                    .await
-                    .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+                    .map_err(detached)?;
+                check_prepared(&serde_json::from_str(&result).unwrap_or(Value::Null))?;
             }
             ActionOp::DragTo { target: dst_ref } => {
                 self.perform_actions(json!([pointer_source(
@@ -289,55 +403,133 @@ impl FirefoxTab {
             }
             ActionOp::Tap => self.perform_pointer_click("touch", cx, cy).await?,
             ActionOp::Drag {
-                from_x,
-                from_y,
+                from_x: _,
+                from_y: _,
                 to_x,
                 to_y,
-                ..
+                steps,
             } => {
                 self.perform_pointer_drag(
                     "mouse",
-                    (left + *from_x as f64 * sx).round() as i64,
-                    (top + *from_y as f64 * sy).round() as i64,
+                    cx,
+                    cy,
                     (left + *to_x as f64 * sx).round() as i64,
                     (top + *to_y as f64 * sy).round() as i64,
+                    *steps,
                 )
                 .await?;
             }
-            ActionOp::Swipe { dx, dy, .. } => {
-                self.perform_pointer_drag("touch", cx, cy, cx + *dx as i64, cy + *dy as i64)
-                    .await?;
+            ActionOp::Swipe { dx, dy, steps } => {
+                self.perform_pointer_drag(
+                    "touch",
+                    cx,
+                    cy,
+                    cx + *dx as i64,
+                    cy + *dy as i64,
+                    *steps,
+                )
+                .await?;
             }
             ActionOp::Type { text, clear } => {
-                self.perform_pointer_click("mouse", cx, cy).await?;
-                if *clear {
-                    let _ = self
-                        .eval_in_context(
-                            &target_ctx,
-                            &farsite_runtime::set_value_js(local_id, "", true),
-                        )
-                        .await;
+                let ty = loc["inputType"].as_str().unwrap_or("");
+                if matches!(
+                    ty,
+                    "date"
+                        | "time"
+                        | "datetime-local"
+                        | "month"
+                        | "week"
+                        | "range"
+                        | "color"
+                        | "number"
+                ) {
+                    let mut expr = farsite_runtime::set_typed_value_js(local_id, text);
+                    // The shared runtime currently omits month and week from its typed-input helper.
+                    if matches!(ty, "month" | "week") {
+                        expr = format!(
+                            r#"(() => {{
+                            const el = globalThis.__farsiteResolveElement({local_id});
+                            if (!el?.isConnected || el.disabled || el.readOnly) return JSON.stringify({{ok:false}});
+                            el.focus();
+                            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, {});
+                            el.dispatchEvent(new Event("input", {{bubbles:true,composed:true}}));
+                            el.dispatchEvent(new Event("change", {{bubbles:true}}));
+                            return JSON.stringify({{ok:el.isConnected,value:el.value}});
+                        }})()"#,
+                            json!(text)
+                        );
+                    }
+                    let expr = format!(
+                        r#"(() => {{
+                        const el = globalThis.__farsiteResolveElement({local_id});
+                        if (!el?.isConnected || el.matches(":disabled") || el.readOnly ||
+                            el.closest('[inert], [aria-disabled="true"], [aria-readonly="true"]')) return JSON.stringify({{ok:false}});
+                        const expected = el.cloneNode(false);
+                        expected.value = {};
+                        if ({} !== "" && expected.value === "") return JSON.stringify({{ok:false,error:"invalid typed value"}});
+                        const result = JSON.parse({expr});
+                        return JSON.stringify({{...result,ok:result.ok && el.isConnected && result.value === expected.value}});
+                    }})()"#,
+                        json!(text),
+                        json!(text)
+                    );
+                    let result = self
+                        .eval_in_context(&target_ctx, &expr)
+                        .await
+                        .map_err(detached)?;
+                    let value: Value = serde_json::from_str(&result).unwrap_or(Value::Null);
+                    check_prepared(&value)?;
+                } else {
+                    self.perform_pointer_click("mouse", cx, cy).await?;
+                    if *clear
+                        && self
+                            .eval_in_context(
+                                &target_ctx,
+                                &farsite_runtime::set_value_js(local_id, "", true),
+                            )
+                            .await
+                            .map_err(detached)?
+                            != "true"
+                    {
+                        return Err(diag_err(DiagnosticCode::Detached, "could not clear target"));
+                    }
+                    let focus_check = format!(
+                        r#"(() => {{
+                        const el = globalThis.__farsiteResolveElement({local_id});
+                        if (!el?.isConnected || el.matches(":disabled") || el.readOnly ||
+                            el.closest('[inert], [aria-disabled="true"], [aria-readonly="true"]')) return false;
+                        const active = el.getRootNode().activeElement;
+                        return active === el || (el.isContentEditable && active?.contains(el));
+                    }})()"#
+                    );
+                    if self
+                        .eval_in_context(&target_ctx, &focus_check)
+                        .await
+                        .map_err(detached)?
+                        != "true"
+                    {
+                        return Err(diag_err(
+                            DiagnosticCode::Detached,
+                            "typing target lost focus or became non-editable",
+                        ));
+                    }
+                    if compose || !text.is_ascii() {
+                        let expr = format!(
+                            "(globalThis.__farsiteComposeText || globalThis.__farsiteInsertComposition)({local_id}, {}, false)",
+                            json!(text)
+                        );
+                        if self
+                            .eval_in_context(&target_ctx, &expr)
+                            .await
+                            .map_err(detached)?
+                            != "true"
+                        {
+                            return Err(diag_err(DiagnosticCode::Detached, "composition failed"));
+                        }
+                    } else {
+                        self.type_focused(text).await.map_err(detached)?;
+                    }
                 }
-                let mut key_actions = Vec::new();
-                for ch in text.chars() {
-                    let s = ch.to_string();
-                    key_actions.push(json!({ "type": "keyDown", "value": s }));
-                    key_actions.push(json!({ "type": "keyUp", "value": s }));
-                }
-                self.bidi
-                    .send(
-                        "input.performActions",
-                        json!({
-                            "context": self.context_id,
-                            "actions": [{
-                                "type": "key",
-                                "id": "keyboard",
-                                "actions": key_actions
-                            }]
-                        }),
-                    )
-                    .await
-                    .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
             }
             ActionOp::Select { .. } | ActionOp::SelectMultiple { .. } => {
                 let values = match action {
@@ -491,7 +683,23 @@ impl FirefoxTab {
     }
 
     async fn locate_ref_center(&self, target: SnapshotRef) -> Result<(i64, i64), ActionDiagnostic> {
-        validate_target_in_snapshot(&self.last_snapshot, target)?;
+        if !target.matches_snapshot(&self.last_snapshot) {
+            return Err(diag_err(
+                DiagnosticCode::StaleRef,
+                format!("stale ref {target}"),
+            ));
+        }
+        if !self
+            .last_snapshot
+            .nodes
+            .iter()
+            .any(|node| node.id == target.node_id)
+        {
+            return Err(diag_err(
+                DiagnosticCode::Detached,
+                format!("detached ref {target}"),
+            ));
+        }
         let (frame_id, local_id) = split_frame_node_id(target.node_id);
         let target_ctx = self
             .resolve_frame_context(frame_id)
@@ -500,17 +708,12 @@ impl FirefoxTab {
         let loc_str = self
             .eval_in_context(
                 &target_ctx,
-                &farsite_runtime::locate_node_js(local_id),
+                &farsite_runtime::prepare_action_js(local_id, false, None),
             )
             .await
             .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
         let loc: Value = serde_json::from_str(&loc_str).unwrap_or(Value::Null);
-        if loc.is_null() {
-            return Err(diag_err(
-                DiagnosticCode::Detached,
-                format!("ref {target} is no longer connected in DOM"),
-            ));
-        }
+        check_prepared_click(&loc, &self.last_snapshot, target, frame_id)?;
         let [ox, oy, sx, sy] = self.frame_transform(frame_id).await.map_err(detached)?;
         Ok((
             (loc["x"].as_f64().unwrap_or(0.0) * sx + ox).round() as i64,
@@ -634,7 +837,21 @@ impl FirefoxTab {
         y0: i64,
         x1: i64,
         y1: i64,
+        steps: u8,
     ) -> Result<(), ActionDiagnostic> {
+        let steps = i64::from(steps.max(1));
+        let mut actions = vec![
+            pointer_move(x0, y0, 0),
+            json!({"type":"pointerDown","button":0}),
+        ];
+        for i in 1..=steps {
+            actions.push(pointer_move(
+                x0 + (x1 - x0) * i / steps,
+                y0 + (y1 - y0) * i / steps,
+                16,
+            ));
+        }
+        actions.push(json!({"type":"pointerUp","button":0}));
         self.bidi
             .send(
                 "input.performActions",
@@ -644,12 +861,7 @@ impl FirefoxTab {
                         "type": "pointer",
                         "id": if pointer_type == "mouse" { "mouse" } else { "finger1" },
                         "parameters": { "pointerType": pointer_type },
-                        "actions": [
-                            { "type": "pointerMove", "x": x0, "y": y0, "duration": 0 },
-                            { "type": "pointerDown", "button": 0 },
-                            { "type": "pointerMove", "x": x1, "y": y1, "duration": 100 },
-                            { "type": "pointerUp", "button": 0 }
-                        ]
+                        "actions": actions
                     }]
                 }),
             )
@@ -944,7 +1156,7 @@ fn check_prepared(value: &Value) -> Result<(), ActionDiagnostic> {
         .unwrap_or("action preparation failed");
     let code = match reason {
         "occluded" => DiagnosticCode::Occluded,
-        "disabled" | "inert" => DiagnosticCode::Disabled,
+        "disabled" | "inert" | "readonly" => DiagnosticCode::Disabled,
         _ => DiagnosticCode::Detached,
     };
     Err(diag_err(code, reason))
@@ -958,7 +1170,13 @@ fn check_prepared_click(
     frame_id: u64,
 ) -> Result<(), ActionDiagnostic> {
     if value["ok"] == true {
-        return Ok(());
+        if value["x"].is_number() && value["y"].is_number() {
+            return Ok(());
+        }
+        return Err(diag_err(
+            DiagnosticCode::Detached,
+            "action preparation returned no live coordinates",
+        ));
     }
     if value["reason"].as_str() == Some("occluded") {
         let blocker_id = value["occluded_by"]

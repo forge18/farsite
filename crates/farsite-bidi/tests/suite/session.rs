@@ -215,22 +215,29 @@ async fn cookies_export_plain_values_and_restore_both_formats() {
     let mock = MockBrowser::new(false).await;
     let mut normalized = cookie();
     normalized["value"] = json!("example");
+    let mut partitioned = cookie();
+    partitioned["value"] = json!({"type":"base64","value":"AP8="});
+    partitioned["partitionKey"] = json!({"userContext":"old-context","sourceOrigin":"https://top.test"});
     let storage = FirefoxStorageState {
-        cookies: vec![cookie(), normalized.clone()],
+        cookies: vec![cookie(), normalized.clone(), partitioned.clone()],
         ..Default::default()
     };
     let tab = mock
         .open(HttpPolicy::default(), vec![], Some(&storage), &[])
         .await;
+    normalized["partitionKey"] = json!({"userContext":"uc-1"});
     assert_eq!(tab.get_cookies().await.unwrap(), vec![normalized.clone()]);
     assert_eq!(
         tab.export_storage_state().await.unwrap().cookies,
         vec![normalized]
     );
     let restored = mock.params("storage.setCookie").await;
-    assert_eq!(restored.len(), 2);
+    assert_eq!(restored.len(), 3);
     assert_eq!(restored[0]["cookie"], cookie());
     assert_eq!(restored[1]["cookie"], cookie());
+    assert_eq!(restored[2]["cookie"]["value"], partitioned["value"]);
+    assert_eq!(restored[2]["partition"], json!({"type":"storageKey","sourceOrigin":"https://top.test","userContext":"uc-1"}));
+    assert!(restored[2]["cookie"].get("partitionKey").is_none());
     tab.close().await;
 }
 
@@ -329,3 +336,22 @@ async fn destroyed_child_request_completion_is_still_recorded() {
     tab.close().await;
 }
 
+
+#[tokio::test]
+async fn permission_reset_includes_standard_and_previously_granted_names() {
+    let mock = MockBrowser::new(false).await;
+    let mut tab = mock.open(HttpPolicy::default(), vec![], None, &[]).await;
+    tab.emulate(&EmulateConfig {
+        grant_permissions: vec!["custom-permission".into()],
+        ..Default::default()
+    }).await.unwrap();
+    tab.emulate(&EmulateConfig {
+        clear_permissions: true,
+        ..Default::default()
+    }).await.unwrap();
+    let calls = mock.params("permissions.setPermission").await;
+    for name in ["midi", "persistent-storage", "screen-wake-lock", "custom-permission"] {
+        assert!(calls.iter().any(|p| p["descriptor"]["name"] == name && p["state"] == "prompt"));
+    }
+    tab.close().await;
+}
