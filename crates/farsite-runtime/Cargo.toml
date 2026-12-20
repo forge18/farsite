@@ -21,3 +21,6 @@ thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 url.workspace = true
+
+[dev-dependencies]
+farsite-testkit.workspace = true

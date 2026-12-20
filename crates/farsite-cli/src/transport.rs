@@ -81,7 +81,7 @@ impl SocketTransport {
             CliError::Transport(format!("connect {}: {e}", self.socket_path.display()))
         })?;
         #[cfg(not(unix))]
-        let mut stream = {
+        let stream = {
             let raw = std::fs::read_to_string(&self.socket_path)
                 .map_err(|e| CliError::Transport(format!("read socket addr: {e}")))?;
             let mut parts = raw.split_whitespace();

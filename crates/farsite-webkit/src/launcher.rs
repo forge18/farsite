@@ -234,6 +234,10 @@ impl WebKitProcess {
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
+
+    pub fn has_exited(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_some()
+    }
 }
 
 impl Drop for WebKitProcess {

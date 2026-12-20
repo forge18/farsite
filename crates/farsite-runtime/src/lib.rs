@@ -53,16 +53,42 @@ pub enum KeyDispatchMode {
     Up,
 }
 
+fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
+    for component in path.ancestors().filter(|c| !c.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(component) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                #[cfg(target_os = "macos")]
+                if component == Path::new("/tmp") || component == Path::new("/var") {
+                    continue;
+                }
+                return Err(format!(
+                    "refusing symlinked persistent profile path '{}'",
+                    component.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("inspect persistent profile path: {e}")),
+        }
+    }
+    Ok(())
+}
+
 /// Acquire an exclusive advisory lock file inside a persistent browser profile directory.
 pub fn acquire_profile_lock(dir: &Path) -> Result<PathBuf, String> {
+    reject_symlink_ancestors(dir)?;
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("create persistent profile dir: {e}"))?;
     let lock_path = dir.join(".farsite-profile.lock");
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
+    reject_symlink_ancestors(&lock_path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    match opts.open(&lock_path) {
         Ok(mut f) => {
             use std::io::Write as _;
             let _ = writeln!(f, "{}", std::process::id());
@@ -156,6 +182,18 @@ mod tests {
         ] {
             assert!(PRELOAD_SCRIPT.contains(export), "missing {export}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_profile_lock_rejects_symlink_profile_dir() {
+        let sandbox = farsite_testkit::TestSandbox::new("profile-lock-sym");
+        let real = sandbox.path().join("real");
+        let link = sandbox.path().join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = acquire_profile_lock(&link).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
     }
 
     #[test]

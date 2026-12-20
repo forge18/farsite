@@ -404,6 +404,10 @@ impl ChromeProcess {
         self.child.id()
     }
 
+    pub fn has_exited(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_some()
+    }
+
     pub fn user_data_dir(&self) -> &std::path::Path {
         &self.user_data_dir
     }
@@ -435,15 +439,19 @@ impl ChromeProcess {
 
     pub async fn close(mut self) {
         let pid = self.child.id();
-        let _ = self
-            .cdp
-            .send_with_timeout(None, "Browser.close", serde_json::json!({}), Duration::from_secs(2))
-            .await;
-        let _ = self.child.kill().await;
-        if let Some(p) = pid {
+        if !self.has_exited() {
+            let _ = self
+                .cdp
+                .send_with_timeout(None, "Browser.close", serde_json::json!({}), Duration::from_secs(2))
+                .await;
+            let _ = self.child.kill().await;
+            if let Some(p) = pid {
+                kill_process_group(p);
+            }
+            let _ = self.child.wait().await;
+        } else if let Some(p) = pid {
             kill_process_group(p);
         }
-        let _ = self.child.wait().await;
         if self.persistent_profile {
             let _ = std::fs::remove_file(self.user_data_dir.join(".farsite-profile.lock"));
         } else {

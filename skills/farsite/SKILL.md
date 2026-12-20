@@ -76,9 +76,9 @@ Default execution uses **real Chrome** through CDP. Use `--engine firefox` for W
 
 ## Runtime and release notes
 
-Managed hosts are checked before reuse. A failed browser health probe drops the managed host so the next `open` can launch a replacement. Chrome snapshot refresh retries transient evaluation failures and retains the last completed graph until refresh succeeds.
+Managed hosts check `try_wait()` and protocol/driver health before reuse. Exited or unhealthy browser hosts are reaped and dropped so the next `open` launches a replacement. Chrome snapshot refresh retries transient evaluation failures and retains the last completed graph until refresh succeeds.
 
-`deny.toml` is checked by `cargo deny check advisories licenses bans sources`; CI and release builds are defined in `.github/workflows/ci.yml` and `.github/workflows/release.yml`. Sensitive files use staged atomic writes with Unix mode `0o600`. `IPC_PROTOCOL_VERSION` is defined in the protocol crate, but the CLI and daemon do not yet negotiate versions. WebKit installer ZIP paths are not yet validated before extraction. WebKit network events may omit request bodies, so cassette matching can fall back to HTTP method and URL instead of GraphQL operation and variables.
+`deny.toml` is checked by `cargo deny check advisories licenses bans sources`; CI and release builds are defined in `.github/workflows/ci.yml` and `.github/workflows/release.yml`. Sensitive files and profile locks reject symlinked paths and use staged atomic writes (`0o600` on Unix). The CLI and daemon negotiate `IPC_PROTOCOL_VERSION = 2` with a 16 MiB frame cap and automatic restart on idle version mismatch. The WebKit installer validates download hosts and ZIP member paths before extraction. WebKit network events may omit request bodies, so cassette matching can fall back to HTTP method and URL instead of GraphQL operation and variables.
 
 ## Batch reference substitution
 
