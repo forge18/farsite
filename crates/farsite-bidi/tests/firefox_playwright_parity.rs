@@ -79,8 +79,12 @@ async fn spawn_full_parity_bidi_server()
                         json!({ "type": "success", "result": { "type": "string", "value": loc.to_string() } })
                     } else if expr.contains("__farsiteLastMutationAgeMs") {
                         json!({ "type": "success", "result": { "type": "number", "value": 100 } })
+                    } else if expr.contains("sessionStorage.getItem(") && expr.contains("=== 'done'") {
+                        json!({"type":"success","result":{"type":"boolean","value":true}})
+                    } else if expr == "window.location.origin" {
+                        json!({"type": "success", "result": {"type": "string", "value": "https://app.example.test"}})
                     } else if expr.contains("localStorage") {
-                        let st = json!({ "origin": "https://app.example.test", "local": { "theme": "dark" }, "session": {} });
+                        let st = json!({ "origin": "https://app.example.test", "local_storage": { "theme": "dark" }, "session_storage": {}, "indexed_db": [] });
                         json!({ "type": "success", "result": { "type": "string", "value": st.to_string() } })
                     } else {
                         json!({ "type": "success", "result": { "type": "string", "value": "ok" } })

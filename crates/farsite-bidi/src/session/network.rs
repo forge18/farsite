@@ -1,6 +1,6 @@
 //! W3C BiDi networking, cookies, storage, emulation, coverage, screenshots, and PDF.
 
-use super::{BidiNetworkEntry, FirefoxStorageState, FirefoxTab, diag_err};
+use super::{BidiNetworkEntry, FirefoxTab, diag_err};
 use crate::transport::BidiError;
 use base64::Engine as _;
 use farsite_net::MockRule;
@@ -12,7 +12,7 @@ use farsite_proto::{
 use farsite_runtime::split_frame_node_id;
 use farsite_semantic::validate_target_in_snapshot;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 
 impl FirefoxTab {
@@ -439,45 +439,13 @@ impl FirefoxTab {
     }
 
     pub async fn add_mock(&self, rule: MockRule) -> Result<(), BidiError> {
-        let is_resp = rule.stage == InterceptStage::Response;
-        self.shared.interceptor.lock().await.add_rule(rule);
-        if is_resp {
-            self.sync_response_rules_to_page().await;
-        } else {
-            self.ensure_intercept().await?;
+        let mut routes = self.shared.interceptor.lock().await;
+        self.ensure_intercept().await?;
+        if rule.stage == InterceptStage::Response {
+            self.ensure_response_intercept().await?;
         }
+        routes.add_rule(rule);
         Ok(())
-    }
-
-    async fn sync_response_rules_to_page(&self) {
-        let resp_rules: Vec<Value> = self
-            .shared
-            .interceptor
-            .lock()
-            .await
-            .rules()
-            .iter()
-            .filter(|m| m.stage == InterceptStage::Response)
-            .map(|m| {
-                json!({
-                    "url_pattern": m.url_pattern,
-                    "status": m.status,
-                    "replace_body": m.replace_body,
-                    "patch_json": m.patch_json,
-                    "set_headers": m.extra_headers,
-                })
-            })
-            .collect();
-        let rules_json = serde_json::to_string(&resp_rules).unwrap_or_else(|_| "[]".into());
-        let arg = serde_json::to_string(&rules_json).unwrap_or_else(|_| "\"[]\"".into());
-        let _ = self
-            .eval_in_context(
-                &self.context_id,
-                &format!(
-                    "globalThis.__farsiteSetResponseRules && globalThis.__farsiteSetResponseRules({arg})"
-                ),
-            )
-            .await;
     }
 
     pub async fn list_mocks(&self) -> Vec<MockRule> {
@@ -485,44 +453,11 @@ impl FirefoxTab {
     }
 
     pub async fn route_hits(&self, url_pattern: Option<&str>) -> BTreeMap<String, usize> {
-        let mut map = self.shared.interceptor.lock().await.route_hits(None);
-        if let Ok(raw) = self
-            .eval_in_context(
-                &self.context_id,
-                farsite_runtime::ROUTE_HITS_EVAL_JS,
-            )
-            .await
-            && let Ok(js_map) = serde_json::from_str::<BTreeMap<String, usize>>(&raw)
-        {
-            for (k, v) in js_map {
-                *map.entry(k).or_insert(0) += v;
-            }
-        }
-        match url_pattern {
-            Some(pat) if !pat.is_empty() => {
-                let mut out = BTreeMap::new();
-                out.insert(pat.to_string(), map.get(pat).copied().unwrap_or(0));
-                out
-            }
-            _ => map,
-        }
+        self.shared.interceptor.lock().await.route_hits(url_pattern)
     }
 
     pub async fn unroute(&self, url_pattern: Option<&str>) -> usize {
-        let removed = self.shared.interceptor.lock().await.unroute(url_pattern);
-        self.sync_response_rules_to_page().await;
-        let pat_js = url_pattern
-            .map(|p| serde_json::to_string(p).unwrap_or_else(|_| "null".into()))
-            .unwrap_or_else(|| "null".into());
-        let _ = self
-            .eval_in_context(
-                &self.context_id,
-                &format!(
-                    "globalThis.__farsiteClearRouteHits && globalThis.__farsiteClearRouteHits({pat_js})"
-                ),
-            )
-            .await;
-        removed
+        self.shared.interceptor.lock().await.unroute(url_pattern)
     }
 
     pub async fn vitals(&self) -> Result<Value, BidiError> {
@@ -617,15 +552,28 @@ impl FirefoxTab {
     }
 
     pub(super) async fn ensure_intercept(&self) -> Result<(), BidiError> {
-        let mut slot = self.shared.intercept_id.lock().await;
+        self.install_intercept("beforeRequestSent", &self.shared.intercept_id)
+            .await
+    }
+
+    pub(super) async fn ensure_response_intercept(&self) -> Result<(), BidiError> {
+        self.install_intercept("responseStarted", &self.shared.response_intercept_id)
+            .await
+    }
+
+    async fn install_intercept(
+        &self,
+        phase: &str,
+        slot: &tokio::sync::Mutex<Option<String>>,
+    ) -> Result<(), BidiError> {
+        let mut slot = slot.lock().await;
         if slot.is_none() {
             let res = self
                 .bidi
                 .send(
                     "network.addIntercept",
                     json!({
-                        "phases": ["beforeRequestSent"],
-                        "contexts": [self.context_id]
+                        "phases": [phase], "contexts": [self.context_id]
                     }),
                 )
                 .await?;
@@ -641,6 +589,27 @@ impl FirefoxTab {
             );
         }
         Ok(())
+    }
+
+    pub(super) async fn install_collectors(&self) {
+        for (kind, slot) in [
+            ("request", &self.shared.request_collector),
+            ("response", &self.shared.response_collector),
+        ] {
+            if let Ok(result) = self
+                .bidi
+                .send(
+                    "network.addDataCollector",
+                    json!({
+                        "dataTypes": [kind], "maxEncodedDataSize": 262144,
+                        "contexts": [self.context_id]
+                    }),
+                )
+                .await
+            {
+                *slot.lock().await = result["collector"].as_str().map(str::to_owned);
+            }
+        }
     }
 
     pub async fn capture_frame(
@@ -714,42 +683,6 @@ impl FirefoxTab {
             })
     }
 
-    pub async fn export_storage_state(&self) -> Result<FirefoxStorageState, BidiError> {
-        let cookies = self.get_cookies().await.unwrap_or_default();
-
-        let raw = self
-            .eval_in_context(
-                &self.context_id,
-                "JSON.stringify({ origin: location.origin, local: Object.assign({}, localStorage), session: Object.assign({}, sessionStorage) })",
-            )
-            .await
-            .unwrap_or_else(|_| "{}".into());
-        let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-        let local_storage = parsed["local"]
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let session_storage = parsed["session"]
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(FirefoxStorageState {
-            origin: parsed["origin"].as_str().unwrap_or("").to_string(),
-            cookies,
-            local_storage,
-            session_storage,
-        })
-    }
-
     pub async fn diagnostics(&self) -> Value {
         let raw = self
             .eval_in_context(
@@ -759,6 +692,29 @@ impl FirefoxTab {
             .await
             .unwrap_or_else(|_| "{\"console\":[],\"js_errors\":[]}".into());
         let mut val: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+        if !val.is_object() {
+            val = json!({});
+        }
+        let mut console = self.shared.console.lock().await.clone();
+        if let Some(logs) = val["console"].as_array() {
+            for log in logs {
+                if !console.iter().any(|native| {
+                    native["level"] == log["level"] && native["message"] == log["message"]
+                }) {
+                    console.push(log.clone());
+                }
+            }
+        }
+        let mut errors = self.shared.js_errors.lock().await.clone();
+        if let Some(logs) = val["js_errors"].as_array() {
+            for log in logs.iter().filter_map(Value::as_str) {
+                if !errors.iter().any(|native| native == log) {
+                    errors.push(log.to_owned());
+                }
+            }
+        }
+        val["console"] = json!(console);
+        val["js_errors"] = json!(errors);
         let failed: Vec<Value> = self
             .shared
             .network_history
@@ -766,7 +722,13 @@ impl FirefoxTab {
             .await
             .iter()
             .filter(|e| e.failed || e.status >= 400)
-            .map(|e| json!({ "id": e.id, "url": e.url, "status": e.status }))
+            .map(|e| {
+                let mut failed = json!({ "id": e.id, "url": e.url, "status": e.status });
+                if let Some(error) = &e.error_text {
+                    failed["error"] = json!(error);
+                }
+                failed
+            })
             .collect();
         val["failed_requests"] = Value::Array(failed);
         val
@@ -801,7 +763,7 @@ impl FirefoxTab {
                 message: format!("request id {id} not found"),
             });
         };
-        if let Some(body) = entry.body {
+        if let Some(body) = entry.body.or(entry.body_base64) {
             return Ok(body);
         }
         let url_js = serde_json::to_string(&entry.url).unwrap_or_else(|_| "\"\"".into());
@@ -809,7 +771,11 @@ impl FirefoxTab {
         let expr = format!(
             "globalThis.__farsiteGetNetBody ? globalThis.__farsiteGetNetBody({url_js}, {method_js}) : JSON.stringify({{found:false,body:''}})"
         );
-        if let Ok(raw) = self.eval_in_context(&self.context_id, &expr).await
+        let target = entry.realm.as_ref().map_or_else(
+            || json!({"context": entry.context}),
+            |realm| json!({"realm": realm}),
+        );
+        if let Ok(raw) = self.eval_in_target(target, &expr).await
             && let Ok(val) = serde_json::from_str::<Value>(&raw)
             && val["found"].as_bool() == Some(true)
         {
@@ -837,7 +803,58 @@ impl FirefoxTab {
         })
     }
 
+    // The shared preload provides bounded text bodies on Firefox versions without collectors.
+    pub(super) async fn capture_preload_bodies(&self) {
+        if self.shared.response_collector.lock().await.is_some() {
+            return;
+        }
+        let entries = self.network_history().await;
+        let realms = self.shared.realms.lock().await.clone();
+        let mut seen = HashSet::new();
+        for entry in entries.iter().rev() {
+            let Some(realm) = &entry.realm else {
+                continue;
+            };
+            // A URL-keyed preload cache only identifies its latest response.
+            if !seen.insert((realm, &entry.url, &entry.method))
+                || !realms.contains_key(realm)
+                || entry.status == 0
+                || entry.body.is_some()
+                || entry.body_base64.is_some()
+                || !super::events::text_mime(entry.mime_type.as_deref().unwrap_or(""))
+            {
+                continue;
+            }
+            let expr = format!(
+                "globalThis.__farsiteGetNetBody ? globalThis.__farsiteGetNetBody({}, {}) : '{{}}'",
+                json!(entry.url),
+                json!(entry.method)
+            );
+            if let Ok(raw) = self.eval_in_target(json!({"realm": realm}), &expr).await
+                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+                && value["found"] == true
+                && value["truncated"] != true
+                && let Some(body) = value["body"].as_str()
+                && body.len() <= 262144
+                && let Some(current) = self
+                    .shared
+                    .network_history
+                    .lock()
+                    .await
+                    .iter_mut()
+                    .find(|e| e.id == entry.id)
+            {
+                current.body = Some(body.to_owned());
+            }
+        }
+    }
+
     pub async fn har_json(&self) -> Value {
+        self.export_har().await
+    }
+
+    pub async fn export_har(&self) -> Value {
+        self.capture_preload_bodies().await;
         let entries: Vec<farsite_runtime::HarNetEntry> = self
             .network_history()
             .await
@@ -850,7 +867,8 @@ impl FirefoxTab {
                 mime_type: e.mime_type,
                 request_headers: e.request_headers,
                 response_headers: e.response_headers,
-                body_text: None,
+                body_text: e.body,
+                body_base64: e.body_base64,
                 duration_ms: None,
             })
             .collect();

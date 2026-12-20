@@ -45,6 +45,8 @@ impl MockBrowser {
                 }
                 let response = if method == "network.addIntercept" && reject_intercept {
                     json!({ "id": id, "type": "error", "error": "unsupported operation", "message": "intercept rejected" })
+                } else if method == "storage.setCookie" && req["params"]["cookie"]["name"] == "reject" {
+                    json!({"id":id,"type":"error","error":"invalid argument","message":"cookie rejected"})
                 } else if method == "browsingContext.setViewport"
                     && req["params"]["viewport"]["width"] == 0
                 {
@@ -169,7 +171,12 @@ fn mock_result(req: &Value) -> Value {
     match req["method"].as_str().unwrap() {
         "browser.createUserContext" => json!({ "userContext": "uc-1" }),
         "browsingContext.create" => json!({ "context": "root" }),
+        "network.addIntercept" if req["params"]["phases"] == json!(["responseStarted"]) => json!({"intercept":"intercept-response"}),
         "network.addIntercept" => json!({ "intercept": "intercept-1" }),
+        "network.addDataCollector" => json!({"collector": req["params"]["dataTypes"][0]}),
+        "network.getData" if req["params"]["request"] == "bin" => json!({"bytes":{"type":"base64","value":"AP8="}}),
+        "network.getData" if req["params"]["request"] == "hit" => json!({"bytes":{"type":"string","value":"GetUser"}}),
+        "network.getData" if req["params"]["request"] == "response" => json!({"bytes":{"type":"string","value":"{\"a\":1}"}}),
         "script.addPreloadScript" => json!({ "script": format!("script-{}", req["id"]) }),
         "storage.getCookies" => json!({ "cookies": [cookie()] }),
         "browsingContext.getTree" => json!({ "contexts": [] }),
@@ -179,8 +186,12 @@ fn mock_result(req: &Value) -> Value {
                 json!({ "url": URL, "title": "Mock", "viewport": VIEWPORT, "nodes": [], "dirty_ids": [], "removed_refs": [], "iframe_rects": [] }).to_string()
             } else if expr.contains("__farsiteLastMutationAgeMs") {
                 return json!({ "type": "success", "result": { "type": "number", "value": 100 } });
+            } else if expr.contains("sessionStorage.getItem(") && expr.contains("=== 'done'") {
+                return json!({"type":"success","result":{"type":"boolean","value":true}});
+            } else if expr == "window.location.origin" {
+                "https://app.example.test".to_owned()
             } else if expr.contains("localStorage") {
-                json!({ "origin": "https://app.example.test", "local": {}, "session": {} })
+                json!({ "origin": "https://app.example.test", "local_storage": {}, "session_storage": {}, "indexed_db": [] })
                     .to_string()
             } else {
                 "ok".to_owned()

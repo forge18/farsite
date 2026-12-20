@@ -139,6 +139,21 @@ user_pref("media.autoplay.default", 5);
 user_pref("remote.active-protocols", 1);
 "#,
         );
+        let download_dir = profile_dir.join("downloads");
+        std::fs::create_dir_all(&download_dir)
+            .map_err(|e| BidiError::Launch(format!("create Firefox download dir: {e}")))?;
+        let download_dir = download_dir
+            .canonicalize()
+            .map_err(|e| BidiError::Launch(format!("resolve Firefox download dir: {e}")))?;
+        prefs.push_str(&format!(
+            "user_pref(\"browser.download.folderList\", 2);\nuser_pref(\"browser.download.dir\", {});\n",
+            json!(farsite_proto::format_display_path(&download_dir))
+        ));
+        prefs.push_str(r#"user_pref("browser.download.useDownloadDir", true);
+user_pref("browser.helperApps.neverAsk.saveToDisk", "application/octet-stream,application/pdf,application/zip,application/json,text/csv,text/plain,image/png,image/jpeg");
+user_pref("browser.download.alwaysOpenPanel", false);
+user_pref("browser.download.always_ask_before_handling_new_types", false);
+"#);
         if opts.fake_audio {
             prefs.push_str(
                 r#"user_pref("media.navigator.streams.fake", true);
@@ -215,7 +230,9 @@ user_pref("media.navigator.permission.disabled", true);
             format!("{}/session", ws_base.trim_end_matches('/'))
         };
 
-        let bidi = BidiConnection::connect(&ws_url).await?;
+        let bidi = BidiConnection::connect(&ws_url)
+            .await?
+            .with_download_dir(download_dir);
 
         // Initialize W3C WebDriver BiDi session with optional insecure-TLS and proxy capabilities.
         // Set `unhandledPromptBehavior: ignore` so our `browsingContext.userPromptOpened` handler

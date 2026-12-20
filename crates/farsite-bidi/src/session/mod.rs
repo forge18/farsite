@@ -3,9 +3,11 @@
 //! `network.addIntercept` + *ceLLMate* `HttpPolicy`, native dialogs, emulation, PDF/screenshot,
 //! `storageState`, event-driven settling, and `UserContext` checkpoints/forks.
 
+mod downloads;
 mod events;
 mod input;
 mod network;
+mod storage;
 
 use self::events::spawn_bidi_watcher;
 use crate::snapshot::{
@@ -19,10 +21,11 @@ use farsite_proto::{
     PageSnapshot,
 };
 use farsite_runtime::FRAME_ID_STRIDE;
+use farsite_runtime::state::OriginStorageState;
 use farsite_semantic::{SemanticGraph, SemanticOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -41,10 +44,20 @@ pub struct BidiNetworkEntry {
     pub request_headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body: Option<String>,
+    #[serde(skip)]
+    request_bytes: Option<Vec<u8>>,
     pub response_headers: Vec<(String, String)>,
     pub failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
+    #[serde(skip)]
+    context: String,
+    #[serde(skip)]
+    realm: Option<String>,
 }
 
 pub type FirefoxStorageState = farsite_runtime::BrowserStorageState;
@@ -63,6 +76,15 @@ struct SharedBidiState {
     last_dialog: Mutex<Option<String>>,
     file_chooser_paths: Mutex<Option<Vec<String>>>,
     intercept_id: Mutex<Option<String>>,
+    response_intercept_id: Mutex<Option<String>>,
+    request_collector: Mutex<Option<String>>,
+    response_collector: Mutex<Option<String>>,
+    console: Mutex<Vec<Value>>,
+    js_errors: Mutex<Vec<String>>,
+    realms: Mutex<BTreeMap<String, Value>>,
+    origins: Mutex<BTreeMap<String, OriginStorageState>>,
+    storage_scripts: Mutex<BTreeMap<String, storage::StoragePreload>>,
+    downloads: Mutex<downloads::DownloadState>,
     pending_popups: Mutex<Vec<String>>,
     offline: AtomicBool,
     throttle_latency_ms: AtomicU64,
@@ -193,6 +215,15 @@ impl FirefoxTab {
             last_dialog: Mutex::new(None),
             file_chooser_paths: Mutex::new(None),
             intercept_id: Mutex::new(None),
+            response_intercept_id: Mutex::new(None),
+            request_collector: Mutex::new(None),
+            response_collector: Mutex::new(None),
+            console: Mutex::new(Vec::new()),
+            js_errors: Mutex::new(Vec::new()),
+            realms: Mutex::new(BTreeMap::new()),
+            origins: Mutex::new(BTreeMap::new()),
+            storage_scripts: Mutex::new(BTreeMap::new()),
+            downloads: Mutex::new(downloads::DownloadState::new(bidi.download_dir())),
             pending_popups: Mutex::new(Vec::new()),
             offline: AtomicBool::new(false),
             throttle_latency_ms: AtomicU64::new(0),
@@ -253,22 +284,14 @@ impl FirefoxTab {
                     .await?;
                 tab.init_script_ids.push(id);
             }
-            let storage_script = if let Some(st) = initial_storage {
+            if let Some(st) = initial_storage {
                 for cookie in &st.cookies {
-                    let _ = tab.set_cookie_raw(cookie).await;
+                    tab.set_cookie_raw(cookie).await?;
                 }
-                tab.install_storage_preload(st).await?
-            } else {
-                None
-            };
-
-            let navigation = tab.navigate_document(url).await;
-            if let Some(script) = storage_script {
-                tab.bidi
-                    .send("script.removePreloadScript", json!({ "script": script }))
-                    .await?;
+                tab.install_storage_preload(st).await?;
             }
-            navigation?;
+
+            tab.navigate_document(url).await?;
             tab.finish_navigation(Duration::from_secs(5), SemanticOptions::default())
                 .await
         }
@@ -288,41 +311,39 @@ impl FirefoxTab {
                     "browsingContext.contextCreated",
                     "browsingContext.contextDestroyed",
                     "network.beforeRequestSent",
+                    "network.responseStarted",
                     "network.responseCompleted",
-                    "network.fetchError"
+                    "network.fetchError",
+                    "log.entryAdded",
+                    "script.realmCreated",
+                    "script.realmDestroyed",
+                    "script.message"
                 ] }),
             )
             .await?;
+        // Download events were introduced after the core BiDi events.
+        for event in [
+            "browsingContext.downloadWillBegin",
+            "browsingContext.downloadEnd",
+        ] {
+            let _ = self
+                .bidi
+                .send("session.subscribe", json!({"events": [event]}))
+                .await;
+        }
+        self.install_storage_observer().await;
+        self.configure_downloads().await;
+        self.install_collectors().await;
         if !self.shared.http_policy.lock().await.is_empty()
             || !self.shared.interceptor.lock().await.is_empty()
             || !self.shared.extra_headers.lock().await.is_empty()
         {
             self.ensure_intercept().await?;
         }
-        Ok(())
-    }
-
-    async fn install_storage_preload(
-        &self,
-        st: &FirefoxStorageState,
-    ) -> Result<Option<String>, BidiError> {
-        if (st.local_storage.is_empty() && st.session_storage.is_empty())
-            || st.origin.is_empty()
-            || st.origin == "null"
-        {
-            return Ok(None);
+        if self.shared.interceptor.lock().await.has_response_rules() {
+            self.ensure_response_intercept().await?;
         }
-        let origin = json!(st.origin);
-        let ls = json!(st.local_storage);
-        let ss = json!(st.session_storage);
-        let init_fn = format!(
-            "() => {{ if (location.origin === {origin} && !globalThis.__farsiteStorageRestored) {{ \
-             globalThis.__farsiteStorageRestored = true; \
-             try {{ const ls = {ls}; for (const [k,v] of Object.entries(ls)) localStorage.setItem(k,v); }} catch(_){{}} \
-             try {{ const ss = {ss}; for (const [k,v] of Object.entries(ss)) sessionStorage.setItem(k,v); }} catch(_){{}} \
-             }} }}"
-        );
-        self.register_preload_script(&init_fn).await.map(Some)
+        Ok(())
     }
 
     pub fn context_id(&self) -> &str {
@@ -355,6 +376,7 @@ impl FirefoxTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), BidiError> {
+        self.capture_before_navigation().await;
         self.navigate_document(url).await?;
         self.finish_navigation(settle_timeout, options).await
     }
@@ -395,6 +417,7 @@ impl FirefoxTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), BidiError> {
+        self.capture_before_navigation().await;
         self.bidi
             .send(
                 "browsingContext.traverseHistory",
@@ -412,6 +435,7 @@ impl FirefoxTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), BidiError> {
+        self.capture_before_navigation().await;
         self.bidi
             .send(
                 "browsingContext.traverseHistory",
@@ -429,6 +453,7 @@ impl FirefoxTab {
         settle_timeout: Duration,
         options: SemanticOptions,
     ) -> Result<(), BidiError> {
+        self.capture_before_navigation().await;
         self.bidi
             .send(
                 "browsingContext.reload",
@@ -519,6 +544,7 @@ impl FirefoxTab {
             .await
             .extend(children.iter().map(|child| child.context_id.clone()));
         self.child_frames = children;
+        self.finish_storage_restore().await?;
         Ok(&self.last_snapshot)
     }
 
@@ -612,6 +638,15 @@ impl FirefoxTab {
             last_dialog: Mutex::new(None),
             file_chooser_paths: Mutex::new(None),
             intercept_id: Mutex::new(None),
+            response_intercept_id: Mutex::new(None),
+            request_collector: Mutex::new(None),
+            response_collector: Mutex::new(None),
+            console: Mutex::new(Vec::new()),
+            js_errors: Mutex::new(Vec::new()),
+            realms: Mutex::new(BTreeMap::new()),
+            origins: Mutex::new(BTreeMap::new()),
+            storage_scripts: Mutex::new(BTreeMap::new()),
+            downloads: Mutex::new(downloads::DownloadState::new(bidi.download_dir())),
             pending_popups: Mutex::new(Vec::new()),
             offline: AtomicBool::new(false),
             throttle_latency_ms: AtomicU64::new(0),
@@ -755,17 +790,23 @@ impl FirefoxTab {
     }
 
     pub async fn eval(&mut self, expression: &str) -> Result<String, BidiError> {
-        self.eval_in_context(&self.context_id.clone(), expression).await
+        self.eval_in_context(&self.context_id.clone(), expression)
+            .await
     }
 
     async fn eval_in_context(&self, context: &str, expression: &str) -> Result<String, BidiError> {
+        self.eval_in_target(json!({"context": context}), expression)
+            .await
+    }
+
+    async fn eval_in_target(&self, target: Value, expression: &str) -> Result<String, BidiError> {
         let res = self
             .bidi
             .send(
                 "script.evaluate",
                 json!({
                     "expression": expression,
-                    "target": { "context": context },
+                    "target": target,
                     "awaitPromise": true,
                     "resultOwnership": "none"
                 }),
@@ -788,6 +829,47 @@ impl FirefoxTab {
             Some("number" | "boolean") => val["value"].to_string(),
             _ => val["value"].to_string(),
         })
+    }
+
+    pub async fn raw_bidi(&self, method: &str, params: Value) -> Result<Value, BidiError> {
+        self.bidi.send(method, params).await
+    }
+
+    pub async fn list_workers(&self) -> Vec<Value> {
+        let _ = events::discover_shared_workers(&self.bidi, &self.shared).await;
+        self.shared
+            .realms
+            .lock()
+            .await
+            .values()
+            .filter(|realm| {
+                matches!(
+                    realm["type"].as_str(),
+                    Some("dedicated-worker" | "shared-worker")
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub async fn eval_in_worker(
+        &self,
+        worker_id: &str,
+        expression: &str,
+    ) -> Result<String, BidiError> {
+        if !self
+            .list_workers()
+            .await
+            .iter()
+            .any(|realm| realm["realm"] == worker_id)
+        {
+            return Err(BidiError::Protocol {
+                error: "no such realm".into(),
+                message: format!("Unknown worker realm {worker_id}"),
+            });
+        }
+        self.eval_in_target(json!({"realm": worker_id}), expression)
+            .await
     }
 
     pub async fn set_content(
@@ -866,6 +948,36 @@ impl FirefoxTab {
     }
 
     pub async fn close(self) {
+        for slot in [
+            &self.shared.intercept_id,
+            &self.shared.response_intercept_id,
+        ] {
+            if let Some(id) = slot.lock().await.take() {
+                let _ = self
+                    .bidi
+                    .send_with_timeout(
+                        "network.removeIntercept",
+                        json!({"intercept": id}),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            }
+        }
+        for slot in [
+            &self.shared.request_collector,
+            &self.shared.response_collector,
+        ] {
+            if let Some(id) = slot.lock().await.take() {
+                let _ = self
+                    .bidi
+                    .send_with_timeout(
+                        "network.removeDataCollector",
+                        json!({"collector": id}),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+            }
+        }
         self.watcher.abort();
         let _ = self
             .bidi
