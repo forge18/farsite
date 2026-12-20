@@ -1,27 +1,57 @@
 //! Shell completion generator and `farsite skill install` helper.
 
-use crate::commands::{CliShell, CliSkillTarget};
+use crate::commands::{Cli, CliShell, CliSkillTarget};
+use clap::CommandFactory;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-const COMMANDS: &str = "open back forward reload tabs tab attach detach map zoom find frames frame get is mouse touch file-chooser tree scroll scroll-into-view type set-content add-style-tag add-script-tag highlight coverage vault init-script batch query act press keydown keyup wait download clipboard fill pick set-date extract collect net route scan-js api req env dom eval cdp bidi workers worker-eval storage storage-state emulate dialog speech listen perf vitals read links audit-security audit-ui handoff cassette memory crawl window diag tail targets attach-target scene shot video media diff-shot probe pdf har clock ws sw a11y webauthn assert trace install doctor completions skill checkpoint fork rewind export replay session daemon";
-const FLAGS: &str = "--json --session --engine --owner --max-bytes --cursor --timeout --fields";
-
 pub fn generate_completions(shell: CliShell) -> String {
+    let (commands, flags) = completion_values();
+    let commands = commands.join(" ");
+    let flags = flags.join(" ");
     match shell {
         CliShell::Bash => format!(
-            "_farsite() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  COMPREPLY=( $(compgen -W '{COMMANDS} {FLAGS}' -- \"$cur\") )\n}}\ncomplete -F _farsite farsite\n"
+            "_farsite() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  COMPREPLY=( $(compgen -W '{commands} {flags}' -- \"$cur\") )\n}}\ncomplete -F _farsite farsite\n"
         ),
-        CliShell::Zsh => format!("#compdef farsite\n_arguments '*:command:({COMMANDS} {FLAGS})'\n"),
+        CliShell::Zsh => format!("#compdef farsite\n_arguments '*:command:({commands} {flags})'\n"),
         CliShell::Fish => {
             let mut script = String::from("complete -c farsite -f\n");
-            for value in COMMANDS.split_whitespace().chain(FLAGS.split_whitespace()) {
+            for value in commands.split_whitespace().chain(flags.split_whitespace()) {
                 script.push_str(&format!("complete -c farsite -a '{value}'\n"));
             }
             script
         }
         CliShell::Powershell => format!(
-            "Register-ArgumentCompleter -CommandName farsite -ScriptBlock {{\n  param($wordToComplete)\n  @('{COMMANDS} {FLAGS}'.Split(' ')) | Where-Object {{ $_.StartsWith($wordToComplete) }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n}}\n"
+            "Register-ArgumentCompleter -CommandName farsite -ScriptBlock {{\n  param($wordToComplete)\n  @('{commands} {flags}'.Split(' ')) | Where-Object {{ $_.StartsWith($wordToComplete) }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n}}\n"
         ),
+    }
+}
+
+fn completion_values() -> (Vec<String>, Vec<String>) {
+    let command = Cli::command();
+    let commands = command
+        .get_subcommands()
+        .filter(|subcommand| !subcommand.is_hide_set())
+        .map(|subcommand| subcommand.get_name().to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut flags = BTreeSet::new();
+    collect_flags(&command, &mut flags);
+    (commands, flags.into_iter().collect())
+}
+
+fn collect_flags(command: &clap::Command, flags: &mut BTreeSet<String>) {
+    for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
+        if let Some(long) = arg.get_long() {
+            flags.insert(format!("--{long}"));
+        }
+    }
+    for subcommand in command
+        .get_subcommands()
+        .filter(|subcommand| !subcommand.is_hide_set())
+    {
+        collect_flags(subcommand, flags);
     }
 }
 
@@ -66,7 +96,7 @@ mod tests {
     use farsite_testkit::TestSandbox;
 
     #[test]
-    fn shell_scripts_cover_commands_and_skill_installs_to_override() {
+    fn shell_scripts_follow_cli_and_skill_installs_to_override() {
         for shell in [
             CliShell::Bash,
             CliShell::Zsh,
@@ -74,7 +104,10 @@ mod tests {
             CliShell::Powershell,
         ] {
             let script = generate_completions(shell);
-            assert!(script.contains("audit-ui") && script.contains("--max-bytes"));
+            assert!(script.contains("har-replay"));
+            assert!(script.contains("extension"));
+            assert!(script.contains("--device"));
+            assert!(script.contains("--fake-video"));
         }
         let sandbox = TestSandbox::new("cli-skill");
         let paths =

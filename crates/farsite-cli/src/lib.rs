@@ -92,6 +92,7 @@ pub fn run_with_transport_status<T: DaemonTransport>(
 }
 
 #[cfg(test)]
+#[path = "tests/mod.rs"]
 mod tests;
 
 fn response_failed(response: &IpcResponse, _command: &Commands) -> bool {

@@ -1,6 +1,6 @@
 //! Repository-scoped `.farsite.toml` configuration loader.
 
-use crate::{Cli, CliEngineKind};
+use crate::{Cli, CliEngineKind, CliError};
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
@@ -13,18 +13,19 @@ struct ProjectConfig {
     allow_origins: Vec<String>,
     block_origins: Vec<String>,
     timeout: Option<u64>,
-    ignore_https_errors: bool,
+    ignore_https_errors: Option<bool>,
     max_bytes: Option<usize>,
     profile_dir: Option<String>,
-    mask_untrusted: bool,
+    mask_untrusted: Option<bool>,
 }
 
-pub fn apply_project_config(cli: &mut Cli) {
+pub fn apply_project_config(cli: &mut Cli) -> Result<(), CliError> {
     if let Some(path) = std::env::var_os("FARSITE_CONFIG") {
-        let _ = apply_config_file(cli, Path::new(&path));
-    } else if let Ok(dir) = std::env::current_dir() {
-        let _ = apply_project_config_from_dir(cli, dir);
+        return apply_config_file(cli, Path::new(&path)).map_err(CliError::InvalidArgument);
     }
+    let dir = std::env::current_dir()
+        .map_err(|err| CliError::InvalidArgument(format!("resolve current directory: {err}")))?;
+    apply_project_config_from_dir(cli, dir).map_err(CliError::InvalidArgument)
 }
 
 pub fn apply_project_config_from_dir(
@@ -65,7 +66,7 @@ fn apply_config_file(cli: &mut Cli, path: &Path) -> Result<(), String> {
     if cli.timeout.is_none() {
         cli.timeout = config.timeout;
     }
-    if !cli.ignore_https_errors {
+    if cli.ignore_https_errors.is_none() {
         cli.ignore_https_errors = config.ignore_https_errors;
     }
     if cli.max_bytes.is_none() {
@@ -74,7 +75,7 @@ fn apply_config_file(cli: &mut Cli, path: &Path) -> Result<(), String> {
     if cli.profile_dir.is_none() {
         cli.profile_dir.clone_from(&config.profile_dir);
     }
-    if !cli.mask_untrusted {
+    if cli.mask_untrusted.is_none() {
         cli.mask_untrusted = config.mask_untrusted;
     }
     Ok(())
@@ -109,7 +110,7 @@ fn parse_config(source: &str) -> Result<ProjectConfig, String> {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
-            continue;
+            return Err(format!("line {}: expected key = value", index + 1));
         };
         let key = key.trim();
         let value = value.trim();
@@ -145,7 +146,7 @@ fn parse_config(source: &str) -> Result<ProjectConfig, String> {
                 )
             }
             "ignore_https_errors" => {
-                config.ignore_https_errors = parse_bool(value).map_err(|e| invalid(&e))?
+                config.ignore_https_errors = Some(parse_bool(value).map_err(|e| invalid(&e))?)
             }
             "max_bytes" => {
                 config.max_bytes = Some(
@@ -158,9 +159,9 @@ fn parse_config(source: &str) -> Result<ProjectConfig, String> {
                 config.profile_dir = Some(parse_string(value).map_err(|e| invalid(&e))?)
             }
             "mask_untrusted" => {
-                config.mask_untrusted = parse_bool(value).map_err(|e| invalid(&e))?
+                config.mask_untrusted = Some(parse_bool(value).map_err(|e| invalid(&e))?)
             }
-            _ => {}
+            _ => return Err(invalid(&format!("unknown config key '{key}'"))),
         }
     }
     Ok(config)
@@ -218,7 +219,7 @@ mod tests {
         assert_eq!(cli.session.as_deref(), Some("from-cli"));
         assert_eq!(cli.allow_origins, ["https://a.test"]);
         assert_eq!(cli.timeout, Some(123));
-        assert!(cli.mask_untrusted);
+        assert_eq!(cli.mask_untrusted, Some(true));
     }
 
     #[test]
@@ -235,8 +236,33 @@ mod tests {
         assert_eq!(cli.allow_origins, ["https://cli.test"]);
         assert_eq!(cli.block_origins, ["https://blocked.test"]);
         assert_eq!(cli.timeout, Some(70));
-        assert!(cli.ignore_https_errors && cli.mask_untrusted);
+        assert_eq!(cli.ignore_https_errors, Some(true));
+        assert_eq!(cli.mask_untrusted, Some(true));
         assert_eq!(cli.max_bytes, Some(500));
         assert_eq!(cli.profile_dir.as_deref(), Some("profile"));
+    }
+
+    #[test]
+    fn strict_config_errors_report_line_and_unknown_key() {
+        let unknown = parse_config("[farsite]\nengine = \"chrome\"\nengne = \"firefox\"")
+            .err()
+            .unwrap();
+        assert_eq!(unknown, "line 3: unknown config key 'engne'");
+        let invalid = parse_config("[farsite]\nengine = \"chrome\"\ntimeout = nope")
+            .err()
+            .unwrap();
+        assert_eq!(invalid, "line 3: timeout must be an integer");
+        let shared =
+            parse_config("[other_section]\nengne = true\n[farsite]\nengine = \"webkit\"").unwrap();
+        assert!(matches!(shared.engine, Some(CliEngineKind::Webkit)));
+    }
+
+    #[test]
+    fn missing_config_file_error_is_returned() {
+        let sandbox = TestSandbox::new("cli-config-missing");
+        let path = sandbox.file("missing.toml");
+        let mut cli = Cli::parse_from(["farsite", "map"]);
+        let error = apply_config_file(&mut cli, &path).unwrap_err();
+        assert!(error.starts_with("read config '"));
     }
 }

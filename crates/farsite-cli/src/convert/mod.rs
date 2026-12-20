@@ -96,7 +96,7 @@ impl Cli {
             dry_run: self.dry_run,
             confirm_writes: self.confirm_writes,
             clear_overlays: self.clear_overlays,
-            mask_untrusted: self.mask_untrusted,
+            mask_untrusted: self.mask_untrusted.unwrap_or(false),
             http_policy,
             extensions: self.extensions.iter().map(|p| norm_path(p)).collect(),
             fake_audio: self.fake_audio.as_deref().map(norm_path),
@@ -107,7 +107,7 @@ impl Cli {
             proxy_bypass: self.proxy_bypass.clone(),
             http_auth: self.http_auth.clone(),
             client_certificates,
-            ignore_https_errors: self.ignore_https_errors,
+            ignore_https_errors: self.ignore_https_errors.unwrap_or(false),
             state_path: open_state
                 .or(self.state_path.as_deref())
                 .map(norm_path),
