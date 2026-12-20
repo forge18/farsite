@@ -6,13 +6,14 @@ description: Drive headless or chromeless web browsers (real Chrome via CDP (def
 # `farsite` — Agent-First Browser CLI Skill
 
 `farsite` is a standalone Rust browser automation CLI + local daemon designed for coding agents.
-Default execution uses **real Chrome** through CDP. Use `--engine firefox` for WebDriver BiDi or `--engine webkit` for the managed WebKit browser launched with its internal `--inspector-pipe` argument. Set `FARSITE_WEBKIT_WEBDRIVER=1` to use the WebDriver fallback.
+Default execution uses **real Chrome** through CDP (preferring `chrome-headless-shell` in headless mode when installed, unless `--headed`, `--extension`, or `FARSITE_CHROME_PATH` is set). Use `--engine firefox` for WebDriver BiDi or `--engine webkit` for the managed WebKit browser launched with its internal `--inspector-pipe` argument. Set `FARSITE_WEBKIT_WEBDRIVER=1` to use the WebDriver fallback.
 
 ## Core Agent Loop (Minimal Tokens)
 
-1. **Open a page** -> receives a compact semantic `RegionMap` (stable region IDs such as `r123`):
+1. **Open or navigate a page** -> receives a compact semantic `RegionMap` (stable region IDs such as `r123`):
    ```bash
    farsite open https://example.com
+   farsite goto https://example.com/settings
    farsite open https://example.com --engine chrome --clear-overlays
    farsite open https://example.com --state auth.json --grant geolocation
    ```
@@ -54,7 +55,7 @@ Default execution uses **real Chrome** through CDP. Use `--engine firefox` for W
 
 | Capability | Commands |
 | :--- | :--- |
-| **Batched reads, tail & handoff** | `farsite query --include map,health,net:failed,console:error,shot` (`RegionMap` auto-flags `soft_404`/`login_wall`/`challenge_gate`/`empty_shell`/`rate_limited` with `handoff=human` when non-ready, 0 extra tokens on healthy pages) · `farsite tail [--console] [--network] [--errors] [--duration 1500] [--limit 100]` (live event stream) · `farsite handoff [--until-url "**/home"] [--keep-headed] [--save-state auth.json]` (opens headed window with session state, waits until gate clears, saves private state, returns headless) · `farsite batch --file steps.jsonl [--continue-on-error]` (supports `--save-as <name>`, `$last_ref`, `$last_url`, `$last_text`, `$<name>`) |
+| **Batched reads, stdio, tail & handoff** | `farsite stdio` (persistent NDJSON stdin/stdout command loop over one daemon socket, preserving outer session/policy/guardrail restrictions) · `farsite query --include map,health,net:failed,console:error,shot` (`RegionMap` auto-flags `soft_404`/`login_wall`/`challenge_gate`/`empty_shell`/`rate_limited` with `handoff=human` when non-ready, 0 extra tokens on healthy pages) · `farsite tail [--console] [--network] [--errors] [--duration 1500] [--limit 100]` (live event stream) · `farsite handoff [--until-url "**/home"] [--keep-headed] [--save-state auth.json]` (opens headed window with session state, waits until gate clears, saves private state, returns headless) · `farsite batch --file steps.jsonl [--continue-on-error]` (supports `--save-as <name>`, `$last_ref`, `$last_url`, `$last_text`, `$<name>`) |
 | **Bidirectional visual probe** | `farsite probe @g1:e2 @g1:e5 --padding 8 --base64` (stitched labeled micro-crop strip) · `farsite probe --at 120,240` (reverse hit-test -> stacked `@g:e` refs) · `farsite probe --box 10,20,300,150` (spatial box query) |
 | **Tabs & OAuth popups** | `farsite tab list\|new <url>\|switch <id>\|close [id]` · `farsite act @ref [--popup-timeout 5000] --wait-popup click` (adopts popup tab, activates it, and auto-returns focus to the opener tab when the popup closes) |
 | **Frames** | `farsite frames` · `farsite frame switch <id>\|main\|current` · `farsite --frame 1 eval "document.title"` |

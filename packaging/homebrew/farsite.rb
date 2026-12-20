@@ -1,7 +1,7 @@
 class Farsite < Formula
   desc "Agent-first Rust browser automation CLI with semantic perception and diffs"
   homepage "https://github.com/forge18/farsite"
-  version "0.1.0"
+  version "1.0.0"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do
