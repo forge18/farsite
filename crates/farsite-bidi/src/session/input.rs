@@ -106,7 +106,7 @@ impl FirefoxTab {
                     break value;
                 }
             };
-            check_prepared(&value)?;
+            check_prepared_click(&value, &self.last_snapshot, target, frame_id)?;
             if trial {
                 return Ok(compute_diff_from_snapshot(
                     &self.last_snapshot,
@@ -925,4 +925,33 @@ fn check_prepared(value: &Value) -> Result<(), ActionDiagnostic> {
         _ => DiagnosticCode::Detached,
     };
     Err(diag_err(code, reason))
+}
+
+#[allow(clippy::result_large_err)]
+fn check_prepared_click(
+    value: &Value,
+    snapshot: &farsite_proto::PageSnapshot,
+    target: SnapshotRef,
+    frame_id: u64,
+) -> Result<(), ActionDiagnostic> {
+    if value["ok"] == true {
+        return Ok(());
+    }
+    if value["reason"].as_str() == Some("occluded") {
+        let blocker_id = value["occluded_by"]
+            .as_u64()
+            .map(|local| frame_id.saturating_mul(farsite_runtime::FRAME_ID_STRIDE).saturating_add(local));
+        let blocking_ref = blocker_id.map(|id| snapshot.node_ref(id));
+        let suggested_ref = blocker_id
+            .and_then(|id| farsite_semantic::find_dismiss_in_snapshot(snapshot, id))
+            .or_else(|| farsite_semantic::find_dismiss_in_snapshot(snapshot, 0));
+        return Err(ActionDiagnostic {
+            code: DiagnosticCode::Occluded,
+            message: format!("target {target} is occluded"),
+            target: Some(target),
+            blocking_ref,
+            suggested_ref,
+        });
+    }
+    check_prepared(value)
 }
