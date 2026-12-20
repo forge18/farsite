@@ -1,23 +1,11 @@
 #![cfg(feature = "live-chrome")]
 
-use farsite_cdp::{ChromeLaunchOptions, ChromeProcess, find_chrome_binary};
-use farsite_testkit::TestSandbox;
+use crate::chrome_pool::pooled_chrome;
 use serde_json::json;
 
 #[tokio::test]
 async fn cdp_launches_stealth_chrome_without_runtime_enable_leak() {
-    assert!(
-        find_chrome_binary().is_some(),
-        "live-chrome feature enabled but no Chrome binary found"
-    );
-    let sandbox = TestSandbox::new("cdp-launch");
-    let chrome = ChromeProcess::launch(ChromeLaunchOptions {
-        disk_cache_dir: Some(sandbox.chrome_cache_dir()),
-        ..ChromeLaunchOptions::default()
-    })
-    .await
-    .expect("launch Chrome");
-    let cdp = chrome.cdp();
+    let cdp = pooled_chrome().await;
 
     // 1. Browser version over multiplexed CDP WebSocket
     let ver = cdp
@@ -105,5 +93,4 @@ async fn cdp_launches_stealth_chrome_without_runtime_enable_leak() {
             json!({ "browserContextId": ctx_id }),
         )
         .await;
-    chrome.close().await;
 }

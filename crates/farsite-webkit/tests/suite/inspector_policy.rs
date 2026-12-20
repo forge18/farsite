@@ -1,11 +1,10 @@
 //! Native WebKit redirects can bypass request interception. Origin-restricted
 //! requests must never reach a rejected destination, even through redirects.
 
+use super::inspector_pool::isolated_client;
 use farsite_proto::HttpPolicy;
-use farsite_testkit::{RouteResponse, TestSandbox, start_route_server};
-use farsite_webkit::{
-    WebDriverClient, WebKitLaunchOptions, WebKitProcess, WebKitTab, find_webkit_binary,
-};
+use farsite_testkit::{RouteResponse, start_route_server};
+use farsite_webkit::WebKitTab;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -13,10 +12,9 @@ use std::sync::{
 
 #[tokio::test]
 async fn inspector_origin_policy_checks_every_redirect_hop() {
-    if find_webkit_binary(false).is_none() {
-        eprintln!("No Playwright WebKit installed; redirect test requires farsite install webkit");
+    let Some(client) = isolated_client().await else {
         return;
-    }
+    };
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = hits.clone();
     let blocked = start_route_server(move |_, _| {
@@ -34,14 +32,6 @@ async fn inspector_origin_policy_checks_every_redirect_hop() {
             .with_header("Set-Cookie", "guarded=1; Path=/; HttpOnly; SameSite=Strict"),
     })
     .await;
-    let sandbox = TestSandbox::new("webkit-redirect");
-    let process = WebKitProcess::launch_with_download_dir(
-        WebKitLaunchOptions::default(),
-        sandbox.dir("downloads"),
-    )
-    .await
-    .unwrap();
-    let client = WebDriverClient::new(process.base_url()).unwrap();
     let mut tab = WebKitTab::open_with_options(
         client.clone(),
         1,

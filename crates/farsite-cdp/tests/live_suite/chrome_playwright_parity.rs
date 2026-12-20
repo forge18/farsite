@@ -1,6 +1,5 @@
-#![cfg(feature = "live-chrome")]
-
-use farsite_cdp::{ChromeLaunchOptions, ChromeProcess, ChromeTab, find_chrome_binary};
+use crate::chrome_pool::pooled_chrome;
+use farsite_cdp::ChromeTab;
 use farsite_net::MockRule;
 use farsite_paint::{AnnotationTarget, annotate_frame};
 use farsite_proto::{ActionOp, DialogAction, EmulateConfig, FindQuery, HttpPolicy, SnapshotRef};
@@ -55,17 +54,11 @@ fn find_ref(tab: &ChromeTab, query: &str, role: Option<&str>) -> SnapshotRef {
 
 #[tokio::test]
 async fn chrome_cdp_trusted_inputs_dialogs_and_fetch_policy() {
-    assert!(find_chrome_binary().is_some(), "live-chrome enabled but no Chrome binary found");
     let sandbox = TestSandbox::new("cdp-parity-inputs");
     let base = spawn_parity_server().await;
-    let chrome = ChromeProcess::launch(ChromeLaunchOptions {
-        disk_cache_dir: Some(sandbox.chrome_cache_dir()),
-        ..ChromeLaunchOptions::default()
-    })
-    .await
-    .expect("launch Chrome");
+    let cdp = pooled_chrome().await;
 
-    let mut tab = ChromeTab::open(chrome.cdp().clone(), 1, &format!("{base}/"), (1280, 720), false, HttpPolicy::default(), Vec::new(), None)
+    let mut tab = ChromeTab::open(cdp, 1, &format!("{base}/"), (1280, 720), false, HttpPolicy::default(), Vec::new(), None)
         .await
         .expect("open tab");
 
@@ -108,22 +101,14 @@ async fn chrome_cdp_trusted_inputs_dialogs_and_fetch_policy() {
     assert_eq!(tab.eval("fetch('/api/write', { method: 'POST', body: '{}' }).then(() => 'allowed').catch(() => 'blocked')").await.unwrap(), "blocked");
 
     tab.close().await;
-    chrome.close().await;
 }
 
 #[tokio::test]
 async fn chrome_cdp_emulation_annotated_shot_pdf_and_history() {
-    assert!(find_chrome_binary().is_some(), "live-chrome enabled but no Chrome binary found");
-    let sandbox = TestSandbox::new("cdp-parity-media");
     let base = spawn_parity_server().await;
-    let chrome = ChromeProcess::launch(ChromeLaunchOptions {
-        disk_cache_dir: Some(sandbox.chrome_cache_dir()),
-        ..ChromeLaunchOptions::default()
-    })
-    .await
-    .expect("launch Chrome");
+    let cdp = pooled_chrome().await;
 
-    let mut tab = ChromeTab::open(chrome.cdp().clone(), 1, &format!("{base}/"), (1280, 720), false, HttpPolicy::default(), Vec::new(), None)
+    let mut tab = ChromeTab::open(cdp, 1, &format!("{base}/"), (1280, 720), false, HttpPolicy::default(), Vec::new(), None)
         .await
         .expect("open tab");
 
@@ -149,5 +134,4 @@ async fn chrome_cdp_emulation_annotated_shot_pdf_and_history() {
     assert_eq!(tab.title(), "Page Two");
 
     tab.close().await;
-    chrome.close().await;
 }

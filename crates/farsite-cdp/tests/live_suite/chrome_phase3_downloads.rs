@@ -1,28 +1,17 @@
 //! Live Chrome regression for browser-managed blob downloads and worker sessions.
-#![cfg(feature = "live-chrome")]
 
-use farsite_cdp::{ChromeLaunchOptions, ChromeProcess, ChromeTab, find_chrome_binary};
+use crate::chrome_pool::pooled_chrome;
+use farsite_cdp::ChromeTab;
 use farsite_proto::HttpPolicy;
-use farsite_testkit::{TestSandbox, start_html_server};
+use farsite_testkit::start_html_server;
 use std::time::Duration;
 
 #[tokio::test]
 async fn chrome_blob_download_has_real_bytes() {
-    assert!(
-        find_chrome_binary().is_some(),
-        "live-chrome requires Chrome"
-    );
-    let sandbox = TestSandbox::new("chrome-download");
     let url = start_html_server("<html><body>Download</body></html>").await;
-    let chrome = ChromeProcess::launch(ChromeLaunchOptions {
-        profile_dir: Some(sandbox.dir("profile")),
-        disk_cache_dir: Some(sandbox.chrome_cache_dir()),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
+    let cdp = pooled_chrome().await;
     let mut tab = ChromeTab::open(
-        chrome.cdp().clone(),
+        cdp,
         1,
         &url,
         (800, 600),
@@ -49,16 +38,10 @@ async fn chrome_blob_download_has_real_bytes() {
     let path = download.path;
     tab.close().await;
     assert!(!path.exists());
-    chrome.close().await;
 }
 
 #[tokio::test]
 async fn chrome_worker_can_be_evaluated_in_its_own_session() {
-    assert!(
-        find_chrome_binary().is_some(),
-        "live-chrome requires Chrome"
-    );
-    let sandbox = TestSandbox::new("chrome-worker");
     let url = farsite_testkit::start_http_server(|path, _| {
         if path.ends_with(".js") {
             ("text/javascript", "globalThis.answer = 42; if (typeof SharedWorkerGlobalScope !== 'undefined' && self instanceof SharedWorkerGlobalScope) self.onconnect = e => e.ports[0].postMessage(answer); else self.postMessage(answer);".to_owned())
@@ -66,15 +49,9 @@ async fn chrome_worker_can_be_evaluated_in_its_own_session() {
             ("text/html", "<html><body>Worker</body></html>".to_owned())
         }
     }).await;
-    let chrome = ChromeProcess::launch(ChromeLaunchOptions {
-        profile_dir: Some(sandbox.dir("profile")),
-        disk_cache_dir: Some(sandbox.chrome_cache_dir()),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
+    let cdp = pooled_chrome().await;
     let mut tab = ChromeTab::open(
-        chrome.cdp().clone(),
+        cdp,
         1,
         &url,
         (800, 600),
@@ -106,5 +83,4 @@ async fn chrome_worker_can_be_evaluated_in_its_own_session() {
         );
     }
     tab.close().await;
-    chrome.close().await;
 }

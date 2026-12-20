@@ -1,11 +1,9 @@
 //! Protect worker session isolation, raw CDP forwarding, and origin-scoped browser state.
 
-mod session_mock;
-
 use farsite_cdp::ChromeStorageState;
 use farsite_proto::HttpPolicy;
 use serde_json::json;
-use session_mock::{MockCdp, event};
+use super::session_mock::{MockCdp, event};
 
 #[tokio::test]
 async fn worker_attach_eval_logs_and_detach() {
