@@ -671,16 +671,29 @@ impl ChromeTab {
     ) -> Result<&PageSnapshot, CdpError> {
         let children = self.shared.child_frames.lock().await.clone();
         let active_dialog = self.shared.last_dialog.lock().await.clone();
-        let (mut snap, routes) = collect_page_snapshot_with_routes(
-            &self.cdp,
-            &self.session_id,
-            &children,
-            self.generation,
-            active_dialog,
-            &self.frame_routes,
-            &mut self.next_snapshot_frame_idx,
-        )
-        .await?;
+        let (mut snap, routes) = {
+            let mut attempts = 0;
+            loop {
+                match Box::pin(collect_page_snapshot_with_routes(
+                    &self.cdp,
+                    &self.session_id,
+                    &children,
+                    self.generation,
+                    active_dialog.clone(),
+                    &self.frame_routes,
+                    &mut self.next_snapshot_frame_idx,
+                ))
+                .await
+                {
+                    Ok(snapshot) => break snapshot,
+                    Err(error) if attempts < 2 && transient_snapshot_error(&error) => {
+                        attempts += 1;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
         let main_status = {
             let hist = self.shared.network_history.lock().await;
             hist.iter()
@@ -1157,6 +1170,22 @@ impl ChromeTab {
     }
 
     pub async fn close(mut self) {
+        if self
+            .cdp
+            .send_with_timeout(
+                None,
+                "Browser.getVersion",
+                json!({}),
+                Duration::from_secs(1),
+            )
+            .await
+            .is_err()
+        {
+            self.watcher.abort();
+            let _ = (&mut self.watcher).await;
+            self.cleanup_download_files().await;
+            return;
+        }
         let _ = self.configure_file_chooser(None).await;
         self.watcher.abort();
         let _ = (&mut self.watcher).await;
@@ -1201,6 +1230,21 @@ impl ChromeTab {
                 )
                 .await;
         }
+    }
+}
+
+fn transient_snapshot_error(error: &CdpError) -> bool {
+    match error {
+        CdpError::Timeout { method, .. } => method == "Runtime.evaluate",
+        CdpError::Protocol { message, .. } => [
+            "snapshot eval returned non-string",
+            "Execution context was destroyed",
+            "Cannot find context with specified id",
+            "No frame with given id found",
+        ]
+        .iter()
+        .any(|needle| message.contains(needle)),
+        _ => false,
     }
 }
 

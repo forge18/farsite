@@ -10,6 +10,10 @@ Shared vocabulary and load-bearing seams for the `farsite` workspace.
 - `storage-state` captures cookies, multi-origin local/session storage and IndexedDB on Chrome and Firefox. WebKit's state snapshot covers cookies and current-origin local/session storage.
 - Emulation reports applied native fields, JavaScript-shimmed fields and unsupported fields. V8 precise coverage and actual CPU throttling are Chromium-only.
 - Recipe replay resolves session parameters, validates the live page and target frame origin before dispatch and stops on failed actions. Crawl caches robots rules per origin, checks final redirect URLs before extraction and bounds waits and candidate attempts.
+- The workflow surface includes `handoff`, `wait --region <r> --changed --settle <ms>`, `collect`/`extract --out`, `act --wait-popup`, `audit-ui`, `diff-shot --mask`, GraphQL cassette record/replay, `download wait`, and `export --recipe <path> --format json|shell|playwright`.
+- Managed Chrome and Firefox hosts probe the protocol before reuse; WebKit probes driver status. Failed probes discard the host for the next `open`. Chrome snapshot refresh publishes only completed snapshots and retries transient evaluation errors with a bounded delay.
+- WebKit inspector network events may omit request bodies; its cassette entries can consequently match by HTTP method and URL rather than GraphQL operation and variables.
+- Owner-only outputs use staged atomic writes; Unix files are `0o600`. `deny.toml` and the CI/release workflows provide dependency and build checks. `IPC_PROTOCOL_VERSION` is defined, but CLI/daemon negotiation is not implemented; WebKit ZIP member validation is also pending.
 - Batch accepts concrete snapshot refs. `$last_ref` resolves a ref from the latest prior response containing one.
 
 ## Core Modules & Seams
