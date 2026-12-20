@@ -368,11 +368,16 @@ user_pref("browser.download.always_ask_before_handling_new_types", false);
                 .bidi
                 .send_with_timeout("browser.close", json!({}), Duration::from_secs(2))
                 .await;
-            let _ = self.child.kill().await;
-            if let Some(p) = pid {
-                kill_process_group(p);
+            let exited = tokio::time::timeout(Duration::from_secs(3), self.child.wait())
+                .await
+                .is_ok();
+            if !exited {
+                let _ = self.child.kill().await;
+                if let Some(p) = pid {
+                    kill_process_group(p);
+                }
+                let _ = self.child.wait().await;
             }
-            let _ = self.child.wait().await;
         } else if let Some(p) = pid {
             kill_process_group(p);
         }

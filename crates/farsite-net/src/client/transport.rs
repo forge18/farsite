@@ -570,8 +570,10 @@ pub(super) fn build_transport_clients(
             }
             pem
         };
-        let identity = reqwest::Identity::from_pem(&pem)?;
-        let client = build_reqwest_client(cfg, Arc::clone(&cookie_jar), Some(identity))?;
+        let identity = reqwest::Identity::from_pem(&pem)
+            .map_err(|e| NetError::ClientCertificate(format_error_chain("invalid PEM identity", &e)))?;
+        let client = build_reqwest_client(cfg, Arc::clone(&cookie_jar), Some(identity))
+            .map_err(|e| NetError::ClientCertificate(format_error_chain("invalid TLS client identity", &e)))?;
         identities.insert(origin.origin().ascii_serialization(), client);
     }
     let auth_proxy = cfg
@@ -585,6 +587,16 @@ pub(super) fn build_transport_clients(
         identities,
         auth_proxy,
     })
+}
+
+fn format_error_chain(prefix: &str, err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(src) = current {
+        parts.push(src.to_string());
+        current = src.source();
+    }
+    format!("{prefix}: {}", parts.join(": "))
 }
 
 /// The workspace uses rustls, which accepts PEM identities only. Decode PKCS#12

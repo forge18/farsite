@@ -108,15 +108,46 @@ impl FrameRoute {
         by_value: bool,
     ) -> Result<Value, CdpError> {
         if self.parent_session.as_deref() == Some(self.session_id.as_str()) {
-            // The exact owner, rather than its URL, identifies the in-process frame.
-            return self
+            // The exact owner, rather than its URL, identifies same-origin in-process frames.
+            if let Ok(val) = self
                 .call_owner(
                     cdp,
                     "function(expr) { return this.contentWindow.eval(expr); }",
                     json!([{"value":expression}]),
                     by_value,
                 )
-                .await;
+                .await
+            {
+                return Ok(val);
+            }
+            // Cross-origin in-process iframes (e.g. chrome-headless-shell without site isolation)
+            // block parent `contentWindow.eval`; run in a persistent isolated world for `frameId`.
+            let world = cdp
+                .send(
+                    Some(&self.session_id),
+                    "Page.createIsolatedWorld",
+                    json!({
+                        "frameId": self.protocol_id,
+                        "worldName": "farsite_frame"
+                    }),
+                )
+                .await?;
+            let ctx_id = world["executionContextId"]
+                .as_i64()
+                .ok_or_else(|| detached_frame(self.frame_idx))?;
+            return checked_eval(
+                cdp.send(
+                    Some(&self.session_id),
+                    "Runtime.evaluate",
+                    json!({
+                        "contextId": ctx_id,
+                        "expression": expression,
+                        "returnByValue": by_value,
+                        "awaitPromise": true
+                    }),
+                )
+                .await?,
+            );
         }
         checked_eval(
             cdp.send(
