@@ -1213,35 +1213,40 @@ mod tests {
         adapter.detach().await.unwrap();
     }
 
+    fn plugin_capabilities(clock: &str, telemetry: &str) -> serde_json::Value {
+        json!({
+            "lifecycle": "engine_native",
+            "scene": "engine_native",
+            "ui": "core_default",
+            "input": "core_default",
+            "renderer": "core_default",
+            "clock": clock,
+            "telemetry": telemetry,
+            "deep_buffers": false,
+            "invoke": false,
+            "single_step": false
+        })
+    }
+
     #[tokio::test]
-    async fn never_resolves_plugin_rpc_port_or_remote_host_and_keeps_session_attached_on_failure() {
+    async fn ignores_remote_host_and_keeps_session_attached_on_pid_lookup_failure() {
         let probed_port = Arc::new(AtomicU16::new(0));
         let probed_bg = Arc::clone(&probed_port);
         let addr = spawn_mock_rpc_peer(
-            json!({
-                "title": "NoPidGame",
-                "game_endpoint": "http://192.168.1.50:8001",
-            }),
+            json!({ "title": "NoPidGame", "game_endpoint": "http://192.168.1.50:8001" }),
             vec![json!({ "scene": "Main", "entities": [] })],
         )
         .await;
-
         let mut adapter = ExternalPluginAdapter::new_external().with_pid_resolver(move |port| {
             probed_bg.store(port, Ordering::SeqCst);
             Some(7777)
         });
-        // Remote host must be ignored, and plugin's own RPC port must never be queried.
         let info = adapter.attach(&format!("plugin://{addr}")).await.unwrap();
         assert_eq!(info.pid, None);
         assert_eq!(probed_port.load(Ordering::SeqCst), 0);
-        // Session stays attached and snapshot still succeeds.
-        assert!(matches!(
-            adapter.sync_snapshot().await.unwrap(),
-            AdapterDispatch::Handled(())
-        ));
+        assert!(matches!(adapter.sync_snapshot().await.unwrap(), AdapterDispatch::Handled(())));
         adapter.detach().await.unwrap();
 
-        // Failed lookup on a valid localhost game_endpoint also keeps session attached with pid=None.
         let addr2 = spawn_mock_rpc_peer(
             json!({ "title": "FailedLookupGame" }),
             vec![json!({ "scene": "Main", "entities": [] })],
@@ -1253,158 +1258,88 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(info2.pid, None);
-        assert!(matches!(
-            adapter2.sync_snapshot().await.unwrap(),
-            AdapterDispatch::Handled(())
-        ));
+        assert!(matches!(adapter2.sync_snapshot().await.unwrap(), AdapterDispatch::Handled(())));
         adapter2.detach().await.unwrap();
-
-        // Explicitly supplying the plugin's own JSON-RPC port as game_endpoint must be rejected.
-        let addr3 = spawn_mock_rpc_peer(
-            json!({ "title": "SamePortRejected" }),
-            vec![],
-        )
-        .await;
-        let rpc_port3: u16 = addr3.rsplit_once(':').unwrap().1.parse().unwrap();
-        let probed3 = Arc::new(AtomicU16::new(0));
-        let probed3_bg = Arc::clone(&probed3);
-        let mut adapter3 = ExternalPluginAdapter::new_external().with_pid_resolver(move |p| {
-            probed3_bg.store(p, Ordering::SeqCst);
-            Some(8888)
-        });
-        let info3 = adapter3
-            .attach(&format!("plugin://{addr3}?game_endpoint=127.0.0.1:{rpc_port3}"))
-            .await
-            .unwrap();
-        assert_eq!(info3.pid, None);
-        assert_eq!(probed3.load(Ordering::SeqCst), 0);
-        adapter3.detach().await.unwrap();
     }
 
     #[tokio::test]
-    async fn clock_and_perf_distinguish_core_default_missing_and_valid_zero_samples() {
-        // 1) core_default capabilities -> UseCoreDefault even before/after snapshots.
-        let addr_core = spawn_mock_rpc_peer(
+    async fn rejects_plugin_own_rpc_port_as_game_endpoint() {
+        let addr = spawn_mock_rpc_peer(json!({ "title": "SamePortRejected" }), vec![]).await;
+        let rpc_port: u16 = addr.rsplit_once(':').unwrap().1.parse().unwrap();
+        let probed = Arc::new(AtomicU16::new(0));
+        let probed_bg = Arc::clone(&probed);
+        let mut adapter = ExternalPluginAdapter::new_external().with_pid_resolver(move |p| {
+            probed_bg.store(p, Ordering::SeqCst);
+            Some(8888)
+        });
+        let info = adapter
+            .attach(&format!("plugin://{addr}?game_endpoint=127.0.0.1:{rpc_port}"))
+            .await
+            .unwrap();
+        assert_eq!(info.pid, None);
+        assert_eq!(probed.load(Ordering::SeqCst), 0);
+        adapter.detach().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clock_and_perf_use_core_default_when_declared_core_default() {
+        let addr = spawn_mock_rpc_peer(
             json!({
                 "title": "CoreDefaultPlugin",
-                "capabilities": {
-                    "lifecycle": "engine_native",
-                    "scene": "engine_native",
-                    "ui": "core_default",
-                    "input": "core_default",
-                    "renderer": "core_default",
-                    "clock": "core_default",
-                    "telemetry": "core_default",
-                    "deep_buffers": false,
-                    "invoke": false,
-                    "single_step": false
-                }
+                "capabilities": plugin_capabilities("core_default", "core_default"),
             }),
             vec![json!({ "scene": "Main", "entities": [] })],
         )
         .await;
-        let mut core_adapter = ExternalPluginAdapter::new_external();
-        core_adapter.attach(&format!("plugin://{addr_core}")).await.unwrap();
-        core_adapter.sync_snapshot().await.unwrap();
+        let mut adapter = ExternalPluginAdapter::new_external();
+        adapter.attach(&format!("plugin://{addr}")).await.unwrap();
+        adapter.sync_snapshot().await.unwrap();
+        assert!(matches!(adapter.clock_state().await.unwrap(), AdapterDispatch::UseCoreDefault));
         assert!(matches!(
-            core_adapter.clock_state().await.unwrap(),
+            adapter.clock_op(&ClockOp::Status).await.unwrap(),
             AdapterDispatch::UseCoreDefault
         ));
-        assert!(matches!(
-            core_adapter.clock_op(&ClockOp::Status).await.unwrap(),
-            AdapterDispatch::UseCoreDefault
-        ));
-        assert!(matches!(
-            core_adapter.perf_metrics().await.unwrap(),
-            AdapterDispatch::UseCoreDefault
-        ));
-        assert!(matches!(
-            core_adapter.drain_logs(0).await.unwrap(),
-            AdapterDispatch::UseCoreDefault
-        ));
-        core_adapter.detach().await.unwrap();
+        assert!(matches!(adapter.perf_metrics().await.unwrap(), AdapterDispatch::UseCoreDefault));
+        assert!(matches!(adapter.drain_logs(0).await.unwrap(), AdapterDispatch::UseCoreDefault));
+        adapter.detach().await.unwrap();
+    }
 
-        // 2) engine_native capabilities: omitted sample -> Unsupported, valid zero sample -> Handled!
-        let addr_native = spawn_mock_rpc_peer(
+    #[tokio::test]
+    async fn native_clock_and_perf_distinguish_omitted_and_zero_samples() {
+        let zero_snap = json!({
+            "scene": "Main",
+            "entities": [],
+            "clock": { "tick": 0, "sim_time_secs": 0.0, "paused": false, "time_scale": 0.0 },
+            "perf": { "fps": 0.0, "frame_time_ms": 0.0, "draw_calls": 0, "memory_mb": 0.0, "vram_mb": 0.0 }
+        });
+        let empty = json!({ "scene": "Main", "entities": [] });
+        let addr = spawn_mock_rpc_peer(
             json!({
                 "title": "NativeTelemetryPlugin",
-                "capabilities": {
-                    "lifecycle": "engine_native",
-                    "scene": "engine_native",
-                    "ui": "core_default",
-                    "input": "core_default",
-                    "renderer": "core_default",
-                    "clock": "engine_native",
-                    "telemetry": "engine_native",
-                    "deep_buffers": false,
-                    "invoke": false,
-                    "single_step": false
-                }
+                "capabilities": plugin_capabilities("engine_native", "engine_native"),
             }),
-            vec![
-                // Snapshot 1: omits clock and perf completely.
-                json!({ "scene": "Main", "entities": [] }),
-                // Snapshot 2: provides valid zero-valued clock and perf samples.
-                json!({
-                    "scene": "Main",
-                    "entities": [],
-                    "clock": { "tick": 0, "sim_time_secs": 0.0, "paused": false, "time_scale": 0.0 },
-                    "perf": { "fps": 0.0, "frame_time_ms": 0.0, "draw_calls": 0, "memory_mb": 0.0, "vram_mb": 0.0 }
-                }),
-                // Snapshot 3: omits them again -> must clear stale cache and report Unsupported.
-                json!({ "scene": "Main", "entities": [] }),
-            ],
+            vec![empty.clone(), zero_snap, empty],
         )
         .await;
-        let mut native_adapter = ExternalPluginAdapter::new_external();
-        native_adapter
-            .attach(&format!("plugin://{addr_native}"))
-            .await
-            .unwrap();
+        let mut adapter = ExternalPluginAdapter::new_external();
+        adapter.attach(&format!("plugin://{addr}")).await.unwrap();
 
-        // Before/after snapshot 1 (omitted): Unsupported (never fabricated defaults).
-        native_adapter.sync_snapshot().await.unwrap();
-        assert!(matches!(
-            native_adapter.clock_state().await.unwrap(),
-            AdapterDispatch::Unsupported(_)
-        ));
-        assert!(matches!(
-            native_adapter.perf_metrics().await.unwrap(),
-            AdapterDispatch::Unsupported(_)
-        ));
+        adapter.sync_snapshot().await.unwrap();
+        assert!(matches!(adapter.clock_state().await.unwrap(), AdapterDispatch::Unsupported(_)));
+        assert!(matches!(adapter.perf_metrics().await.unwrap(), AdapterDispatch::Unsupported(_)));
 
-        // After snapshot 2 (valid zero-valued): Handled with exact zero values preserved!
-        native_adapter.sync_snapshot().await.unwrap();
-        match native_adapter.clock_state().await.unwrap() {
-            AdapterDispatch::Handled(clk) => {
-                assert_eq!(clk.tick, 0);
-                assert_eq!(clk.sim_time_secs, 0.0);
-                assert_eq!(clk.time_scale, 0.0);
-                assert!(!clk.paused);
-            }
-            other => panic!("expected Handled zero clock, got {other:?}"),
-        }
-        match native_adapter.perf_metrics().await.unwrap() {
-            AdapterDispatch::Handled(perf) => {
-                assert_eq!(perf.fps, Some(0.0));
-                assert_eq!(perf.frame_time_ms, Some(0.0));
-                assert_eq!(perf.draw_calls, Some(0));
-                assert_eq!(perf.memory_mb, Some(0.0));
-                assert_eq!(perf.vram_mb, Some(0.0));
-            }
-            other => panic!("expected Handled zero perf, got {other:?}"),
-        }
+        adapter.sync_snapshot().await.unwrap();
+        let AdapterDispatch::Handled(clk) = adapter.clock_state().await.unwrap() else { panic!() };
+        assert_eq!((clk.tick, clk.sim_time_secs, clk.time_scale, clk.paused), (0, 0.0, 0.0, false));
+        let AdapterDispatch::Handled(perf) = adapter.perf_metrics().await.unwrap() else { panic!() };
+        assert_eq!(
+            (perf.fps, perf.frame_time_ms, perf.draw_calls, perf.memory_mb, perf.vram_mb),
+            (Some(0.0), Some(0.0), Some(0), Some(0.0), Some(0.0))
+        );
 
-        // After snapshot 3 (omitted again): back to Unsupported (no stale carry-over).
-        native_adapter.sync_snapshot().await.unwrap();
-        assert!(matches!(
-            native_adapter.clock_state().await.unwrap(),
-            AdapterDispatch::Unsupported(_)
-        ));
-        assert!(matches!(
-            native_adapter.perf_metrics().await.unwrap(),
-            AdapterDispatch::Unsupported(_)
-        ));
-        native_adapter.detach().await.unwrap();
+        adapter.sync_snapshot().await.unwrap();
+        assert!(matches!(adapter.clock_state().await.unwrap(), AdapterDispatch::Unsupported(_)));
+        assert!(matches!(adapter.perf_metrics().await.unwrap(), AdapterDispatch::Unsupported(_)));
+        adapter.detach().await.unwrap();
     }
 }

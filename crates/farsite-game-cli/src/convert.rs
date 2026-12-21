@@ -658,15 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn new_cli_commands_convert_to_expected_ipc_payloads() {
-        assert!(matches!(
-            parse_cmd(&["scene", "load", "res://Main.tscn"]),
-            GameIpcCommand::SceneLoad { ref path } if path == "res://Main.tscn"
-        ));
-        assert!(matches!(
-            parse_cmd(&["console", "stat fps"]),
-            GameIpcCommand::Console { ref command } if command == "stat fps"
-        ));
+    fn new_input_cli_commands_convert_to_expected_ipc_payloads() {
         assert!(matches!(
             parse_cmd(&["input", "down", "w"]),
             GameIpcCommand::Input { event: InputEvent::KeyDown { ref key }, .. } if key == "w"
@@ -681,7 +673,8 @@ mod tests {
         ));
         assert!(matches!(
             parse_cmd(&["input", "move", "100", "200"]),
-            GameIpcCommand::Input { event: InputEvent::MouseMove { x, y }, .. } if (x - 100.0).abs() < 0.01 && (y - 200.0).abs() < 0.01
+            GameIpcCommand::Input { event: InputEvent::MouseMove { x, y }, .. }
+                if (x - 100.0).abs() < 0.01 && (y - 200.0).abs() < 0.01
         ));
         assert!(matches!(
             parse_cmd(&["input", "drag", "10", "20", "80", "90", "--for-ms", "250"]),
@@ -689,7 +682,20 @@ mod tests {
         ));
         assert!(matches!(
             parse_cmd(&["input", "scroll", "0", "-3"]),
-            GameIpcCommand::Input { event: InputEvent::MouseScroll { dy, .. }, .. } if (dy + 3.0).abs() < 0.01
+            GameIpcCommand::Input { event: InputEvent::MouseScroll { dy, .. }, .. }
+                if (dy + 3.0).abs() < 0.01
+        ));
+    }
+
+    #[test]
+    fn new_scene_probe_and_assert_cli_commands_convert_to_expected_ipc_payloads() {
+        assert!(matches!(
+            parse_cmd(&["scene", "load", "res://Main.tscn"]),
+            GameIpcCommand::SceneLoad { ref path } if path == "res://Main.tscn"
+        ));
+        assert!(matches!(
+            parse_cmd(&["console", "stat fps"]),
+            GameIpcCommand::Console { ref command } if command == "stat fps"
         ));
         assert!(matches!(
             parse_cmd(&["probe", "--pixel", "32,64"]),
@@ -701,11 +707,13 @@ mod tests {
         ));
         assert!(matches!(
             parse_cmd(&["assert", "frame-time-p95", "16.7"]),
-            GameIpcCommand::Assert { op: GameAssertOp::FrameTimeP95 { max_ms }, .. } if (max_ms - 16.7).abs() < 0.01
+            GameIpcCommand::Assert { op: GameAssertOp::FrameTimeP95 { max_ms }, .. }
+                if (max_ms - 16.7).abs() < 0.01
         ));
         assert!(matches!(
             parse_cmd(&["assert", "hitch-rate", "5"]),
-            GameIpcCommand::Assert { op: GameAssertOp::HitchRate { max_pct, .. }, .. } if (max_pct - 5.0).abs() < 0.01
+            GameIpcCommand::Assert { op: GameAssertOp::HitchRate { max_pct, .. }, .. }
+                if (max_pct - 5.0).abs() < 0.01
         ));
     }
 }
