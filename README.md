@@ -19,7 +19,7 @@
   &nbsp;·&nbsp;
   <a href="#install">Install</a>
   &nbsp;·&nbsp;
-  <a href="#how-farsite-compares">Benchmarks</a>
+  <a href="#web-benchmarks">Benchmarks</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp;
@@ -40,9 +40,11 @@ One shared foundation across every surface. Three focused CLI tools, written in 
   </picture>
 </p>
 
-- **[Web CLI (`farsite-web`)](https://forge18.github.io/farsite/docs/web/installation/):** Drive real Chrome, Firefox, and WebKit — or attach to Edge, Electron, and WebView2.
-- **[Game CLI (`farsite-game`)](https://forge18.github.io/farsite/docs/game/installation/):** Zero-injection playtesting and inspection for Defold, Godot 4, Unity, Unreal Engine 5, and 14 language SDKs.
-- **[App CLI (`farsite-app`)](https://forge18.github.io/farsite/docs/app/roadmap/):** Planned native desktop app automation for Qt, WinUI, AppKit, and GTK.
+| Tool | Status | Surface | Docs |
+| :--- | :--- | :--- | :--- |
+| **`farsite-web`** | Available | Chrome, Firefox, WebKit, Edge, Electron, and WebView2 | [Web CLI Docs →](https://forge18.github.io/farsite/docs/web/installation/) |
+| **`farsite-game`** | Alpha | Defold, Godot 4, Unity, Unreal Engine 5, and 14 language SDKs | [Game CLI Docs →](https://forge18.github.io/farsite/docs/game/installation/) |
+| **`farsite-app`** | Roadmap | Native desktop apps — Qt, WinUI, AppKit, and GTK | [App Roadmap →](https://forge18.github.io/farsite/docs/app/roadmap/) |
 
 ## Install
 
@@ -100,9 +102,7 @@ That whole 3-step run uses about **221 tokens** on a 500-row dashboard, compared
 
 Read the full walkthroughs in [Web CLI Quickstart](https://forge18.github.io/farsite/docs/web/quickstart/) and [Game CLI Quickstart](https://forge18.github.io/farsite/docs/game/quickstart/).
 
-## How Farsite compares
-
-### Benchmarks
+## Web Benchmarks
 
 <p align="center">
   <picture>
@@ -113,35 +113,6 @@ Read the full walkthroughs in [Web CLI Quickstart](https://forge18.github.io/far
 </p>
 
 Reproduce locally with `python3 benchmarks/compare_browsers.py` (raw data in [benchmarks/browser_comparison.json](benchmarks/browser_comparison.json)).
-
-### Features
-
-| Dimension | Farsite | Playwright CLI | Stagehand | Puppeteer | WebdriverIO |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Surfaces covered** | Web (ready), Games (alpha), Desktop apps (roadmap) | Web browsers only | Web browsers only | Web browsers only | Web, mobile, Electron / desktop |
-| **Runtime & setup** | Single native Rust binary | Node.js + Playwright | Node.js / Python SDK + LLM API key | Node.js library | Node.js + WebDriver / BiDi |
-| **Default output per turn** | Compact region map + action diffs | Full YAML accessibility snapshot | Trimmed accessibility tree + LLM calls | Raw accessibility JSON / DOM | Scripted runner / raw page source |
-| **Verify on action** | Inline `--expect` on any click/submit | Separate snapshot or eval turn | Separate extract / observe call | Manual script assertions | Test-file assertion chains |
-| **Model / vendor lock-in** | None — works with any agent | None | Requires configured LLM for `act`/`observe` | None | None |
-| **Unattended agent guardrails** | Origin allowlist, read-only HTTP, confirm-writes, secret vault & TOTP | External / manual | Domain policy hooks | Manual / external | External / manual |
-
-## Security & stability
-
-- **Predictable exit codes:** `0` for pass, `1` for failed checks or actions, `2` for bad arguments or connection errors.
-- **Rules only get stricter:** Once you lock down allowed domains or read-only mode in a session, later commands cannot loosen them.
-- **Secrets stay hidden:** The encrypted local vault types passwords and 2FA codes straight into the browser without printing them back to the AI, and scrubs secrets from saved HAR and trace files.
-- **Local-only daemon:** Background sessions listen only on your local computer (`127.0.0.1` / owner-only sockets) with strict file permissions and symlink checks.
-- **Verified releases:** Official binaries are built by GitHub Actions with SHA-256 checksums and automated dependency and license checks.
-
-See [Architecture & Security](https://forge18.github.io/farsite/docs/architecture-and-security/) for full details.
-
-## Documentation
-
-- [Overview & Benchmarks](https://forge18.github.io/farsite/docs/)
-- [Web CLI Docs & Command Reference](https://forge18.github.io/farsite/docs/web/installation/)
-- [Game CLI Docs & Engine Guides](https://forge18.github.io/farsite/docs/game/installation/)
-- [App CLI Roadmap](https://forge18.github.io/farsite/docs/app/roadmap/)
-- [`llms.txt`](https://forge18.github.io/farsite/llms.txt) and [`llms-full.txt`](https://forge18.github.io/farsite/llms-full.txt) for coding agents
 
 ## License
 
