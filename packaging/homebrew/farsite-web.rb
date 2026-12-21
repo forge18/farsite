@@ -1,6 +1,6 @@
 class FarsiteWeb < Formula
-  desc "Agent-first Rust browser automation CLI with semantic perception and diffs"
-  homepage "https://github.com/forge18/farsite"
+  desc "Token-efficient browser automation CLI for AI agents"
+  homepage "https://forge18.github.io/farsite/"
   version "0.9.0"
   license any_of: ["MIT", "Apache-2.0"]
 

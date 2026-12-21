@@ -126,3 +126,86 @@ jobs:
             dist/farsite-web-*.tar.gz
             dist/farsite-web-*.zip
             dist/SHA256SUMS.txt
+
+  homebrew:
+    name: Update Homebrew Tap
+    needs: [publish]
+    if: startsWith(github.ref, 'refs/tags/farsite-web-v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify HOMEBREW_TAP_TOKEN secret
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN secret is not configured. Add a fine-grained PAT with Contents: Read & Write on forge18/homebrew-tap."
+            exit 1
+          fi
+
+      - name: Checkout farsite
+        uses: actions/checkout@v4
+        with:
+          path: farsite
+
+      - name: Download checksums artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: farsite-web-checksums
+          path: checksums
+
+      - name: Checkout forge18/homebrew-tap
+        uses: actions/checkout@v4
+        with:
+          repository: forge18/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Render and validate Formula/farsite-web.rb
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#farsite-web-v}"
+
+          get_sha() {
+            awk -v f="$1" '$2 == f || $2 == "*" f { print $1; exit }' checksums/SHA256SUMS.txt
+          }
+
+          SHA_MACOS_ARM64="$(get_sha farsite-web-aarch64-apple-darwin.tar.gz)"
+          SHA_MACOS_X86_64="$(get_sha farsite-web-x86_64-apple-darwin.tar.gz)"
+          SHA_LINUX_ARM64="$(get_sha farsite-web-aarch64-unknown-linux-gnu.tar.gz)"
+          SHA_LINUX_X86_64="$(get_sha farsite-web-x86_64-unknown-linux-gnu.tar.gz)"
+
+          for v in "$VERSION" "$SHA_MACOS_ARM64" "$SHA_MACOS_X86_64" "$SHA_LINUX_ARM64" "$SHA_LINUX_X86_64"; do
+            if [ -z "$v" ]; then
+              echo "::error::Missing version or SHA-256 digest while rendering Homebrew formula."
+              exit 1
+            fi
+          done
+
+          mkdir -p tap/Formula
+          sed \
+            -e "s/version \".*\"/version \"${VERSION}\"/" \
+            -e "s/REPLACE_WITH_SHA256_MACOS_ARM64/${SHA_MACOS_ARM64}/" \
+            -e "s/REPLACE_WITH_SHA256_MACOS_X86_64/${SHA_MACOS_X86_64}/" \
+            -e "s/REPLACE_WITH_SHA256_LINUX_ARM64/${SHA_LINUX_ARM64}/" \
+            -e "s/REPLACE_WITH_SHA256_LINUX_X86_64/${SHA_LINUX_X86_64}/" \
+            farsite/packaging/homebrew/farsite-web.rb > tap/Formula/farsite-web.rb
+
+          ruby -c tap/Formula/farsite-web.rb
+          cat tap/Formula/farsite-web.rb
+
+      - name: Commit and push formula to forge18/homebrew-tap
+        working-directory: tap
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#farsite-web-v}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/farsite-web.rb
+          if git diff --cached --quiet; then
+            echo "Formula/farsite-web.rb is already up to date."
+          else
+            git commit -m "farsite-web ${VERSION}"
+            git push origin HEAD:main
+          fi
