@@ -18,3 +18,19 @@ pub enum ShotFormat {
     Jpeg,
     Webp,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_preserves_bounds_and_serializes_fields() {
+        let rect = Rect { x: -2.0, y: 3.0, width: 8.0, height: 5.0 };
+        assert_eq!(rect.x + rect.width, 6.0);
+        assert_eq!(rect.y + rect.height, 8.0);
+        let json = serde_json::to_value(rect).unwrap();
+        assert_eq!(json["width"], 8.0);
+        assert_eq!(serde_json::from_value::<Rect>(json).unwrap(), rect);
+        assert_ne!(rect, Rect { x: 0.0, ..rect });
+    }
+}

@@ -112,3 +112,15 @@ pub(crate) fn strip_cross_origin_headers(headers: &mut Vec<(String, String)>) {
         )
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_credentials_but_keeps_safe_headers_case_insensitively() {
+        let mut headers = vec![("Authorization".into(), "secret".into()), ("cOoKiE".into(), "sid".into()), ("Accept".into(), "text".into())];
+        strip_cross_origin_headers(&mut headers);
+        assert_eq!(headers, vec![("Accept".into(), "text".into())]);
+    }
+}

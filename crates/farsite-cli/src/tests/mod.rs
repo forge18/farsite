@@ -49,4 +49,6 @@ fn response_exit_code(cli: &Cli, response: IpcResponse) -> i32 {
 
 mod format_and_batch;
 mod parse_core;
+mod parse_flags_a;
+mod parse_flags_b;
 mod parse_net_ops;

@@ -227,3 +227,87 @@ impl AdaptiveStore {
         best.map(|(_, hit)| hit)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/cache-adaptive-tests")
+                .join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+    fn fixture(ids: &[u64], names: &[&str]) -> (PageSnapshot, Vec<(RegionSummary, Vec<SemanticNode>)>) {
+        let nodes = ids.iter().zip(names).map(|(id, name)| RawNode {
+            id: *id, parent_id: None, frame_id: 0, tag: "button".into(), role: "button".into(),
+            name: Some((*name).into()), value: None, attrs: vec![("data-testid".into(), "save".into())],
+            text: (*name).into(), states: vec![], rect: None, occluded_by: None, listeners: vec![],
+            opacity: 1.0, offscreen: false, untrusted_content: false, aria_level: None, aria_controls: None,
+            aria_owns: None, aria_activedescendant: None, aria_describedby: None, aria_errormessage: None,
+            is_modal_top_layer: false, is_popover_open: false, is_content_editable: false,
+        }).collect::<Vec<_>>();
+        let semantic = ids.iter().zip(names).map(|(id, name)| SemanticNode {
+            r#ref: SnapshotRef::new(1, *id), role: "button".into(), name: Some((*name).into()),
+            value: None, states: vec![], rect: farsite_proto::Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, occluded_by: None,
+            listeners: vec![], region_id: farsite_proto::RegionId(1),
+        }).collect();
+        let snapshot = PageSnapshot { url: "https://example.test/items/3".into(), title: String::new(), generation: 1,
+            tab_id: 0, doc_epoch: 0, engine: farsite_proto::EngineKind::Chrome, viewport: (800, 600),
+            frames: vec![], nodes, dirty_ids: vec![], removed_refs: vec![], active_dialog: None };
+        let region = RegionSummary { id: farsite_proto::RegionId(1), kind: RegionKind::Section,
+            label: None, interactive_count: ids.len(), hint: None };
+        (snapshot, vec![(region, semantic)])
+    }
+
+    #[test]
+    fn records_normalized_fingerprint_and_stable_attributes() {
+        let (snapshot, regions) = fixture(&[7], &["Save"]);
+        let mut store = AdaptiveStore::default();
+        let entry = store.record_ref(&snapshot.url, " save ", SnapshotRef::new(1, 7), &snapshot, &regions).unwrap();
+        assert_eq!(entry.origin, "https://example.test");
+        assert_eq!(entry.key, "save");
+        assert_eq!(entry.fingerprint, TargetFingerprint { region_kind: RegionKind::Section, role: "button".into(), name: Some("Save".into()) });
+        assert_eq!(entry.stable_attrs.get("data-testid").map(String::as_str), Some("save"));
+    }
+
+    #[test]
+    fn heals_exact_and_fuzzy_matches_and_rejects_drifted_candidates() {
+        let (original, regions) = fixture(&[7], &["Save"]);
+        let mut store = AdaptiveStore::default();
+        store.record_ref(&original.url, "save", SnapshotRef::new(1, 7), &original, &regions).unwrap();
+        assert_eq!(store.heal(&original.url, "save", &original, &regions).unwrap().r#ref.node_id, 7);
+        let (fuzzy, fuzzy_regions) = fixture(&[12], &["Save changes"]);
+        assert_eq!(store.heal(&fuzzy.url, "save", &fuzzy, &fuzzy_regions).unwrap().r#ref.node_id, 12);
+        let (mut drifted, mut changed) = fixture(&[10], &["Delete"]);
+        drifted.nodes[0].tag = "a".into();
+        drifted.nodes[0].role = "link".into();
+        drifted.nodes[0].attrs.clear();
+        changed[0].1[0].role = "link".into();
+        assert!(store.heal(&drifted.url, "save", &drifted, &changed).is_none());
+        assert!(store.heal("https://other.test/items/3", "save", &original, &regions).is_none());
+    }
+
+    #[test]
+    fn persists_store_and_loads_missing_or_invalid_data_as_empty() {
+        let dir = TestDir::new();
+        let path = dir.0.join("adaptive.json");
+        let (snapshot, regions) = fixture(&[11], &["Save"]);
+        let mut store = AdaptiveStore::default();
+        store.record_ref(&snapshot.url, "save", SnapshotRef::new(1, 11), &snapshot, &regions).unwrap();
+        store.save(&path).unwrap();
+        let loaded = AdaptiveStore::load(&path);
+        assert_eq!(loaded.entries, store.entries);
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "not json").unwrap();
+        assert!(AdaptiveStore::load(&path).entries.is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+}

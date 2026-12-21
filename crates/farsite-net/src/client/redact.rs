@@ -31,3 +31,17 @@ pub fn redact_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_credentials_and_keeps_public_headers() {
+        let input = vec![("aUtHoRiZaTiOn".into(), "Bearer secret".into()), ("Cookie".into(), "sid=x".into()), ("X-API-Key".into(), "key".into()), ("Accept".into(), "json".into())];
+        let got = redact_headers(&input);
+        assert_eq!(&got[..3].iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(), &["[REDACTED]"; 3]);
+        assert_eq!(got[3].1, "json");
+        assert!(redact_url_credentials("https://alice:secret@example.test/").contains("REDACTED"));
+    }
+}
