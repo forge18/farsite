@@ -16,9 +16,9 @@ fn installed_engines() -> Vec<EngineKind> {
 
 #[tokio::test]
 async fn cross_origin_iframe_eval_find_extract_and_click_work_across_engines() {
-    let child = start_http_server(|_, _| ("text/html; charset=utf-8", "<button id='child' onclick=\"this.textContent='clicked'\">ready</button>".into())).await;
+    let child = start_http_server(|_, _| ("text/html; charset=utf-8", "<link rel=icon href=data:,><button id='child' onclick=\"this.textContent='clicked'\">ready</button>".into())).await;
     let child = child.replace("127.0.0.1", "localhost");
-    let parent = start_http_server(move |_, _| ("text/html; charset=utf-8", format!("<iframe src='{child}/frame'></iframe>"))).await;
+    let parent = start_http_server(move |_, _| ("text/html; charset=utf-8", format!("<link rel=icon href=data:,><iframe src='{child}/frame'></iframe>"))).await;
     for engine in installed_engines() {
         let mut daemon = shared_daemon("iframe-parity").await;
         let opts = RequestOptions { engine, ..RequestOptions::default() };

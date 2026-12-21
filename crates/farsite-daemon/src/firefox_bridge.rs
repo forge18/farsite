@@ -57,6 +57,41 @@ impl FirefoxHost {
             let connection = BidiConnection::connect(endpoint)
                 .await
                 .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+            if let Ok(status) = connection
+                .send_with_timeout("session.status", json!({}), Duration::from_secs(2))
+                .await
+                && status["ready"].as_bool() == Some(true)
+            {
+                let mut always_match = serde_json::Map::new();
+                always_match.insert("unhandledPromptBehavior".into(), json!({ "default": "ignore" }));
+                if self.config.ignore_https_errors {
+                    always_match.insert("acceptInsecureCerts".into(), json!(true));
+                }
+                connection
+                    .send_with_timeout(
+                        "session.new",
+                        json!({ "capabilities": { "alwaysMatch": always_match } }),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .map_err(|e| diag_err(DiagnosticCode::Detached, e.to_string()))?;
+            }
+            let _ = connection
+                .send_with_timeout(
+                    "session.subscribe",
+                    json!({
+                        "events": [
+                            "browsingContext.load",
+                            "browsingContext.userPromptOpened",
+                            "network.beforeRequestSent",
+                            "network.responseCompleted",
+                            "network.fetchError",
+                            "log.entryAdded"
+                        ]
+                    }),
+                    Duration::from_secs(2),
+                )
+                .await;
             session.firefox_external = Some((endpoint.to_owned(), connection.clone()));
             return Ok(connection);
         }

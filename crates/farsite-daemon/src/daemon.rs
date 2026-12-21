@@ -410,7 +410,11 @@ impl DaemonState {
             session.firefox_tabs.clear();
             session.webkit_tabs.clear();
             session.chrome_external = None;
-            session.firefox_external = None;
+            if let Some((endpoint, conn)) = session.firefox_external.take()
+                && endpoint.trim_end_matches('/').ends_with("/session")
+            {
+                let _ = conn.send_with_timeout("session.end", serde_json::json!({}), Duration::from_secs(2)).await;
+            }
             session.webkit_external = None;
         } else {
             close_tabs(&mut session).await;
