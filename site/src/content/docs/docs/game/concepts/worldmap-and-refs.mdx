@@ -1,0 +1,130 @@
+---
+title: WorldMap & Refs
+description: How farsite-game turns noisy game scenes into a short WorldMap and safe refs that stop if the level reloads.
+---
+
+import Diagram from '../../../../../components/Diagram.astro';
+
+A single 3D level can hold thousands of meshes, lights, particles, and UI widgets. Dumping the whole scene tree or taking screenshots every turn burns tokens fast and still hides which buttons actually work.
+
+`farsite-game` fixes this with two simple tools: a short **`WorldMap`** to see what matters, and **safe refs** (`@s<scene>:t<tick>:e<id>`) that stop safely if the level reloads or moves forward.
+
+<Diagram
+  name="worldmap-ref"
+  caption="Every WorldMap separates menus from 2D/3D objects and tags each item with a scene, tick, and entity ID."
+/>
+
+## The dual-tree `WorldMap`
+
+Running `farsite-game map` summarizes the live `WorldSnapshot` instead of listing every single node:
+
+- **Header line:** Shows the scene name, scene counter (`s<n>`), tick counter (`t<n>`), `running` or `paused` state, screen size, and UI/entity counts.
+- **Wiring health (shown when broken):** Flags error logs, active objects with zero scale, and empty `null` reference fields (like an unwired `trigger_target`) right away.
+- **UI tree summary:** Lists up to 32 named or clickable UI controls (buttons, sliders, checkboxes, tabs, text boxes, labels) with each ref, role, and text.
+- **World clusters:** Groups 2D and 3D objects by type (`kind`), sorted by count, with how many are in camera view (`frustum`), nearest distance, and one sample ref.
+
+```sh title="Command"
+farsite-game map
+```
+```text title="Result"
+scene: DungeonFloor1 (s2:t145, running, 1280x720) ui=9 entities=84
+health: 1 issue(s)
+  ! [null_property_ref] entity 'BossDoor' has unassigned ref property 'trigger_target'
+ui:
+  @s2:t145:e1 [button] Resume
+  @s2:t145:e2 [button] Inventory
+  @s2:t145:e3 [label] HP: 85/100
+world:
+  WallTile x52 (frustum=18) nearest=2.1m @s2:t145:e12
+  Torch x14 (frustum=5) nearest=4.8m @s2:t145:e61
+  Goblin x6 (frustum=3) nearest=7.5m @s2:t145:e70
+  Player x1 (frustum=1) nearest=3.2m @s2:t145:e10
+```
+
+In a few dozen tokens, an agent sees the current level, spots the broken door trigger, knows every menu button, and sees three goblins on screen.
+
+## Drill down with `zoom` and `find`
+
+Once `WorldMap` points you in the right direction, zoom into just one slice:
+
+- **`zoom ui`:** Shows the full UI tree with roles and current values.
+- **`zoom frustum`:** Lists only world objects inside the camera view.
+- **`zoom radius:10m`:** Lists objects within 10 meters of the camera.
+- **`zoom @s2:t145:e10`:** Shows one object or UI panel and all of its children.
+
+```sh title="Command"
+farsite-game zoom frustum
+```
+```text title="Result"
+zoom [frustum] scene=DungeonFloor1 tick=145
+  world @s2:t145:e10 [Player] Hero pos=(0.0,1.0,0.0)
+  world @s2:t145:e70 [Goblin] Goblin_Scout pos=(3.4,1.0,-6.7)
+  world @s2:t145:e71 [Goblin] Goblin_Archer pos=(-2.1,1.0,-8.9)
+```
+
+To pick a specific target by name, type, or distance, use `find`:
+
+```sh title="Command"
+farsite-game find "Inventory" --ui --strict
+farsite-game find "Goblin" --world --near @s2:t145:e10 --within 12 --in-frustum
+```
+```json title="Result"
+{
+  "query": "Goblin",
+  "tick": 145,
+  "count": 2,
+  "hits": [
+    {
+      "ref": "@s2:t145:e70",
+      "domain": "world",
+      "kind": "Goblin",
+      "label": "Goblin_Scout",
+      "score": 75,
+      "distance": 7.51
+    },
+    {
+      "ref": "@s2:t145:e71",
+      "domain": "world",
+      "kind": "Goblin",
+      "label": "Goblin_Archer",
+      "score": 75,
+      "distance": 9.14
+    }
+  ]
+}
+```
+
+Pass `--strict` whenever you expect one exact match. If zero or multiple objects match, `find` stops with `InvalidQuery` instead of guessing.
+
+## Safe refs (`@s<scene>:t<tick>:e<id>`)
+
+Every ref has three parts so `farsite-game` always knows which snapshot it came from:
+
+| Part | What it tracks | When it changes |
+| :--- | :--- | :--- |
+| `s<scene>` | **Scene number** | A new level loads (`scene load` or in-game scene switch). |
+| `t<tick>` | **Simulation tick** | The game advances (`clock step`, `input`, `ui click`). |
+| `e<id>` | **Object ID** | Stable ID for that UI control or world entity in the scene. |
+
+Commands like `inspect`, `set`, `call`, `ui click`, `zoom`, `find --near`, and `assert prop` check both `s<scene>` and `t<tick>` before running. If the level reloaded or moved ahead, the command stops safely with `StaleRef`:
+
+```sh title="Command"
+farsite-game inspect @s2:t145:e70
+```
+```text title="Result"
+error [StaleRef]: stale ref @s2:t145:e70
+```
+
+This prevents agents from clicking a menu that already closed or editing an enemy that already despawned.
+
+### How to get fresh refs cleanly
+
+- **Read the short diff:** Commands like `ui click`, `input`, `set`, and `clock step` print a diff (`diff t145 -> t149`) with updated refs for changed objects.
+- **Re-run `map` or `find`:** After a `scene load` or multi-second `wait`, run `map` or `find` to grab the new scene and tick numbers.
+- **Use `$last_ref` in batches:** Inside `farsite-game batch`, `$last_ref` automatically passes the first ref from the previous `find` or `inspect` step.
+
+## Next steps
+
+- **Try it live:** Run through the commands in the [Quickstart](/farsite/docs/game/quickstart/).
+- **See how snapshots stay safe:** Read [Zero-Injection Architecture](/farsite/docs/game/concepts/zero-injection/).
+- **Control game time:** Learn pausing and stepping frames in [Input & Simulation Clock](/farsite/docs/game/guides/input-and-clock/).

@@ -1,0 +1,171 @@
+---
+title: Unreal Engine 5
+description: Configure Unreal Engine 5.0+ and 5.6+ Remote Control for your local machine, then launch, inspect, and audit with farsite-game.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` connects to **Unreal Engine 5.0+** (including **UE 5.6+**) Play-In-Editor (PIE) and `-game` dev builds using Unreal's built-in `RemoteControl` HTTP API (default port `30010`) and `MessageBus` UDP telemetry.
+
+It never changes your game files or memory, needs no custom C++ plugins, and works with Slate Accessibility, OS filmstrips, and Unreal `BufferVisualization` passes.
+
+## Prerequisites
+
+- **Unreal Engine 5.0 or newer:** Your project folder must contain a `.uproject` file (UE 5.6+ settings are included below).
+- **Built-in `RemoteControl` plugin:** Enable it in your `.uproject`.
+- **`UnrealEditor` path (for `launch`):** `farsite-game` checks `UE_EDITOR_BIN`, `UnrealEditor` on `PATH`, `/Users/Shared/Epic Games/<version>/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor` on macOS, and `C:\Program Files\Epic Games\<version>\Engine\Binaries\Win64\UnrealEditor.exe` on Windows.
+- **OS permissions (recommended):** Run `farsite-game setup --project ./MyUnrealProject` so Slate Accessibility, OS input, filmstrips, and per-process audio checks work smoothly.
+
+## Step-by-step setup and launch
+
+<Steps>
+
+1. **Enable `RemoteControl` for your local computer only**
+
+   Turn on Unreal's built-in `RemoteControl` plugin under **Edit → Plugins → Remote Control API** (or in your `.uproject` `"Plugins"` list).
+
+   Add this block to `Config/DefaultRemoteControl.ini` so the server only accepts connections from your own computer (`127.0.0.1`). On UE 5.6+, both `bAllowAnyRemoteFunctionCall=True` and `bAllowConsoleCommandRemoteExecution=True` are required for actor reads, `HighResShot`, `slomo`, and `viewmode`.
+
+   ```ini title="Config/DefaultRemoteControl.ini"
+   [/Script/RemoteControlCommon.RemoteControlSettings]
+   bAutoStartWebServer=True
+   RemoteControlHttpServerPort=30010
+   bAllowAnyRemoteFunctionCall=True
+   bRestrictServerAccess=True
+   bAllowConsoleCommandRemoteExecution=True
+   AllowlistedClients=(LowerBound=(ClassA=127,ClassB=0,ClassC=0,ClassD=1),UpperBound=(ClassA=127,ClassB=0,ClassC=0,ClassD=1))
+   ```
+
+2. **Verify your config with `doctor`**
+
+   Run `doctor` to inspect your `.uproject` and `Config/DefaultRemoteControl.ini`. If any required UE 5.6+ key is missing, it prints the exact lines to add.
+
+   ```sh title="Command"
+   farsite-game doctor --project ./MyUnrealProject
+   ```
+   ```text title="Result"
+   Detected Game Engines:
+     [OK] unreal /Users/Shared/Epic Games/UE_5.6/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor
+
+   Project Check (unreal — ./MyUnrealProject/MyGame.uproject):
+     [OK] RemoteControl plugin enabled
+     [OK] DefaultRemoteControl.ini restricts access to 127.0.0.1
+   ```
+
+3. **Launch a `-game` build or attach to PIE**
+
+   `launch` starts `UnrealEditor` with `-game -RCWebControlEnable -RCWebInterfaceEnable -Messaging -NoCrashDialog` (plus Slate accessibility `-ExecCmds=...`) and waits up to 90 seconds for `http://127.0.0.1:30010`.
+
+   ```sh title="Command"
+   farsite-game launch ./MyUnrealProject/MyGame.uproject --engine unreal
+   # Or attach to a running PIE or -game session started with -RCWebControlEnable:
+   farsite-game --engine unreal targets
+   farsite-game --engine unreal attach http://127.0.0.1:30010
+   ```
+   ```text title="Result"
+   Launching UnrealEditor (-game -RCWebControlEnable)...
+   Connected to http://127.0.0.1:30010 (PersistentLevel)
+   ```
+
+4. **Inspect actors, run console commands, and capture buffers**
+
+   Read the map, find enemies, run console commands, switch viewmodes, capture render buffers, and send gamepad input:
+
+   ```sh title="Command"
+   farsite-game map
+   farsite-game find "BP_Enemy" --world
+   farsite-game console "stat fps"
+   farsite-game debug-draw wireframe
+   farsite-game buffers depth normals
+   farsite-game input gamepad-state --axis left_x=0.8 --button a --for-ms 150
+   ```
+   ```text title="Result"
+   Captured buffers: depth.png, normals.png
+   diff t18 -> t22
+     ~ moved @s1:t22:e10 (BP_ThirdPersonCharacter_C) d=1.84m -> (1.4,0.0,1.2)
+   ```
+
+</Steps>
+
+## Sample commands and output
+
+Read the `WorldMap` from a live Unreal Engine 5 level:
+
+```sh title="Command"
+farsite-game map
+```
+```text title="Result"
+scene: PersistentLevel (s1:t18, running, 1280x720) ui=4 entities=47
+ui:
+  @s1:t18:e1 [button] Play
+  @s1:t18:e2 [button] Settings
+world:
+  StaticMeshActor x32 (frustum=19) nearest=4.1m @s1:t18:e11
+  BP_Enemy_C x5 (frustum=3) nearest=11.8m @s1:t18:e40
+  BP_ThirdPersonCharacter_C x1 (frustum=1) nearest=3.6m @s1:t18:e10
+```
+
+Find an enemy actor in the world:
+
+```sh title="Command"
+farsite-game find "BP_Enemy" --world
+```
+```json title="Result"
+{
+  "query": "BP_Enemy",
+  "tick": 18,
+  "count": 1,
+  "hits": [
+    {
+      "ref": "@s1:t18:e40",
+      "domain": "world",
+      "kind": "BP_Enemy_C",
+      "label": "BP_Enemy_1",
+      "score": 75,
+      "distance": 11.8
+    }
+  ]
+}
+```
+
+Check frame time and audio health:
+
+```sh title="Command"
+farsite-game assert frame-time-p95 16.7
+farsite-game assert audio no-clipping
+```
+```json title="Result"
+{
+  "passed": true,
+  "detail": "frame_time_p95_ms <= 16.7",
+  "actual": 14.2
+}
+```
+
+## Optional C++ Dev SDK
+
+Most Unreal Engine 5 projects need only the built-in `RemoteControl` setup above. If you also want custom C++17 RPC callbacks over the shared SDK protocol, print the manual instructions (nothing is edited automatically):
+
+```sh title="Command"
+farsite-game sdk install ./MyUnrealProject --language cpp
+```
+```text title="Result"
+C++17 Dev SDK (manual setup)
+  Header file: sdks/cpp/farsite_game_sdk.hpp
+  Port: sdk://127.0.0.1:9911 (gated by -DFARSITE_GAME_DEV)
+```
+
+See all callback details in the [Dev SDK Guide](/farsite/docs/game/guides/sdk/).
+
+## Tips and caveats
+
+- **Lock down Remote Control:** Keep `bRestrictServerAccess=True` and `AllowlistedClients` pinned to `127.0.0.1`, and never ship `RemoteControl` enabled in public builds.
+- **Shader warmup time:** First-time shader builds or big maps can take 20–60 seconds; `launch` waits up to 90 seconds before timing out.
+- **Built-in gamepad input:** Unreal routes gamepad actions through `Input.+key`, so `input gamepad-state` works on macOS and Windows with no virtual gamepad driver.
+- **Viewmodes and render buffers:** `debug-draw` switches viewmodes (`normal`, `wireframe`, `overdraw`, `lighting`, `unshaded`), and `buffers` captures `BufferVisualization` outputs (`depth`, `normals`, `basecolor`, `roughness`).
+
+## Next steps
+
+- **Inspect render passes:** Read [Render Buffers & Traces](/farsite/docs/game/guides/buffers-and-traces/).
+- **Automate quality checks:** Explore [Perf, Audio & Visual Audits](/farsite/docs/game/guides/audits-and-assertions/).
+- **Fix Remote Control errors:** Check [Troubleshooting](/farsite/docs/game/guides/troubleshooting/).

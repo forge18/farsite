@@ -1,33 +1,123 @@
 ---
-title: Overview
-description: What Farsite is, how its three domain CLIs fit together, and why compact semantic output beats raw DOM dumps.
+title: Farsite Documentation
+description: Fast Rust CLI tools that let AI agents control web browsers, games, and desktop apps using very few tokens.
 ---
 
-Farsite is a suite of token-efficient Rust CLI tools that let AI agents interact with and verify real software across **web browsers**, **game development builds**, and **native desktop apps** — returning only what matters.
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+import Diagram from '../../../components/Diagram.astro';
 
-## The Farsite Suite
+Farsite is a set of fast Rust command-line tools for AI agents. It lets an agent click, type, and test real web apps, games, and desktop apps without filling its memory.
 
-All three tools share **`farsite-core`** for local daemon sessions, bounded agent output, and cross-OS reliability across macOS, Linux, and Windows:
+Most browser tools dump raw HTML or giant page trees on every step. On a dashboard with a 500-row table, one snapshot can use 30,000 to 67,000 tokens before the first click.
 
-| Tool | Status | Surfaces | What it does |
-| :--- | :--- | :--- | :--- |
-| **[`farsite-web`](/farsite/docs/web/quickstart/)** | **v0.9.0 (Ready)** | Chrome, Firefox, WebKit, CDP attach (Edge, Electron, WebView2) | Drives real browsers with compact region maps, inline `--expect` assertions, encrypted credential/TOTP vault, and unattended guardrails. |
-| **[`farsite-game`](/farsite/docs/game/overview/)** | **Alpha** | Godot 4, Unreal Engine 5, Unity, Defold, 14-language dev SDKs | Zero-injection playtesting, world/UI inspection, gamepad & input synthesis, performance/audio assertions, and render buffer capture. |
-| **[`farsite-app`](/farsite/docs/app/roadmap/)** | **Roadmap** | Qt, WinUI / UIA, macOS AppKit, Linux GTK / AT-SPI | Planned native desktop app automation sharing the same region-map and ref grammar. |
+Farsite flips that design. Every command returns a short summary, lets you zoom into one area when needed, and answers each click with only what changed.
 
-## Core mental model
+<Diagram
+  name="suite-overview"
+  caption="One shared Rust engine powers Farsite CLIs for web apps, live game builds, and desktop software."
+/>
 
-Traditional browser and UI automation tools dump entire accessibility trees or DOM snapshots on every turn (often 30,000–130,000+ tokens on real dashboards) and require a separate turn to verify whether an action worked.
+Reach for Farsite when an agent needs to:
 
-Farsite flips that loop into three compact steps:
+- **Check UI changes:** Verify a feature in a real browser during coding or code review.
+- **Run safe workflows:** Fill forms, log in, or download files with built-in safety rules.
+- **Pull clean data:** Extract tables or articles without pasting raw HTML into chat.
+- **Playtest games:** Inspect and test live game builds across engines with the same CLI style.
 
-1. **Map:** Open or attach to a surface and receive a compact summary of top-level regions (`r1 nav`, `r2 actions`, `r3 table(500 rows)`) — large tables and boilerplate stay collapsed until you explicitly `zoom`.
-2. **Locate:** Query targets by accessible role, name, label, spatial relation, or selector to get a snapshot-qualified ref (e.g. `@g1:e2` for web, `@s1:t10:e10` for game entities).
-3. **Act & verify:** Execute the action with optional inline assertions (`--expect` on web, `--watch` / `assert` on game). Farsite waits for the UI to settle and returns **only the causal semantic diff** — what appeared, changed, or failed.
+## What a Farsite workflow looks like
 
-## Next steps
+Every Farsite tool runs straight from your shell. You need no MCP server, no Node.js runtime, and no special model setup.
 
-- [Install `farsite-web`](/farsite/docs/install/) via `curl`, Homebrew, or Cargo.
-- Follow the [5-minute `farsite-web` quickstart](/farsite/docs/web/quickstart/).
-- Wire Farsite into your coding agent with [Agent Integration](/farsite/docs/agent-integration/).
-- Explore [`farsite-game`](/farsite/docs/game/overview/) if you are automating game builds.
+<Diagram
+  name="web-loop"
+  caption="Every web task follows three short steps: open a map, find a control, and act with built-in checks."
+/>
+
+Here is a full open, find, click, and verify loop with `farsite-web`:
+
+```sh title="Command"
+# 1. Open a real browser and get a short RegionMap (large tables stay collapsed)
+farsite-web open https://app.example/orders
+```
+
+```text title="Result"
+Orders Dashboard — https://app.example/orders [g1]
+  r1 nav (3 interactive)
+  r2 actions (1 interactive)
+  r3 table "Orders (500)" (500 interactive) — table(500 rows)
+```
+
+```sh title="Command"
+# 2. Find a button by its visible label and role
+farsite-web find "Save Changes" --role button --exact --visible --strict
+```
+
+```json title="Result"
+{
+  "query": "Save Changes",
+  "generation": 1,
+  "hits": [
+    { "ref": "@t1:d1:g1:e2", "role": "button", "name": "Save Changes" }
+  ]
+}
+```
+
+```sh title="Command"
+# 3. Click, wait for updates, check results, and print only what changed
+farsite-web act @g1:e2 click --expect "text~Saved" --expect "net-ok:/api/orders"
+```
+
+```text title="Result"
+g1 -> g2
+  ~@t1:d1:g2:e14 text "Saved 1"
+  expect PASS text~Saved: matched "Saved 1"
+  expect PASS net-ok:/api/orders: 200 OK
+```
+
+That whole 3-step run uses about **221 tokens** on a 500-row dashboard. Traditional browser tools use **35,908 to 134,123 tokens** for the same job. See every number in [Benchmarks](/farsite/docs/benchmarks/).
+
+## Products
+
+Each tool in the Farsite suite has its own guides and command reference. All of them share the same `farsite-core` engine.
+
+<CardGrid>
+  <LinkCard
+    title="farsite-web"
+    description="Control real Chrome (CDP), Firefox (WebDriver BiDi), and WebKit — or attach to Edge, Electron, and WebView2 — with short region maps, built-in checks, and safety rules."
+    href="/farsite/docs/web/installation/"
+  />
+  <LinkCard
+    title="farsite-game"
+    description="Playtest and inspect live game builds with zero-injection WorldMaps, entity inspection, gamepad input, performance and audio checks, and render captures."
+    href="/farsite/docs/game/installation/"
+  />
+  <LinkCard
+    title="farsite-app"
+    description="Planned native desktop app automation for Qt, WinUI, AppKit, and GTK using the same farsite-core daemon and CLI syntax."
+    href="/farsite/docs/app/roadmap/"
+  />
+</CardGrid>
+
+## Why Farsite stays compact and reliable
+
+- **Short maps instead of raw dumps:** Pages summarize into named regions (`r1`, `r2`, `r3`). Large tables stay collapsed until you run `zoom`, `extract`, or `collect`. Read [Region Maps & Refs](/farsite/docs/web/concepts/region-maps-and-refs/).
+- **Safe element refs:** Every handle tracks its tab, page load, and snapshot number (`@t1:d1:g1:e2`). Outdated refs stop safely with `StaleRef` instead of guessing and clicking the wrong button.
+- **One-step actions with checks:** `act` clicks, waits for the page to finish updating, runs `--expect` checks, and returns only what changed. Read [Causal Action Diffs](/farsite/docs/web/concepts/causal-diffs/).
+- **Warm background daemon:** Your first command starts a local daemon automatically. Later commands reuse the live browser with isolated `--session` workspaces. Read [Sessions & Daemon](/farsite/docs/web/concepts/sessions-and-daemon/).
+
+## Shared foundation
+
+<CardGrid>
+  <LinkCard
+    title="Benchmarks"
+    description="Reproducible 5-tool token usage and speed tests comparing farsite-web with Playwright CLI, Stagehand, Puppeteer, and WebdriverIO."
+    href="/farsite/docs/benchmarks/"
+  />
+  <LinkCard
+    title="Architecture & Security"
+    description="How farsite-core handles local daemon sessions, IPC v2, exit codes, file permissions, secret redaction, and strict safety rules."
+    href="/farsite/docs/architecture-and-security/"
+  />
+</CardGrid>
+
+Ready to start? Install the CLI in [Web CLI Installation](/farsite/docs/web/installation/) or try your first session in the [Web CLI Quickstart](/farsite/docs/web/quickstart/).

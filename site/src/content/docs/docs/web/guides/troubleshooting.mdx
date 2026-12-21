@@ -1,0 +1,152 @@
+---
+title: Troubleshooting
+description: Fix common farsite-web errors with browsers, stale refs, CDP attach, sessions, guardrails, and Windows WebKit TLS.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+When a command fails, check its exit code first. Exit `1` means an assertion, wait, or page check failed. Exit `2` means a bad flag, browser problem, or daemon error.
+
+Run `farsite-web doctor` first to inspect installed browsers, folder permissions, and daemon health.
+
+## Browser binary not found
+
+- **Cause:** No Chrome, Firefox, or WebKit binary was found in standard paths or the local cache, or the binary cannot execute (or is missing Linux shared libraries).
+- **Fix:** Run `doctor` to see what `farsite-web` detects, then install a pinned browser build.
+
+```sh title="Command"
+farsite-web doctor
+farsite-web install --list
+farsite-web install --update chrome   # or: firefox | webkit
+```
+
+```text title="Result"
+chrome: missing · cache_dir.writable=true
+installed chrome (SHA-256 verified)
+```
+
+If you manage your own binaries, set `FARSITE_CHROME_PATH`, `FARSITE_FIREFOX_PATH`, or `FARSITE_WEBKIT_BIN` (or `FARSITE_WEBKIT_WEBDRIVER=1` for WebDriver fallback).
+
+- **Prevention:** Run `farsite-web doctor` during CI setup and confirm `cache_dir.writable` is `true`.
+
+## Stale ref error after navigation or DOM update
+
+- **Cause:** Refs (`@t1:d1:g1:e5` or `@g1:e5`) track the tab, page load, and snapshot number. When the page updates (`g1` -> `g2`), using an old ref stops safely with `StaleRef` instead of clicking the wrong button.
+- **Fix:** Use the new ref printed in the last action's diff, or find the control again.
+
+```sh title="Command"
+farsite-web find "Save Changes" --role button --exact --visible --strict
+farsite-web act @g2:e5 click
+```
+
+```text title="Result"
+@t1:d1:g2:e5  button "Save Changes"
+ok act=click target=@g2:e5
+```
+
+- **Prevention:** In `batch` files, pair `find --strict` right before `act $last_ref ...`, or add `--adaptive <key>` for controls that move across deploys.
+
+## CDP attach fails or port already in use
+
+- **Cause:** The target app (Chrome, Edge, Electron, or WebView2) was not started with `--remote-debugging-port=9222`, another app owns that port, or you picked the wrong target window.
+- **Fix:** List live targets on that port and attach by URL pattern or target ID.
+
+```sh title="Command"
+farsite-web --connect http://127.0.0.1:9222 targets
+farsite-web --connect http://127.0.0.1:9222 attach-target --url-match "*localhost:3000*"
+```
+
+```text title="Result"
+id=9A1F3C type=page url=http://localhost:3000/dashboard title="Desktop Shell"
+attached target=9A1F3C url=http://localhost:3000/dashboard
+```
+
+If port `9222` is busy, launch the host app on a free port like `--remote-debugging-port=9223` and update `--connect`.
+
+- **Prevention:** Always run `farsite-web session detach` when done so the debug handle releases cleanly while the app stays open.
+
+## Daemon socket stuck or session locked
+
+- **Cause:** A crashed run left a stale session or socket, or two runs tried to open the same `--profile-dir` at once (blocked by `.farsite-profile.lock`).
+- **Fix:** Check daemon status and logs, then close stuck sessions or stop the daemon.
+
+```sh title="Command"
+farsite-web daemon status
+farsite-web daemon logs --lines 100
+farsite-web session list
+farsite-web session close-all
+farsite-web daemon stop
+```
+
+```text title="Result"
+daemon running pid=48210 sessions=2
+closed 2 sessions
+daemon stopped
+```
+
+Need an isolated daemon on a separate socket? Pass `--socket /tmp/farsite-ci.sock` or set `FARSITE_SOCKET`.
+
+- **Prevention:** Give parallel agents distinct `--session <name>` values, close finished sessions with `farsite-web session close <name>`, and never share one `--profile-dir` across concurrent runs.
+
+## Action blocked by guardrail or prompt-injection warning
+
+- **Cause:** The session started with guardrails (`--allow-origin`, `--block-origin`, `--read-only-http`, `--confirm-writes`, `--dry-run`, or `--mask-untrusted`). Rules can only get stricter inside one session, so later commands cannot turn them off.
+- **Fix:** Check the error (`BlockedByGuardrail` or `HTTP policy ... blocked`). If the action is safe and intended, close that session and start a new one with the origins and permissions you need.
+
+```sh title="Command"
+farsite-web session close audit
+farsite-web --session staging-write --allow-origin https://staging.acme.test open https://staging.acme.test
+```
+
+```text title="Result"
+closed session=audit
+session=staging-write url=https://staging.acme.test/
+```
+
+- **Prevention:** Check `.farsite.toml` for project defaults (`allow_origin`, `mask_untrusted`), and keep read-only audit sessions separate from write sessions.
+
+## Flaky wait or dynamic content timeout
+
+- **Cause:** Background polling or WebSockets prevent `--network-idle` from ever settling, or an error banner appeared instead of the success state.
+- **Fix:** Wait on a specific API response or settled region diff instead, and add `--any` to race success against failure.
+
+```sh title="Command"
+farsite-web wait --url "**/checkout/done*" --text "Payment Declined" --any --timeout 8000
+farsite-web wait --response "**/api/checkout" --status 200
+farsite-web wait --region r3 --changed --settle 500
+```
+
+```text title="Result"
+ok matched=url url=https://app.example/checkout/done?id=1001 elapsed_ms=412
+```
+
+- **Prevention:** Put inline `--expect` checks right on `act`, and run `farsite-web query --include health,net:failed,console:error` whenever a wait times out.
+
+## Windows WebKit / TLS CA issues
+
+- **Cause:** On Windows, WebKit's curl/OpenSSL stack needs `CURL_CA_BUNDLE` and `SSL_CERT_FILE` to trust corporate root CAs. When those are unset, `farsite-web` auto-exports the Windows root store to `windows-root-ca-bundle.pem` in its cache folder—which fails if the cache is unwritable or an env var points to an incomplete bundle.
+- **Fix:** Confirm the cache is writable with `farsite-web doctor`, or point both variables at a PEM bundle containing your corporate root CA.
+
+```powershell title="Command"
+$env:CURL_CA_BUNDLE = "C:\certs\corp-ca-bundle.pem"
+$env:SSL_CERT_FILE = "C:\certs\corp-ca-bundle.pem"
+farsite-web --engine webkit open https://internal.example.com
+```
+
+```text title="Result"
+session=default engine=webkit url=https://internal.example.com/
+```
+
+For local or staging servers with self-signed certificates, add `--ignore-https-errors`.
+
+- **Prevention:** Keep `farsite-web`'s cache folder writable, avoid partial `CURL_CA_BUNDLE` paths in global shell profiles, and run `farsite-web install --update webkit` after major upgrades.
+
+<Aside type="tip">
+When filing a bug report, include `farsite-web doctor` output and the last 100 lines of `farsite-web daemon logs --lines 100`.
+</Aside>
+
+## Related pages
+
+- [Sessions & Daemon](/farsite/docs/web/concepts/sessions-and-daemon/) — daemon lifecycle, IPC v2, and session isolation.
+- [Region Maps & Refs](/farsite/docs/web/concepts/region-maps-and-refs/) — why old refs stop safely with `StaleRef`.
+- [Configuration](/farsite/docs/web/reference/configuration/) — `.farsite.toml` defaults and environment variables.

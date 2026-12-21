@@ -1,0 +1,234 @@
+---
+title: Configuration
+description: Precedence rules, .farsite.toml keys, environment variables, guardrails, storage paths, and CI tips for farsite-web.
+---
+
+`farsite-web` loads project defaults from `.farsite.toml` (or `farsite.toml`), runtime settings from environment variables, and one-off overrides from CLI flags.
+
+See [CLI Commands](/farsite/docs/web/reference/cli-commands/) for every flag and [Guardrails & Secret Vault](/farsite/docs/web/guides/guardrails-and-vault/) for security workflows.
+
+## Configuration priority
+
+Settings apply in strict order from highest priority to lowest:
+
+1. **CLI flags:** Always win over `.farsite.toml` and environment variables (for example, `--engine`, `--session`, `--socket`, `--timeout`, `--allow-origin`).
+2. **Environment variables:** Set file paths, browser binaries, fallback drivers, and config file paths (`FARSITE_CONFIG`, `FARSITE_SOCKET`, `FARSITE_CHROME_PATH`, `FARSITE_VAULT_PATH`, `FARSITE_STT_CMD`, plus `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`).
+3. **Project config file (`.farsite.toml` or `farsite.toml`):** `farsite-web` walks up from your current folder until it finds one (`.farsite.toml` wins over `farsite.toml` in the same folder). Setting `FARSITE_CONFIG` skips upward search and loads that exact file.
+4. **Built-in defaults:** Used when nothing else is set (`chrome` engine, `default` session, `1280x720` viewport, and OS cache paths).
+
+> **Note:** `farsite-web` does not auto-load `~/.farsite.toml`. To share personal defaults across repos, point `FARSITE_CONFIG` at your own file.
+
+### List overrides vs. session guardrails
+
+For list keys (`allow_origin`, `block_origin`, `proxy_bypass`), passing a CLI flag replaces the list from `.farsite.toml` for that command.
+
+Once a session is running in the daemon, however, `HttpPolicy` rules (`allow_origin`, `block_origin`, `--read-only-http`, `--confirm-writes`) **can only get stricter**—later commands in the same session can tighten rules, never loosen them.
+
+---
+
+## `.farsite.toml`
+
+Put `.farsite.toml` (or `farsite.toml`) in your repo root so every developer and AI agent shares the same safe defaults.
+
+### File format and strict checks
+
+- **Section placement:** Put keys at the top level or inside a `[farsite]` section.
+- **Coexistence:** Other `[section]` headers are ignored, so `[farsite]` can live inside a shared TOML file.
+- **Comments:** Start comments with `#` outside double-quoted strings.
+- **Strict validation:** Unknown keys, bad engine names, or wrong types exit right away with code `2` and the exact line number.
+- **Array values:** `allow_origin`, `block_origin`, and `proxy_bypass` accept either a string list (`["a", "b"]`) or a single string (`"a"`).
+
+### Complete annotated example
+
+Here are all 12 supported `.farsite.toml` keys:
+
+```toml title=".farsite.toml"
+[farsite]
+# Browser engine: "chrome", "firefox", or "webkit"
+engine = "chrome"
+
+# Default isolated session name and multi-agent owner tag
+session = "dev"
+owner = "frontend-agent"
+
+# Persistent browser profile directory (supports ~ and cross-OS separators)
+profile_dir = ".farsite/profile"
+
+# Default per-command deadline in milliseconds (0 disables)
+timeout = 15000
+
+# Deterministic output byte cap for agent context budgets
+max_bytes = 32768
+
+# Enterprise proxy and bypass list
+proxy = "http://proxy.internal:8080"
+proxy_bypass = ["localhost", "127.0.0.1", "*.internal"]
+
+# Staging TLS override (set false or omit for production targets)
+ignore_https_errors = false
+
+# Capability guardrails and prompt-injection defense
+allow_origin = ["https://localhost:3000", "https://staging.example.com", "*.example.com"]
+block_origin = ["analytics.example.com", "https://billing.example.com"]
+mask_untrusted = true
+```
+
+### Reference of `.farsite.toml` keys
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `engine` | `"chrome" \| "firefox" \| "webkit"` | `"chrome"` | Default browser execution engine (maps to `--engine`). |
+| `session` | `string` | `"default"` | Default isolated session namespace (maps to `--session`). |
+| `owner` | `string` | none | Default owner tag for multi-agent session attribution (maps to `--owner`). |
+| `profile_dir` | `string` (path) | ephemeral | Default persistent on-disk browser profile directory (maps to `--profile-dir`). |
+| `timeout` | `u64` (milliseconds) | none (`0` disables) | Default request deadline in milliseconds (maps to `--timeout`). |
+| `max_bytes` | `usize` (bytes) | unlimited | Maximum CLI response size before deterministic truncation with a continuation cursor (maps to `--max-bytes`). |
+| `proxy` | `string` (URL) | none | Enterprise HTTP/HTTPS/SOCKS5 proxy URL (maps to `--proxy`). |
+| `proxy_bypass` | `string \| string[]` | `[]` | Hostnames bypassing `proxy` (maps to `--proxy-bypass`). |
+| `allow_origin` | `string \| string[]` | `[]` (allow all) | Allowed HTTP origins, bare hosts, or wildcard domains enforced at the HTTP layer (maps to `--allow-origin`). |
+| `block_origin` | `string \| string[]` | `[]` | Blocked HTTP origins, bare hosts, or wildcard domains enforced at the HTTP layer (maps to `--block-origin`). |
+| `ignore_https_errors` | `bool` | `false` | Ignore self-signed or invalid TLS certificates (maps to `--ignore-https-errors`). |
+| `mask_untrusted` | `bool` | `false` | Mask untrusted/UGC text and strip hidden prompt-injection elements (maps to `--mask-untrusted`). |
+
+> **CLI-only flags:** Flags like `--read-only-http`, `--confirm-writes`, `--dry-run`, `--clear-overlays`, `--device`, `--connect`, `--grant`, and `--extension` are passed on the command line (or on `stdio` startup), not in `.farsite.toml`.
+
+---
+
+## Environment variables
+
+### `FARSITE_*` variables
+
+| Variable | Effect | Default |
+| :--- | :--- | :--- |
+| `FARSITE_CONFIG` | Load configuration from this exact TOML file path instead of walking upward for `.farsite.toml` / `farsite.toml`. Errors with exit code `2` if missing or invalid. | Auto-discover upward from cwd |
+| `FARSITE_SOCKET` | Override the local daemon IPC socket path (`--socket` takes precedence). | `<cache>/run/farsite-daemon.sock` |
+| `FARSITE_VAULT_PATH` | Override the encrypted credential vault JSON file path. Its companion keyfile is stored alongside it with a `.key` extension. | `<cache>/vault.json` |
+| `FARSITE_DAEMON_LOG` | Override the rotating daemon and browser stderr log file path (2 MiB rotation, 2 backups, mode `0600`). | `<cache>/logs/daemon.log` |
+| `FARSITE_ADAPTIVE_PATH` | Override the adaptive self-healing locator fingerprint store (`find --adaptive` / `act --adaptive`). | `<cache>/adaptive_locators.json` |
+| `FARSITE_STT_CMD` | Default shell command template for `--transcribe` (`{wav}` is replaced with the recorded WAV path). Overridden by `--transcribe-cmd`. | Auto-detect `whisper-cli`, `whisper`, or `mlx_whisper` |
+| `FARSITE_CHROME_PATH` | Explicit path to a Chrome/Chromium binary. Takes precedence over managed installs and disables automatic `chrome-headless-shell` preference. | Auto-detect cache or system Chrome |
+| `FARSITE_CHROME_HEADLESS_SHELL_PATH` | Explicit path to a `chrome-headless-shell` binary for lightweight headless Chrome sessions. | Auto-detect cache or Playwright cache |
+| `FARSITE_CHROME_NO_SANDBOX` | Set to `1` to pass `--no-sandbox` when launching Chrome (useful inside unprivileged CI containers). | unset (sandbox enabled) |
+| `FARSITE_CHROME_SHA256` | Expected SHA-256 hex digest to verify `farsite-web install chrome` full browser archives. | Built-in pinned checksum / none |
+| `FARSITE_CHROME_HEADLESS_SHELL_SHA256` | Expected SHA-256 hex digest to verify `farsite-web install chrome` headless-shell archives. | Built-in pinned checksum / none |
+| `FARSITE_FIREFOX_PATH` | Explicit path to a Firefox binary for `--engine firefox`. | Auto-detect cache or system Firefox |
+| `FARSITE_FIREFOX_SHA256` | Expected SHA-256 hex digest to verify `farsite-web install firefox` downloads. | Built-in pinned checksum / none |
+| `FARSITE_WEBKIT_BIN` | Explicit path to the native WebKit inspector binary for `--engine webkit`. | Auto-detect managed WebKit install |
+| `FARSITE_WEBKIT_DRIVER` | Explicit path to a WebKit WebDriver binary (`safaridriver` or `WebKitWebDriver`) when using WebDriver fallback. | Auto-detect on `PATH` |
+| `FARSITE_WEBKIT_WEBDRIVER` | Set to `1` to force the W3C WebDriver transport instead of WebKit's native inspector pipe. | unset (native inspector pipe) |
+| `FARSITE_WEBKIT_CAPABILITIES` | JSON object merged into `alwaysMatch` WebDriver capabilities when launching WebKit via WebDriver (for example, Tauri/Wails/Dioxus options). | none |
+| `FARSITE_TAURI_APP` | Path to a Tauri desktop application binary; enables WebKit WebDriver mode and injects `tauri:options.application`. | none |
+| `FARSITE_WEBKIT_SHA256` | Expected SHA-256 hex digest to verify `farsite-web install webkit` archives. | Built-in pinned checksum / none |
+| `FARSITE_SESSION` | Session name used by scripts generated with `farsite-web export --format shell` (not read directly by the CLI binary). | `recipe` (inside exported scripts) |
+
+### Standard OS and proxy variables
+
+| Variable | Effect | Default |
+| :--- | :--- | :--- |
+| `XDG_CACHE_HOME` | Base cache directory on Linux and macOS (`$XDG_CACHE_HOME/farsite`). | `$HOME/.cache/farsite` |
+| `LOCALAPPDATA` | Base cache directory on Windows (`%LOCALAPPDATA%\farsite`) and system browser lookup root. | `%USERPROFILE%\.cache\farsite` |
+| `HOME` / `USERPROFILE` | Home directory used for `~` path expansion, fallback cache location, and `skill install`. | OS user environment |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` | Standard proxy environment variables (uppercase or lowercase) honored by the HTTP client when `--proxy` / `proxy` is not set. When none are set, OS proxy probing is skipped to reduce latency. | Direct connection |
+
+---
+
+## Guardrails, allowlists & denylists
+
+The daemon enforces guardrails across single commands, `batch` files, and `stdio` streams so AI agents stay inside clear safety bounds.
+
+### Domain allowlists and denylists (`allow_origin` / `block_origin`)
+
+Rules are checked at the HTTP layer on every navigation, fetch, and `req` / `api call`.
+
+- **Pattern formats (case-insensitive, trailing `/` stripped):**
+  - **Full origin:** `https://staging.example.com` or `http://localhost:3000`.
+  - **Bare host:** `analytics.example.com` (matches both `http` and `https`).
+  - **Wildcard domain:** `*.example.com` (matches both `example.com` and subdomains like `api.example.com`).
+- **Rule order:**
+  1. When any rule is active, non-HTTP schemes (like `file://` or `ftp://`) and invalid URLs are blocked.
+  2. `block_origin` runs first—blocked origins always lose, even if they also match `allow_origin`.
+  3. If `allow_origin` is set, any origin not matching it is blocked.
+- **Rules can only get stricter:** Passing a narrower `allow_origin` later in the same session intersects both lists. If two lists have no overlap, requests stop safely instead of allowing everything.
+
+### Write and prompt-injection guardrails
+
+| Guardrail | Configured via | Behavior |
+| :--- | :--- | :--- |
+| **Untrusted content masking** | `mask_untrusted = true` or `--mask-untrusted` | Masks untrusted user text and strips hidden prompt-injection elements (including mismatched `aria-label` and `title` text) from snapshots and queries. |
+| **Read-only HTTP** | `--read-only-http` | Blocks all `POST`, `PUT`, `PATCH`, and `DELETE` requests at the HTTP layer. |
+| **Write confirmation** | `--confirm-writes` | Blocks destructive clicks (such as delete, destroy, remove, purchase, place order, terminate) and mutating HTTP calls with `BLOCKED_BY_GUARDRAIL`. |
+| **Dry run** | `--dry-run` | Stops mutating actions and previews what would run without side effects. |
+| **Origin-bound vault secrets** | `vault set --origin` / `vault set-totp --origin` | Stops safely if an agent tries to fill a stored password or TOTP code on any origin other than its bound origin. |
+
+---
+
+## Vault, cache & storage paths
+
+All default state lives inside `<cache>`, which depends on your OS:
+
+| OS | Default `<cache>` directory |
+| :--- | :--- |
+| **Linux / macOS** | `$XDG_CACHE_HOME/farsite` (or `$HOME/.cache/farsite`) |
+| **Windows** | `%LOCALAPPDATA%\farsite` (or `%USERPROFILE%\.cache\farsite`) |
+| **Fallback** | `<system_temp>/farsite-cache` |
+
+### Default file layout
+
+| Path | Override | Permissions / Notes |
+| :--- | :--- | :--- |
+| `<cache>/run/farsite-daemon.sock` | `--socket` or `FARSITE_SOCKET` | Local IPC endpoint (Unix domain socket on macOS/Linux; TCP loopback descriptor on Windows). |
+| `<cache>/logs/daemon.log` | `FARSITE_DAEMON_LOG` | Rotating daemon and browser stderr log (2 MiB max, 2 backups, mode `0600`). |
+| `<cache>/vault.json` | `FARSITE_VAULT_PATH` | Encrypted credential and TOTP store (`SHA-256 CTR + HMAC-SHA256`). |
+| `<cache>/vault.key` | Derived from `FARSITE_VAULT_PATH` (`.key` extension) | 32-byte master key file created with owner-only permissions (`0600`). Never commit this file. |
+| `<cache>/adaptive_locators.json` | `FARSITE_ADAPTIVE_PATH` | Self-healing element fingerprint store keyed by `(origin, route, key)`. |
+| `<cache>/chrome-disk-cache/` | — | Shared Chrome HTTP disk cache managed by the daemon. |
+| `<cache>/runtime/` | — | Daemon PID and child-process tracking records for orphan cleanup. |
+| `<profile_dir>` | `profile_dir` or `--profile-dir` | Persistent browser user-data directory; lockfile-guarded to prevent concurrent corruption. |
+
+### Built-in daemon limits
+
+The background daemon enforces safe resource caps automatically:
+
+- **Session idle TTL:** `600` seconds (10 minutes)
+- **Daemon idle auto-exit:** `900` seconds (15 minutes) with no active jobs
+- **Max concurrent sessions:** `64`
+- **Max tabs per session:** `8`
+- **Max estimated memory per session:** `256 MiB`
+- **Default viewport:** `1280x720`
+- **Reaper interval:** `30` seconds
+
+---
+
+## CI tips
+
+Use these habits to keep CI runs fast, isolated, and leak-free:
+
+- **Disable Chrome sandbox in containers:** Set `FARSITE_CHROME_NO_SANDBOX=1` inside unprivileged Linux containers and pre-install Chrome with `farsite-web install chrome` (or set `FARSITE_CHROME_PATH`).
+- **Pin browser checksums:** Set `FARSITE_CHROME_SHA256`, `FARSITE_CHROME_HEADLESS_SHELL_SHA256`, `FARSITE_FIREFOX_SHA256`, or `FARSITE_WEBKIT_SHA256` alongside `farsite-web install` in locked-down builds.
+- **Isolate parallel jobs:** Give each job its own `FARSITE_SOCKET=/tmp/farsite-${CI_JOB_ID}.sock` and `--session` so jobs never share cookies or tabs.
+- **Set timeouts and allowlists:** Put `timeout = 20000` and `allow_origin = ["http://127.0.0.1:3000"]` in `.farsite.toml` (or add `--read-only-http` for smoke tests) so stuck pages fail fast and traffic stays local.
+- **Keep secrets out of artifacts:** Store test passwords via `farsite-web vault set` using a temporary `FARSITE_VAULT_PATH`, scrub HAR files with `farsite-web har --scrub-pii`, and inspect failures with `farsite-web trace inspect --failures`.
+- **Clean up with exit codes:** Use `farsite-web --json` for scripts, rely on `assert` exit codes (`0` pass, `1` assertion fail, `2` infrastructure error), and always run `farsite-web daemon stop` on exit.
+
+```sh title="Command"
+# Example CI job skeleton
+export FARSITE_SOCKET="/tmp/farsite-${CI_JOB_ID:-local}.sock"
+export FARSITE_VAULT_PATH="/tmp/farsite-vault-${CI_JOB_ID:-local}.json"
+export FARSITE_CHROME_NO_SANDBOX=1
+
+trap 'farsite-web daemon stop || true' EXIT
+
+farsite-web --session ci --timeout 20000 --allow-origin http://127.0.0.1:3000 open http://127.0.0.1:3000
+farsite-web --session ci trace start
+farsite-web --session ci batch --file ./e2e/smoke.batch
+farsite-web --session ci assert a11y --wcag aa --max-violations 0
+farsite-web --session ci trace stop ./artifacts/smoke-trace.json
+```
+
+```text title="Result"
+session=ci url=http://127.0.0.1:3000/
+batch ok: 6/6 steps completed (610 ms)
+PASS assert a11y (wcag=aa, violations=0)
+saved trace ./artifacts/smoke-trace.json
+daemon stopped
+```

@@ -1,0 +1,179 @@
+---
+title: Installation & Host Setup
+description: Install farsite-game from source with Cargo, check OS permissions with doctor, and get your game project ready.
+---
+
+import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+import Diagram from '../../../../components/Diagram.astro';
+
+`farsite-game` is a native Rust CLI with a local background service. It lets you and your coding agents inspect, control, and test live development game builds.
+
+It works with **Defold**, **Godot 4**, **Unity**, and **Unreal Engine 5**, plus 14 dev SDK languages. It never changes your game files or memory, and it needs no MCP server.
+
+<Diagram
+  name="game-layers"
+  caption="farsite-game connects through built-in engine dev ports, optional debug SDKs, and native OS tools."
+/>
+
+:::note[Alpha release status]
+`farsite-game` is in **Alpha**, so you install it from source with Cargo today. Prebuilt downloads, the `curl` script, and Homebrew currently ship [`farsite-web`](/farsite/docs/web/installation/) only; packaged `farsite-game` builds will arrive toward Beta.
+:::
+
+## Prerequisites
+
+- **Rust 1.96 or newer:** Install Rust through [rustup](https://rustup.rs/) so `cargo` is on your `PATH`.
+- **Supported engine or SDK project:** Use **Defold**, **Godot 4** (4.0+), **Unity** (2022.3 LTS or Unity 6), **Unreal Engine 5** (5.0+), or the [Dev SDK](/farsite/docs/game/guides/sdk/).
+- **OS permissions (optional):** Built-in engine inspection works right away; OS permissions unlock fallback input, window capture, and per-process audio recording.
+
+## Install and check your machine
+
+<Steps>
+
+1. **Build `farsite-game` from source**
+
+   Install directly from GitHub with Cargo, or compile from a local git clone.
+
+   <Tabs>
+     <TabItem label="Cargo (GitHub)">
+       ```sh title="Command"
+       cargo install --git https://github.com/forge18/farsite farsite-game-cli
+       ```
+       ```text title="Result"
+       Updating git repository `https://github.com/forge18/farsite`
+       Compiling farsite-game-cli
+       Installed package `farsite-game-cli` (executable `farsite-game`)
+       ```
+     </TabItem>
+     <TabItem label="Local checkout">
+       ```sh title="Command"
+       git clone https://github.com/forge18/farsite.git
+       cd farsite
+       cargo build --release -p farsite-game-cli
+       ```
+       ```text title="Result"
+       Compiling farsite-game-cli
+       Finished `release` profile [optimized]
+       # Binary created at ./target/release/farsite-game
+       ```
+     </TabItem>
+   </Tabs>
+
+   Confirm the CLI runs on your terminal:
+
+   ```sh title="Command"
+   farsite-game --help
+   ```
+   ```text title="Result"
+   farsite-game — inspect, drive, and verify live development game builds
+
+   Usage: farsite-game [OPTIONS] <COMMAND>
+
+   Commands:
+     doctor    Check OS permissions, engines, and project config
+     setup     Walk through missing host OS permissions
+     launch    Start a game dev build and attach to it
+     attach    Connect to a running debug or PIE game session
+     map       Print a compact WorldMap of UI and world entities
+   ```
+
+2. **Check permissions, engines, and project config**
+
+   Run `doctor` to inspect your machine. Pass `--project` to also check a **Defold**, **Godot 4**, **Unity**, **Unreal Engine 5**, or SDK project.
+
+   ```sh title="Command"
+   farsite-game doctor --project ./my-game
+   ```
+   ```text title="Result"
+   Host: macos 15.3 (session=aqua, terminal=Ghostty)
+
+   OS Permissions:
+     [OK]       macOS Accessibility (TCC) — AXIsProcessTrusted() == true for Ghostty
+     [ACTION]   macOS Screen & System Audio Recording (TCC) — CGPreflightScreenCaptureAccess() == false for Ghostty
+                1. Open System Settings -> Privacy & Security -> Screen & System Audio Recording (macOS 15.3).
+                2. Toggle ON "Ghostty" (or click '+' to add it).
+     [OPTIONAL] Virtual Gamepad (macOS IOHIDUserDevice / broker) — not required for Unity, Unreal, or SDK games
+
+   Detected Game Engines:
+     [OK]       godot   /Applications/Godot.app/Contents/MacOS/Godot
+     [MISSING]  unity   (install Unity 2022.3 LTS / Unity 6 or set UNITY_BIN)
+     [OK]       unreal  /Users/Shared/Epic Games/UE_5.6/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor
+
+   Project Check (godot — ./my-game/project.godot):
+     [OK]       Dev protocol config looks ready.
+   ```
+
+   Add `--json` when a script or CI job needs machine-readable output.
+
+3. **Run the guided OS permission setup**
+
+   `farsite-game setup` checks missing permissions and re-tests them live. Use `--open` on macOS to jump straight to System Settings, or `--non-interactive` in CI.
+
+   ```sh title="Command"
+   farsite-game setup --project ./my-game --open
+   # Headless / CI check without prompts:
+   farsite-game setup --project ./my-game --non-interactive
+   ```
+   ```text title="Result"
+   Checking host OS permissions for ./my-game...
+     [OK] Accessibility (TCC)
+     [OK] Screen & System Audio Recording (TCC)
+   Host setup complete.
+   ```
+
+4. **Print the built-in agent skill (optional)**
+
+   Print the ready-to-use instructions for coding agents like Claude Code or Codex:
+
+   ```sh title="Command"
+   farsite-game skill print
+   ```
+   ```text title="Result"
+   # farsite-game Agent Skill
+   Use `farsite-game map` first to orient, `find --strict` to pick a ref,
+   and `assert` or `audit` to verify every step deterministically.
+   ```
+
+</Steps>
+
+## OS permissions by platform
+
+Engine-native inspection works out of the box on macOS, Windows, and Linux. Turn on these OS permissions when you want fallback input, screen filmstrips, or per-process audio checks.
+
+<Tabs>
+  <TabItem label="macOS">
+    - **Accessibility (TCC):** Needed for OS keyboard/mouse input and Accessibility UI fallback. Enable your terminal in **System Settings → Privacy & Security → Accessibility**, then restart it.
+    - **Screen & System Audio Recording (TCC):** Needed for screenshots, `wgpu` filmstrips, and macOS 14.2+ CoreAudio game audio capture. If denied, audio capture reads silence until you enable your terminal and reopen it.
+    - **Virtual gamepad (optional):** Not needed for **Unity** (`InputSystem`), **Unreal Engine 5** (`Input.+key`), or Dev SDK games. For raw OS HID gamepads, point `FARSITE_MACOS_GAMEPAD_SOCKET` to a signed `IOHIDUserDevice` broker.
+  </TabItem>
+  <TabItem label="Windows">
+    - **UI Automation (UIA) & Window Capture:** Built into Windows with no extra toggle. If your game runs as Administrator, run your terminal as Administrator too so Windows UIPI permits `SendInput` and UIA calls.
+    - **Virtual gamepad (optional):** Not needed for **Unity**, **Unreal Engine 5**, or Dev SDK games. For OS virtual gamepads, run your terminal as Administrator (uses WinRT `InputInjector`) or install ViGEmBus with `winget install Nefarius.ViGEmBus`.
+  </TabItem>
+  <TabItem label="Linux">
+    - **`/dev/uinput` (keyboard, mouse, and gamepad):** Give your user write access to `/dev/uinput`, then log out and back in:
+      ```sh title="Command"
+      sudo usermod -aG input "$USER"
+      echo 'KERNEL=="uinput", GROUP="input", MODE="0660"' | sudo tee /etc/udev/rules.d/99-farsite-uinput.rules
+      sudo udevadm control --reload-rules && sudo udevadm trigger
+      ```
+      ```text title="Result"
+      KERNEL=="uinput", GROUP="input", MODE="0660"
+      ```
+    - **Display & audio capture (optional):** Set `DISPLAY` on X11 or approve the `xdg-desktop-portal` ScreenCast prompt on Wayland. For game audio capture, install PipeWire (`pw-record`) or PulseAudio (`pactl` and `parec`).
+    - **AT-SPI2 Accessibility (optional):** For OS Accessibility UI fallback on GNOME/GTK, run `gsettings set org.gnome.desktop.interface toolkit-accessibility true`.
+  </TabItem>
+</Tabs>
+
+## Custom engine paths
+
+If `doctor` marks an engine as `[MISSING]` because it sits in a custom folder, set its environment variable before running `doctor` or `launch`:
+
+- **Godot 4:** Set `GODOT_BIN` to your Godot binary path.
+- **Unity:** Set `UNITY_BIN` to your Unity Editor binary path.
+- **Unreal Engine 5:** Set `UE_EDITOR_BIN` to your `UnrealEditor` binary path.
+
+## Next steps
+
+- **Run your first playtest:** Walk through a full test loop in the [Quickstart](/farsite/docs/game/quickstart/).
+- **Pick your engine guide:** Read setup steps for [Defold](/farsite/docs/game/engines/defold/), [Godot 4](/farsite/docs/game/engines/godot/), [Unity](/farsite/docs/game/engines/unity/), or [Unreal Engine 5](/farsite/docs/game/engines/unreal/).
+- **Learn how it stays safe:** See why nothing is injected in [Zero-Injection Architecture](/farsite/docs/game/concepts/zero-injection/).

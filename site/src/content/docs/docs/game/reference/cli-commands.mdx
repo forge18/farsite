@@ -1,0 +1,195 @@
+---
+title: CLI Commands
+description: Complete farsite-game command, subcommand, flag, and exit-code reference.
+---
+
+`farsite-game` connects to live dev, debug, and PIE game runtimes with zero injection. Run `farsite-game <command> --help` (or `farsite-game <command> <subcommand> --help`) to inspect any command inline.
+
+## Usage
+
+```text
+farsite-game [GLOBAL OPTIONS] <COMMAND> [ARGS]
+```
+
+## Exit codes
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Command or check succeeded. |
+| `1` | Assertion, audit, or verification check failed. |
+| `2` | CLI usage, transport, daemon, or runtime error. |
+
+## Global options
+
+Global options apply to any command and may appear before or after `<COMMAND>`.
+
+| Flag | Values / Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--session <name>` | `string` | default session | Isolated session namespace for parallel playtesting. |
+| `--engine <engine>` | `auto \| godot \| unreal \| unity \| sdk \| external` | `auto` | Target engine adapter (`plugin` is accepted as an alias for `external`). |
+| `--socket <path>` | `path` | OS default daemon socket | Custom local daemon socket path. |
+| `--timeout-ms <ms>` | `u64` | transport default | Request timeout in milliseconds. |
+| `--json` | flag | `false` | Emit machine-readable JSON instead of compact text. |
+| `--fields <a,b,c>` | comma-delimited list | all fields | Project specific fields in JSON output. |
+
+---
+
+## 1. Setup, diagnostics & SDK installation
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `doctor` | Check host OS permissions, installed engines, and optional project dev-protocol config. | `--project <path>` (optional Defold, Godot, Unity, or Unreal project path) | `farsite-game doctor --project ./my-game` |
+| `setup` | Guided per-OS interactive walkthrough for enabling OS permissions and verifying engine setup. | `--project <path>`, `--open` (`false`; opens OS settings panes), `--non-interactive` (`false`) | `farsite-game setup --open` |
+| `sdk install [path]` | Detect a project, preview its SDK, and prompt before modifying files. | `path` (defaults to `.`), `--language <lang>`, `--library-url <url>` (Defold SDK ZIP override) | `farsite-game sdk install ./my-game --language rust` |
+| `skill print` | Print the embedded `farsite-game` agent skill instructions. | — | `farsite-game skill print` |
+
+---
+
+## 2. Target discovery & session control
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `targets` | List discoverable running game/editor targets. | — | `farsite-game targets` |
+| `launch <target>` | Launch a project or executable and attach a session. | `--accessibility [true\|false]` (`true`), `--no-accessibility` (`false`), `-- <args>...` (trailing args passed to target) | `farsite-game launch ./my-game --engine godot` |
+| `attach <target>` | Attach to an already running target. | — | `farsite-game attach mock-1 --session playtest` |
+| `detach` | Detach the active session from its target. | — | `farsite-game detach` |
+| `scene load <path>` | Load a scene or level natively in the attached engine. | — | `farsite-game scene load Level2` |
+| `console <command>...` | Execute a native engine console command (at least one token required). | — | `farsite-game console "stat fps"` |
+
+---
+
+## 3. Perception & state mutation
+
+Entity and UI references returned by `map`, `zoom`, `find`, and diffs use fail-closed `@s<scene>:t<tick>:e<id>` handles.
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `map` | Return a compact `WorldMap` (UI summary, spatial entity clusters, wiring health). | — | `farsite-game map` |
+| `zoom <scope>` | Drill into a narrower slice of the world or UI tree (such as `ui`, `frustum`, `radius:10m`). | — | `farsite-game zoom frustum` |
+| `find [query]` | Search UI elements or world entities. | `query` (`""`), `--ui`, `--world`, `--kind <kind>` (alias `--type`), `--near <ref>`, `--within <f32>`, `--in-frustum`, `--strict`, `--limit <n>` (`25`) | `farsite-game find "Goblin" --world --near @s1:t10:e10 --within 15` |
+| `inspect <target>` | Inspect all properties and metadata for a ref or target. | — | `farsite-game inspect @s1:t10:e10` |
+| `set <target> <assignment>` | Mutate a property on an entity or node (`key=value`). | — | `farsite-game set @s1:t10:e10 hp=1` |
+| `call <target> <method> [args]...` | Invoke a method on a target entity or object. | — | `farsite-game call @s1:t10:e10 take_damage 10` |
+| `ui click <target>` | Click a UI element by ref or target. | — | `farsite-game ui click @s1:t10:e1` |
+| `ui focus <target>` | Focus a UI element by ref or target. | — | `farsite-game ui focus @s1:t10:e2` |
+| `ui set <target> <value>` | Set the value of a UI input or control. | — | `farsite-game ui set @s1:t10:e3 "HeroName"` |
+
+---
+
+## 4. Input synthesis & playback
+
+All `input` subcommands accept two `input`-scoped global flags:
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--filmstrip` | flag | `false` | Capture a visual filmstrip alongside the input action. |
+| `--watch <prop,...>` | comma-delimited list | none | Watch specific `@ref:prop` targets for causal diffs during input. |
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `input key <key>` | Press and release a key (or hold for `--for-ms`). | `--for-ms <ms>` (optional) | `farsite-game input --filmstrip --watch @s1:t10:e10:pos key W --for-ms 300` |
+| `input hold <key>` | Hold a key for a duration. | `--for-ms <ms>` (`500`) | `farsite-game input hold W --for-ms 500` |
+| `input down <key>` | Press and keep holding a key. | — | `farsite-game input down Shift` |
+| `input up <key>` | Release a held key. | — | `farsite-game input up Shift` |
+| `input type <text>` | Type a text string. | — | `farsite-game input type "HeroName"` |
+| `input chord [keys]...` | Press a key combination simultaneously. | `--for-ms <ms>` (optional) | `farsite-game input chord Ctrl S` |
+| `input click <x> <y>` | Click screen coordinates (`f32`). | `--button <name>` (`left`) | `farsite-game input click 320 180 --button right` |
+| `input move <x> <y>` | Move pointer to screen coordinates (`f32`). | — | `farsite-game input move 320 180` |
+| `input drag <from_x> <from_y> <to_x> <to_y>` | Drag pointer between two coordinates (`f32`). | `--button <name>` (`left`), `--for-ms <ms>` (optional) | `farsite-game input drag 100 100 300 200 --for-ms 150` |
+| `input scroll <dx> <dy>` | Emit scroll wheel delta (`f32`, negative values allowed). | `--x <f32>`, `--y <f32>` (optional cursor position) | `farsite-game input scroll 0 -3 --x 320 --y 180` |
+| `input delta <dx> <dy>` | Emit relative mouse delta (`f32`, negative values allowed). | — | `farsite-game input delta 12.5 -4.0` |
+| `input gamepad-axis <axis> <value>` | Set a gamepad axis (`f32`, negative values allowed). | `--for-ms <ms>` (optional) | `farsite-game input gamepad-axis left_x -0.75 --for-ms 250` |
+| `input gamepad-button <button>` | Press a gamepad button. | `--for-ms <ms>` (optional) | `farsite-game input gamepad-button a --for-ms 100` |
+| `input gamepad-read` | Read OS gamepad state while the attached game is focused; sends no input. | — | `farsite-game input gamepad-read` |
+| `input gamepad-state` | Send composite gamepad state (axes and buttons held simultaneously). | `--axis <axis=value>` (repeatable), `--button <name>` (repeatable), `--for-ms <ms>` (optional) | `farsite-game input gamepad-state --axis left_x=0.8 --button a --for-ms 150` |
+| `input record start` | Start recording live inputs for the current session. | — | `farsite-game input record start` |
+| `input record stop <out>` | Stop recording and write the input sequence to `<out>`. | — | `farsite-game input record stop run-inputs.json` |
+| `input replay <file>` | Replay a previously recorded input file. | — | `farsite-game input replay run-inputs.json` |
+
+---
+
+## 5. Simulation clock
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `clock pause` | Pause the simulation clock. | — | `farsite-game clock pause` |
+| `clock resume` | Resume the simulation clock. | — | `farsite-game clock resume` |
+| `clock step [frames]` | Advance simulation by `frames` while paused. | `frames` (`1`) | `farsite-game clock step 5` |
+| `clock timescale <scale>` | Set simulation time scale (`f32`). | — | `farsite-game clock timescale 0.5` |
+| `clock status` | Report current clock pause state, timescale, and tick/frame state. | — | `farsite-game clock status` |
+
+---
+
+## 6. Audio inspection & capture
+
+Running `farsite-game audio` with no subcommand inspects audio status.
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `audio [status]` | Inspect active audio sources, mute state, RMS/peak levels, and clipping. | — | `farsite-game audio` |
+| `audio mute` | Mute game audio output (when supported natively by the engine). | — | `farsite-game audio mute` |
+| `audio unmute` | Unmute game audio output (when supported natively by the engine). | — | `farsite-game audio unmute` |
+| `audio capture` | Capture a short audio clip (WAV + signal metering) from the engine or OS per-process loopback. | `--duration-ms <ms>` (`500`), `--out <path>`, `--base64` (`false`) | `farsite-game audio capture --duration-ms 500 --out clip.wav` |
+
+---
+
+## 7. Waits, audits & assertions
+
+### Waits, audits & diagnostics
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `wait` | Wait for one or more runtime conditions to become true. | `--scene <name>`, `--ui-text <text>`, `--entity <query>`, `--prop <expr>` (repeatable), `--error`, `--ticks <u64>`, `--audio`, `--any` (race conditions instead of requiring all), `--timeout <ms>` (`5000`) | `farsite-game wait --scene GameOver --ui-text "Retry" --prop @s1:t10:e10.hp<=0 --audio --error --any --timeout 5000` |
+| `audit ui` | Run deterministic UI layout/accessibility checks without a VLM. | — | `farsite-game audit ui` |
+| `audit wiring` | Audit scene/UI signal and handler wiring integrity. | — | `farsite-game audit wiring` |
+| `diag` | Collect runtime diagnostics for the attached session. | — | `farsite-game diag` |
+
+### Assertions
+
+Prefix any `assert` subcommand with `--not` (`farsite-game assert --not <subcommand> ...`) to invert the assertion result.
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `assert [--not] prop <target> <key> <cmp> <value>` | Assert a property comparison. `<cmp>` is `eq \| ne \| lt \| le \| gt \| ge \| contains`. | — | `farsite-game assert prop @s1:t15:e10 hp lt 100` |
+| `assert [--not] exists <query>` | Assert an entity or UI element matching `<query>` exists. | `--ui` (`false`) | `farsite-game assert exists "Retry" --ui` |
+| `assert [--not] ui` | Assert UI audit passes with zero failures. | — | `farsite-game assert ui` |
+| `assert [--not] wiring` | Assert wiring audit passes with zero failures. | — | `farsite-game assert wiring` |
+| `assert [--not] fps <min>` | Assert frame rate meets or exceeds `<min>` (`f32`). | — | `farsite-game assert fps 30` |
+| `assert [--not] vram <max_mb>` | Assert VRAM usage stays at or below `<max_mb>` (`f32`). | — | `farsite-game assert vram 1024` |
+| `assert [--not] frame-time-p95 <max_ms>` | Assert 95th-percentile frame time stays at or below `<max_ms>` (`f32`). | — | `farsite-game assert frame-time-p95 20.0` |
+| `assert [--not] hitch-rate <max_pct>` | Assert percentage of frames exceeding `--threshold-ms` is at or below `<max_pct>` (`f32`). | `--threshold-ms <f32>` (`33.3`) | `farsite-game assert hitch-rate 5.0 --threshold-ms 33.3` |
+| `assert [--not] pixel <x> <y> <hex>` | Assert screen pixel at `(x, y)` matches `<hex>` within color tolerance. | `--tolerance <u8>` (`8`) | `farsite-game assert pixel 100 100 "#385f61" --tolerance 8` |
+| `assert [--not] mem-growth <max_mb>` | Assert memory growth stays within `<max_mb>` (`f32`). | `--max-mb-per-min <f32>` (optional rate cap) | `farsite-game assert mem-growth 25.0 --max-mb-per-min 10.0` |
+| `assert [--not] diff-shot <baseline>` | Assert current screenshot matches `<baseline>` within threshold. | `--crisp-ui`, `--mode <3d\|ui>`, `--threshold <f64>` (`0.02`), `--mask <x,y,w,h>` (repeatable) | `farsite-game assert diff-shot baseline.png --mask 0,0,120,40 --threshold 0.02` |
+| `assert [--not] audio playing` | Assert game audio output is currently active. | — | `farsite-game assert audio playing` |
+| `assert [--not] audio silent` | Assert game audio output is silent. | — | `farsite-game assert audio silent` |
+| `assert [--not] audio no-clipping` | Assert audio output has no clipping. | — | `farsite-game assert audio no-clipping` |
+| `assert [--not] audio source <name>` | Assert a named audio source is active. | — | `farsite-game assert audio source BGM` |
+| `assert [--not] audio band <min_hz> <max_hz>` | Assert energy in frequency band `[min_hz, max_hz]` meets `--min-db`. | `--min-db <f32>` (`-45.0`), `--duration-ms <u64>` (`400`) | `farsite-game assert audio band 400 500 --min-db -20` |
+
+---
+
+## 8. Visuals, probes & render buffers
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `shot` | Capture a screenshot (optionally annotated or focused on a ref). | `--annotate`, `--ref <ref>`, `--format <png\|jpeg\|webp>` (`png`), `--out <path>`, `--base64` | `farsite-game shot --annotate --ref @s1:t15:e1 --out frame.png` |
+| `diff-shot <baseline>` | Diff current frame against `<baseline>` image and optionally write diff output. | `--crisp-ui`, `--mode <3d\|ui>`, `--threshold <f64>` (`0.02`), `--mask <x,y,w,h>` (repeatable), `--out <path>`, `--base64` | `farsite-game diff-shot ui-baseline.png --crisp-ui --out ui-diff.png` |
+| `probe [refs]...` | Inspect screen pixels, entities at coordinates, or render cropped strips for refs. | `--at <x,y>`, `--pixel <x,y>`, `--padding <u32>` (`8`), `--out <path>`, `--base64` | `farsite-game probe @s1:t15:e1 @s1:t15:e2 --out strip.png` |
+| `filmstrip` | Capture a multi-frame filmstrip over a time window. | `--duration-ms <u64>` (`500`), `--duration <str>`, `--frames <u32>`, `--roi <x,y,w,h>`, `--target <ref>`, `--strip-out <path>` | `farsite-game filmstrip --duration-ms 500 --frames 8 --roi 0,0,640,360 --strip-out strip.png` |
+| `buffers [kinds]...` | List or capture engine render buffers. Valid kinds: `color`, `depth`, `normals`, `basecolor`, `roughness`, `custom-depth`, `gbuffer`. | `--list` | `farsite-game buffers depth normals` |
+| `debug-draw <mode>` | Switch viewport debug visualization mode. `<mode>` is `normal \| wireframe \| overdraw \| lighting \| unshaded`. | — | `farsite-game debug-draw wireframe` |
+
+---
+
+## 9. Batching, traces & daemon ops
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `batch` | Execute newline-delimited CLI commands (supports `$last_ref`); fails closed on first error. | `--file <path>` (reads stdin when omitted) | `farsite-game batch --file steps.txt` |
+| `trace start` | Start recording an execution trace for the current session. | — | `farsite-game trace start` |
+| `trace stop <out>` | Stop trace recording and write trace output to `<out>`. | — | `farsite-game trace stop run-trace.json` |
+| `trace inspect <file>` | Inspect a saved trace file. | `--failures` (show failing entries only) | `farsite-game trace inspect run-trace.json --failures` |
+| `session list` | List active sessions managed by the local daemon. | — | `farsite-game session list` |
+| `session close [name]` | Close a named session (or the current session if omitted). | — | `farsite-game session close playtest` |
+| `daemon [status\|stop]` | Check daemon status (`status`), stop the daemon (`stop`), or run the daemon server when invoked with no subcommand. | — | `farsite-game daemon status` |

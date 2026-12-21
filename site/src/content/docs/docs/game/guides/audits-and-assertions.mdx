@@ -1,0 +1,212 @@
+---
+title: Perf, Audio & Visual Audits
+description: Assert FPS, frame-time p95, hitch rates, memory growth, UI layout, wiring, pixel colors, visual diffs, and audio bands.
+---
+
+Asking an AI to inspect full screenshots on every turn burns thousands of tokens and still misses clipped HUDs, silent audio, or frame spikes.
+
+`farsite-game` catches bugs with math instead of paying an AI to look at screenshots. Every check returns short JSON and a standard exit code:
+
+- **Exit `0`:** The check passed.
+- **Exit `1`:** An assertion or audit failed.
+- **Exit `2`:** A CLI usage, transport, or runtime error happened.
+
+## Performance and memory assertions
+
+Every session records frame times and memory automatically. Run these checks after loading a heavy level or replaying inputs to catch hitches and leaks early.
+
+```sh title="Command"
+farsite-game assert fps 30
+farsite-game assert frame-time-p95 16.7
+farsite-game assert vram 2048
+farsite-game assert mem-growth 25.0 --max-mb-per-min 10.0
+```
+
+```json title="Result"
+{
+  "passed": true,
+  "detail": "frame_time_p95_ms <= 16.7",
+  "actual": 14.2
+}
+```
+
+When too many slow frames cross your threshold, `assert hitch-rate` fails and prints exact counts:
+
+```sh title="Command"
+farsite-game assert hitch-rate 5.0 --threshold-ms 33.3
+```
+
+```json title="Result"
+{
+  "passed": false,
+  "detail": "hitch_rate=8.33% <= 5% (5/60 > 33.3ms)",
+  "actual": {
+    "hitch_pct": 8.33,
+    "hitches": 5,
+    "samples": 60,
+    "threshold_ms": 33.3
+  }
+}
+```
+
+- **Memory slope tip:** For `assert mem-growth`, take at least two snapshots over time (such as before and after a level reload) so the daemon can calculate MB per minute.
+
+## UI, wiring, and state assertions
+
+Run UI and wiring audits to catch broken menus and scripts without taking a single screenshot.
+
+- **`audit ui`:** Spots overlapping buttons, clipped or off-screen widgets, and missing labels.
+- **`audit wiring`:** Spots unassigned null references, zero-scale entities, runtime errors, and inputs that changed nothing.
+
+```sh title="Command"
+farsite-game audit ui
+farsite-game audit wiring
+```
+
+```json title="Result"
+{
+  "passed": false,
+  "checked_nodes": 18,
+  "issues": [
+    {
+      "code": "overlapping_ui",
+      "message": "interactive controls 'Play' and 'Settings' overlap",
+      "target": "@s1:t15:e1",
+      "other": "@s1:t15:e2"
+    }
+  ]
+}
+```
+
+Turn audits and entity checks into pass/fail gates with `assert`. Put `--not` before any subcommand to flip the check.
+
+```sh title="Command"
+farsite-game assert ui
+farsite-game assert wiring
+farsite-game assert prop @s1:t15:e10 hp lt 100
+farsite-game assert exists "Respawn" --ui
+farsite-game assert --not exists "CrashDialog" --ui
+```
+
+```json title="Result"
+{
+  "passed": true,
+  "detail": "not exists 'CrashDialog' (--ui)",
+  "actual": false
+}
+```
+
+- **Property operators:** `assert prop` supports `eq`, `ne`, `lt`, `le`, `gt`, `ge`, and `contains`.
+
+## Audio telemetry and assertions
+
+`farsite-game audio` checks active sounds, mute state, RMS/peak dBFS volume, and clipping. If your engine adapter or [Dev SDK](/farsite/docs/game/guides/sdk/) skips custom audio metrics, `farsite-game` records sound straight from the game process automatically.
+
+```sh title="Command"
+# Check live audio status (same as `farsite-game audio status`)
+farsite-game audio
+
+# Mute or unmute game audio when the engine supports it
+farsite-game audio mute
+farsite-game audio unmute
+
+# Save a 500ms WAV clip along with volume metrics
+farsite-game audio capture --duration-ms 500 --out clip.wav
+```
+
+```json title="Result"
+{
+  "active_sources": [
+    { "name": "BGM_Forest", "playing": true }
+  ],
+  "rms_db": -16.4,
+  "peak_db": -3.1,
+  "silent": false,
+  "clipping": false,
+  "muted": false,
+  "source": "os_loopback"
+}
+```
+
+Check music, sound effects, silence on mute, and clean volume levels with audio assertions:
+
+```sh title="Command"
+farsite-game assert audio playing
+farsite-game assert audio silent
+farsite-game assert audio no-clipping
+farsite-game assert audio source BGM
+farsite-game assert audio band 400 500 --min-db -20 --duration-ms 400
+```
+
+```json title="Result"
+{
+  "passed": true,
+  "detail": "audio band 400..500Hz >= -20 dB",
+  "actual": -14.8
+}
+```
+
+- **Frequency checks:** `assert audio band <min_hz> <max_hz>` measures energy inside one pitch range, making it easy to verify a UI chime, footstep, or tone fired.
+
+## Visual diffs and pixel probes
+
+When you need pixel checks, compare the live screen against a saved PNG baseline instead of sending images to an AI.
+
+- **Perceptual 3D diff (default):** Ignores tiny anti-aliasing jitter in 3D scenes.
+- **Crisp 2D UI diff:** Pass `--crisp-ui` (or `--mode ui`) for pixel-sharp menus and HUDs.
+- **Mask moving HUD parts:** Pass `--mask x,y,w,h` to ignore FPS counters or clocks.
+
+```sh title="Command"
+# Perceptual 3D diff with an exclusion mask (x,y,w,h)
+farsite-game diff-shot baseline.png --mask 0,0,120,40 --threshold 0.02 --out diff.png
+
+# Crisp 2D UI diff
+farsite-game diff-shot ui-baseline.png --crisp-ui --out ui-diff.png
+
+# Fail-closed assertion against a baseline
+farsite-game assert diff-shot baseline.png --mask 0,0,120,40 --threshold 0.02
+```
+
+```json title="Result"
+{
+  "passed": true,
+  "matched": true,
+  "mode": "Perceptual3d",
+  "dissimilarity": 0.0041,
+  "changed_pct": 0.18,
+  "diff_boxes": [],
+  "out": "/path/to/project/diff.png"
+}
+```
+
+Check a single screen point or stitch small crops of specific refs instead of grabbing the whole viewport:
+
+```sh title="Command"
+# Hit-test UI controls and 3D entities under one screen coordinate
+farsite-game probe --at 320,180
+
+# Sample one pixel's RGBA and hex color
+farsite-game probe --pixel 320,180
+
+# Stitch padded micro-crops of specific refs into one tiny PNG strip
+farsite-game probe @s1:t15:e1 @s1:t15:e2 --padding 8 --out strip.png
+
+# Assert an exact pixel color within a per-channel tolerance
+farsite-game assert pixel 100 100 "#385f61" --tolerance 8
+```
+
+```json title="Result"
+{
+  "x": 320,
+  "y": 180,
+  "width": 1280,
+  "height": 720,
+  "rgba": [56, 95, 97, 255],
+  "hex": "#385f61ff"
+}
+```
+
+## Next steps
+
+- **Find out why a frame rendered wrong:** Continue to [Render Buffers & Traces](/farsite/docs/game/guides/buffers-and-traces/).
+- **Fix silent audio capture:** Check [Troubleshooting](/farsite/docs/game/guides/troubleshooting/).

@@ -1,0 +1,125 @@
+---
+title: Waiting & Assertions
+description: Race wait conditions, check actions inline with --expect, and run standalone CLI assertions.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+Browser tests flake mostly because they guess how long a page takes to load. Fixed `sleep` calls fail on slow CI machines and waste time on fast ones.
+
+`farsite-web` replaces blind sleeps with three exact tools: inline `--expect` checks on actions, raceable `wait` commands, and script-friendly `assert` checks.
+
+## Check actions inline with `--expect`
+
+Attach `--expect` flags straight onto `act`, `fill`, or navigation commands when you know what should happen next. `farsite-web` runs the action, waits for the page to settle, checks every rule, and returns the diff in one round-trip.
+
+```sh title="Command"
+farsite-web act @g1:e5 click \
+  --expect "url~/dashboard" \
+  --expect "text~Welcome" \
+  --expect "!text~Error" \
+  --expect "net-ok:/api/login"
+```
+
+```text title="Result"
+ok act=click target=@g1:e5 url=https://app.example/dashboard
+expect: 4/4 passed (url~/dashboard, text~Welcome, !text~Error, net-ok:/api/login)
++ heading "Welcome back, Alice"
+```
+
+Supported inline `--expect` rules:
+
+| Rule | Meaning |
+| :--- | :--- |
+| `url~<part>` / `url=<exact>` | Active URL contains `<part>` or matches `<exact>`. |
+| `text~<part>` / `!text~<part>` | Visible page text contains (or does *not* contain) `<part>`. |
+| `title~<part>` | Page title contains `<part>`. |
+| `selector=<css>` | At least one element matches `<css>`. |
+| `net-ok:<path>` | A matching request finished with a `2xx` status. |
+| `no-net-error` | No `4xx`/`5xx` or aborted requests happened during the action. |
+
+If any rule fails, the command exits with code `1` and shows the mismatch next to the page diff.
+
+## Race wait conditions with `--any`
+
+Use `wait` when the page updates in the background, like a slow checkout job or multi-step redirect. Add `--any` to race a success state against an error state so you fail fast instead of hanging.
+
+```sh title="Command"
+# Finish as soon as confirmation text OR the done URL shows up
+farsite-web wait --text "Order Confirmed" --url "**/checkout/done*" --any --timeout 8000
+
+# Wait for a control to appear and network traffic to stop
+farsite-web wait --ref @g2:e9 --state visible --network-idle
+
+# Watch a region until it updates and stays quiet for 500 ms
+farsite-web wait --region r3 --changed --settle 500
+
+# Wait for one specific API response
+farsite-web wait --response "**/api/checkout" --status 200
+```
+
+```text title="Result"
+ok matched=url url=https://app.example/checkout/done?id=1001 elapsed_ms=412
+```
+
+If a `wait` times out, `farsite-web` exits with code `1` and prints the current URL, pending requests, and visible errors so you see what went wrong right away.
+
+## Run standalone `assert` checks in CI
+
+Use `assert` in shell scripts, release checks, and CI pipelines. Every check follows the same exit codes:
+
+- **Exit `0`:** The check passed.
+- **Exit `1`:** The check failed because the app did not match.
+- **Exit `2`:** Bad flags, stale ref, or a browser/daemon error.
+
+Add `--not` to invert any check, and `--timeout <ms>` to poll briefly while the page settles.
+
+<Steps>
+
+1. **Check page text, URLs, and element states**
+
+   ```sh title="Command"
+   farsite-web assert text "Order #1001 Saved"
+   farsite-web assert url "**/orders/*"
+   farsite-web assert visible @g1:e2
+   farsite-web assert --not text "Something went wrong"
+   farsite-web assert count ".order-row" 500
+   ```
+
+   ```text title="Result"
+   PASS assert text "Order #1001 Saved"
+   PASS assert url "**/orders/*"
+   PASS assert visible @g1:e2
+   PASS assert --not text "Something went wrong"
+   PASS assert count ".order-row" (actual=500, expected=500)
+   ```
+
+2. **Enforce Core Web Vitals and accessibility budgets**
+
+   ```sh title="Command"
+   farsite-web assert vitals --lcp-ms 2500 --cls 0.1
+   farsite-web assert a11y --wcag aa
+   ```
+
+   ```text title="Result"
+   PASS assert vitals (lcp_ms=1180 <= 2500, cls=0.02 <= 0.10)
+   PASS assert a11y (wcag=aa, violations=0)
+   ```
+
+</Steps>
+
+## Common pitfalls
+
+- **Using `--network-idle` on live-polling pages:** Analytics pings and open WebSockets can keep traffic active forever. Use `--response "**/api/..." --status 200` or `--region r3 --changed --settle 500` instead.
+- **Forgetting `--any` with multiple `wait` flags:** Without `--any`, `wait` requires *every* flag to match at the same time. Add `--any` whenever you want the first match to win.
+- **Mixing up exit code `1` and `2` in CI:** Exit `1` means the app failed your check; exit `2` means a CLI, ref, or browser transport problem.
+
+<Aside type="tip">
+Prefer inline `--expect` on `act` over a separate `act` followed by `assert`. It cuts latency in half and returns both the diff and the check result together.
+</Aside>
+
+## Related pages
+
+- [Causal Action Diffs](/farsite/docs/web/concepts/causal-diffs/) — see how inline checks run inside one action.
+- [Network, HAR & Cassettes](/farsite/docs/web/guides/network-and-mocking/) — combine waits with `assert route-hits`.
+- [Troubleshooting](/farsite/docs/web/guides/troubleshooting/) — fix flaky waits and dynamic page timeouts.

@@ -1,0 +1,198 @@
+---
+title: Browsers & CDP Attach
+description: Pick Chrome, Firefox, or WebKit natively, watch visible windows, or attach to Edge, Electron, and WebView2.
+---
+
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+Some bugs only show up in one browser, or inside a desktop app you did not start. A layout might break only in Safari's WebKit, or an internal tool might run inside Electron.
+
+`farsite-web` drives real **Chrome**, **Firefox**, and **WebKit** directly over their native protocols. It can also attach to any running Chromium app with an open DevTools port without restarting it.
+
+## Pick a browser engine
+
+By default, `farsite-web` runs **Chrome** and prefers `chrome-headless-shell` for fast startup. Pass `--engine` when you want to test in Firefox or WebKit instead.
+
+<Tabs>
+  <TabItem label="Chrome (Default)">
+    ```sh title="Command"
+    farsite-web --session smoke-chrome open https://app.example --engine chrome
+    ```
+    ```text title="Result"
+    session=smoke-chrome engine=chrome url=https://app.example/ title="Acme Orders"
+    r1 nav (4 links)
+    r2 actions (2 controls)
+    r3 main (12 rows)
+    ```
+  </TabItem>
+  <TabItem label="Firefox">
+    ```sh title="Command"
+    # Uses native WebDriver BiDi
+    farsite-web --session smoke-ff open https://app.example --engine firefox
+    ```
+    ```text title="Result"
+    session=smoke-ff engine=firefox url=https://app.example/ title="Acme Orders"
+    r1 nav (4 links)
+    r2 actions (2 controls)
+    r3 main (12 rows)
+    ```
+  </TabItem>
+  <TabItem label="WebKit">
+    ```sh title="Command"
+    # Uses WebKit's native inspector pipe (set FARSITE_WEBKIT_WEBDRIVER=1 for WebDriver fallback)
+    farsite-web --session smoke-wk open https://app.example --engine webkit
+    ```
+    ```text title="Result"
+    session=smoke-wk engine=webkit url=https://app.example/ title="Acme Orders"
+    r1 nav (4 links)
+    r2 actions (2 controls)
+    r3 main (12 rows)
+    ```
+  </TabItem>
+</Tabs>
+
+- **Missing a browser:** Run `farsite-web install --update chrome` (or `firefox` / `webkit`) to download a SHA-256-verified copy.
+- **Check your setup:** Run `farsite-web doctor` to see which browser binaries are ready to use.
+
+## Attach to Edge, Electron, or WebView2
+
+You can inspect an already-running desktop app without launching a new browser. Start Electron, Microsoft Edge, or Windows WebView2 with `--remote-debugging-port=9222`, then connect to it.
+
+<Steps>
+
+1. **List open targets**
+
+   ```sh title="Command"
+   farsite-web --connect http://127.0.0.1:9222 targets
+   ```
+
+   ```text title="Result"
+   id=9A1F3C type=page url=http://localhost:3000/dashboard title="Desktop Shell"
+   id=4B2E10 type=webview url=http://localhost:3000/settings title="Settings"
+   ```
+
+2. **Attach by URL pattern or target ID**
+
+   ```sh title="Command"
+   farsite-web --connect http://127.0.0.1:9222 attach-target --url-match "*localhost:3000/dashboard*"
+   ```
+
+   ```text title="Result"
+   attached target=9A1F3C url=http://localhost:3000/dashboard
+   ```
+
+3. **Inspect the page and detach cleanly**
+
+   ```sh title="Command"
+   farsite-web --connect http://127.0.0.1:9222 map
+   farsite-web session detach
+   ```
+
+   ```text title="Result"
+   r1 nav (5 links)
+   r2 main (8 controls)
+   detached session=default (host app left running)
+   ```
+
+</Steps>
+
+Calling `session detach` disconnects `farsite-web` and leaves your desktop app open and untouched.
+
+## Visible windows, profiles, and extensions
+
+Sometimes you need to watch the screen, keep cookies between runs, or test a Chrome MV3 extension.
+
+- **Watch and resize a window:** Pass `--headed` to open a visible browser window, then control its size with `window`.
+
+```sh title="Command"
+farsite-web open https://app.example --headed
+farsite-web window maximize
+farsite-web window rect --x 0 --y 0 --width 1280 --height 800
+```
+
+```text title="Result"
+session=default engine=chrome headed=true url=https://app.example/
+window state=maximized
+window rect=0,0 1280x800
+```
+
+- **Peek at a headless tab:** Call `attach` to pop open a live view of a headless tab, then `detach` to hide it again.
+
+```sh title="Command"
+farsite-web attach
+farsite-web detach
+```
+
+```text title="Result"
+attached live viewport window
+detached live viewport window
+```
+
+- **Reuse cookies across runs:** Pass `--profile-dir` to keep a persistent browser profile on disk.
+
+```sh title="Command"
+farsite-web --profile-dir ./my-profile open https://app.example
+```
+
+```text title="Result"
+session=default profile=./my-profile url=https://app.example/
+```
+
+- **Test a Chrome MV3 extension:** Load an unpacked extension folder, list loaded extensions, and open its popup.
+
+```sh title="Command"
+farsite-web --engine chrome --extension ./my-ext open https://app.example
+farsite-web extension list
+farsite-web extension open-popup abcdefghijklmnopqrstuvwxyzabcdef
+```
+
+```text title="Result"
+id=abcdefghijklmnopqrstuvwxyzabcdef name="My Extension" mv=3
+opened popup for abcdefghijklmnopqrstuvwxyzabcdef
+```
+
+<Aside type="caution">
+Persistent profile folders (`--profile-dir`) use a `.farsite-profile.lock` file so two browsers cannot corrupt the same folder. Close the first session before reusing that folder.
+</Aside>
+
+## Emulate devices and offline mode
+
+Use `emulate` to test phone screens, dark mode, or offline pages in your current session.
+
+```sh title="Command"
+farsite-web emulate --device "iPhone 15"
+farsite-web emulate --viewport 1440x900 --landscape true --color-scheme dark
+farsite-web emulate --offline true
+```
+
+```text title="Result"
+emulate applied: device="iPhone 15"
+emulate applied: viewport=1440x900 landscape=true color_scheme=dark
+emulate applied: offline=true
+```
+
+Add `--json` to see which settings ran natively and which needed a JavaScript shim.
+
+```sh title="Command"
+farsite-web --json emulate --device "iPhone 15" --cpu-throttle 4
+```
+
+```json title="Result"
+{
+  "applied": ["viewport", "dpr", "mobile", "touch", "ua", "cpu_throttle"],
+  "js_shimmed": [],
+  "unsupported": []
+}
+```
+
+## Common pitfalls
+
+- **Using `--headed` or `--extension` with `chrome-headless-shell`:** `farsite-web` switches to full Chrome automatically when `--headed`, `--extension`, or `FARSITE_CHROME_PATH` is set.
+- **CPU throttling on Firefox or WebKit:** `--cpu-throttle` only works in Chromium, so check the `unsupported` list in `--json` output on other engines.
+- **Forgetting `--session` during parallel runs:** Always give parallel runs different `--session <name>` values so they do not share tabs or cookies.
+
+## Related pages
+
+- [Installation](/farsite/docs/web/installation/) — install managed Chrome, Firefox, and WebKit binaries.
+- [Sessions & Daemon](/farsite/docs/web/concepts/sessions-and-daemon/) — see how isolated sessions share one local daemon.
+- [Troubleshooting](/farsite/docs/web/guides/troubleshooting/) — fix missing binaries, CDP attach errors, and Windows WebKit TLS issues.

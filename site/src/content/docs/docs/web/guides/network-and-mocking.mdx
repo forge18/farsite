@@ -1,0 +1,160 @@
+---
+title: Network, HAR & Cassettes
+description: Spot failed requests, mock or patch API responses, replay saved network recordings offline, and watch WebSockets.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Diagram from '../../../../../components/Diagram.astro';
+
+The screen rarely tells the whole story. A button clicks cleanly and nothing saves—because `POST /api/orders` returned `422` in the background. Testing against live third-party APIs also makes tests slow and flaky.
+
+`farsite-web` lets you view failed requests next to the page map, mock or patch responses on the fly, replay saved network recordings offline, and wait on WebSocket messages.
+
+<Diagram
+  name="network-mock-flow"
+  caption="Browser requests pass through the Farsite network layer first, where mocks or saved network recordings can answer before hitting the real backend."
+/>
+
+## Inspect live traffic and failed requests
+
+Fetch the page map, health flags, failed requests, and console errors in one call instead of checking separate panels.
+
+```sh title="Command"
+farsite-web query --include map,health,net:failed,console:error
+farsite-web tail --network --errors --duration 2000
+```
+
+```text title="Result"
+health=ok url=https://app.example/orders
+net:failed (1):
+  req#14 POST https://app.example/api/orders -> 422 Unprocessable Entity (84 ms)
+console:error (1):
+  "Order validation failed: missing shipping_zip"
+```
+
+Inspect any captured request by its ID, print its response body, or turn it into a ready-to-run `curl` command.
+
+```sh title="Command"
+farsite-web net list
+farsite-web net inspect 14
+farsite-web net body 14
+farsite-web net curl 14
+```
+
+```text title="Result"
+req#14 POST https://app.example/api/orders 422 (84 ms)
+{"error":"missing shipping_zip"}
+curl -X POST 'https://app.example/api/orders' -H 'content-type: application/json' ...
+```
+
+## Intercept routes and verify hits
+
+Use `net intercept` to test slow APIs, error banners, or feature flags without editing your backend. Response-stage rules let the real request run and patch only the JSON fields you want.
+
+<Steps>
+
+1. **Register a response-stage JSON patch**
+
+   ```sh title="Command"
+   farsite-web net intercept "**/api/orders" --stage response --patch-json '{"status":"ok"}'
+   farsite-web net route-list
+   ```
+
+   ```text title="Result"
+   route#1 "**/api/orders" stage=response patch_json={"status":"ok"}
+   ```
+
+2. **Click the button and assert the route matched**
+
+   ```sh title="Command"
+   farsite-web act @g1:e5 click
+   farsite-web assert route-hits "**/api/orders" 1
+   ```
+
+   ```text title="Result"
+   ok act=click target=@g1:e5
+   PASS assert route-hits "**/api/orders" (actual=1, expected=1)
+   ```
+
+3. **Remove the route when finished**
+
+   ```sh title="Command"
+   farsite-web net unroute "**/api/orders"
+   ```
+
+   ```text title="Result"
+   removed route "**/api/orders"
+   ```
+
+</Steps>
+
+- **Full offline stubs:** Use `net mock "**/api/orders" --status 200 --body '{"items":[]}'` to answer without calling the backend at all.
+- **Simulate slow APIs:** Add `--delay-ms 1500` on `net intercept` to test loading spinners and skeletons.
+
+## Replay HAR archives and GraphQL recordings
+
+Turn a passing live run into a saved network recording you can replay offline. Vault secrets and auth headers are scrubbed automatically, and `--scrub-pii` strips personal data before writing to disk.
+
+```sh title="Command"
+# Save and replay a standard HAR 1.2 file
+farsite-web har capture.har --scrub-pii
+farsite-web har-replay capture.har --ignore-params ts,utm_* --strict
+```
+
+```text title="Result"
+wrote capture.har (18 entries, pii scrubbed)
+har-replay active: capture.har (strict=true, ignored=ts,utm_*)
+```
+
+For GraphQL apps, record a cassette that matches requests by `operationName` and variables. Pass `--passthrough` to `cassette replay` if unmatched calls should still hit the live server.
+
+```sh title="Command"
+farsite-web cassette record gql.json
+# ... run your browser steps ...
+farsite-web cassette stop
+farsite-web cassette replay gql.json
+```
+
+```text title="Result"
+recording cassette gql.json
+saved cassette gql.json (6 GraphQL operations)
+replaying cassette gql.json (offline mode)
+```
+
+## WebSockets, JS endpoint discovery, and direct API calls
+
+Watch live WebSocket frames, find API endpoints inside loaded JavaScript bundles, or send authenticated HTTP calls using the browser's active cookies and rules.
+
+```sh title="Command"
+# Watch WebSocket connections and wait for a message
+farsite-web ws list
+farsite-web ws messages
+farsite-web ws wait --match "order_updated"
+
+# Discover endpoints in loaded JS bundles and call APIs directly
+farsite-web scan-js
+farsite-web api list
+farsite-web req GET https://app.example/api/orders
+```
+
+```text title="Result"
+ws#1 wss://app.example/ws [open]
+matched frame: {"event":"order_updated","id":1001}
+200 OK {"items":[{"id":1001,"status":"paid"}]}
+```
+
+## Common pitfalls
+
+- **Leaving mocks active between tests:** Call `farsite-web net unroute` (with no pattern to clear all routes) or start a new `--session` so old mocks do not leak into later checks.
+- **Timestamps breaking `--strict` HAR replay:** Pass `--ignore-params ts,nonce,utm_*` so changing query params do not cause missed matches.
+- **Assuming `req` skips guardrails:** `farsite-web req` obeys the exact same `--allow-origin`, `--block-origin`, and `--read-only-http` rules as browser clicks.
+
+<Aside type="tip">
+Pair `scan-js` with `req` to check backend API state in milliseconds without clicking through extra UI screens.
+</Aside>
+
+## Related pages
+
+- [Waiting & Assertions](/farsite/docs/web/guides/waiting-and-assertions/) — pair `wait --response` and `--expect "net-ok:..."` with route mocks.
+- [Guardrails & Secret Vault](/farsite/docs/web/guides/guardrails-and-vault/) — automatic secret redaction in HAR files and logs.
+- [Visuals, A11y & Traces](/farsite/docs/web/guides/visuals-a11y-and-traces/) — save network timelines inside offline HTML trace reports.

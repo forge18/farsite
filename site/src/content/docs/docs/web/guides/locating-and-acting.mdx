@@ -1,0 +1,189 @@
+---
+title: Locating & Acting
+description: Find elements inside Shadow DOM and iframes, fill forms, handle OAuth popups, and extract clean data.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+Modern web apps hide buttons inside Shadow DOM trees, iframes, and dynamic tables. Fragile CSS selectors break on the next deploy, and dumping raw HTML wastes tens of thousands of tokens.
+
+`farsite-web` finds controls by role, label, or screen position. It clicks and types with real browser events, and exports tables or articles straight to files.
+
+## Find elements without brittle selectors
+
+Start with visible names, roles, labels, placeholders, or `data-testid` attributes because they survive CSS changes. Add `--strict` so the command stops safely if more than one element matches.
+
+- **Role and visible text:** Best default for buttons, links, and headings.
+- **Labels and test IDs:** Great for form inputs and stable test hooks.
+- **Position and order:** Find controls near another ref, or pick by index with `--nth` (negative numbers count from the end).
+- **Deep CSS and XPath:** Pierce nested Shadow DOM with `>>>` or fall back to XPath when needed.
+
+```sh title="Command"
+# Role and visible text (recommended default)
+farsite-web find "Save Changes" --role button --exact --visible --strict
+
+# Form labels, placeholders, and test IDs
+farsite-web find --label "Email"
+farsite-web find --placeholder "Search orders"
+farsite-web find --testid "submit-order"
+
+# Position and document order (--nth accepts negative indices)
+farsite-web find --role checkbox --near @g1:e2
+farsite-web find --role button --above @g1:e8
+farsite-web find --role button --nth 0
+
+# Deep Shadow DOM CSS and XPath
+farsite-web find --css "host >>> .btn-primary"
+farsite-web find --xpath "//button[contains(.,'Save')]"
+```
+
+```text title="Result"
+@t1:d1:g1:e5  button "Save Changes"  region=r2  visible=true
+```
+
+Pass either the full ref (`@t1:d1:g1:e5`) or the short active-tab ref (`@g1:e5`) to your next action.
+
+## Fill forms and upload files
+
+Skip slow one-by-one clicks on standard forms. Combine `fill`, `pick` for async dropdowns, `set-date` for ISO dates, and `file-chooser set` for uploads.
+
+<Steps>
+
+1. **Fill multiple inputs in one region**
+
+   ```sh title="Command"
+   farsite-web fill r2 email=alice@acme.test password=vault:demo
+   ```
+
+   ```text title="Result"
+   ok fill r2: email=(set), password=vault:demo [REDACTED]
+   ```
+
+2. **Pick from an async dropdown and set a date**
+
+   ```sh title="Command"
+   farsite-web pick @g1:e8 "Austin"
+   farsite-web set-date @g1:e9 2026-12-25
+   ```
+
+   ```text title="Result"
+   ok pick target=@g1:e8 value="Austin"
+   ok set-date target=@g1:e9 value="2026-12-25"
+   ```
+
+3. **Arm a file upload before clicking the button**
+
+   ```sh title="Command"
+   farsite-web file-chooser set ./report.csv
+   farsite-web act @g1:e10 click
+   ```
+
+   ```text title="Result"
+   ok act=click target=@g1:e10
+   + text "report.csv (14 KB)"
+   ~ @g2:e11 button "Submit Report" [enabled]
+   ```
+
+</Steps>
+
+For hover states, dragging, keyboard keys, scrolling, or touch taps, `farsite-web` sends real native browser events.
+
+```sh title="Command"
+farsite-web act @g2:e3 hover
+farsite-web act @g2:e4 type "Updated note" --clear
+farsite-web act @g2:e5 check
+farsite-web act @g2:e6 drag-to @g2:e12
+farsite-web press Tab
+farsite-web scroll down 500 --ref @g2:e20
+farsite-web touch tap 120 240
+```
+
+```text title="Result"
+ok act=hover target=@g2:e3
+ok act=type target=@g2:e4
+ok act=check target=@g2:e5
+ok act=drag-to target=@g2:e6 -> @g2:e12
+ok press=Tab focus=@g2:e7
+ok scroll=down 500
+ok touch=tap (120, 240)
+```
+
+## Handle iframes, tabs, and OAuth popups
+
+Single Sign-On buttons often open a login popup and close it when sign-in finishes. Put `--wait-popup` before `click` so `farsite-web` switches into the popup and returns to your main tab once it closes.
+
+```sh title="Command"
+# Follow an OAuth/SSO popup and auto-return when it closes
+farsite-web act @g2:e6 --wait-popup --popup-timeout 5000 click
+```
+
+```text title="Result"
+ok act=click target=@g2:e6
++popup tab:2 url=https://idp.example/oauth/authorize
+```
+
+Switch between tabs or iframes whenever a page splits content across frames.
+
+```sh title="Command"
+farsite-web tab list
+farsite-web tab new https://app.example/settings
+farsite-web frames
+farsite-web frame switch 1
+farsite-web --frame 1 eval "document.title"
+farsite-web frame switch main
+```
+
+```text title="Result"
+tab:1 https://app.example/orders [active]
+tab:2 https://app.example/settings
+frame:0 main · frame:1 https://app.example/embed/billing
+"Billing Frame"
+switched frame=main
+```
+
+## Extract tables, lists, and articles
+
+Pull structured data straight to stdout or a file instead of pasting raw HTML into an AI prompt.
+
+- **Tables and schemas:** Export clean tables, CSV files, or JSON validated against a JSON Schema with no LLM needed.
+- **Paginated lists:** Scroll infinite feeds or click next-page buttons with automatic deduplication.
+- **Articles and crawls:** Pull readable Markdown, check broken links, or crawl docs while obeying `robots.txt`.
+
+```sh title="Command"
+# Tables, CSV files, and JSON Schema extraction
+farsite-web extract r3 --format table
+farsite-web extract r3 --format csv --out orders.csv
+farsite-web extract r2 --schema '{"type":"object","properties":{"title":{"type":"string"},"price":{"type":"number"}},"required":["title","price"]}'
+
+# Paginated or infinite-scroll lists
+farsite-web collect r3 --scroll-all --max-pages 10 --out rows.jsonl --format jsonl
+farsite-web collect r3 --next-ref @g2:e99 --max-pages 5 --out rows.jsonl
+
+# Clean Markdown, broken link checks, and polite crawling
+farsite-web read --format md
+farsite-web links --same-origin --check-broken --sitemap
+farsite-web crawl https://docs.example.com --max-pages 20 --max-depth 2 --rps 2
+```
+
+```text title="Result"
+wrote orders.csv (500 rows)
+{"title":"Pro Plan","price":49}
+wrote rows.jsonl (142 unique rows across 4 pages)
+crawled 20 pages (0 broken links)
+```
+
+## Common pitfalls
+
+- **Reusing old refs after the page changes:** Every page update bumps the snapshot number (`g1` -> `g2`). Grab the new ref from the diff or run `find` again, or `farsite-web` stops safely with `StaleRef`.
+- **Clicking upload before arming `file-chooser`:** Always run `farsite-web file-chooser set <path>` *before* clicking the upload button.
+- **Putting `--wait-popup` after `click`:** Place `--wait-popup` and `--popup-timeout` on `act` before `click` (`farsite-web act @g1:e6 --wait-popup click`).
+
+<Aside type="tip">
+If a page shifts button positions or labels slightly across deploys, pass `--adaptive <key>` to `find` or `act` to save and reuse a self-healing fingerprint.
+</Aside>
+
+## Related pages
+
+- [Region Maps & Refs](/farsite/docs/web/concepts/region-maps-and-refs/) — see how region IDs and safe refs work.
+- [Causal Action Diffs](/farsite/docs/web/concepts/causal-diffs/) — see how actions settle and show only what changed.
+- [Waiting & Assertions](/farsite/docs/web/guides/waiting-and-assertions/) — check every click inline with `--expect`.

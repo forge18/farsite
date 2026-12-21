@@ -5,12 +5,12 @@
   --sl-font: 'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif;
   --sl-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  --sl-color-white: #f1f5f9;
+  --sl-color-white: #f8fafc;
   --sl-color-gray-1: #e2e8f0;
   --sl-color-gray-2: #cbd5e1;
   --sl-color-gray-3: #94a3b8;
   --sl-color-gray-4: #475569;
-  --sl-color-gray-5: #1e2a3b;
+  --sl-color-gray-5: #1b2536;
   --sl-color-gray-6: #111824;
   --sl-color-black: #080c12;
 
@@ -19,18 +19,170 @@
   --sl-color-accent-high: #22d3ee;
 
   --sl-color-bg: #080c12;
-  --sl-color-bg-nav: #0c111a;
-  --sl-color-bg-sidebar: #0c111a;
-  --sl-color-hairline: #1e2a3b;
-  --sl-color-hairline-light: #1e2a3b;
+  --sl-color-bg-nav: #080c12;
+  --sl-color-bg-sidebar: #080c12;
+  --sl-color-hairline: #182232;
+  --sl-color-hairline-light: #182232;
+
+  --sl-nav-height: 3.75rem;
+  --sl-sidebar-width: 16.5rem;
+  --sl-content-width: 48rem;
+
+  /* Product-scoped subtle accents */
+  --fs-prod-accent: #22d3ee;
+  --fs-prod-tint: rgba(6, 182, 212, 0.08);
 }
 
-h1, h2, h3, h4, .site-title {
+:root[data-product='game'] {
+  --fs-prod-accent: #c4b5fd;
+  --fs-prod-tint: rgba(139, 92, 246, 0.1);
+  --sl-color-accent-high: #c4b5fd;
+  --sl-color-accent: #8b5cf6;
+}
+
+:root[data-product='app'] {
+  --fs-prod-accent: #fcd34d;
+  --fs-prod-tint: rgba(245, 158, 11, 0.1);
+  --sl-color-accent-high: #fcd34d;
+  --sl-color-accent: #f59e0b;
+}
+
+:root[data-product='overview'] {
+  --fs-prod-accent: #22d3ee;
+  --fs-prod-tint: rgba(6, 182, 212, 0.08);
+}
+
+html {
+  scrollbar-gutter: stable;
+}
+
+body {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Display typography */
+.sl-markdown-content h2,
+.sl-markdown-content h3,
+.sl-markdown-content h4 {
   font-family: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: -0.02em;
 }
 
-.site-title {
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  font-weight: 700;
+.sl-markdown-content h2 {
+  font-size: 1.4rem;
+  margin-top: 2.25rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid #182232;
+}
+
+.sl-markdown-content h2:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
+/* Remove harsh content-panel divider boxiness */
+.content-panel {
+  border-top: 0 !important;
+  padding-block: 1.25rem 1.75rem !important;
+}
+
+.content-panel + .content-panel {
+  padding-top: 0.25rem !important;
+}
+
+/* Quiet right-hand TOC */
+starlight-toc a {
+  font-size: 13px !important;
+  color: #8b9bb0 !important;
+  border-left: 1px solid #1b2536;
+  padding-left: 0.75rem !important;
+  border-radius: 0 !important;
+}
+
+starlight-toc a[aria-current='true'] {
+  color: var(--fs-prod-accent) !important;
+  background: transparent !important;
+  border-left: 2px solid var(--fs-prod-accent);
+  font-weight: 500;
+}
+
+/* Strip generic macOS traffic-light dots & hide empty untitled terminal bars */
+.expressive-code .frame.is-terminal .header::before {
+  display: none !important;
+}
+.expressive-code .frame.is-terminal:not(.has-title) .header {
+  display: none !important;
+}
+.expressive-code .frame.is-terminal.has-title .header {
+  justify-content: flex-start !important;
+  padding-inline: 1rem !important;
+}
+.expressive-code .frame .header .title {
+  font-family: 'JetBrains Mono', ui-monospace, monospace !important;
+  font-size: 11px !important;
+  letter-spacing: 0.04em;
+  color: #94a3b8 !important;
+}
+/* Tightly pair adjacent Command + Result code blocks */
+.sl-markdown-content .expressive-code + .expressive-code {
+  margin-top: 0.45rem !important;
+}
+
+/* Clean inline code & tables */
+.sl-markdown-content :not(pre) > code {
+  background: #111824;
+  border: 1px solid #1e2a3b;
+  border-radius: 5px;
+  padding: 0.12em 0.38em;
+  font-size: 0.875em;
+  color: #e2e8f0;
+}
+
+.sl-markdown-content table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.875rem;
+}
+
+.sl-markdown-content th {
+  font-family: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
+  color: #f8fafc;
+  background: #0d131f;
+  white-space: nowrap;
+}
+
+.sl-markdown-content th,
+.sl-markdown-content td {
+  border-color: #1b2536;
+  padding: 0.65rem 0.85rem;
+  vertical-align: top;
+}
+
+.sl-markdown-content td:first-child code {
+  white-space: nowrap;
+}
+
+/* Clean Starlight cards & tabs */
+.sl-link-card {
+  background: #111824 !important;
+  border: 1px solid #1e2a3b !important;
+  border-radius: 12px !important;
+  transition: border-color 150ms ease, transform 150ms ease !important;
+}
+.sl-link-card:hover {
+  border-color: var(--fs-prod-accent) !important;
+  transform: translateY(-1px);
+}
+
+.starlight-tabs [role='tablist'] {
+  border-bottom: 1px solid #1b2536;
+  gap: 0.25rem;
+}
+.starlight-tabs [role='tab'][aria-selected='true'] {
+  color: var(--fs-prod-accent) !important;
+  border-bottom-color: var(--fs-prod-accent) !important;
 }

@@ -9,22 +9,39 @@ const siteBase = 'https://forge18.github.io/farsite';
 
 const orderedPages = [
   'index.mdx',
-  'install.mdx',
-  'agent-integration.mdx',
-  'web/quickstart.mdx',
-  'web/engines-and-attach.mdx',
-  'web/workflows.mdx',
-  'web/guardrails-and-vault.mdx',
-  'web/debugging-and-audits.mdx',
-  'web/configuration.mdx',
-  'web/cli-reference.mdx',
-  'game/overview.mdx',
-  'game/engines-and-sdks.mdx',
-  'game/workflows.mdx',
-  'game/cli-reference.mdx',
-  'app/roadmap.mdx',
   'benchmarks.mdx',
-  'security-and-stability.mdx',
+  'architecture-and-security.mdx',
+  'web/installation.mdx',
+  'web/quickstart.mdx',
+  'web/agent-setup.mdx',
+  'web/concepts/region-maps-and-refs.mdx',
+  'web/concepts/causal-diffs.mdx',
+  'web/concepts/sessions-and-daemon.mdx',
+  'web/guides/browsers-and-attach.mdx',
+  'web/guides/locating-and-acting.mdx',
+  'web/guides/waiting-and-assertions.mdx',
+  'web/guides/batch-stdio-and-recipes.mdx',
+  'web/guides/guardrails-and-vault.mdx',
+  'web/guides/network-and-mocking.mdx',
+  'web/guides/visuals-a11y-and-traces.mdx',
+  'web/guides/troubleshooting.mdx',
+  'web/reference/cli-commands.mdx',
+  'web/reference/configuration.mdx',
+  'game/installation.mdx',
+  'game/quickstart.mdx',
+  'game/concepts/worldmap-and-refs.mdx',
+  'game/concepts/zero-injection.mdx',
+  'game/engines/defold.mdx',
+  'game/engines/godot.mdx',
+  'game/engines/unity.mdx',
+  'game/engines/unreal.mdx',
+  'game/guides/sdk.mdx',
+  'game/guides/input-and-clock.mdx',
+  'game/guides/audits-and-assertions.mdx',
+  'game/guides/buffers-and-traces.mdx',
+  'game/guides/troubleshooting.mdx',
+  'game/reference/cli-commands.mdx',
+  'app/roadmap.mdx',
 ];
 
 function parseFrontmatter(raw) {
@@ -61,19 +78,28 @@ const fullSections = [
   '',
 ];
 
+function cleanForLlms(md) {
+  return md
+    .replace(/^import\s+.*?;?\s*$/gm, '')
+    .replace(/<Diagram\s+[^>]*caption="([^"]+)"[^>]*\/>/g, '_Diagram: $1_')
+    .replace(/<Diagram\s+[^>]*\/>/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 for (const rel of orderedPages) {
   const raw = fs.readFileSync(path.join(docsDir, rel), 'utf8');
   const { title, description, body } = parseFrontmatter(raw);
   const url = pageUrl(rel);
   const sectionTag = rel.startsWith('web/')
-    ? 'farsite-web: '
+    ? 'Web CLI: '
     : rel.startsWith('game/')
-      ? 'farsite-game: '
+      ? 'Game CLI: '
       : rel.startsWith('app/')
-        ? 'farsite-app: '
+        ? 'App CLI: '
         : '';
   indexLines.push(`- [${sectionTag}${title}](${url}): ${description}`);
-  fullSections.push(`---\n\n# ${sectionTag}${title}\n\nURL: ${url}\n\n${body}\n`);
+  fullSections.push(`---\n\n# ${sectionTag}${title}\n\nURL: ${url}\n\n${cleanForLlms(body)}\n`);
 }
 
 fs.writeFileSync(path.join(publicDir, 'llms.txt'), indexLines.join('\n') + '\n', 'utf8');

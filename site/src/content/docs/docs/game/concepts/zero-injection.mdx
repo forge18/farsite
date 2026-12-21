@@ -1,0 +1,79 @@
+---
+title: Zero-Injection Architecture
+description: How farsite-game connects to dev and Play-In-Editor builds without changing your game files or memory.
+---
+
+import Diagram from '../../../../../components/Diagram.astro';
+
+Many game test tools inject DLLs, hook graphics drivers, or patch game memory. Those hacks break when an engine updates. They also trigger anti-cheat warnings and risk leaking test code into shipping builds.
+
+`farsite-game` never edits your game binaries or memory. It only talks to **development, debug, and Play-In-Editor (PIE)** builds using official debug ports, opt-in SDKs, and native OS APIs.
+
+<Diagram
+  name="game-layers"
+  caption="farsite-game combines built-in engine dev ports, optional debug SDKs, and native OS fallbacks without injecting code."
+/>
+
+## Three clean connection layers
+
+Every supported engine — **Defold**, **Godot 4**, **Unity**, and **Unreal Engine 5** — plus custom games connects through three clean layers.
+
+### 1. Built-in engine dev ports
+
+When an engine ships a local debug port, `farsite-game` talks to it straight out of the box. You install zero plugins and patch zero binaries:
+
+- **Godot 4:** Connects over Godot's built-in `--remote-debug` TCP port (`EngineDebugger` and `SceneDebugger`). Works across Godot 4.0+.
+- **Unity:** Uses Unity's built-in Soft Debugger (`SDB`) over local TCP. It pauses the game for a split second, reads the scene, and resumes. It also uses `PlayerConnection` for logs and frame data.
+- **Unreal Engine 5:** Talks to Unreal's built-in `RemoteControl` HTTP API (`-RCWebControlEnable` on `127.0.0.1:30010`) and `MessageBus` telemetry.
+
+### 2. Optional debug-only SDKs
+
+Some engines (like **Defold**) and custom C, C++, or Rust engines do not ship a remote scene port. For those, `farsite-game` includes 14 small language SDKs with zero external dependencies.
+
+Each SDK speaks the same simple JSON-RPC format over local TCP (`sdk://127.0.0.1:9911`):
+
+- **Off in release builds:** Every SDK wraps itself in a debug guard (like `-DFARSITE_GAME_DEV`, `#[cfg(debug_assertions)]`, `OS.is_debug_build()`, or `sys.get_engine_info().is_debug`).
+- **Preview before editing:** `farsite-game sdk install` detects your project and shows the exact change first. It refuses symlinked config files and waits for you to type `y`.
+
+See all 14 languages plus Dear ImGui and RmlUi helpers in the [Dev SDK Guide](/farsite/docs/game/guides/sdk/).
+
+### 3. Automatic OS fallbacks
+
+No two engines expose the exact same hooks. When you run a command, the engine adapter returns one of three answers:
+
+| Adapter answer | What `farsite-game` does |
+| :--- | :--- |
+| **`Handled`** | Uses the engine's native feature (like Godot's scene tree, Unity `InputSystem`, or Unreal render buffers). |
+| **`UseCoreDefault`** | Falls back to native OS APIs with zero extra game code. |
+| **`Unsupported`** | Prints a clear `Unsupported` error instead of guessing or crashing. |
+
+Native OS fallbacks fill in the missing pieces on macOS, Windows, and Linux:
+
+- **UI fallback:** Reads OS accessibility trees (macOS Accessibility, Windows UI Automation, Linux AT-SPI2).
+- **Input & gamepads:** Sends native keyboard, mouse, and gamepad events through the OS when the engine does not handle input directly.
+- **Screenshots & GPU diffs:** Captures game windows from the OS and runs fast `wgpu` diffs for `filmstrip` and `diff-shot`.
+- **Game audio capture:** Records WAV clips and measures volume straight from the game process (macOS CoreAudio taps, Windows WASAPI, Linux PipeWire/PulseAudio).
+
+## Security and shipping safety
+
+`farsite-game` keeps a hard wall between local testing and shipped player builds:
+
+- **Local computer only:** Every debug port and SDK listens only on `127.0.0.1`.
+- **Config checks:** `farsite-game doctor` checks that Unreal's `DefaultRemoteControl.ini` sets `bRestrictServerAccess=True` and allows only `127.0.0.1`.
+- **Read-only checks:** `doctor` never edits files. `sdk install` only previews changes in `--json` or non-interactive mode.
+- **Clean shipping builds:** Debug flags (`--remote-debug`, Development Build, `-RCWebControlEnable`) and SDK debug guards stay out of release builds.
+
+```sh title="Command"
+farsite-game doctor --project ./MyUnrealProject
+```
+```text title="Result"
+Project Check (unreal — ./MyUnrealProject/MyGame.uproject):
+  [OK] RemoteControl plugin enabled
+  [OK] DefaultRemoteControl.ini restricts access to 127.0.0.1
+```
+
+## Next steps
+
+- **Set up your machine:** Check permissions in [Installation & Host Setup](/farsite/docs/game/installation/).
+- **Pick your engine:** Open the guide for [Defold](/farsite/docs/game/engines/defold/), [Godot 4](/farsite/docs/game/engines/godot/), [Unity](/farsite/docs/game/engines/unity/), or [Unreal Engine 5](/farsite/docs/game/engines/unreal/).
+- **Review suite-wide security:** Read [Architecture & Security](/farsite/docs/architecture-and-security/).

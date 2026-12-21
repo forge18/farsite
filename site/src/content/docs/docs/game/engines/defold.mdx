@@ -1,0 +1,161 @@
+---
+title: Defold
+description: Add the debug-only Farsite Lua SDK to a Defold project, connect over local TCP, and run automated playtests.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+import Diagram from '../../../../../components/Diagram.astro';
+
+Defold does not ship a built-in remote scene debugger. Instead, `farsite-game` connects through a small, debug-only **Lua Dev SDK** that only accepts connections from your own computer (`sdk://127.0.0.1:9911`).
+
+Once connected, you get the same compact `WorldMap`, entity search, clock stepping, custom RPC calls, and OS-backed input, audio, and visual checks as every other engine.
+
+<Diagram
+  name="game-engines-map"
+  caption="How Defold, Godot 4, Unity, and Unreal Engine 5 each connect to farsite-game on your local machine."
+/>
+
+## Prerequisites
+
+- **Defold Editor (or `bob.jar`):** Works on macOS, Windows, and Linux.
+- **`farsite-game` installed:** Follow [Installation & Host Setup](/farsite/docs/game/installation/) first.
+- **OS permissions (recommended):** Run `farsite-game setup` so OS keyboard/mouse input, window capture, and game audio checks work cleanly alongside Defold's Lua SDK.
+
+## Step-by-step setup
+
+<Steps>
+
+1. **Check your host and Defold project**
+
+   Run `doctor` on the folder containing `game.project`. It is read-only and never edits your files.
+
+   ```sh title="Command"
+   farsite-game doctor --project ./my-defold-game
+   ```
+   ```text title="Result"
+   Project Check (defold — ./my-defold-game/game.project):
+     [OK] Defold project detected.
+     [INFO] Run `farsite-game sdk install ./my-defold-game` to add the Lua Dev SDK.
+   ```
+
+2. **Preview and add the Lua SDK dependency**
+
+   Run `sdk install` from an interactive terminal. It previews the exact version-pinned zip URL and waits for you to type `y`.
+
+   ```sh title="Command"
+   farsite-game sdk install ./my-defold-game
+   ```
+   ```text title="Result"
+   Defold Lua SDK
+     File: ./my-defold-game/game.project
+     Add project dependency: https://github.com/forge18/farsite/releases/download/<tag>/farsite-defold.zip
+     No script will be attached or activated.
+   Add this dependency? [y/N]
+   ```
+
+   Running with `--json` or in a non-interactive shell only prints the preview. Re-running `sdk install` after upgrading `farsite-game` updates the existing `farsite-defold-*.zip` line in place.
+
+3. **Fetch libraries in Defold**
+
+   Open the project in Defold and click **Project → Fetch Libraries**. This downloads `farsite_lua.farsite_game_sdk` and `/farsite_lua/example.script` without auto-attaching anything.
+
+4. **Attach the debug script to a dev collection**
+
+   Add `/farsite_lua/example.script` (or your own copy) to a game object in your dev collection:
+
+   ```lua title="/farsite_lua/example.script"
+   function init(self)
+       if not sys.get_engine_info().is_debug then return end
+       local sdk = require "farsite_lua.farsite_game_sdk"
+       sdk.init(9911, "Defold")
+       sdk.on_invoke = handle_call
+       self.farsite_sdk = sdk
+       self.farsite_tick = 0
+       self.farsite_sim_time = 0.0
+   end
+   ```
+
+   - **In `update(self, dt)`:** Advance `self.farsite_tick` only when `not sdk.paused or sdk.consume_step()`, then call `sdk.begin_frame(...)` and `sdk.poll()`.
+   - **In `final(self)`:** Call `sdk.close()` to shut down the local port cleanly.
+
+5. **Build and attach `farsite-game`**
+
+   Start a debug build in Defold (**Project → Build**), then attach over local TCP and test the connection:
+
+   ```sh title="Command"
+   farsite-game --engine sdk attach sdk://127.0.0.1:9911
+   farsite-game call example ping
+   ```
+   ```text title="Result"
+   Attached to sdk://127.0.0.1:9911 (Defold)
+   {"ok": true, "pong": true}
+   ```
+
+</Steps>
+
+## Sample commands and output
+
+Read the `WorldMap` after your Lua loop publishes UI controls and world objects:
+
+```sh title="Command"
+farsite-game map
+```
+```text title="Result"
+scene: Defold (s1:t42, running, 960x640) ui=2 entities=8
+ui:
+  @s1:t42:e1 [button] Play
+  @s1:t42:e2 [label] Score: 120
+world:
+  Coin x6 (frustum=4) nearest=2.4m @s1:t42:e14
+  Player x1 (frustum=1) nearest=0.0m @s1:t42:e10
+  Goal x1 (frustum=1) nearest=9.5m @s1:t42:e20
+```
+
+Find the player entity in the world:
+
+```sh title="Command"
+farsite-game find "Player" --world --strict
+```
+```json title="Result"
+{
+  "query": "Player",
+  "tick": 42,
+  "count": 1,
+  "hits": [
+    {
+      "ref": "@s1:t42:e10",
+      "domain": "world",
+      "kind": "Player",
+      "label": "Player",
+      "score": 100,
+      "distance": 0.0
+    }
+  ]
+}
+```
+
+Check audio clipping using OS per-process audio capture:
+
+```sh title="Command"
+farsite-game assert audio no-clipping
+```
+```json title="Result"
+{
+  "passed": true,
+  "detail": "audio no-clipping (clipping=false, peak_db=Some(-6.4))"
+}
+```
+
+## Tips and caveats
+
+- **Safe in release builds:** `init()` returns right away when `sys.get_engine_info().is_debug` is `false`, so no port opens in shipping builds.
+- **Customize the example script:** The default `/farsite_lua/example.script` only allows `example ping`; copy it to publish your own entities, UI nodes, and test commands.
+- **Sending input:** Custom `call` handlers do not send OS input; use `farsite-game input ...` (OS fallback) or add an `sdk.on_send_input` callback in Lua.
+- **Test a local archive:** Package a local zip with `sh sdks/lua/defold/package.sh /tmp/farsite-defold.zip`, serve it locally, and pass `--library-url http://127.0.0.1:8000/farsite-defold.zip` to `sdk install` (remote URLs must use `https://`).
+- **No symlinked config files:** `sdk install` requires `game.project` to be a regular file, not a symlink.
+
+## Next steps
+
+- **Explore Lua SDK callbacks:** Check every callback and schema in the [Dev SDK Guide](/farsite/docs/game/guides/sdk/).
+- **Drive input and frames:** Learn `input` and `clock step` in [Input & Simulation Clock](/farsite/docs/game/guides/input-and-clock/).
+- **Fix common errors:** Check [Troubleshooting](/farsite/docs/game/guides/troubleshooting/).

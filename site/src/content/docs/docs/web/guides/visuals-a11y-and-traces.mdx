@@ -1,0 +1,151 @@
+---
+title: Visuals, A11y & Traces
+description: Take masked screenshots and diffs, run WCAG and layout audits, measure Core Web Vitals, and share offline HTML traces.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+Passing clicks do not prove a page looks right. Text can clip behind headers, buttons can fail color contrast, animations can break screenshot diffs, and memory leaks can build up over time.
+
+`farsite-web` includes masked screenshots, zero-JavaScript accessibility and layout audits, performance checks, a virtual clock, and standalone HTML trace reports in one CLI.
+
+## Screenshots, visual diffs, probes, and PDFs
+
+Freeze animations and mask moving widgets (like clocks or avatars) by ref so screenshot diffs stay clean and repeatable.
+
+```sh title="Command"
+# Annotated screenshot with @g:e labels or a masked crop
+farsite-web shot --annotate --out page.png
+farsite-web shot --clip 0,0,640,480 --mask @g1:e2 --animations disabled --out card.png
+
+# Visual diff mapped back to the exact @g:e refs that changed
+farsite-web diff-shot baseline.png --mask @g1:e2
+```
+
+```text title="Result"
+wrote page.png (1280x720, annotated)
+wrote card.png (640x480, masked=1)
+diff_ratio=0.0184 changed_pixels=1420 status=changed
+affected_refs: @g2:e4 button "Checkout" (shift +4px y), @g2:e7 badge "3 items"
+```
+
+- **Small crops with `probe`:** Crop just one or two refs—or check what sits at `(120, 240)`—so an AI agent spends far fewer tokens than reading a full screenshot.
+- **PDF and video exports:** Save multi-page PDFs on Chrome, Firefox, or WebKit, or record MP4 videos of a flow.
+
+```sh title="Command"
+# Micro-crop specific refs or inspect screen coordinates
+farsite-web probe @g1:e2 @g1:e5 --padding 8 --base64
+farsite-web probe --at 120,240
+
+# Export PDFs (Chrome, Firefox, WebKit) or record video
+farsite-web pdf report.pdf --format A4 --margin 12mm --page-ranges 1-3
+farsite-web video start recording.mp4
+# ... run steps ...
+farsite-web video stop
+```
+
+```text title="Result"
+probe @g1:e2 @g1:e5 -> 2 crops (base64)
+hit (120, 240) -> @g1:e5 button "Save Changes"
+wrote report.pdf (3 pages, A4)
+saved recording.mp4 (4.2s)
+```
+
+## WCAG accessibility, layout, and security audits
+
+Run built-in audits straight from Rust without injecting third-party JavaScript into your app.
+
+- **`a11y`:** Checks WCAG rules, real rendered-pixel contrast, and keyboard focus traps.
+- **`audit-ui`:** Catches clipped text, overflow, overlapping controls, and broken images or fonts.
+- **`audit-security`:** Checks CSP, HSTS, X-Frame-Options, `nosniff`, mixed content, CORS, and cookie flags.
+
+```sh title="Command"
+farsite-web a11y --wcag aa --check-pixels --check-keyboard --diff
+farsite-web audit-ui
+farsite-web audit-security
+```
+
+```text title="Result"
+a11y wcag=aa violations=2 (new=+1)
+- [contrast] @g1:e9 button "Apply" ratio=3.12 (min 4.50)
+- [keyboard] @g1:e14 dialog "Promo" focus trap missing Escape/close path
+audit-ui issues=0
+audit-security findings=1 (missing Strict-Transport-Security)
+```
+
+## Vitals, memory, coverage, and virtual clock
+
+Measure Core Web Vitals, spot memory leaks after opening and closing modals, check JS/CSS coverage on Chromium, and freeze time for timer or animation tests.
+
+```sh title="Command"
+farsite-web vitals
+farsite-web memory --set-baseline
+# ... open and close a modal 5 times ...
+farsite-web memory --diff-baseline
+
+# V8 JS and native CSS coverage (Chromium)
+farsite-web coverage start
+farsite-web coverage stop
+
+# Virtual clock and frame-by-frame stepping
+farsite-web clock freeze
+farsite-web clock fast-forward 5000
+farsite-web clock step 3 --fps 60
+farsite-web clock resume
+```
+
+```text title="Result"
+vitals: lcp_ms=1180 cls=0.02 inp_ms=48
+memory diff: +0.4 MiB, detached_nodes=+0
+coverage: js=68.4% css=54.1%
+clock: resumed real time
+```
+
+## Record and share offline HTML traces
+
+When a bug only happens in CI, record a trace bundle. You can inspect failures in the terminal or generate one self-contained HTML report with screenshots, diffs, console logs, and network timings.
+
+<Steps>
+
+1. **Record a trace around your flow**
+
+   ```sh title="Command"
+   farsite-web trace start
+   # ... run navigation, actions, and assertions ...
+   farsite-web trace stop run.json
+   ```
+
+   ```text title="Result"
+   trace recording started
+   saved trace run.json (14 events, 1 failure)
+   ```
+
+2. **Check failures in the CLI or export an HTML report**
+
+   ```sh title="Command"
+   farsite-web trace inspect run.json --failures
+   farsite-web trace view run.json --out report.html
+   ```
+
+   ```text title="Result"
+   [step 9] FAIL act @g4:e2 click -> expect text~Saved failed (status 500)
+   wrote standalone trace viewer to report.html
+   ```
+
+</Steps>
+
+## Common pitfalls
+
+- **Noisy visual diffs from cursors or live clocks:** Always pass `--animations disabled` and `--mask <ref>` on changing widgets before running `diff-shot`.
+- **Running `coverage` on Firefox or WebKit:** V8 JS and CSS coverage is Chromium-only; Firefox and WebKit return `supported: false`.
+- **Forgetting `clock resume`:** A frozen virtual clock leaves timers paused for the rest of the session until you resume real time.
+
+<Aside type="tip">
+Vault secrets and HTTP Basic auth credentials are scrubbed automatically before `trace stop` writes `run.json`, so trace reports are safe to upload as CI artifacts.
+</Aside>
+
+## Related pages
+
+- [Waiting & Assertions](/farsite/docs/web/guides/waiting-and-assertions/) — gate CI builds with `assert vitals` and `assert a11y`.
+- [Browsers & CDP Attach](/farsite/docs/web/guides/browsers-and-attach/) — compare visual captures across Chrome, Firefox, and WebKit.
+- [CLI Commands](/farsite/docs/web/reference/cli-commands/) — full options for `shot`, `a11y`, `clock`, and `trace`.

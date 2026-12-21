@@ -1,0 +1,175 @@
+---
+title: Quickstart
+description: Connect to a dev game build, read a short WorldMap, find objects, send input, and check UI, speed, and audio health.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+import Diagram from '../../../../components/Diagram.astro';
+
+Follow this guide to run a full, repeatable automated playtest in about five minutes.
+
+Once connected, the exact same commands work for **Defold**, **Godot 4**, **Unity**, and **Unreal Engine 5**, plus [Dev SDK](/farsite/docs/game/guides/sdk/) games. The examples below use a Godot 4 project.
+
+<Diagram
+  name="worldmap-ref"
+  caption="WorldMap groups UI controls and world objects into one short summary with safe snapshot refs."
+/>
+
+:::tip[Check your machine first]
+If you have not installed `farsite-game` or checked OS permissions yet, start with [Installation & Host Setup](/farsite/docs/game/installation/).
+:::
+
+## Your first automated playtest
+
+<Steps>
+
+1. **Check your project and connect**
+
+   Use `doctor` to verify your project, list running games with `targets`, and either launch or attach. Add `--session <name>` to keep sessions isolated when multiple agents run at once.
+
+   ```sh title="Command"
+   farsite-game doctor --project ./my-game
+   farsite-game targets
+   farsite-game launch ./my-game --engine godot --session playtest
+   # Or attach to an already-running debug session:
+   farsite-game attach tcp://127.0.0.1:9001 --engine godot --session playtest
+   ```
+   ```text title="Result"
+   Project Check (godot — ./my-game/project.godot):
+     [OK] Dev protocol config looks ready.
+   Session 'playtest' attached to godot (127.0.0.1:9001)
+   ```
+
+2. **Read the compact `WorldMap`**
+
+   Instead of dumping thousands of scene nodes or large screenshots every turn, `map` prints a short summary of menus, grouped world objects, and wiring health.
+
+   ```sh title="Command"
+   farsite-game --session playtest map
+   ```
+   ```text title="Result"
+   scene: res://Main.tscn (s1:t10, running, 1280x720) ui=6 entities=24
+   ui:
+     @s1:t10:e1 [button] Play
+     @s1:t10:e2 [button] Settings
+     @s1:t10:e3 [label] HP: 100
+   world:
+     StaticBody3D x12 (frustum=9) nearest=3.4m @s1:t10:e14
+     Goblin x6 (frustum=4) nearest=8.2m @s1:t10:e20
+     CharacterBody3D x1 (frustum=1) nearest=4.0m @s1:t10:e10
+   ```
+
+   Want a closer look at one slice? Zoom into only what you need:
+
+   ```sh title="Command"
+   farsite-game --session playtest zoom ui
+   farsite-game --session playtest zoom frustum
+   farsite-game --session playtest zoom radius:10m
+   ```
+   ```text title="Result"
+   zoom [frustum] scene=res://Main.tscn tick=10
+     world @s1:t10:e10 [CharacterBody3D] Player pos=(0.0,1.0,0.0)
+     world @s1:t10:e20 [Goblin] Goblin_1 pos=(4.1,1.0,-7.1)
+   ```
+
+3. **Find UI buttons and nearby entities**
+
+   Search UI controls by text or role, or search world objects by name, type, and distance. Add `--strict` so the command fails unless exactly one item matches.
+
+   ```sh title="Command"
+   farsite-game --session playtest find "Play" --ui --strict
+   farsite-game --session playtest find "Goblin" --world --near @s1:t10:e10 --within 15
+   ```
+   ```json title="Result"
+   {
+     "query": "Play",
+     "tick": 10,
+     "count": 1,
+     "hits": [
+       {
+         "ref": "@s1:t10:e1",
+         "domain": "ui",
+         "kind": "button",
+         "label": "Play",
+         "score": 105,
+         "rect": { "x": 540.0, "y": 320.0, "width": 200.0, "height": 56.0 }
+       }
+     ]
+   }
+   ```
+
+4. **Send input and read what changed**
+
+   Click buttons by ref, hold movement keys, or send gamepad input. Add `--filmstrip` and `--watch` to track both on-screen motion and object movement at the same time.
+
+   ```sh title="Command"
+   farsite-game --session playtest ui click @s1:t10:e1
+   farsite-game --session playtest input --filmstrip --watch @s1:t10:e10:pos key W --for-ms 300
+   farsite-game --session playtest input gamepad-state --axis left_x=0.8 --button a --for-ms 150
+   ```
+   ```text title="Result"
+   diff t10 -> t14
+     ~ moved @s1:t14:e10 (Player) d=2.15m -> (0.0,1.0,-2.1)
+   filmstrip: 8 frames (300ms, gpu=true) intervals=1 keyframes=2
+     [Motion] 32..288ms peak=14.6%
+   ```
+
+   Notice that the player ref moved from `@s1:t10:e10` to `@s1:t14:e10`. Every ref stops safely with `StaleRef` if the level reloads or moves ahead, so always use the updated ref from the diff or run `map` or `find`.
+
+5. **Check UI, frame speed, and audio health**
+
+   Run clear pass/fail checks without asking an AI model to guess from screenshots, then close the session cleanly.
+
+   ```sh title="Command"
+   farsite-game --session playtest audit ui
+   farsite-game --session playtest assert frame-time-p95 16.7
+   farsite-game --session playtest assert audio no-clipping
+   farsite-game session close playtest
+   ```
+   ```json title="Result"
+   {
+     "passed": true,
+     "detail": "frame_time_p95_ms <= 16.7",
+     "actual": 11.4
+   }
+   ```
+
+</Steps>
+
+## Run multi-step tests with `batch`
+
+Put a repeatable smoke test in a plain text file to cut agent round-trips. Use `$last_ref` to pass the previous `find` match into the next step; the batch stops on the first failure.
+
+```text title="smoke-test.txt"
+find "Play" --ui --strict
+ui click $last_ref
+audit ui
+audit wiring
+assert frame-time-p95 16.7
+```
+
+Run the file in one command:
+
+```sh title="Command"
+farsite-game --session playtest batch --file smoke-test.txt
+```
+```text title="Result"
+[1/5] OK   find "Play" -> @s1:t10:e1
+[2/5] OK   ui click @s1:t10:e1
+[3/5] OK   audit ui (0 issues)
+[4/5] OK   audit wiring (0 issues)
+[5/5] OK   assert frame-time-p95 16.7 (actual=11.4)
+```
+
+### Exit codes and compact JSON
+
+- **Exit `0`:** The command or assertion passed.
+- **Exit `1`:** An assertion or audit failed.
+- **Exit `2`:** Usage, connection, or runtime error occurred.
+- **Trimmed JSON:** Add `--json --fields ...` to any command to keep only the fields you need and save tokens.
+
+## Next steps
+
+- **Understand safe refs:** Learn how scene and tick counters work in [WorldMap & Refs](/farsite/docs/game/concepts/worldmap-and-refs/).
+- **Read your engine guide:** Check setup steps for [Defold](/farsite/docs/game/engines/defold/), [Godot 4](/farsite/docs/game/engines/godot/), [Unity](/farsite/docs/game/engines/unity/), and [Unreal Engine 5](/farsite/docs/game/engines/unreal/).
+- **Go deeper:** Explore [Input & Simulation Clock](/farsite/docs/game/guides/input-and-clock/) and [Perf, Audio & Visual Audits](/farsite/docs/game/guides/audits-and-assertions/).

@@ -1,0 +1,286 @@
+---
+import {
+  detectProductKey,
+  detectVersion,
+  getProductVersions,
+  switchVersionHref,
+} from '../data/docsVersions';
+
+interface Props {
+  idSuffix?: string;
+}
+
+const { idSuffix = 'header' } = Astro.props;
+const productKey = detectProductKey(Astro.url.pathname);
+const versions = getProductVersions(productKey);
+const activeVersion = detectVersion(Astro.url.pathname);
+const base = import.meta.env.BASE_URL.endsWith('/')
+  ? import.meta.env.BASE_URL
+  : `${import.meta.env.BASE_URL}/`;
+const menuId = `fs-version-menu-${idSuffix}`;
+const productHeading =
+  productKey === 'web'
+    ? 'Web CLI version'
+    : productKey === 'game'
+      ? 'Game CLI version'
+      : productKey === 'app'
+        ? 'App CLI version'
+        : 'Version';
+---
+{activeVersion && versions.length > 0 && (
+  <div class="fs-ver-wrap" data-fs-version-select data-product={productKey}>
+    <button
+      type="button"
+      class="fs-ver-btn"
+      aria-haspopup="menu"
+      aria-expanded="false"
+      aria-controls={menuId}
+      aria-label={`${productHeading}: ${activeVersion.label}`}
+    >
+      <span class="fs-ver-dot" aria-hidden="true"></span>
+      <span class="fs-ver-label">{activeVersion.label}</span>
+      <svg
+        class="fs-ver-caret"
+        width="12"
+        height="12"
+        viewBox="0 0 12 12"
+        fill="none"
+        aria-hidden="true"
+      >
+        <path
+          d="M3 4.5L6 7.5L9 4.5"
+          stroke="currentColor"
+          stroke-width="1.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </svg>
+    </button>
+
+    <div id={menuId} class="fs-ver-menu" role="menu" hidden>
+      <div class="fs-ver-section-label">{productHeading}</div>
+      {versions.map((v) => {
+        const isCurrent = v.id === activeVersion.id;
+        const href = switchVersionHref(Astro.url.pathname, v, base);
+        return (
+          <a
+            href={href}
+            role="menuitemradio"
+            aria-checked={isCurrent ? 'true' : 'false'}
+            class:list={['fs-ver-item', { active: isCurrent }]}
+          >
+            <div class="fs-ver-item-top">
+              <span class="fs-ver-item-name">{v.label}</span>
+              <span class:list={['fs-ver-pill', v.current ? 'is-current' : 'is-archived']}>
+                {v.status}
+              </span>
+            </div>
+            <div class="fs-ver-item-sub">{v.summary}</div>
+          </a>
+        );
+      })}
+      <div class="fs-ver-divider" role="separator"></div>
+      <a
+        href="https://github.com/forge18/farsite/releases"
+        target="_blank"
+        rel="noopener noreferrer"
+        role="menuitem"
+        class="fs-ver-ext"
+      >
+        <span>Release notes</span>
+        <span aria-hidden="true">↗</span>
+      </a>
+    </div>
+  </div>
+)}
+
+<script>
+  function initVersionSelects() {
+    const wraps = document.querySelectorAll('[data-fs-version-select]');
+    wraps.forEach((wrap) => {
+      if (wrap.getAttribute('data-bound') === 'true') return;
+      wrap.setAttribute('data-bound', 'true');
+
+      const btn = wrap.querySelector('.fs-ver-btn');
+      const menu = wrap.querySelector('.fs-ver-menu');
+      if (!(btn instanceof HTMLButtonElement) || !(menu instanceof HTMLElement)) return;
+
+      const close = () => {
+        btn.setAttribute('aria-expanded', 'false');
+        menu.hidden = true;
+      };
+
+      const open = () => {
+        document.querySelectorAll('[data-fs-version-select] .fs-ver-menu').forEach((other) => {
+          if (other !== menu && other instanceof HTMLElement) {
+            other.hidden = true;
+            const otherBtn = other.parentElement?.querySelector('.fs-ver-btn');
+            otherBtn?.setAttribute('aria-expanded', 'false');
+          }
+        });
+        btn.setAttribute('aria-expanded', 'true');
+        menu.hidden = false;
+      };
+
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (menu.hidden) open();
+        else close();
+      });
+
+      document.addEventListener('click', (e) => {
+        if (!wrap.contains(e.target as Node)) close();
+      });
+
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !menu.hidden) {
+          close();
+          btn.focus();
+        }
+      });
+    });
+  }
+
+  initVersionSelects();
+  document.addEventListener('astro:after-swap', initVersionSelects);
+</script>
+
+<style>
+  .fs-ver-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+  .fs-ver-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid #1e2a3b;
+    background: #0d131f;
+    color: #e2e8f0;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
+  }
+  .fs-ver-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--fs-prod-accent, #22d3ee);
+    flex-shrink: 0;
+  }
+  .fs-ver-btn:hover,
+  .fs-ver-btn[aria-expanded='true'] {
+    color: #f8fafc;
+    border-color: #334155;
+    background: #131c2e;
+  }
+  .fs-ver-btn:focus-visible {
+    outline: 2px solid var(--fs-prod-accent, #22d3ee);
+    outline-offset: 2px;
+  }
+  .fs-ver-caret {
+    color: #94a3b8;
+    transition: transform 140ms ease;
+  }
+  .fs-ver-btn[aria-expanded='true'] .fs-ver-caret {
+    transform: rotate(180deg);
+  }
+  .fs-ver-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    min-width: 236px;
+    padding: 6px;
+    border-radius: 10px;
+    border: 1px solid #243042;
+    background: #0d131f;
+    box-shadow: 0 16px 36px rgba(0, 0, 0, 0.5);
+    z-index: 60;
+  }
+  .fs-ver-menu[hidden] {
+    display: none;
+  }
+  .fs-ver-section-label {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #8b9bb0;
+    padding: 4px 8px 6px;
+  }
+  .fs-ver-item {
+    display: block;
+    padding: 8px 9px;
+    border-radius: 7px;
+    text-decoration: none;
+    border: 1px solid transparent;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+  .fs-ver-item:hover {
+    background: rgba(255, 255, 255, 0.04);
+  }
+  .fs-ver-item.active {
+    background: var(--fs-prod-tint, rgba(6, 182, 212, 0.08));
+    border-color: #243042;
+  }
+  .fs-ver-item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .fs-ver-item-name {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 13px;
+    font-weight: 600;
+    color: #f8fafc;
+  }
+  .fs-ver-pill {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 10px;
+    padding: 1px 7px;
+    border-radius: 999px;
+  }
+  .fs-ver-pill.is-current {
+    color: var(--fs-prod-accent, #22d3ee);
+    background: var(--fs-prod-tint, rgba(6, 182, 212, 0.14));
+  }
+  .fs-ver-pill.is-archived {
+    color: #cbd5e1;
+    background: rgba(148, 163, 184, 0.14);
+  }
+  .fs-ver-item-sub {
+    margin-top: 3px;
+    font-family: 'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif;
+    font-size: 11.5px;
+    color: #94a3b8;
+  }
+  .fs-ver-divider {
+    height: 1px;
+    background: #1b2536;
+    margin: 6px 2px;
+  }
+  .fs-ver-ext {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 9px;
+    border-radius: 7px;
+    font-family: 'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif;
+    font-size: 12.5px;
+    color: #94a3b8;
+    text-decoration: none;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .fs-ver-ext:hover {
+    background: rgba(255, 255, 255, 0.04);
+    color: #f8fafc;
+  }
+</style>

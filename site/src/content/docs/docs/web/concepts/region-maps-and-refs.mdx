@@ -1,0 +1,110 @@
+---
+title: Region Maps & Refs
+description: How farsite-web turns big web pages into short region maps and safe element refs.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Diagram from '../../../../../components/Diagram.astro';
+
+When an AI agent opens a real web app, clicking is easy. The hard part is reading the page without filling the model's context window.
+
+A normal dashboard has thousands of HTML tags, layout wrappers, and repeated table rows. Dumping that raw DOM on every turn burns 30,000 to 130,000+ tokens and crowds out your prompt.
+
+`farsite-web` solves this with two ideas: **RegionMaps** (short page summaries) and **safe refs** (element handles tied to a specific tab, page load, and snapshot).
+
+<Diagram
+  name="region-vs-dom"
+  caption="RegionMaps collapse large tables so a 500-row page takes ~83 tokens instead of ~32,800 tokens."
+/>
+
+## How a RegionMap summarizes a page
+
+Every `open`, `goto`, and `map` command returns a `RegionMap` instead of raw HTML:
+
+```sh title="Command"
+farsite-web open https://app.example/orders
+```
+
+```text title="Result"
+Orders Dashboard — https://app.example/orders [g1]
+  r1 nav (3 interactive)
+  r2 actions (2 interactive)
+  r3 table "Orders (500)" (500 interactive) — table(500 rows)
+```
+
+That four-line output follows three simple rules:
+
+- **Named page areas:** Navigation bars, forms, toolbars, dialogs, tables, and main areas get short IDs (`r1`, `r2`, `r3`).
+- **Collapsed large tables:** A 500-row table stays collapsed as `table(500 rows)`, using about 83 tokens instead of 32,000+ tokens. Expand or export rows only when needed with `zoom r3`, `extract r3`, or `collect r3`.
+- **Clean output on healthy pages:** When a page loads normally, no extra status noise is printed.
+
+### Zooming into one region
+
+To see the buttons and inputs inside one area — like a toolbar or form — run `zoom` with its region ID:
+
+```sh title="Command"
+farsite-web zoom r2
+```
+
+```text title="Result"
+r2 actions [g1]
+  @t1:d1:g1:e2 button "Save Changes"
+  @t1:d1:g1:e3 button "Export CSV"
+```
+
+If a popup or cookie banner covers a button, `zoom` prints `[occluded_by=@t1:d1:g1:e9]` right beside it. The agent sees the blocker before trying to click.
+
+### Automatic page-health flags
+
+Web apps often hit blockers like login redirects, soft 404 pages, bot checks, blank loading shells, or rate limits. `RegionMap` detects these automatically and adds a short tag only when a page is blocked:
+
+```sh title="Command"
+farsite-web open https://app.example/orders
+```
+
+```text title="Result"
+Sign in — https://app.example/login [g1] [health=login_wall handoff=human]
+  r1 form "Sign in" (3 interactive)
+```
+
+- **Built-in health flags:** Farsite flags `soft_404`, `login_wall`, `challenge_gate`, `empty_shell`, and `rate_limited`.
+- **Human handoff:** When `handoff=human` appears (like on a CAPTCHA or SSO login), run `farsite-web handoff --until-url "**/orders" --save-state auth.json` so a person can finish the step in a visible window.
+
+## Snapshot-qualified refs
+
+Every control returned by `find`, `zoom`, or a diff gets a four-part handle:
+
+<Diagram
+  name="ref-anatomy"
+  caption="Each ref encodes the tab, page load, snapshot number, and exact element ID."
+/>
+
+```text title="Ref format"
+@t1:d1:g1:e2
+ │  │  │  └─ element ID in this snapshot
+ │  │  └──── snapshot number (bumps when the page updates)
+ │  └─────── page reload counter (bumps on navigation)
+ └────────── tab ID
+```
+
+You can also pass the shorter form `@g1:e2` when acting on the currently active tab and page load.
+
+## `StaleRef` protection stops safely instead of guessing
+
+Modern web apps re-render all the time. If an agent grabs a ref for "Delete draft", the page shifts, and the agent clicks the old index, traditional tools can click the wrong button by mistake.
+
+Because every Farsite ref tracks its tab, page reload, and snapshot number, using an outdated ref **stops safely instead of guessing**:
+
+```sh title="Command"
+farsite-web act @g1:e2 click
+```
+
+```text title="Result"
+error [StaleRef]: ref @g1:e2 is stale (current generation is g2)
+```
+
+<Aside type="caution" title="Never reuse refs after a page change">
+Whenever a click, submit, or page reload moves the snapshot forward (`g1 -> g2`), grab the new ref from the diff or run `find` / `zoom` again before the next `act`.
+</Aside>
+
+Next, see how actions return only what changed in [Causal Action Diffs](/farsite/docs/web/concepts/causal-diffs/), or browse all finder flags in [Locating & Acting](/farsite/docs/web/guides/locating-and-acting/).

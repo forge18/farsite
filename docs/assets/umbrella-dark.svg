@@ -44,8 +44,8 @@
   <g transform="translate(28, 140)">
     <rect width="276" height="176" rx="14" fill="#111824" stroke="#1E2A3B" stroke-width="1.5"/>
     <path d="M14 1 H262" stroke="#06B6D4" stroke-width="2"/>
-    <rect x="18" y="18" width="58" height="22" rx="11" fill="#083344" stroke="#06B6D4"/>
-    <text x="47" y="33" text-anchor="middle" fill="#22D3EE" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600">v0.9.0</text>
+    <rect x="18" y="18" width="76" height="22" rx="11" fill="#083344" stroke="#06B6D4"/>
+    <text x="56" y="33" text-anchor="middle" fill="#22D3EE" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600">AVAILABLE</text>
     <text x="258" y="33" text-anchor="end" fill="#22D3EE" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600">READY</text>
 
     <text x="18" y="68" fill="#F1F5F9" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="16" font-weight="700">farsite-web</text>

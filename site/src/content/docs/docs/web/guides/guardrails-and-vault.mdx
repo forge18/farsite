@@ -1,0 +1,145 @@
+---
+title: Guardrails & Secret Vault
+description: Lock down allowed origins, block unsafe writes, mask prompt injections, and fill encrypted passwords and 2FA codes safely.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Diagram from '../../../../../components/Diagram.astro';
+
+Letting an AI agent browse staging or production brings two big risks. It might click a delete button by mistake, or leak passwords and 2FA codes into prompts, logs, and recordings.
+
+`farsite-web` solves both inside the local daemon. Session guardrails limit where the browser can go, while the encrypted vault types secrets straight into the page so secrets stay hidden from the AI.
+
+<Diagram
+  name="guardrails-vault"
+  caption="The agent only sends a secret label. The daemon checks the site origin, reads the encrypted vault, and fills the browser directly."
+/>
+
+## Lock down sessions with guardrails
+
+Pass guardrail flags on the first command of a session. The daemon enforces them on every later CLI call, `batch` file, and `stdio` stream—rules can only get stricter, never looser.
+
+```sh title="Command"
+farsite-web \
+  --session audit \
+  --allow-origin https://staging.acme.test \
+  --block-origin analytics.acme.test \
+  --read-only-http \
+  --mask-untrusted \
+  open https://staging.acme.test
+```
+
+```text title="Result"
+session=audit url=https://staging.acme.test/ guardrails=allow_origin,block_origin,read_only_http,mask_untrusted
+r1 nav (4 links)
+r2 main (10 controls)
+```
+
+What each guardrail does:
+
+- **`--allow-origin` / `--block-origin`:** Allow or block specific origins and wildcard hosts at the HTTP layer. Any disallowed navigation or fetch stops safely.
+- **`--read-only-http`:** Block `POST`, `PUT`, `PATCH`, and `DELETE` requests before they leave the browser.
+- **`--confirm-writes` / `--dry-run`:** Stop risky clicks (like "Delete" or "Purchase") and mutating commands, or preview them without changing anything.
+- **`--mask-untrusted`:** Mask untrusted user content and strip hidden prompt-injection text, including controls whose `aria-label` or `title` disagrees with visible text.
+
+Here is what happens when a guardrail stops an unsafe click:
+
+```sh title="Command"
+farsite-web --session audit --confirm-writes act @g2:e9 click
+```
+
+```text title="Result"
+error[BlockedByGuardrail]: CONFIRM_WRITES: blocked mutating click on button "Delete Account" (@g2:e9); re-run without --confirm-writes to commit
+```
+
+## Fill passwords and 2FA codes from the vault
+
+Do not pass raw passwords in shell commands or let an agent read `.env` files. Store passwords and RFC 6238 Base32 TOTP 2FA secrets in the encrypted local vault instead.
+
+Vault files reject symlinks and are saved with owner-only permissions (`0o600` on Unix, owner-only DACLs on Windows).
+
+<Steps>
+
+1. **Save a password and 2FA secret tied to one origin**
+
+   ```sh title="Command"
+   farsite-web vault set staging-pass "s3cr3t" --origin https://staging.acme.test
+   farsite-web vault set-totp staging-2fa JBSWY3DPEHPK3PXP --origin https://staging.acme.test
+   ```
+
+   ```text title="Result"
+   vault set staging-pass (origin=https://staging.acme.test)
+   vault set-totp staging-2fa (origin=https://staging.acme.test)
+   ```
+
+2. **Fill inputs directly without printing the secret**
+
+   ```sh title="Command"
+   # Fill one password or live 6-digit TOTP code
+   farsite-web vault fill staging-pass @g1:e4
+   farsite-web vault fill-totp staging-2fa @g1:e6
+
+   # Or use vault: names inside a multi-field form fill
+   farsite-web fill r2 email=alice@acme.test password=vault:staging-pass
+   ```
+
+   ```text title="Result"
+   ok vault fill staging-pass -> @g1:e4 [REDACTED]
+   ok vault fill-totp staging-2fa -> @g1:e6 [REDACTED]
+   ok fill r2: email=(set), password=vault:staging-pass [REDACTED]
+   ```
+
+</Steps>
+
+- **Origin-locked injection:** Because the secret is bound to `--origin https://staging.acme.test`, `vault fill` stops safely if the tab redirects to another site.
+- **Automatic scrubbing:** Vault values are stripped out of HAR files, traces, and daemon logs automatically.
+
+## Encrypt saved login state
+
+After signing in once (by hand or with `handoff`), save cookies, Web Storage, and IndexedDB to an encrypted file. Future runs load it automatically and skip the login screen.
+
+```sh title="Command"
+farsite-web storage-state save auth.json --encrypt
+farsite-web open https://staging.acme.test --storage-state auth.json
+```
+
+```text title="Result"
+saved encrypted storage state to auth.json
+session=default url=https://staging.acme.test/ (storage state loaded)
+```
+
+## Use corporate proxies, HTTP auth, and mTLS
+
+For corporate networks or staging servers behind mutual TLS, pass proxy settings and client certificates right on the command.
+
+```sh title="Command"
+farsite-web \
+  --proxy http://user:pass@proxy.corp:8080 \
+  --proxy-bypass localhost,127.0.0.1 \
+  --client-cert https://internal.corp=./client.pem \
+  --client-key ./client.key \
+  open https://internal.corp
+```
+
+```text title="Result"
+session=default proxy=http://proxy.corp:8080 url=https://internal.corp/
+```
+
+- **HTTP Basic auth:** Pass `--http-auth user:pass`; credentials are scrubbed from logs and HAR files automatically.
+- **Self-signed staging certs:** Add `--ignore-https-errors` when testing internal servers without public TLS certificates.
+
+## Common pitfalls
+
+- **Trying to drop `--read-only-http` mid-session:** Rules can only get stricter inside one session, so start a new `--session` when switching from read-only checks to write tests.
+- **Skipping `--origin` on `vault set`:** Always bind secrets with `--origin` so a surprise redirect cannot steal a password.
+- **Pointing vault or state files at symlinks:** `farsite-web` rejects symlinks for vaults, storage state, and profile locks to prevent path-redirect attacks.
+
+<Aside type="tip">
+Put shared defaults like `allow_origin` and `mask_untrusted = true` in `.farsite.toml` so every developer and agent gets the same safety baseline automatically.
+</Aside>
+
+## Related pages
+
+- [Architecture & Security](/farsite/docs/architecture-and-security/) — how the daemon enforces guardrails, redaction, and file permissions.
+- [Configuration](/farsite/docs/web/reference/configuration/) — set project defaults in `.farsite.toml` and `FARSITE_VAULT_PATH`.
+- [Troubleshooting](/farsite/docs/web/guides/troubleshooting/) — fix guardrail blocks and TLS certificate errors.

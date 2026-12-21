@@ -1,0 +1,163 @@
+---
+title: Dev SDK Guide
+description: Connect custom engines and Defold using 14 zero-dependency language bindings, Dear ImGui or RmlUi hooks, and localhost JSON-RPC.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+import Diagram from '../../../../../components/Diagram.astro';
+
+Built-in adapters already inspect [Godot 4](/farsite/docs/game/engines/godot/), [Unity](/farsite/docs/game/engines/unity/), and [Unreal Engine 5](/farsite/docs/game/engines/unreal/) without extra game code.
+
+For custom engines, small game loops, or [Defold](/farsite/docs/game/engines/defold/), use our **14 zero-dependency dev SDK bindings**. They share your world, UI, clock, performance, and audio over a tiny local socket.
+
+<Diagram
+  name="game-engines-map"
+  caption="Godot 4, Unity, and Unreal 5 use built-in dev ports, while Defold and custom engines connect through the Dev SDK on localhost port 9911."
+/>
+
+## How the dev protocol works
+
+Every binding speaks the same line-by-line JSON-RPC protocol on `sdk://127.0.0.1:<port>` (default port `9911`).
+
+- **Standard library only:** You add zero third-party packages, async runtimes, or graphics libraries.
+- **Dev-only by design:** Every binding compiles out of shipping builds or refuses to start in release mode.
+- **Graceful fallbacks:** Any callback you skip returns JSON-RPC `-32601` (`method not found`). When `farsite-game` sees `-32601`, it falls back to OS helpers—such as recording sound straight from the game process or grabbing window frames—or cleanly reports `Unsupported`.
+
+Start your dev build, then attach from the CLI:
+
+```sh title="Command"
+farsite-game --engine sdk attach sdk://127.0.0.1:9911
+```
+
+```text title="Result"
+attached session=default engine=sdk target=sdk://127.0.0.1:9911 title="Space Prototype"
+```
+
+## Installing an SDK with `farsite-game sdk install`
+
+Use `farsite-game sdk install` to inspect a project and preview setup steps. It never edits files without asking you first.
+
+```sh title="Command"
+# Auto-detect the project (for Defold, previews the game.project dependency edit)
+farsite-game sdk install ./my-game
+
+# Ask for manual setup instructions for a specific language
+farsite-game sdk install ./my-game --language rust
+
+# Preview a custom Defold archive URL before a release is published
+farsite-game sdk install ./my-defold-game --library-url http://127.0.0.1:8000/farsite-defold-test.zip
+```
+
+```text title="Result"
+detected: rust (manual setup)
+binding:  sdks/rust/farsite-game-sdk
+next:     add farsite-game-sdk behind #[cfg(debug_assertions)] and attach on sdk://127.0.0.1:9911
+```
+
+- **Defold projects:** `sdk install` previews the `game.project` dependency line and waits for `y` in an interactive terminal.
+- **CI and `--json` runs:** Non-interactive runs only print the preview and change zero files.
+- **After approving Defold:** Run **Project → Fetch Libraries** in Defold, then attach the listener script in dev scenes.
+- **Other languages:** Pass `--language <name>` to print the exact repo path for that binding.
+
+## 14 language bindings
+
+All 14 engine-agnostic bindings speak the same wire contract. They are listed below in strict alphabetical order.
+
+| Language | Binding in repo | CLI `--language` | Release gating & runtime notes |
+| :--- | :--- | :--- | :--- |
+| **C** | `sdks/c/farsite_game_sdk.h` | `c` | Single-header; no-ops unless `-DFARSITE_GAME_DEV`. |
+| **C#** | `sdks/csharp/FarsiteGameSdk.cs` | `csharp` | Single-file .NET 8+ (`TcpListener` + `System.Text.Json`). |
+| **C++** | `sdks/cpp/farsite_game_sdk.hpp` | `cpp` | C++17 RAII wrapper with `std::function` callbacks. |
+| **GDScript** | `sdks/gdscript/farsite_game_sdk.gd` | `gdscript` | Godot 4 loopback listener; `start()` rejects release builds. |
+| **Go** | `sdks/go/farsite_game_sdk.go` | `go` | Go 1.21+ stdlib (`net` + `encoding/json`). |
+| **Haxe** | `sdks/haxe/FarsiteGameSdk.hx` | `haxe` | Haxe 4 `sys.net.Socket`; gated with `#if (sys && debug)`. |
+| **Java** | `sdks/java/FarsiteGameSdk.java` | `java` | Single-file Java 17+, zero external JARs. |
+| **Lua / LuaJIT** | `sdks/lua/farsite_game_sdk.lua` · `farsite_game_luajit.lua` | `lua` / `luajit` | Lua 5.1–5.5 (LuaSocket) plus LuaJIT 2.1 FFI binding. |
+| **Odin** | `sdks/odin/farsite_game_sdk.odin` | `odin` | `core:net` + `core:encoding/json`; gated with `when ODIN_DEBUG`. |
+| **Python** | `sdks/python/farsite_game_sdk.py` | `python` | Pure stdlib (`socket` + `json`). |
+| **Ruby** | `sdks/ruby/farsite_game_sdk.rb` | `ruby` | Pure stdlib (`socket` + `json`). |
+| **Rust** | `sdks/rust/farsite-game-sdk` | `rust` | `std::net` crate; gate with `#[cfg(debug_assertions)]`. |
+| **TypeScript / JS** | `sdks/ts/farsite_game_sdk.ts` | `typescript` | Node, Bun, or Deno (`node:net`); aliases `ts`, `js`. |
+| **Zig** | `sdks/zig/farsite_game_sdk.zig` | `zig` | `std.net` + `std.json`; gated on `builtin.mode == .Debug`. |
+
+## Wiring up a custom game loop
+
+Adding an SDK binding to your loop takes three quick steps:
+
+<Steps>
+
+1. **Start the listener in debug builds only**
+
+   Create the SDK instance behind your language's debug flag and bind your optional callbacks.
+
+2. **Check the pause and step flags**
+
+   Respect `is_paused()`, `consume_step()`, and `time_scale` so `farsite-game clock` can pause and step frames cleanly.
+
+3. **Publish your world, UI, and FPS each tick**
+
+   Call `begin_frame`, register visible entities and UI buttons, and report frame timings.
+
+</Steps>
+
+```python title="game_loop.py"
+from farsite_game_sdk import FarsiteGameSdk
+
+sdk = FarsiteGameSdk(title="Space Prototype", scene="Hangar", port=9911) if __debug__ else None
+
+def on_invoke(target: str, method: str, args: list):
+    if method == "spawn_wave":
+        spawn_enemy_wave(int(args[0]))
+        return {"spawned": True}
+    return {"error": "unknown method"}
+
+if sdk:
+    sdk.on_invoke = on_invoke
+
+while running:
+    step_sim = True
+    if sdk and sdk.is_paused():
+        step_sim = sdk.consume_step()
+
+    if step_sim:
+        update_world(dt * (sdk.time_scale if sdk else 1.0))
+
+    if sdk:
+        sdk.begin_frame(scene=current_scene, tick=tick_count)
+        sdk.register_entity(10, "Player", "Actor", player.x, player.y, player.z, {"hp": player.hp})
+        sdk.register_ui(1, "button", "Launch", (40, 20, 140, 44))
+        sdk.set_perf(fps=current_fps, frame_time_ms=frame_ms)
+```
+
+On the wire, `farsite-game` sends short JSON-RPC lines such as `handshake`, `snapshot`, `get_props`, `set_prop`, `ui_action`, `clock_op`, and `invoke`:
+
+```json title="Command"
+{"id":1,"method":"handshake","params":{}}
+```
+
+```json title="Result"
+{"id":1,"result":{"title":"Space Prototype","pid":48210,"capabilities":{"scene":"sdk","ui":"sdk","clock":"sdk","deep_buffers":false,"invoke":true,"single_step":true}}}
+```
+
+- **Optional callbacks:** Add `on_set_prop`, `on_ui_action`, `on_send_input`, `on_raycast`, `on_capture_frame`, `on_audio_capture`, `on_set_debug_draw`, or `on_capture_buffers` when you need deeper control.
+- **Custom audio metrics:** Call `set_audio` to report `active_sources`, `rms_db`, `peak_db`, `silent`, `clipping`, `muted`, `latency_ms`, and `source`.
+
+## Optional UI middleware hooks
+
+Drop in a matching header to expose your UI tree with zero per-widget code:
+
+- **Dear ImGui:** Include `sdks/c/farsite_game_imgui.h` (`IMGUI_ENABLE_TEST_ENGINE` hooks).
+- **RmlUi:** Include `sdks/c/farsite_game_rmlui.h` (`Rml::Context` DOM traversal and `DispatchEvent`).
+
+## Keeping the SDK out of shipping builds
+
+Every binding keeps your production game clean and safe:
+
+- **Compile-time stripping:** Compiled bindings gate behind debug flags (`-DFARSITE_GAME_DEV`, `#[cfg(debug_assertions)]`, `builtin.mode == .Debug`, `when ODIN_DEBUG`, `#if (sys && debug)`), turning into empty stubs in release builds.
+- **Runtime release rejection:** Scripted bindings (GDScript, Defold) refuse to run `start()` in release exports.
+- **Loopback-only binding:** Dev listeners bind only to `127.0.0.1`, never to your local network.
+
+## Next steps
+
+- **Drive your loop frame by frame:** See [Input & Simulation Clock](/farsite/docs/game/guides/input-and-clock/).
+- **Fix missing targets or callbacks:** Check [Troubleshooting](/farsite/docs/game/guides/troubleshooting/).

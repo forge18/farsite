@@ -1,0 +1,158 @@
+---
+import VersionSelect from './VersionSelect.astro';
+import { PRODUCTS, detectProduct, productHref } from '../data/docsNav';
+import {
+  detectVersion,
+  getProductVersions,
+  stripVersionFromPath,
+  versionedHref,
+} from '../data/docsVersions';
+
+const currentPath = stripVersionFromPath(Astro.url.pathname);
+const activeProduct = detectProduct(Astro.url.pathname);
+const activeVersion = detectVersion(Astro.url.pathname);
+const hasVersions = getProductVersions(activeProduct.key).length > 0;
+const base = import.meta.env.BASE_URL.endsWith('/')
+  ? import.meta.env.BASE_URL
+  : `${import.meta.env.BASE_URL}/`;
+---
+<nav class="fs-sidebar" aria-label={`${activeProduct.label} navigation`} data-product={activeProduct.key}>
+  <!-- Mobile-only version & product switcher inside drawer -->
+  <div class="fs-mobile-products">
+    {hasVersions && (
+      <div class="fs-mobile-version-row">
+        <span class="fs-mobile-version-label">Version</span>
+        <VersionSelect idSuffix="mobile" />
+      </div>
+    )}
+    <div class="fs-mobile-pills">
+      {PRODUCTS.map((p) => (
+        <a
+          href={productHref(p, undefined, base)}
+          class:list={['fs-mob-pill', `prod-${p.key}`, { active: p.key === activeProduct.key }]}
+        >
+          {p.label}
+        </a>
+      ))}
+    </div>
+  </div>
+
+  {activeProduct.groups.map((group) => (
+    <div class="fs-sb-group">
+      <div class="fs-sb-heading">{group.label}</div>
+      <ul class="fs-sb-list">
+        {group.items.map((item) => {
+          const isCurrent = currentPath === item.slug;
+          const href = versionedHref(item.slug, activeVersion, base);
+          return (
+            <li>
+              <a
+                href={href}
+                class:list={['fs-sb-link', { current: isCurrent }]}
+                aria-current={isCurrent ? 'page' : undefined}
+              >
+                {item.label}
+              </a>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  ))}
+</nav>
+
+<style>
+  .fs-sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 1.5rem;
+    padding: 0.25rem 0 2rem;
+  }
+  .fs-mobile-products {
+    display: none;
+    flex-direction: column;
+    gap: 10px;
+    padding-bottom: 1rem;
+    border-bottom: 1px solid #1b2536;
+  }
+  .fs-mobile-version-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .fs-mobile-version-label {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: #8b9bb0;
+  }
+  .fs-mobile-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  @media (max-width: 800px) {
+    .fs-mobile-products {
+      display: flex;
+    }
+  }
+  .fs-mob-pill {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: #94a3b8;
+    background: #111824;
+    border: 1px solid #1e2a3b;
+    border-radius: 7px;
+    padding: 5px 10px;
+    text-decoration: none;
+  }
+  .fs-mob-pill.active {
+    color: #f1f5f9;
+    border-color: var(--fs-prod-accent, #22d3ee);
+    background: var(--fs-prod-tint, rgba(6, 182, 212, 0.1));
+  }
+  .fs-sb-heading {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #8b9bb0;
+    margin-bottom: 0.5rem;
+    padding-left: 0.75rem;
+  }
+  .fs-sb-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-left: 1px solid #1b2536;
+    margin-left: 0.75rem;
+  }
+  .fs-sb-list li {
+    margin: 0;
+  }
+  .fs-sb-link {
+    display: block;
+    padding: 0.42rem 0.75rem 0.42rem 0.9rem;
+    margin-left: -1px;
+    border-left: 2px solid transparent;
+    font-size: 13.5px;
+    line-height: 1.45;
+    color: #94a3b8;
+    text-decoration: none;
+    border-radius: 0 6px 6px 0;
+    transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+  }
+  .fs-sb-link:hover {
+    color: #f1f5f9;
+    border-left-color: #475569;
+  }
+  .fs-sb-link.current {
+    color: #f8fafc;
+    font-weight: 600;
+    border-left-color: var(--fs-prod-accent, #22d3ee);
+    background: var(--fs-prod-tint, rgba(6, 182, 212, 0.08));
+  }
+</style>

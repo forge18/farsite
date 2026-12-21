@@ -1,0 +1,103 @@
+---
+import { findGroupLabel } from '../data/docsNav';
+import {
+  detectProductKey,
+  detectVersion,
+  getCurrentVersion,
+  switchVersionHref,
+} from '../data/docsVersions';
+
+const { entry } = Astro.locals.starlightRoute;
+const { product, group } = findGroupLabel(Astro.url.pathname);
+const productKey = detectProductKey(Astro.url.pathname);
+const activeVersion = detectVersion(Astro.url.pathname);
+const latestVersion = getCurrentVersion(productKey);
+const base = import.meta.env.BASE_URL.endsWith('/')
+  ? import.meta.env.BASE_URL
+  : `${import.meta.env.BASE_URL}/`;
+const latestHref = latestVersion
+  ? switchVersionHref(Astro.url.pathname, latestVersion, base)
+  : `${base}docs/`;
+const showCrumbs = group.toLowerCase() !== product.label.toLowerCase();
+---
+<div class="fs-page-head">
+  {activeVersion && latestVersion && !activeVersion.current && (
+    <div class="fs-version-banner" role="note">
+      <span>
+        You are viewing archived documentation for <strong>{activeVersion.label}</strong>.
+      </span>
+      <a href={latestHref}>Switch to {latestVersion.label} (latest) →</a>
+    </div>
+  )}
+  <div class="fs-eyebrow" aria-label="Section">
+    <span>{product.label}</span>
+    {showCrumbs && (
+      <>
+        <span class="fs-sep" aria-hidden="true">/</span>
+        <span>{group}</span>
+      </>
+    )}
+  </div>
+  <h1 id="_top">{entry.data.title}</h1>
+  {entry.data.description && <p class="fs-lead">{entry.data.description}</p>}
+</div>
+
+<style>
+  .fs-page-head {
+    margin-bottom: 0.25rem;
+  }
+  .fs-version-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 1rem;
+    margin-bottom: 1rem;
+    padding: 0.65rem 0.9rem;
+    border-radius: 8px;
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    background: rgba(245, 158, 11, 0.08);
+    font-size: 0.875rem;
+    color: #fde68a;
+  }
+  .fs-version-banner a {
+    color: #fcd34d;
+    font-weight: 600;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .fs-version-banner a:hover {
+    text-decoration: underline;
+  }
+  .fs-eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--fs-prod-accent, #22d3ee);
+    margin-bottom: 0.55rem;
+  }
+  .fs-sep {
+    color: #475569;
+  }
+  h1 {
+    margin: 0;
+    font-family: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
+    font-size: clamp(1.85rem, 3vw, 2.35rem);
+    line-height: 1.12;
+    letter-spacing: -0.025em;
+    font-weight: 700;
+    color: #f8fafc;
+  }
+  .fs-lead {
+    margin: 0.75rem 0 0;
+    font-size: 1.02rem;
+    line-height: 1.55;
+    color: #94a3b8;
+    max-width: 62ch;
+  }
+</style>

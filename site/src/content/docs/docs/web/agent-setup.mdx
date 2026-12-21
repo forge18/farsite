@@ -1,0 +1,146 @@
+---
+title: Agent Setup
+description: Wire farsite-web into Claude Code, Codex, OpenCode, Cursor, or custom agent loops.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`farsite-web` works through any coding agent's shell tool. Because it is a standalone Rust CLI instead of an MCP server, it adds zero tool schemas to context when idle.
+
+It needs no Node.js runtime and works the same way in Claude Code, Codex, OpenCode, Cursor, and custom scripts.
+
+Use this guide to install the built-in agent skill, filter JSON fields, cap output bytes, run fast `stdio` loops, and isolate parallel workers.
+
+## Install the bundled agent skill
+
+`farsite-web` includes a built-in `SKILL.md` that teaches agents the short `open → find → act --expect` workflow and ref rules. Install it with one command:
+
+```sh title="Command"
+farsite-web skill install --target claude   # claude | codex | agents | all
+```
+
+```text title="Result"
+installed skill farsite-web -> ~/.claude/skills/farsite-web/SKILL.md
+```
+
+For custom prompts or your own agent loop, print the raw skill markdown and paste it into your system instructions:
+
+```sh title="Command"
+farsite-web skill print
+```
+
+```text title="Result"
+---
+name: farsite-web
+description: Token-efficient browser automation CLI...
+---
+```
+
+## JSON output, field filtering, and byte limits
+
+Default text output (`RegionMap`, `ZoomView`, and `SemanticDiff`) is already very short. When a script needs JSON without extra keys, pair `--json` with `--fields`:
+
+```sh title="Command"
+farsite-web --json --fields hits,generation find "Checkout" --role button
+```
+
+```json title="Result"
+{
+  "status": "json",
+  "value": {
+    "generation": 1,
+    "hits": [
+      { "ref": "@t1:d1:g1:e8", "role": "button", "name": "Checkout" }
+    ]
+  }
+}
+```
+
+When visiting unknown pages, cap stdout safely with `--max-bytes`. If output is cut off, read the next chunk with `--cursor`:
+
+```sh title="Command"
+farsite-web --max-bytes 4096 map
+```
+
+```text title="Result"
+...
+[truncated: bytes 0..4096/7120; pass --cursor 4096 to continue]
+```
+
+```sh title="Command"
+farsite-web --max-bytes 4096 --cursor 4096 map
+```
+
+```text title="Result"
+  r8 footer "Company Links" (6 interactive)
+```
+
+With `--json`, `--max-bytes` returns a JSON wrapper with `truncated`, `total_bytes`, `cursor`, `next_cursor`, and `chunk`. It always splits cleanly on UTF-8 character boundaries.
+
+## Persistent `stdio` loop
+
+Running a fresh CLI command takes about `9.6 ms` for a warm perceive. For high-speed loops that want `3.3 ms` warm perceive, start a persistent NDJSON stream over one connection:
+
+```sh title="Command"
+farsite-web --session agent-1 --allow-origin https://staging.example.com stdio
+```
+
+Send one CLI command or JSON `IpcCommand` per line on stdin. Read one compact JSON line per reply on stdout:
+
+```text title="Command (stdin)"
+open https://staging.example.com/orders
+find "Save Changes" --role button --exact --strict
+{"type":"eval","expression":"document.title"}
+```
+
+```json title="Result"
+{"exit_code":0,"ok":true,"output":"Orders Dashboard — https://staging.example.com/orders [g1]\n  r1 nav (3 interactive)\n  r2 main \"Orders\" (1 interactive)\n"}
+{"exit_code":0,"ok":true,"output":"{\n  \"generation\": 1,\n  \"hits\": [{\"name\": \"Save Changes\", \"ref\": \"@t1:d1:g1:e2\", \"role\": \"button\"}],\n  \"query\": \"Save Changes\"\n}\n"}
+{"status":"json","value":"Orders Dashboard"}
+```
+
+- **Locked safety rules:** Flags set when `stdio` starts — such as `--allow-origin`, `--read-only-http`, `--confirm-writes`, and `--dry-run` — stay locked for the whole stream.
+- **Resilient error handling:** A bad input line returns a structured JSON error without crashing the loop.
+- **File-based scripts:** For multi-step script files with `$last_ref` variables, see [Batch, Stdio & Recipes](/farsite/docs/web/guides/batch-stdio-and-recipes/).
+
+## Parallel sessions and ownership tags
+
+Always pass `--session <name>` when multiple agents share one machine. That keeps their cookies, tabs, clipboards, and storage separate.
+
+Add `--owner <tag>` to group sessions by pull request, CI job, or worker:
+
+```sh title="Command"
+farsite-web --session worker-a --owner pr-42 open https://staging.example.com
+farsite-web --session worker-b --owner pr-43 open https://staging.example.com
+
+farsite-web session list --owner pr-42
+```
+
+```json title="Result"
+{
+  "count": 1,
+  "sessions": [
+    { "name": "worker-a", "owner": "pr-42", "engine": "chrome", "tabs": 1 }
+  ]
+}
+```
+
+Close each worker's session when it finishes:
+
+```sh title="Command"
+farsite-web session close worker-a
+```
+
+```json title="Result"
+{
+  "session": "worker-a",
+  "closed": true,
+  "active_sessions": 1
+}
+```
+
+<Aside type="note" title="Project defaults and machine-readable docs">
+Add a `.farsite.toml` (or `farsite.toml`) at your repo root to share default origins, engines, and timeouts — see [Configuration](/farsite/docs/web/reference/configuration/). Agents can also fetch plain-text docs at `/farsite/llms.txt` or the full bundle at `/farsite/llms-full.txt`.
+</Aside>
+
+Next, read [Guardrails & Secret Vault](/farsite/docs/web/guides/guardrails-and-vault/) to let agents log in safely without putting raw passwords in prompts.

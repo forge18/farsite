@@ -1,0 +1,137 @@
+---
+title: Batch, Stdio & Recipes
+description: Run multi-step batches in one call, stream commands over stdio, hand off to a human, and replay saved recipes.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+Running one shell command per click works well while exploring a page. Multi-step flows get slow when you spawn dozens of processes, hit 2FA prompts, or repeat the same login every run.
+
+`farsite-web` gives you four faster tools: one-shot `batch` files, persistent `stdio` streams, human `handoff`, and replayable `export` / `replay` recipes.
+
+## Run multi-step `batch` files
+
+`batch` runs a whole list of commands (or JSONL steps) in a single daemon call. Pass data from one step to the next using `$last_ref`, `$last_url`, `$last_text`, or custom names saved with `--save-as <name>`.
+
+```text title="steps.txt"
+open https://app.example/login
+fill r1 email=alice@acme.test password=vault:demo
+find "Sign in" --role button --exact --strict
+act $last_ref click --expect "url~/dashboard"
+```
+
+Run the whole file in one round-trip:
+
+```sh title="Command"
+farsite-web --session login-flow batch --file steps.txt
+```
+
+```text title="Result"
+batch ok: 4/4 steps completed (482 ms)
+[1] open https://app.example/login -> r1 form
+[2] fill r1 -> 2 fields updated
+[3] find "Sign in" -> @t1:d1:g2:e4
+[4] act @t1:d1:g2:e4 click -> url=https://app.example/dashboard (expect 1/1 passed)
+```
+
+Batches stop safely on the first error or missing `$last_ref` so later steps never click the wrong button. Only add `--continue-on-error` for independent read-only checks.
+
+## Stream commands over `stdio`
+
+When an agent sends dozens of steps in a tight loop, `stdio` keeps one connection open and reads commands line by line from stdin. Warm checks take ~3.3 ms with zero new process spawns.
+
+```sh title="Command"
+farsite-web --session loop-1 --allow-origin https://staging.example.com stdio
+```
+
+```text title="Result"
+stdio ready session=loop-1 (reading CLI or JSON lines from stdin)
+```
+
+- **Line-by-line I/O:** Send one CLI or JSON command per line to stdin, and read one response line back from stdout.
+- **Sticky guardrails:** Rules passed on the `stdio` command—like `--allow-origin` or `--read-only-http`—stay enforced for every line in the stream.
+
+## Hand off CAPTCHAs and 2FA to a human
+
+Automated runs will hit CAPTCHAs, security keys, or SSO MFA screens that should not be bypassed. When `open` or `query --include map,health` reports a `login_wall` or `challenge_gate`, pass the live tab to a human.
+
+```sh title="Command"
+farsite-web handoff --until-url "**/home" --save-state auth.json
+```
+
+```text title="Result"
+opened headed window for human handoff (waiting for **/home)
+matched url=https://app.example/home · saved state to auth.json · returned to headless
+```
+
+`farsite-web` opens a visible window with your current cookies, waits until the URL matches `**/home`, saves the login state to `auth.json`, and returns to headless mode. Pass `--keep-headed` if you want the window to stay visible.
+
+## Checkpoints, forks, and replayable recipes
+
+Save a checkpoint before submitting a risky form or testing two paths of a wizard. You can fork a branch or rewind DOM, cookies, and storage without starting over.
+
+```sh title="Command"
+farsite-web checkpoint before-submit
+farsite-web fork branch-a
+farsite-web rewind before-submit
+```
+
+```text title="Result"
+saved checkpoint=before-submit
+forked session=branch-a from checkpoint=before-submit
+rewound to checkpoint=before-submit
+```
+
+Once a flow works, export it as a clean recipe (`json`, `shell`, or `playwright`). Exported recipes strip typed secrets and replace them with `{{key}}` placeholders filled at runtime through `env`.
+
+<Steps>
+
+1. **Export the verified flow**
+
+   ```sh title="Command"
+   farsite-web export --recipe flow.json --format json
+   ```
+
+   ```text title="Result"
+   exported recipe flow.json (4 steps, 1 parameter: input_value)
+   ```
+
+2. **Supply runtime parameters with `env`**
+
+   ```sh title="Command"
+   farsite-web env set input_value "alice"
+   ```
+
+   ```text title="Result"
+   env set input_value=(set)
+   ```
+
+3. **Replay the flow at native speed**
+
+   ```sh title="Command"
+   farsite-web replay flow.json
+   ```
+
+   ```text title="Result"
+   replay ok: flow.json (4/4 steps, origin=https://app.example, 390 ms)
+   ```
+
+</Steps>
+
+`replay` checks the recorded origin, matches live targets cleanly, and obeys active session guardrails. If a `{{key}}` parameter is missing, `replay` stops before touching the browser.
+
+## Common pitfalls
+
+- **Ambiguous `find` before `$last_ref`:** Always add `--strict` (and `--exact` when you can) on `find` steps so `$last_ref` points to one exact control.
+- **Expecting `env` values inside recipe files:** `env` values are never written into exported recipes so secrets stay off disk.
+- **Trying to loosen guardrails inside `stdio`:** Session rules can only get stricter, so start a fresh `--session` if a task needs wider origins.
+
+<Aside type="tip">
+Pair `handoff --save-state auth.json` with `storage-state save auth.json --encrypt` to reuse human logins safely across future automated runs.
+</Aside>
+
+## Related pages
+
+- [Sessions & Daemon](/farsite/docs/web/concepts/sessions-and-daemon/) — see how the warm daemon keeps `batch` and `stdio` fast.
+- [Guardrails & Secret Vault](/farsite/docs/web/guides/guardrails-and-vault/) — pair `vault:` secrets with batches and recipes.
+- [CLI Commands](/farsite/docs/web/reference/cli-commands/) — full flag reference for `batch`, `handoff`, and `replay`.

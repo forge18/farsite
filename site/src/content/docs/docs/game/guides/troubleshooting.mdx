@@ -1,0 +1,168 @@
+---
+title: Troubleshooting
+description: Diagnose and fix common farsite-game permission, attach, engine protocol, audio, and daemon issues.
+---
+
+Start every check with `doctor`. One command tests your OS permissions, installed engines, and project dev-protocol config.
+
+```sh title="Command"
+farsite-game doctor --project ./my-game
+```
+
+```text title="Result"
+Host: macos 15.3 (session=aqua, terminal=Ghostty)
+
+OS Permissions:
+  [OK]       macOS Accessibility (TCC) — AXIsProcessTrusted() == true for Ghostty
+  [ACTION]   macOS Screen & System Audio Recording (TCC) — CGPreflightScreenCaptureAccess() == false for Ghostty
+  [OPTIONAL] Virtual Gamepad (macOS IOHIDUserDevice / broker) — not required for Unity, Unreal, or SDK games
+
+Detected Game Engines:
+  [OK]       godot   /Applications/Godot.app/Contents/MacOS/Godot
+
+Project Check (godot — ./my-game/project.godot):
+  [OK]       Dev protocol config looks ready.
+```
+
+## OS permissions on macOS, Windows, and Linux
+
+Engine-native inspection (Godot, Unity SDB, Unreal Remote Control, and Dev SDKs) works without OS permissions.
+
+OS permissions unlock fallback keyboard/mouse/gamepad input, window capture, accessibility trees, and recording sound straight from the game process. Run `setup` to fix missing items:
+
+```sh title="Command"
+# Opens OS Settings panes on macOS; prints guided steps on Linux and Windows
+farsite-game setup --project ./my-game --open
+
+# Non-interactive check for CI logs
+farsite-game setup --project ./my-game --non-interactive
+```
+
+```text title="Result"
+[OK] macOS Accessibility (TCC)
+[OK] macOS Screen & System Audio Recording (TCC)
+[OK] Project Check (godot — ./my-game/project.godot)
+```
+
+- **macOS:** Turn on **Accessibility** and **Screen & System Audio Recording** for your terminal app (Terminal, iTerm2, Ghostty, VS Code) under **System Settings → Privacy & Security**. Quit and reopen the terminal so TCC applies the change.
+- **Linux input and virtual gamepads:** Grant write access to `/dev/uinput`, then log out and back in:
+
+```sh title="Command"
+sudo usermod -aG input "$USER"
+echo 'KERNEL=="uinput", GROUP="input", MODE="0660"' | sudo tee /etc/udev/rules.d/99-farsite-uinput.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+```text title="Result"
+KERNEL=="uinput", GROUP="input", MODE="0660"
+```
+
+- **Linux desktop fallbacks:** Turn on AT-SPI2 for accessibility fallback (`gsettings set org.gnome.desktop.interface toolkit-accessibility true`). On Wayland, approve the `xdg-desktop-portal` ScreenCast prompt when grabbing frames.
+- **Windows:** UI Automation and window capture need no Settings toggle. If the game runs as Administrator, run your terminal as Administrator too so **UIPI** allows `SendInput` and UIA.
+- **Windows virtual gamepads:** Outside Unreal, Unity, and SDK paths, run elevated (built-in WinRT `InputInjector`) or install ViGEmBus (`winget install Nefarius.ViGEmBus`).
+
+## Target missing from `farsite-game targets`
+
+`farsite-game targets` only shows running **dev, debug, or PIE** builds with an active dev protocol. If the list is empty, run `farsite-game doctor --project ./my-game` and check your engine:
+
+- **Godot 4:** Confirm `project.godot` uses `config_version=5`, `.godot/` exists (`godot --headless --path <project> --import`), and C# projects are built (`dotnet build`). See [Godot 4](/farsite/docs/game/engines/godot/).
+- **Unity:** Build or run with **Development Build** and **Script Debugging** turned on for stock Mono SDB. See [Unity](/farsite/docs/game/engines/unity/).
+- **Unreal Engine 5.6+:** Enable `RemoteControl` in `.uproject` and set `bAutoStartWebServer=True`, `bAllowAnyRemoteFunctionCall=True`, `bRestrictServerAccess=True`, and `bAllowConsoleCommandRemoteExecution=True` (with localhost `AllowlistedClients`) in `Config/DefaultRemoteControl.ini`. See [Unreal Engine 5](/farsite/docs/game/engines/unreal/).
+- **Custom SDK / Defold:** Launch a **debug** build (release builds disable the listener) and run `farsite-game --engine sdk attach sdk://127.0.0.1:9911`. See [Dev SDK Guide](/farsite/docs/game/guides/sdk/).
+- **Missing editor binary:** Set `GODOT_BIN`, `UNITY_BIN`, or `UE_EDITOR_BIN` if `launch` cannot find your editor.
+
+## Stale `@s:t:e` refs (`StaleRef`)
+
+Refs include both the scene and tick (`@s<scene>:t<tick>:e<id>`). Commands fail closed after `scene load`, `clock step`, or input so you never edit the wrong entity.
+
+```text title="Result"
+error [StaleRef]: stale entity ref @s1:t10:e10; refresh map/find for current tick
+```
+
+Grab the fresh ref from the previous diff, refresh it with `map` or `find`, or use `$last_ref` in `farsite-game batch`:
+
+```sh title="Command"
+farsite-game map
+farsite-game find "Player" --world --strict
+```
+
+```json title="Result"
+{
+  "query": "Player",
+  "tick": 14,
+  "count": 1,
+  "hits": [
+    {
+      "ref": "@s1:t14:e10",
+      "domain": "world",
+      "kind": "Player",
+      "label": "Player"
+    }
+  ]
+}
+```
+
+## Input not reaching the game window
+
+Check these four items if `farsite-game input` reports `(no effect)` or `audit wiring` flags `zero_displacement_under_input`:
+
+- **Window focus:** Keep the game window visible and uncovered when sending OS input.
+- **OS permissions or UIPI:** Re-run `farsite-game doctor` to check macOS Accessibility, Linux `/dev/uinput`, or matching Windows elevation.
+- **Headless or custom SDK:** Register `send_input` in your SDK binding when running without an OS window.
+- **Gamepad visibility:** Run `farsite-game input gamepad-read` while the game is focused to confirm the OS sees the controller.
+
+## Audio capture is silent or missing permissions
+
+Check these items if `farsite-game audio` or `audio capture` reports `"silent": true` while sound is playing:
+
+- **macOS 14.2+:** CoreAudio taps require **Screen & System Audio Recording** (`CGPreflightScreenCaptureAccess() == true`). When denied, macOS silently sends zeros instead of an error—run `farsite-game setup --open` and restart your terminal.
+- **Linux:** Install PipeWire (`pw-record` via `pipewire-audio-client-libraries`) or PulseAudio (`pactl` and `parec` via `pulseaudio-utils`) on `PATH`.
+- **Custom SDKs:** Publish `audio` metrics in snapshots (or register `audio_capture`). Also return your process `pid` in `handshake` so `farsite-game` can record sound straight from the game process as a fallback.
+
+## Render buffers or debug draw return `Unsupported`
+
+```text title="Result"
+error [Unsupported]: deep buffers unsupported
+```
+
+Inspect your adapter capabilities to see what the engine supports:
+
+```sh title="Command"
+farsite-game buffers list
+farsite-game diag
+```
+
+```json title="Result"
+{
+  "deep_buffers": false,
+  "available": ["color"]
+}
+```
+
+- **When `deep_buffers` is `false`:** Use `shot`, `probe`, `diff-shot`, or `filmstrip` instead (see [Render Buffers & Traces](/farsite/docs/game/guides/buffers-and-traces/)).
+- **Custom SDK targets:** Register `capture_buffers` and `set_debug_draw`. Unregistered optional callbacks return JSON-RPC `-32601` by design.
+
+## Daemon socket and session issues
+
+The CLI auto-starts a local daemon over a Unix socket (macOS/Linux) or owner-only localhost TCP file (Windows). Check or reset it with:
+
+```sh title="Command"
+farsite-game daemon status
+farsite-game session list
+farsite-game session close playtest
+farsite-game daemon stop
+```
+
+```text title="Result"
+daemon: running (pid=51042)
+sessions: playtest (godot, active)
+```
+
+- **Isolated workers:** Pass `--socket /path/to/daemon.sock` or set `FARSITE_GAME_SOCKET`.
+- **Idle reaping (`Detached`):** Sessions auto-detach when the game PID exits or after `FARSITE_GAME_SESSION_IDLE_SECS` seconds idle (default `1800`). Run `attach` or `launch` again.
+- **Version mismatch or stale socket:** The CLI auto-restarts its daemon on version mismatch. If a manually started daemon gets stuck, run `farsite-game daemon stop` and delete any leftover socket file.
+
+## Next steps
+
+- **Full host setup guide:** See [Installation & Host Setup](/farsite/docs/game/installation/).
+- **Every command and flag:** See [CLI Commands](/farsite/docs/game/reference/cli-commands/).

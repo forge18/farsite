@@ -1,0 +1,36 @@
+---
+draft: true
+title: Godot 4
+description: Launch, attach, inspect scenes, and optionally use the debug-only GDScript SDK with Godot 4.0+.
+---
+
+## Native debugger adapter
+
+`farsite-game` connects to Godot 4.0+ dev builds using Godot's built-in debugger protocol:
+
+```sh
+farsite-game doctor --project ./my-godot-game
+farsite-game launch ./my-godot-game --engine godot
+# Or attach to an already-running debug session
+farsite-game --engine godot attach tcp://127.0.0.1:9001
+```
+
+Load scenes and inspect nodes directly:
+
+```sh
+farsite-game scene load res://Main.tscn
+farsite-game map
+farsite-game find "Player" --world
+farsite-game inspect @s1:t10:e10
+farsite-game set @s1:t10:e10 hp=100
+```
+
+## Optional GDScript Dev SDK
+
+For custom telemetry, game-defined RPC calls, raycasts, or frame capture over the shared SDK wire protocol:
+
+```sh
+farsite-game sdk install /path/to/project --language gdscript
+```
+
+The GDScript binding (`sdks/gdscript/farsite_game_sdk.gd`) listens on `127.0.0.1:9911` in debug builds only (`start()` rejects release builds). Call `poll()` inside `_process()` even while simulation is paused, and call `close()` on teardown.

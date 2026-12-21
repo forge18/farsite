@@ -1,0 +1,443 @@
+---
+title: CLI Commands
+description: Complete farsite-web command, subcommand, global option, and exit-code reference.
+---
+
+`farsite-web` drives headless and headed browsers (Chrome, Firefox, and WebKit) through a local multi-session daemon with semantic region maps, snapshot-qualified refs (`@g<gen>:e<id>`), and causal action diffs. Run `farsite-web <command> --help` (or `farsite-web <command> <subcommand> --help`) to inspect any command inline.
+
+See [Configuration](/farsite/docs/web/reference/configuration/) for `.farsite.toml` defaults and environment variables.
+
+## Usage
+
+```text
+farsite-web [GLOBAL OPTIONS] <COMMAND> [ARGS]
+```
+
+## Exit codes
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Command, assertion, or batch pipeline succeeded. |
+| `1` | Runtime or action failure, failed `--expect` postcondition, failed `assert` predicate, failed `batch` or `replay`, or transport/I/O error on non-`assert` commands. |
+| `2` | Invalid CLI arguments, invalid or unreadable `.farsite.toml` / `FARSITE_CONFIG`, or transport/runtime error during `assert`. |
+
+## Global options
+
+Global options apply to any command and may appear before or after `<COMMAND>`. Values set in `.farsite.toml` act as defaults and are overridden by explicit CLI flags (see [Configuration](/farsite/docs/web/reference/configuration/)).
+
+| Flag | Values / Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--session <name>` | `string` | `default` | Isolated session namespace with separate cookies, Web Storage, clipboard, and tabs. |
+| `--owner <tag>` | `string` | none | Optional owner tag for multi-agent session attribution and `session list --owner` filtering. |
+| `--socket <path>` | `path` | OS cache socket | Custom local daemon socket path (overrides `FARSITE_SOCKET`). |
+| `--engine <engine>` | `chrome \| firefox \| webkit` | `chrome` | Browser execution engine (`cdp` forces `chrome`; `bidi` forces `firefox`). |
+| `--profile <profile>` | `chrome \| firefox \| webkit` | engine default | Browser emulation profile applied to headers and UA defaults. |
+| `--device <preset>` | `string` | none | Built-in device descriptor (`iphone-15`, `iphone-15-pro`, `iphone-16`, `pixel-8`, `pixel-9`, `ipad-air`, `ipad-pro`, `galaxy-tab`, `desktop-chrome`, `desktop-safari`, `desktop-firefox`). |
+| `--landscape` | flag | `false` | Orient mobile/tablet viewport in landscape mode (swaps width/height and `screen.orientation`). |
+| `--connect <url>` | `ws://... \| http://...` | none | Attach to an existing running Chromium CDP browser instead of launching a managed instance. |
+| `--profile-dir <path>` | `path` | ephemeral | Persistent on-disk browser profile directory (OS-normalized and lockfile-guarded). |
+| `--storage-state <path>` | `path` | none | Preload cookies and Web Storage from a saved (or vault-encrypted) storage-state JSON file on `open`. |
+| `--grant <permission>` | `string` (repeatable) | none | Grant browser permissions on `open` or `emulate` (for example, `geolocation`, `microphone`, `clipboard-read`). |
+| `--extension <dir>` | `path` (repeatable) | none | Load an unpacked Chrome MV3 extension directory (opt-in on `--engine chrome`). |
+| `--fake-audio <wav>` | `path` | none | Feed a 16-bit PCM WAV file into Chrome's fake microphone (`getUserMedia` / voice input). |
+| `--fake-video <file>` | `path` | none | Feed a Y4M/MJPEG video file into Chrome's fake camera (`getUserMedia` video) or enable fake streams on Firefox. |
+| `--json` | flag | `false` | Emit machine-readable JSON instead of compact text. Automatically enabled by `--shot`, `--filmstrip`, and `--fields`. |
+| `--fields <a,b,c>` | comma-delimited list | all fields | Project only the named fields in JSON output (for example, `--fields ref,name,score`). |
+| `--max-bytes <n>` | `usize` | unlimited | Cap response output size in bytes; truncates deterministically with a continuation cursor. |
+| `--cursor <offset>` | `usize` | `0` | Continuation byte offset returned by a previous `--max-bytes` truncated response. |
+| `--frame <index>` | `u64` | active frame | Scope `eval`, `wait`, `find`, or `extract` to a stitched child frame index from `farsite-web frames`. |
+| `--expect <expr>` | `string` (repeatable) | none | Inline postcondition evaluated immediately after an action: `url~<sub>`, `url=<exact\|glob>`, `text~<sub>`, `!text~<sub>`, `title~<sub>`, `selector=<css>`, `net-ok:<sub>`, or `no-net-error`. |
+| `--timeout <ms>` | `u64` | none (`0` disables) | Request deadline in milliseconds. Also supplies the default wait timeout for `wait` (`5000`), `ws wait` (`5000`), `download wait` (`10000`), `handoff` (`300000`), and `assert`. |
+| `--dry-run` | flag | `false` | Preview mutating commands without executing side effects. |
+| `--confirm-writes` | flag | `false` | Gate destructive clicks and `POST`/`PUT`/`PATCH`/`DELETE` requests. |
+| `--clear-overlays` | flag | `false` | Automatically dismiss cookie banners and blocking modal overlays. |
+| `--mask-untrusted[=bool]` | `true \| false` | `false` | Mask untrusted/UGC text and strip hidden prompt-injection elements (use `--mask-untrusted` or `--mask-untrusted=false`). |
+| `--allow-origin <origin>` | `string` (repeatable) | allow all | Allowlist HTTP origin, bare host, or wildcard host (`*.example.com`) enforced monotonically at the HTTP boundary. |
+| `--block-origin <origin>` | `string` (repeatable) | none | Blocklist HTTP origin, bare host, or wildcard host enforced monotonically at the HTTP boundary. |
+| `--read-only-http` | flag | `false` | Block all `POST`, `PUT`, `PATCH`, and `DELETE` requests at the HTTP layer. |
+| `--proxy <url>` | `url` | none | Enterprise HTTP/HTTPS/SOCKS5 proxy URL (for example, `http://user:pass@proxy:8080`). |
+| `--proxy-bypass <hosts>` | comma-delimited (repeatable) | none | Hostnames bypassing `--proxy`. |
+| `--http-auth <user:pass>` | `string` | none | HTTP Basic authentication credentials, automatically redacted from logs and HAR exports. |
+| `--client-cert <[origin=]path>` | `path` | none | PEM client certificate path for mTLS, optionally scoped as `https://origin=path`. |
+| `--client-key <path>` | `path` | none | PEM client private key path (requires `--client-cert`). |
+| `--ignore-https-errors[=bool]` | `true \| false` | `false` | Ignore self-signed or invalid TLS certificates in staging or local dev environments. |
+| `--shot` | flag | `false` | Attach an optimized inline screenshot to the command response. |
+| `--filmstrip` | flag | `false` | Capture a bounded timed filmstrip (works on `shot`, `open`, `act`, and `eval`). |
+| `--shot-start <when>` | `before \| <ms>` | `0` | When to start filmstrip capture: `before` (pre-action frame) or delay in milliseconds. |
+| `--shot-duration <ms>` | `u64` | `1000` (max `10000`) | Total filmstrip capture window in milliseconds. |
+| `--shot-interval <ms>` | `u64` | `250` (min `50`, max 12 frames) | Interval between filmstrip frames in milliseconds. |
+| `--shot-out <path>` | `path` | inline JSON | Save inline `--shot` or `--filmstrip` output to a file path. |
+| `--listen` | flag | `false` | Capture browser audio, `speechSynthesis`, and captions inline during an action. |
+| `--listen-duration <ms>` | `u64` | `2000` (max `30000`) | Audio capture duration in milliseconds. |
+| `--listen-out <path>` | `path` | inline base64 | Save captured browser audio as a 16 kHz mono WAV file. |
+| `--transcribe` | flag | `false` | Run local speech-to-text (`whisper-cli`, `whisper`, `mlx_whisper`, `FARSITE_STT_CMD`, or `--transcribe-cmd`) on recorded WAV audio. |
+| `--transcribe-cmd <cmd>` | `string` | auto-detect | Custom shell command for speech-to-text transcription (`{wav}` is replaced with the WAV file path). |
+
+---
+
+## 1. Session, Navigation & Tabs
+
+Manage sessions, tabs, external CDP targets, OS windows, and human-in-the-loop handoffs. See [Sessions & Daemon](/farsite/docs/web/concepts/sessions-and-daemon/) and [Browsers & CDP Attach](/farsite/docs/web/guides/browsers-and-attach/).
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `open <url>` | Open a URL in the current session (creating the session and initial tab if needed). | `--headed` (`false`; opens a chromeless viewport window), `--state <path>` (storage-state JSON preload; overrides global `--storage-state`) | `farsite-web open https://example.com --headed` |
+| `goto <url>` | Navigate the active tab in place to a new URL without opening a new tab. | — | `farsite-web goto https://example.com/pricing` |
+| `back` | Navigate back one entry in the active tab's history. | — | `farsite-web back` |
+| `forward` | Navigate forward one entry in the active tab's history. | — | `farsite-web forward` |
+| `reload` | Reload the active tab. | — | `farsite-web reload` |
+| `tabs` | List open tabs in the current session (shortcut for `tab list`). | — | `farsite-web tabs` |
+| `tab list` | List open tabs in the current session with tab IDs, titles, and URLs. | — | `farsite-web tab list` |
+| `tab new <url>` | Open a new tab in the current session and switch focus to it. | — | `farsite-web tab new https://example.com/docs` |
+| `tab switch <tab>` | Switch the active tab in the current session to `<tab>` (`u64`). | — | `farsite-web tab switch 2` |
+| `tab close [tab]` | Close the specified tab ID, or the active tab when omitted. | `tab` (optional `u64`; defaults to active tab) | `farsite-web tab close 2` |
+| `attach <tab>` | Attach a bare chromeless viewport window to a live headless tab (`u64`). | — | `farsite-web attach 1` |
+| `detach <tab>` | Detach the viewport window from a live tab while keeping the tab running headless. | — | `farsite-web detach 1` |
+| `targets` | List live attachable CDP targets (Electron, CEF, WebView2, Qt, Android, MAUI, and extension windows). | Uses `--connect <url>` | `farsite-web --connect http://127.0.0.1:9222 targets` |
+| `attach-target [target]` | Attach to an existing open CDP target window/webview instead of creating a new tab (alias: `connect-target`). | `target` (optional target ID or prefix), `--url-match <substr>` (alias `--url`; matches target URL or title) | `farsite-web --connect http://127.0.0.1:9222 attach-target --url-match "Dashboard"` |
+| `window get` | Return the active browser window's bounds and state. | — | `farsite-web window get` |
+| `window maximize` | Maximize the active OS browser window. | — | `farsite-web window maximize` |
+| `window minimize` | Minimize the active OS browser window. | — | `farsite-web window minimize` |
+| `window fullscreen` | Put the active OS browser window into fullscreen mode. | — | `farsite-web window fullscreen` |
+| `window restore` | Restore a maximized, minimized, or fullscreen browser window. | — | `farsite-web window restore` |
+| `window rect` | Set the OS browser window's position and/or size. | `--x <i32>`, `--y <i32>`, `--width <u32>`, `--height <u32>` | `farsite-web window rect --x 0 --y 0 --width 1440 --height 900` |
+| `session list` | List all active isolated sessions, open tab counts, and owners. | `--owner <tag>` (filter sessions by owner tag) | `farsite-web session list --owner agent-a` |
+| `session close [name]` | Close a session immediately and release its tabs and browser contexts. | `name` (optional; defaults to `--session` or `default`) | `farsite-web session close checkout` |
+| `session close-all` | Close every active session and terminate managed browser processes. | — | `farsite-web session close-all` |
+| `session detach [name]` | Detach cleanly from a `--connect` external browser without terminating it. | `name` (optional; defaults to `--session` or `default`) | `farsite-web session detach electron-app` |
+| `handoff` | Open the active session headed for human login, 2FA, or anti-bot completion, then return control when ready. | `--until-url <glob>`, `--no-wait-ready` (`false`; requires `--until-url`), `--keep-headed` (`false`), `--save-state <path>` (writes mode `0600` JSON); uses `--timeout` (`300000` ms) | `farsite-web handoff --until-url "*/dashboard*" --save-state auth.json` |
+
+---
+
+## 2. Perception, Locators & Content Extraction
+
+Inspect pages with minimal context overhead using semantic region maps, targeted locators, frame stitching, and zero-LLM structured extraction. See [Region Maps & Refs](/farsite/docs/web/concepts/region-maps-and-refs/) and [Locating & Acting](/farsite/docs/web/guides/locating-and-acting/).
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `map` | Return the compact top-level semantic region skeleton (`r1`, `r2`, …) and page health. | — | `farsite-web map` |
+| `zoom <region>` | Expand actionable controls and `@g<gen>:e<id>` refs inside a region (for example, `r1`). | — | `farsite-web zoom r2` |
+| `find [query]` | Locate elements via semantic pruning, ARIA/label/testid/spatial filters, adaptive self-healing keys, or shadow-piercing CSS/XPath. | `--role <r>`, `--region <rN>`, `--label <s>`, `--placeholder <s>`, `--testid <s>`, `--alt <s>`, `--title <s>`, `--name <s>`, `--above <ref>`, `--below <ref>`, `--left-of <ref>`, `--right-of <ref>`, `--near <ref>`, `--near-px <u32>`, `--adaptive <key>`, `--css <sel>`, `--xpath <expr>`, `--no-pierce-shadow` (`false`), `--has-text <s>`, `--has-not-text <s>`, `--visible[=bool]`, `--exact`, `--strict`, `--nth <i32>`, `--first`, `--last`, `--include-non-interactive` (alias `--all-nodes`), `--level <u8>`, `--checked[=bool]`, `--pressed[=bool]`, `--expanded[=bool]`, `--disabled[=bool]`, `--selected[=bool]`, `--limit <n>` (`8`). `--css` and `--xpath` are mutually exclusive with each other and semantic filters. | `farsite-web find "Add to cart" --role button --near @g2:e14 --strict` |
+| `query` | Fetch multiple read-only slices in a single IPC round-trip. | `--include <slices>` (required, comma-delimited): `map`, `health`, `tree`, `net`, `net:failed`, `console`, `console:error`, `storage`, `perf`, `vitals`, `api`, `frames`, `shot` | `farsite-web query --include map,health,net:failed,console:error` |
+| `tree` | Inspect the full live DOM snapshot tree (shortcut for `query --include tree`). | — | `farsite-web tree --json` |
+| `dom <ref>` | Inspect a single node's attributes, computed styles, HTML, or event listeners. | `--styles` (`false`), `--html` (`false`), `--listeners` (`false`) | `farsite-web dom @g3:e12 --styles --listeners` |
+| `get text <ref>` | Return visible text content of an element ref. | — | `farsite-web get text @g1:e8` |
+| `get html <ref>` | Return outer/inner HTML of an element ref. | — | `farsite-web get html @g1:e8` |
+| `get value <ref>` | Return current form value of an input, textarea, or select ref. | — | `farsite-web get value @g1:e5` |
+| `get attr <ref> <name>` | Return the named HTML attribute on an element ref. | — | `farsite-web get attr @g1:e9 href` |
+| `get box <ref>` | Return the viewport bounding box (`x`, `y`, `width`, `height`) of an element ref. | — | `farsite-web get box @g1:e12` |
+| `get styles <ref>` | Return computed CSS styles for an element ref. | — | `farsite-web get styles @g1:e12` |
+| `get title` | Return the active document title. | — | `farsite-web get title` |
+| `get url` | Return the active page URL. | — | `farsite-web get url` |
+| `get count <query>` | Count elements matching a semantic query string. | — | `farsite-web get count "Remove"` |
+| `is visible <ref>` | Return boolean visibility state of an element ref. | — | `farsite-web is visible @g2:e4` |
+| `is enabled <ref>` | Return boolean enabled (non-disabled) state of an element ref. | — | `farsite-web is enabled @g2:e9` |
+| `is checked <ref>` | Return boolean checked state of a checkbox, radio, or switch ref. | — | `farsite-web is checked @g2:e7` |
+| `extract <region>` | Extract structured content from a semantic region, optionally validated against a JSON Schema. | `--format <md\|json\|table\|csv\|jsonl>` (`md`), `--schema <json\|@file.json>`, `--out <path>` (streams to disk and returns metadata + sample) | `farsite-web extract r3 --format json --schema @product.schema.json` |
+| `collect <list>` | Collect rows from a paginated or virtualized list region. | `--limit <n>`, `--out <path>`, `--format <auto\|jsonl\|csv\|json>` (`auto`), `--schema <json\|@file.json>`, `--scroll-all` (`false`), `--next-ref <ref>`, `--max-pages <n>` (`10`) | `farsite-web collect r4 --scroll-all --max-pages 5 --out rows.jsonl` |
+| `read` | Extract clean Readability main article content from the active page. | `--format <md\|text\|json>` (`md`) | `farsite-web read --format md` |
+| `links` | Extract links on the active page with optional broken-link `HEAD` checks and sitemap discovery. | `--same-origin` (`false`), `--check-broken` (`false`), `--sitemap` (`false`) | `farsite-web links --same-origin --check-broken` |
+| `crawl <url>` | Politely crawl multiple pages (respecting `robots.txt` and `HttpPolicy`) into clean Readability content. | `--max-pages <n>` (`20`), `--max-depth <n>` (`2`), `--allow-external` (`false`), `--ignore-robots` (`false`), `--format <md\|text\|json>` (`md`), `--rps <f64>` (per-origin requests/second cap) | `farsite-web crawl https://docs.example.com --max-pages 15 --rps 2` |
+| `scene [ref]` | Inspect web `<canvas>`, WebGL, or `<svg>` scenes (`__farsiteScene`, Phaser, Three.js, PixiJS, D3/SVG). | `ref` (optional `<canvas>`/`<svg>` ref), `--limit <n>` (`64`) | `farsite-web scene @g1:e20 --limit 32` |
+| `frames` | List all stitched frames (`frame_id`, `url`, viewport offset) in the active tab. | — | `farsite-web frames` |
+| `frame switch <frame_id>` | Switch stateful iframe context to `<frame_id>` (`u64`). | — | `farsite-web frame switch 2` |
+| `frame main` | Return stateful iframe context to the top-level main document. | — | `farsite-web frame main` |
+| `frame current` | Report the currently selected stateful frame context. | — | `farsite-web frame current` |
+
+---
+
+## 3. Actions, Input & Controls
+
+Dispatch trusted native mouse, keyboard, touch, form, dialog, clipboard, file-chooser, and download operations. Every `act` command supports three `act`-scoped flags before `<TARGET> <SUBCOMMAND>`:
+
+| Flag | Values / Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--adaptive <key>` | `string` | none | Auto-save or self-heal the target ref using an adaptive structural fingerprint key. |
+| `--wait-popup` | flag | `false` | Wait for and adopt a popup window opened by the action (OAuth/SSO flows). |
+| `--popup-timeout <ms>` | `u64` | `5000` | Timeout in milliseconds when `--wait-popup` is enabled. |
+
+### `act` element operations
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `act <ref> click` | Click an element's center or an element-relative `(x, y)` coordinate. | `--x <f32>`, `--y <f32>` (must be supplied together), `--modifiers <a,b>`, `--force` (`false`), `--trial` (`false`), `--button <left\|right\|middle>` (`left`), `--click-count <u8>` (`1`, min `1`) | `farsite-web act @g2:e12 click --modifiers Meta` |
+| `act <ref> dblclick` | Double-click an element ref. | — | `farsite-web act @g2:e12 dblclick` |
+| `act <ref> rightclick` | Right-click an element ref to trigger its context menu. | — | `farsite-web act @g2:e12 rightclick` |
+| `act <ref> hover` | Move the pointer over an element ref to reveal hover menus or tooltips. | — | `farsite-web act @g2:e6 hover` |
+| `act <ref> focus` | Move keyboard focus to an element ref. | — | `farsite-web act @g2:e4 focus` |
+| `act <ref> blur` | Remove keyboard focus from an element ref. | — | `farsite-web act @g2:e4 blur` |
+| `act <ref> check` | Idempotently check a checkbox or radio control. | — | `farsite-web act @g2:e9 check` |
+| `act <ref> uncheck` | Idempotently uncheck a checkbox control. | — | `farsite-web act @g2:e9 uncheck` |
+| `act <ref> drag` | Drag inside an element or canvas from `(from_x, from_y)` to `(to_x, to_y)` relative to its top-left corner. | `--from-x <f32>` (`0.0`), `--from-y <f32>` (`0.0`), `--to-x <f32>` (required), `--to-y <f32>` (required), `--steps <u8>` (`8`) | `farsite-web act @g3:e2 drag --from-x 20 --from-y 40 --to-x 260 --to-y 40 --steps 12` |
+| `act <ref> drag-to <target>` | Drag `<ref>` onto another snapshot-qualified element `<target>`. | — | `farsite-web act @g2:e10 drag-to @g2:e24` |
+| `act <ref> tap` | Dispatch a trusted touch tap (`touchstart` to `touchend`) on an element ref. | — | `farsite-web act @g2:e5 tap` |
+| `act <ref> swipe` | Dispatch a trusted touch swipe gesture starting on an element ref. | `--dx <i32>` (`-200`), `--dy <i32>` (`0`), `--steps <u8>` (`8`) | `farsite-web act @g2:e15 swipe --dx -320 --dy 0 --steps 10` |
+| `act <ref> type <text>` | Focus an element ref and type text into it. | `--clear` (`false`; clears existing value before typing) | `farsite-web act @g1:e4 type "alice@example.com" --clear` |
+| `act <ref> press <key>` | Focus an element ref and press a key or chord (for example, `Enter`, `Control+a`). | — | `farsite-web act @g1:e4 press Enter` |
+| `act <ref> keydown <key>` | Focus an element ref and hold a key down. | — | `farsite-web act @g1:e4 keydown Shift` |
+| `act <ref> keyup <key>` | Focus an element ref and release a held key. | — | `farsite-web act @g1:e4 keyup Shift` |
+| `act <ref> select <value>...` | Select one or more option values on a `<select>` control. | One or more `<VALUE>` arguments required | `farsite-web act @g2:e8 select US CA` |
+| `act <ref> scroll` | Scroll inside a scrollable element ref by pixel deltas. | `--dx <i32>` (`0`), `--dy <i32>` (`400`) | `farsite-web act @g2:e30 scroll --dy 600` |
+| `act <ref> upload <path>...` | Attach one or more local files to a file `<input>` ref. | One or more `<path>` arguments required | `farsite-web act @g2:e18 upload ./invoice.pdf` |
+
+### High-level form, keyboard, pointer, dialog & download commands
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `fill <form> <KEY=VALUE>...` | Fill multiple labeled fields inside a form region (`rN`) in one call; supports `vault:<name>` values. | One or more `KEY=VALUE` pairs required | `farsite-web fill r2 email=alice@example.com password=vault:app-pass` |
+| `pick <ref> <value>` | Type into an async combobox or typeahead control and select the matching option. | — | `farsite-web pick @g2:e11 "San Francisco"` |
+| `set-date <ref> <iso_date>` | Set a date picker control to an ISO-8601 date (`YYYY-MM-DD`). | — | `farsite-web set-date @g2:e14 2026-12-31` |
+| `type <text>` | Type text directly into the currently focused element without a ref. | — | `farsite-web type "hello world"` |
+| `press <key>` | Send a key or chord to the active focus (for example, `Enter`, `Tab`, `Control+a`). | — | `farsite-web press Control+k` |
+| `keydown <key>` | Hold a key down on the active focus. | — | `farsite-web keydown Shift` |
+| `keyup <key>` | Release a held key on the active focus. | — | `farsite-web keyup Shift` |
+| `scroll <direction> [amount]` | Scroll the viewport or a scrollable container (`up`, `down`, `left`, `right`). | `amount` (`500` px), `--ref <ref>` (optional inner scrollable container) | `farsite-web scroll down 800 --ref @g2:e40` |
+| `scrollintoview <ref>` | Scroll a specific element ref into the viewport (alias: `scroll-into-view`). | — | `farsite-web scrollintoview @g2:e55` |
+| `mouse click <x> <y>` | Click viewport coordinates without a ref. | `--button <left\|right\|middle>` (`left`), `--count <u8>` (`1`, min `1`), `--modifiers <a,b>` | `farsite-web mouse click 420 180 --button right` |
+| `mouse dblclick <x> <y>` | Double-click viewport coordinates. | `--button <left\|right\|middle>` (`left`) | `farsite-web mouse dblclick 420 180` |
+| `mouse move <x> <y>` | Move the pointer to viewport coordinates. | — | `farsite-web mouse move 640 360` |
+| `mouse down [button]` | Press and hold a mouse button at the current pointer position. | `button` (`left`) | `farsite-web mouse down left` |
+| `mouse up [button]` | Release a held mouse button at the current pointer position. | `button` (`left`) | `farsite-web mouse up left` |
+| `mouse wheel [dx] [dy]` | Emit a mouse wheel scroll event. | `dx` (`0`), `dy` (`300`) | `farsite-web mouse wheel 0 600` |
+| `touch tap <x> <y>` | Dispatch a viewport-relative touch tap at `(x, y)`. | — | `farsite-web touch tap 200 400` |
+| `touch pinch <x> <y>` | Dispatch a two-finger pinch/zoom gesture centered at `(x, y)`. | `--start-distance <f32>` (required), `--end-distance <f32>` (required), `--steps <u8>` (`8`, min `1`), `--angle <f32>` (`0.0`, degrees) | `farsite-web touch pinch 200 400 --start-distance 80 --end-distance 240 --steps 10` |
+| `file-chooser set <path>...` | Arm the next native file chooser dialog with one or more local file paths. | One or more `<path>` arguments required | `farsite-web file-chooser set ./avatar.png` |
+| `file-chooser clear` | Clear any pending armed file chooser selection. | — | `farsite-web file-chooser clear` |
+| `file-chooser status` | Show the currently armed file chooser paths, if any. | — | `farsite-web file-chooser status` |
+| `dialog <action>` | Configure automatic handling of JavaScript `alert`, `confirm`, and `prompt` dialogs. | `action` (`accept \| dismiss`), `--prompt <text>` (response text for `prompt()` dialogs) | `farsite-web dialog accept --prompt "confirmed"` |
+| `clipboard read` | Read text from the session-isolated virtual clipboard. | — | `farsite-web clipboard read` |
+| `clipboard write <text>` | Write text into the session-isolated virtual clipboard. | — | `farsite-web clipboard write "COUPON-2026"` |
+| `clipboard copy` | Copy the current browser selection into the session clipboard. | — | `farsite-web clipboard copy` |
+| `clipboard paste` | Paste the session clipboard contents into the active focus. | — | `farsite-web clipboard paste` |
+| `download list` | List completed and active downloads recorded in the session. | — | `farsite-web download list` |
+| `download get <ref>` | Click a download trigger ref and wait for the content-aware download to finish. | `--out <path>` (optional destination file path) | `farsite-web download get @g2:e19 --out ./report.csv` |
+| `download wait` | Wait for the next download triggered by any action (redirect, form submit, or `eval`). | `--out <path>`; uses global `--timeout` (`10000` ms default) | `farsite-web download wait --out ./export.zip` |
+
+---
+
+## 4. Waiting & Assertions
+
+Synchronize deterministically on DOM, URL, network, or semantic mutations, and gate scripts/CI with typed exit-code assertions (`0` pass, `1` fail, `2` error). See [Waiting & Assertions](/farsite/docs/web/guides/waiting-and-assertions/).
+
+### `wait`
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `wait` | Wait for one or more conditions to become true (or race them with `--any`). Requires at least one condition. | `--ref <ref>`, `--state <visible\|hidden\|detached>`, `--url <glob>`, `--text <substr>`, `--fn <js>`, `--network-idle`, `--request <glob>`, `--response <glob>`, `--status <u16>` (with `--response`), `--changed` (wait for semantic DOM mutation + settle), `--region <rN>` (requires `--changed`), `--settle <ms>` (`300` with `--changed`; requires `--changed`), `--any` (`false`; race conditions); uses global `--timeout` (`5000` ms default) | `farsite-web wait --response "**/api/orders" --status 201 --timeout 10000` |
+
+### `assert` predicates
+
+Every `assert` subcommand accepts `--not` before the subcommand to negate the predicate (`farsite-web assert --not <subcommand> ...`) and respects global `--timeout <ms>` to poll until the assertion passes or the deadline expires.
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `assert text <needle>` | Assert visible page text contains `<needle>`. | `--not` | `farsite-web assert text "Order confirmed"` |
+| `assert text-regex <pattern>` | Assert visible page text matches a regular expression. | `--not` | `farsite-web assert text-regex "Order #[0-9]{6}"` |
+| `assert url <pattern>` | Assert the active URL matches an exact string or glob pattern. | `--not` | `farsite-web assert url "*/checkout/success*"` |
+| `assert title <pattern>` | Assert the document title matches `<pattern>`. | `--not` | `farsite-web assert title "*Dashboard*"` |
+| `assert visible <ref>` | Assert an element ref is currently visible. | `--not` | `farsite-web assert visible @g3:e12` |
+| `assert count <query> <expected>` | Assert the number of elements matching semantic `<query>` equals `<expected>` (`usize`). | `--not` | `farsite-web assert count "Remove item" 3` |
+| `assert value <ref> <expected>` | Assert an input, textarea, or select ref has value `<expected>`. | `--not` | `farsite-web assert value @g2:e4 "alice@example.com"` |
+| `assert attr <ref> <name> [expected]` | Assert attribute `<name>` exists on `<ref>`, and optionally equals `<expected>`. | `--not` | `farsite-web assert attr @g2:e9 aria-expanded true` |
+| `assert css <ref> <property> <expected>` | Assert a computed CSS `<property>` on `<ref>` equals `<expected>`. | `--not` | `farsite-web assert css @g2:e12 display flex` |
+| `assert class <ref> <class_name>` | Assert `<ref>` has CSS class `<class_name>`. | `--not`, `--exact` (`false`; match full class list) | `farsite-web assert class @g2:e12 active` |
+| `assert focused <ref>` | Assert `<ref>` currently holds keyboard focus. | `--not` | `farsite-web assert focused @g2:e4` |
+| `assert editable <ref>` | Assert `<ref>` is editable. | `--not` | `farsite-web assert editable @g2:e4` |
+| `assert checked <ref>` | Assert `<ref>` is checked. | `--not` | `farsite-web assert checked @g2:e7` |
+| `assert enabled <ref>` | Assert `<ref>` is enabled (not disabled). | `--not` | `farsite-web assert enabled @g2:e15` |
+| `assert accessible-name <ref> <expected>` | Assert the computed ARIA accessible name of `<ref>` equals `<expected>`. | `--not` | `farsite-web assert accessible-name @g2:e12 "Submit order"` |
+| `assert accessible-description <ref> <expected>` | Assert the computed ARIA accessible description of `<ref>` equals `<expected>`. | `--not` | `farsite-web assert accessible-description @g2:e4 "Must be 12+ characters"` |
+| `assert a11y` | Assert WCAG accessibility violations do not exceed `--max-violations`. | `--not`, `--max-violations <n>` (`0`), `--wcag <aa\|aaa>` (`aa`) | `farsite-web assert a11y --wcag aa --max-violations 0` |
+| `assert snapshot <region> <baseline>` | Assert a semantic region matches a saved snapshot baseline file. | `--not`, `--update` (`false`; overwrite baseline file) | `farsite-web assert snapshot r2 ./baselines/nav.snap` |
+| `assert vitals` | Assert Core Web Vitals stay within numeric thresholds. | `--not`, `--lcp-ms <f64>`, `--cls <f64>`, `--inp-ms <f64>`, `--fcp-ms <f64>`, `--ttfb-ms <f64>` | `farsite-web assert vitals --lcp-ms 2500 --cls 0.1` |
+| `assert route-hits <url_pattern> <expected>` | Assert an intercepted or mocked route pattern matched exactly `<expected>` times. | `--not` | `farsite-web assert route-hits "**/api/checkout" 1` |
+
+---
+
+## 5. Storage, Cookies, Credentials & Environment
+
+Inspect and mutate browser storage, persist encrypted auth state, fill credentials from the local vault without leaking plaintext to agent context, emulate passkeys, and manage `{{var}}` session variables. See [Guardrails & Secret Vault](/farsite/docs/web/guides/guardrails-and-vault/).
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `storage <scope> [list]` | List entries in `cookies`, `local`, `session`, `indexeddb` (alias `idb`), or `cache` (alias `cache-storage`). Omitting the operation defaults to `list`. | `<scope>`: `cookies \| local \| session \| indexeddb \| cache` | `farsite-web storage cookies list` |
+| `storage <scope> get <key> [store] [record_key]` | Read one key from `cookies`/`local`/`session`, or one IndexedDB record (`storage indexeddb get <db> <store> <key>`). | `store` and `record_key` required for `indexeddb` | `farsite-web storage local get theme` |
+| `storage <scope> inspect <name> [item]` | Inspect an IndexedDB object store (`<db> <store>`) or Cache Storage bucket (`<cache> [url]`). | Valid for `indexeddb` and `cache` scopes | `farsite-web storage indexeddb inspect app_db drafts` |
+| `storage indexeddb put <db> <store> [key] <json>` | Insert or update a JSON record in an IndexedDB object store. | `--key <json>` (optional explicit key if not passed positionally) | `farsite-web storage indexeddb put app_db drafts '{"id":1,"title":"Note"}'` |
+| `storage indexeddb delete-key <db> <store> <key>` | Delete a single record key from an IndexedDB object store. | — | `farsite-web storage indexeddb delete-key app_db drafts 1` |
+| `storage <scope> set <key> <value>` | Set a cookie or `local`/`session` storage entry. | `--partition-key <origin>` (optional CHIPS partitioned cookie top-level origin) | `farsite-web storage cookies set session_id abc123 --partition-key https://app.example.com` |
+| `storage <scope> delete <key>` | Delete a single cookie or storage entry by key. | — | `farsite-web storage local delete draft` |
+| `storage <scope> clear` | Clear all entries in the selected storage scope. | — | `farsite-web storage cookies clear` |
+| `storage-state save <path>` | Save session cookies and Web Storage to a JSON file. | `--encrypt` (`false`; encrypts file with the local Vault key) | `farsite-web storage-state save auth.json --encrypt` |
+| `storage-state load <path>` | Load cookies and Web Storage from a plain or encrypted storage-state JSON file. | — | `farsite-web storage-state load auth.json` |
+| `vault set <name> <value>` | Store an encrypted secret in the local credential vault (`SHA-256 CTR + HMAC-SHA256`). | `--origin <http(s)://host[:port]>` (optional; binds secret so `fill` fails closed on other origins) | `farsite-web vault set staging-pass "s3cr3t" --origin https://staging.example.com` |
+| `vault set-totp <name> <secret>` | Store an encrypted RFC 6238 Base32 TOTP secret in the local vault. | `--digits <u32>` (`6`), `--period <u64>` (`30`), `--origin <origin>` | `farsite-web vault set-totp staging-2fa JBSWY3DPEHPK3PXP --origin https://staging.example.com` |
+| `vault list` | List vault secret names and bound origins (never prints secret values). | — | `farsite-web vault list` |
+| `vault delete <name>` | Delete a stored entry from the local credential vault. | — | `farsite-web vault delete staging-pass` |
+| `vault fill <name> <ref>` | Decrypt `<name>` inside the daemon and fill it directly into `<ref>` without echoing plaintext. | — | `farsite-web vault fill staging-pass @g1:e5` |
+| `vault fill-totp <name> <ref>` | Compute the live TOTP 2FA code inside the daemon and fill it directly into `<ref>`. | — | `farsite-web vault fill-totp staging-2fa @g1:e7` |
+| `webauthn enable` | Enable a virtual WebAuthn / Passkey authenticator on the active tab. | `--protocol <str>` (`ctap2`), `--transport <str>` (`internal`), `--user-verified <bool>` (`true`) | `farsite-web webauthn enable --transport internal` |
+| `webauthn add-credential` | Register a virtual passkey credential with the authenticator. | `--rp-id <str>` (required), `--user-handle <str>` (required), `--private-key-b64 <str>`, `--sign-count <u32>` (`0`) | `farsite-web webauthn add-credential --rp-id example.com --user-handle user-42` |
+| `webauthn list` | List credentials registered on the active virtual authenticator. | — | `farsite-web webauthn list` |
+| `webauthn clear` | Remove virtual authenticator credentials and state. | — | `farsite-web webauthn clear` |
+| `env [list]` | List session-scoped `{{var}}` environment variables (never written into exported recipes). | Omitting subcommand defaults to `list` | `farsite-web env list` |
+| `env get <key>` | Read one session-scoped variable value. | — | `farsite-web env get API_BASE` |
+| `env set <key> <value>` | Set a session-scoped variable for `{{key}}` interpolation. | — | `farsite-web env set API_BASE https://api.staging.test` |
+| `env clear` | Clear all session-scoped environment variables. | — | `farsite-web env clear` |
+| `env load <path>` | Load `KEY=VALUE` pairs from a dotenv-style file into the active session. | — | `farsite-web env load .env.staging` |
+
+---
+
+## 6. Network, Mocking, HAR, Cassettes & APIs
+
+Inspect traffic, stub or patch requests and responses, record/replay HAR 1.2 archives and GraphQL-aware cassettes, inspect WebSockets and Service Workers, and invoke authenticated Shadow APIs directly. See [Network, HAR & Cassettes](/farsite/docs/web/guides/network-and-mocking/).
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `net list` | List captured HTTP requests and responses in the active tab. | — | `farsite-web net list` |
+| `net inspect <request_id>` | Inspect full request/response headers and request body for a captured request ID (`u64`). | — | `farsite-web net inspect 42` |
+| `net body <request_id>` | Return the captured response body for a request ID (`u64`). | — | `farsite-web net body 42` |
+| `net mock <url_pattern>` | Register a quick static mock response for matching URLs. | `--status <u16>` (`200`), `--body <str>` (`""`) | `farsite-web net mock "**/api/flags" --status 200 --body '{"beta":true}'` |
+| `net intercept <url_pattern>` | Dynamic request- or response-stage network interception (aliases: `net route`, top-level `route`). | Same flags as `route` below | `farsite-web net intercept "**/api/me" --stage response --patch-json '{"role":"admin"}'` |
+| `net route-list` | List all active mock and interception routes in the session. | — | `farsite-web net route-list` |
+| `net route-hits [url_pattern]` | Show hit counts for all active routes or one matching URL pattern. | `url_pattern` (optional) | `farsite-web net route-hits "**/api/orders"` |
+| `net unroute [url_pattern]` | Remove a matching route pattern, or clear every active route when omitted. | `url_pattern` (optional) | `farsite-web net unroute "**/api/flags"` |
+| `net curl <request_id>` | Export a captured request as a reproducible `curl` command (auth redacted by default). | `--include-auth` (`false`) | `farsite-web net curl 42` |
+| `net replay-har <path>` | Replay a HAR 1.2 archive into session mocks (alias: `har-replay`). | `--ignore-params <a,b>`, `--scrub-pii` (`false`), `--strict` (`false`) | `farsite-web net replay-har ./traffic.har --ignore-params _,ts --strict` |
+| `net headers list` | List extra HTTP headers applied to all session requests. | — | `farsite-web net headers list` |
+| `net headers set <header>...` | Set extra `Name: Value` headers applied to all session requests (auto-redacted in logs/HAR). | One or more `'Name: Value'` arguments required | `farsite-web net headers set "X-Tenant: acme" "X-Env: staging"` |
+| `net headers clear` | Clear all extra session HTTP headers. | — | `farsite-web net headers clear` |
+| `route <url_pattern>` | Register a request- or response-stage network interception route. | `--action <fulfill\|abort\|continue>` (`fulfill`), `--stage <request\|response>` (`request`), `--status <u16>` (`200`), `--body <str>` (`""`), `--body-file <path>`, `--patch-json <json>` (RFC 7396 merge patch on `--stage response`), `--replace-body <str>` (on `--stage response`), `--set-header <Name: Value>` (repeatable), `--delay-ms <u64>` (`0`), `--status-override <u16>`, `--times <usize>`, `--method <str>`, `--body-contains <str>`, `--rewrite-url <url>`, `--rewrite-method <str>`, `--rewrite-post-data <str>`, `--fallback` (`false`), `--strict-abort-unmatched` (`false`) | `farsite-web route "**/api/checkout" --method POST --delay-ms 250 --status 503 --times 1` |
+| `har <path>` | Export captured session network history as a HAR 1.2 JSON archive. | `--scrub-pii` (`false`) | `farsite-web har ./session.har --scrub-pii` |
+| `har-replay <path>` | Replay a HAR 1.2 archive directly into session mocks (top-level alias for `net replay-har`). | `--ignore-params <a,b>`, `--scrub-pii` (`false`), `--strict` (`false`) | `farsite-web har-replay ./session.har --strict` |
+| `cassette record <path>` | Start recording session HTTP and GraphQL exchanges to a cassette file. | — | `farsite-web cassette record ./fixtures/checkout.cassette.json` |
+| `cassette stop` | Stop cassette recording and flush scrubbed entries to disk. | — | `farsite-web cassette stop` |
+| `cassette replay <path>` | Replay recorded HTTP and GraphQL responses offline (strict abort by default). | `--passthrough` (`false`; lets unrecorded requests hit the network) | `farsite-web cassette replay ./fixtures/checkout.cassette.json` |
+| `cassette status` | Show active cassette recording/replay status and unmatched requests. | — | `farsite-web cassette status` |
+| `ws list` | List active and recorded WebSocket and Server-Sent Events (SSE) streams. | — | `farsite-web ws list` |
+| `ws messages` | Inspect WebSocket/SSE frames captured by the active tab. | `--id <u64>`, `--include-heartbeats` (`false`), `--limit <n>` (`50`) | `farsite-web ws messages --id 1 --limit 20` |
+| `ws mock <url_pattern>` | Register a mock WebSocket/SSE message for matching stream URLs. | `--message <str>` (required) | `farsite-web ws mock "**/ws/events" --message '{"type":"ready"}'` |
+| `ws send <message>` | Inject a synthetic message on an open WebSocket connection. | `--id <u64>` (optional stream ID) | `farsite-web ws send --id 1 '{"type":"ping"}'` |
+| `ws wait` | Wait for an incoming WebSocket/SSE message matching a pattern. | `--match <pattern>` (required); uses global `--timeout` (`5000` ms default) | `farsite-web ws wait --match "order.settled" --timeout 10000` |
+| `sw list` | List registered Service Workers in the active session. | — | `farsite-web sw list` |
+| `sw clear` | Unregister active Service Workers. | — | `farsite-web sw clear` |
+| `sw block` | Block Service Worker registration and interception (pass `--off` to re-enable). | `--off` (`false`) | `farsite-web sw block` |
+| `scan-js` | Parse loaded page scripts and bundles via `oxc_parser` to discover endpoints, routes, and GraphQL operations. | `--endpoints` (`false`), `--routes` (`false`), `--graphql` (`false`) | `farsite-web scan-js --endpoints --graphql` |
+| `api list` | List discovered authenticated Shadow API actions synthesized from network traffic and JS scans. | — | `farsite-web api list` |
+| `api call <id>` | Invoke a discovered Shadow API action (`u64`) directly with live session cookies and CSRF headers. | `--data <json>`, `--assert <expr>` (repeatable) | `farsite-web api call 3 --data '{"limit":20}' --assert 'status=200'` |
+| `req <method> <url>` | Send an authenticated ad-hoc HTTP request reusing live session cookies, `{{var}}` env vars, and `HttpPolicy`. | `-H, --header <Key: Value>` (repeatable), `-d, --data <str>`, `--assert <expr>` (repeatable) | `farsite-web req POST "{{API_BASE}}/items" -H "Content-Type: application/json" -d '{"name":"test"}' --assert 'status=201'` |
+
+---
+
+## 7. Visuals, Audio, Media & Emulation
+
+Capture screenshots, perceptual visual diffs, bidirectional spatial probes, PDFs, videos, browser audio, synthetic speech, device emulation, and deterministic virtual time. See [Visuals, A11y & Traces](/farsite/docs/web/guides/visuals-a11y-and-traces/).
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `shot` | Render an optimized screenshot (or timed filmstrip with global `--filmstrip`). | `--annotate` (`false`; draws ref boxes), `--full-page` (`false`), `--ref <ref>`, `--out <path>`, `--base64` (`false`), `--stdout` (`false`; raw binary bytes), `--format <png\|jpeg\|webp>` (`png`), `--quality <u8>` (`78`), `--max-width <u32>`, `--mask <ref>` (repeatable), `--animations <allow\|disabled>`, `--clip <x,y,w,h>`, `--omit-background` (`false`) | `farsite-web shot --annotate --mask @g1:e9 --out page.png` |
+| `diff-shot <baseline>` | Compute a perceptual visual diff against `<baseline>` and map changed regions back to `@g:e` refs. | `--threshold <f32>` (`0.1`), `--out <path>`, `--base64` (`false`), `--mask <ref>` (repeatable) | `farsite-web diff-shot ./baselines/home.png --threshold 0.05 --out diff.png` |
+| `probe [refs]...` | Bidirectional visual/spatial probe: stitch micro-crops of candidate refs, reverse hit-test `--at x,y`, or query `--box x,y,w,h`. | `refs` (one or more `@gN:eM`), `--at <x,y>`, `--box <x,y,w,h>`, `--padding <u32>` (`8`), `--out <path>`, `--base64` (`false`) | `farsite-web probe --at 640,360` |
+| `pdf <path>` | Export the active page to a PDF across Chrome, Firefox, and WebKit. | `--format <paper>` (e.g. `A4`, `Letter`), `--landscape` (`false`), `--no-background` (`false`), `--margin <spec>`, `--header-template <html>`, `--footer-template <html>`, `--page-ranges <str>` (e.g. `1-3,5`), `--scale <f32>` (`0.1` to `2.0`) | `farsite-web pdf ./invoice.pdf --format A4 --margin 0.5in` |
+| `video start <path>` | Start recording video of the active tab to `<path>`. | `--mask <ref,...>` (comma-delimited element refs to mask) | `farsite-web video start ./run.mp4 --mask @g1:e4` |
+| `video stop` | Stop active tab video recording and finalize the video file. | — | `farsite-web video stop` |
+| `video status` | Show current video recording status, output path, and frame count. | — | `farsite-web video status` |
+| `media list` | List HTML `<audio>` and `<video>` elements with playback state and refs. | — | `farsite-web media list` |
+| `media play <ref>` | Start playback on an `<audio>` or `<video>` ref. | — | `farsite-web media play @g1:e22` |
+| `media pause <ref>` | Pause playback on an `<audio>` or `<video>` ref. | — | `farsite-web media pause @g1:e22` |
+| `media seek <ref> <seconds>` | Seek a media element to `<seconds>` (`f64`). | — | `farsite-web media seek @g1:e22 45.5` |
+| `media mute <ref> [bool]` | Mute or unmute a media element. | `value` (`true`) | `farsite-web media mute @g1:e22 false` |
+| `media volume <ref> <level>` | Set media element volume (`0.0` to `1.0`). | — | `farsite-web media volume @g1:e22 0.5` |
+| `media rate <ref> <rate>` | Set media playback rate (`f64`, negative values allowed). | — | `farsite-web media rate @g1:e22 1.5` |
+| `listen` | Capture browser audio (Web Audio, `<audio>`/`<video>`, WebRTC, `speechSynthesis`, and captions). | `--duration <ms>` (`2000`, max `30000`), `--out <path>` (16 kHz mono WAV), `--base64` (`false`); honors global `--transcribe` and `--transcribe-cmd` | `farsite-web listen --duration 4000 --out clip.wav --transcribe` |
+| `speech <transcript>` | Emit a synthetic Web Speech API (`SpeechRecognition`) transcript and optional PCM WAV. | `--interim` (`false`), `--confidence <f32>` (`0.95`), `--lang <bcp47>`, `--wav-out <path>` | `farsite-web speech "book a flight to Tokyo" --lang en-US` |
+| `emulate` | Override device descriptor, viewport, media features, network/CPU throttling, locale, timezone, geolocation, or offline mode. | `--device <name>`, `--viewport <WxH>`, `--dpr <f32>`, `--mobile <bool>`, `--touch <bool>`, `--landscape <bool>`, `--color-scheme <dark\|light>`, `--reduced-motion <bool>`, `--throttle <preset>`, `--ua <string>`, `--locale <tag>`, `--tz <iana>`, `--geo <lat,lon>`, `--offline <bool>`, `--contrast <more\|less\|no-preference>`, `--forced-colors <active\|none>`, `--clear-permissions` (`false`), `--media <screen\|print>`, `--cpu-throttle <f32>`; honors global `--grant` | `farsite-web emulate --viewport 390x844 --dpr 3 --color-scheme dark --tz America/New_York` |
+| `clock freeze [at]` | Freeze `Date` and timers at the current instant or an ISO-8601 / epoch-ms timestamp. | `at` (optional ISO-8601 or epoch milliseconds) | `farsite-web clock freeze 2026-06-01T12:00:00Z` |
+| `clock set <at>` | Set the virtual clock to an explicit ISO-8601 or epoch-ms timestamp. | — | `farsite-web clock set 2026-06-01T13:00:00Z` |
+| `clock fast-forward <ms>` | Advance virtual time by `<ms>` milliseconds, firing all due timers in order. | — | `farsite-web clock fast-forward 5000` |
+| `clock step [frames]` | Step `N` deterministic animation frames (`requestAnimationFrame` + due timers). | `frames` (`1`), `--fps <u32>` (`60`) | `farsite-web clock step 10 --fps 60` |
+| `clock pending` | List pending scheduled timers (`id`, `kind`, `due_in_ms`). | — | `farsite-web clock pending` |
+| `clock next` | Jump directly to the next scheduled timer and fire it. | — | `farsite-web clock next` |
+| `clock resume` | Resume real wall-clock time. | — | `farsite-web clock resume` |
+| `highlight <ref>` | Visually highlight an element ref on the live page for debugging. | — | `farsite-web highlight @g2:e12` |
+
+---
+
+## 8. Audits, Performance, Diagnostics & Traces
+
+Run accessibility, layout, and security audits, measure Core Web Vitals, heap/DOM leaks, and code coverage, tail live console/network events, and export post-mortem traces.
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `a11y` | Zero-JS Rust WCAG accessibility audit with optional rendered-pixel contrast, keyboard audit, and diffing. | `--wcag <aa\|aaa>` (`aa`), `--check-pixels` (`false`), `--diff` (`false`), `--check-keyboard` (`false`; checks tab order, unreachable controls, and modal focus traps) | `farsite-web a11y --wcag aa --check-pixels --check-keyboard` |
+| `audit-ui` | Token-free UI layout audit checking overflow, clipped text, overlapping interactive targets, broken images/fonts, and contrast. | `--no-contrast` (`false`; skips WCAG contrast checks) | `farsite-web audit-ui` |
+| `audit-security` | Audit response security headers (CSP, HSTS, X-Frame-Options, `nosniff`), mixed content, CORS, and cookie flags. | — | `farsite-web audit-security` |
+| `perf` | Show DOM node count, style/layout timings, RAM usage, and active timers/fetches. | — | `farsite-web perf` |
+| `vitals` | Report Core Web Vitals (`LCP`, `CLS`, `INP`, `FCP`, `TTFB`) with Good/Poor grades. | — | `farsite-web vitals` |
+| `memory` | Inspect JS heap size, DOM node count, event listeners, and detached-DOM leaks. | `--set-baseline` (`false`), `--diff-baseline` (`false`) | `farsite-web memory --diff-baseline` |
+| `coverage start` | Start collecting JS and CSS code coverage on the active tab. | `--no-js` (`false`), `--no-css` (`false`) | `farsite-web coverage start` |
+| `coverage stop` | Stop coverage collection and return per-resource usage percentages. | — | `farsite-web coverage stop --json` |
+| `diag` | Show buffered console logs, uncaught JS errors, and failed network fetches. | — | `farsite-web diag` |
+| `tail` | Stream recent console, network, and error events from the active tab over a bounded window. | `--console` (`false`), `--network` (`false`), `--errors` (`false`), `--duration <ms>` (`1000`), `--limit <n>` (`100`) | `farsite-web tail --console --errors --duration 3000` |
+| `trace start` | Start recording an agent-readable trace bundle (actions, diffs, network, console, frames). | — | `farsite-web trace start` |
+| `trace stop <out>` | Stop trace recording and write the trace JSON bundle to `<out>`. | — | `farsite-web trace stop ./trace.json` |
+| `trace inspect <path>` | Print a compact post-mortem digest of a saved trace bundle. | `--failures` (`false`; show failing steps only) | `farsite-web trace inspect ./trace.json --failures` |
+| `trace view <path>` | Render a self-contained offline HTML trace viewer report from a trace JSON file. | `--out <html_path>` (required) | `farsite-web trace view ./trace.json --out ./trace.html` |
+
+---
+
+## 9. DevTools, Script Injection, Workers & Extensions
+
+Run expressions in pages, workers, or Chrome MV3 extensions, send raw CDP/BiDi protocol calls, and inject HTML, CSS, or scripts.
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `eval [expression]` | Evaluate JavaScript in the active tab (or `--frame` child frame). Accepts an inline expression, `-` for stdin, or `--file <path>`. | `--file <path>` (optional script file) | `farsite-web eval "document.querySelectorAll('li').length"` |
+| `cdp <method> [params]` | Send a raw Chrome DevTools Protocol command (automatically uses `chrome` engine). | `params` (optional JSON object string; defaults to `{}`) | `farsite-web cdp Performance.getMetrics '{}'` |
+| `bidi <method> [params]` | Send a raw WebDriver BiDi command (automatically uses `firefox` engine). | `params` (optional JSON object string; defaults to `{}`) | `farsite-web bidi browsingContext.getTree '{}'` |
+| `workers` | List dedicated, shared, and service workers attached to the active tab. | — | `farsite-web workers` |
+| `worker-eval <worker_id> <expr>` | Evaluate a JavaScript expression inside a specific worker context. | — | `farsite-web worker-eval w1 "self.location.href"` |
+| `extension list` | List loaded Chrome MV3 extension service workers and background pages. | Requires `--extension <dir>` on launch | `farsite-web extension list` |
+| `extension eval <expr>` | Evaluate JavaScript inside a loaded Chrome MV3 extension service worker or background page. | `--target <id>` (optional extension ID or target prefix; defaults to first extension target) | `farsite-web extension eval "chrome.runtime.id"` |
+| `extension open-popup <extension_id>` | Open a Chrome extension popup (`chrome-extension://<id>/<path>`) in the active session. | `--path <html_path>` (`popup.html`) | `farsite-web extension open-popup abcdefghijklmnopqrstuvwxyzabcdef` |
+| `set-content <html>` | Replace the active page's HTML content directly without a server (`page.setContent`). | — | `farsite-web set-content "<main><h1>Fixture</h1></main>"` |
+| `add-style-tag` | Inject a `<style>` tag into the active document from inline CSS or a file. | `--content <css>`, `--path <file>` | `farsite-web add-style-tag --content "* { animation: none !important; }"` |
+| `add-script-tag` | Inject a `<script>` tag into the active document from inline JS or a file. | `--content <js>`, `--path <file>` | `farsite-web add-script-tag --path ./helpers.js` |
+| `init-script add <script>` | Register a JS snippet (or `@file.js`) injected before page scripts on every navigation. | Supports `@path/to/file.js` prefix | `farsite-web init-script add "window.__E2E__ = true;"` |
+| `init-script list` | List all registered init scripts in the session. | — | `farsite-web init-script list` |
+| `init-script clear` | Remove all registered init scripts from the session. | — | `farsite-web init-script clear` |
+
+---
+
+## 10. Batch, Stdio, Checkpoints & Recipes
+
+Eliminate per-command process overhead with single-round-trip pipelines and persistent `stdio` streams, branch state with checkpoints, and export deterministic replay recipes. See [Batch, Stdio & Recipes](/farsite/docs/web/guides/batch-stdio-and-recipes/).
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `batch` | Execute a multi-step pipeline of CLI lines or JSONL commands in a single IPC round-trip (supports `--save-as <name>` variable binding). | `--file <path>` (reads stdin when omitted), `--continue-on-error` (`false`) | `farsite-web batch --file ./checkout-steps.txt` |
+| `stdio` | Run a persistent newline-delimited CLI or JSON command loop over stdin/stdout (zero process spawn per call, executes locally over a persistent socket). | Inherits global session/engine/guardrail flags | `farsite-web --session agent-1 stdio` |
+| `checkpoint <name>` | Save a named tab checkpoint capturing DOM, cookies, and Web Storage. | — | `farsite-web checkpoint logged-in` |
+| `fork <name>` | Fork a new tab initialized from a previously saved checkpoint. | — | `farsite-web fork logged-in` |
+| `rewind <name>` | Rewind the active tab back to a previously saved checkpoint. | — | `farsite-web rewind logged-in` |
+| `export` | Export a verified session trace as a deterministic replay recipe or runnable script. | `--recipe <path>` (required output path), `--format <json\|shell\|playwright>` (`json`) | `farsite-web export --recipe ./login.spec.ts --format playwright` |
+| `replay <path>` | Replay a previously exported JSON recipe at native speed with live semantic fallback. | — | `farsite-web replay ./login.recipe.json` |
+
+---
+
+## 11. Operations, Daemon & Setup
+
+Install managed browser binaries, verify host readiness, control the local background daemon, and install shell completions or agent skills.
+
+| Command & Syntax | Description | Key Flags & Defaults | Example |
+| :--- | :--- | :--- | :--- |
+| `doctor` | Inspect installed browsers, daemon health, OS permissions, and runtime libraries. | — | `farsite-web doctor --json` |
+| `install [browser]` | Install, list, update, or clean managed browser binaries (`chrome`, `firefox`, `webkit`). Omitting `[browser]` lists managed installs. | `browser` (`chrome \| firefox \| webkit`), `--list` (`false`), `--update` (`false`; requires `[browser]`), `--clean` (`false`) | `farsite-web install chrome` |
+| `daemon status` | Show daemon PID, uptime, live RSS memory, active sessions, and child browser PIDs (does not auto-start daemon). | — | `farsite-web daemon status` |
+| `daemon stop` | Gracefully stop the local background daemon and all child browser processes (does not auto-start daemon). | — | `farsite-web daemon stop` |
+| `daemon logs` | Tail the rotating daemon and browser stderr log file. | `--lines <n>` (`100`) | `farsite-web daemon logs --lines 200` |
+| `daemon drain` | Stop accepting new sessions and wait for active sessions to close before exiting (does not auto-start daemon). | `--timeout-ms <u64>` (`30000`) | `farsite-web daemon drain --timeout-ms 15000` |
+| `daemon` | Run the daemon process in the foreground (used internally by auto-start or process supervisors). | Uses global `--socket` | `farsite-web --socket /tmp/farsite.sock daemon` |
+| `completions <shell>` | Generate a shell completion script locally and print it to stdout. | `<shell>`: `bash \| zsh \| fish \| powershell` | `farsite-web completions zsh > ~/.zfunc/_farsite-web` |
+| `skill print` | Print the embedded `farsite-web` agent `SKILL.md` to stdout. | — | `farsite-web skill print` |
+| `skill install` | Install the embedded `farsite-web` `SKILL.md` into coding-agent skill directories. | `--target <claude\|codex\|agents\|all>` (`agents`), `--dir <path>` (optional custom root directory override) | `farsite-web skill install --target all` |

@@ -1,0 +1,203 @@
+---
+title: Render Buffers & Traces
+description: Switch debug draw views, grab render passes, record GPU filmstrips, race waits, and run fail-closed batch scripts.
+---
+
+A final-color screenshot shows *that* a scene looks wrong, not *why*. Missing shadows, flipped normals, heavy overdraw, and quick flickers all hide inside a single PNG.
+
+Debug views, render passes, `wgpu` filmstrips, and session traces isolate shader bugs and multi-step failures while keeping payloads small and token usage low.
+
+## Debug draw modes and render buffer passes
+
+Switch the active renderer into diagnostic view modes (`normal`, `wireframe`, `overdraw`, `lighting`, or `unshaded`) to inspect geometry and shading directly:
+
+```sh title="Command"
+farsite-game debug-draw wireframe
+```
+
+```json title="Result"
+{
+  "debug_draw": "wireframe"
+}
+```
+
+Check which render passes your engine or [Dev SDK](/farsite/docs/game/guides/sdk/) exposes before pulling them:
+
+```sh title="Command"
+farsite-game buffers list
+```
+
+```json title="Result"
+{
+  "deep_buffers": true,
+  "available": [
+    "color",
+    "depth",
+    "normals",
+    "base_color",
+    "roughness",
+    "custom_depth",
+    "g_buffer"
+  ]
+}
+```
+
+Grab one or more passes (`color`, `depth`, `normals`, `basecolor`, `roughness`, `custom-depth`, `gbuffer`) to inspect depth precision, surface normals, or materials:
+
+```sh title="Command"
+farsite-game buffers depth normals
+```
+
+```json title="Result"
+{
+  "captured": ["depth", "normals"],
+  "width": 1280,
+  "height": 720
+}
+```
+
+Need a clean screenshot for a bug report? Add `--annotate` to draw `@s<scene>:t<tick>:e<id>` labels on controls and entities, or pass `--ref` to crop tightly around one item:
+
+```sh title="Command"
+farsite-game shot --annotate --ref @s1:t15:e1 --format png --out frame.png
+```
+
+```json title="Result"
+{
+  "width": 240,
+  "height": 64,
+  "bytes": 9412,
+  "mime": "image/png",
+  "out": "/path/to/project/frame.png",
+  "base64": null
+}
+```
+
+:::note[When `buffers` returns `Unsupported`]
+Not every engine or custom SDK exposes deep G-buffer passes. If `buffers list` shows `"deep_buffers": false`, use `shot`, `probe`, or `diff-shot`—or register `capture_buffers` in your SDK binding. See [Troubleshooting](/farsite/docs/game/guides/troubleshooting/) for details.
+:::
+
+## Bounded `wgpu` filmstrips
+
+Single screenshots miss animations, particle bursts, and UI fade-ins. `farsite-game filmstrip` records a short burst of frames and compares them on the GPU with `wgpu` (using zero-copy native surface fast paths when available).
+
+- **Compact motion summaries:** Reports motion start/end times instead of dumping dozens of full PNGs.
+- **Focused capture:** Crop to a rectangle with `--roi x,y,w,h` or follow one entity with `--target`.
+- **Optional keyframe strip:** Save key frames into one compact image with `--strip-out`.
+- **Flexible durations:** Use `--duration-ms`, human times like `--duration 1.5s`, or attach `--filmstrip` to live commands in [Input & Simulation Clock](/farsite/docs/game/guides/input-and-clock/).
+
+```sh title="Command"
+farsite-game filmstrip --duration-ms 500 --frames 8 --roi 0,0,640,360 --strip-out strip.png
+```
+
+```json title="Result"
+{
+  "frames_analyzed": 8,
+  "duration_ms": 500,
+  "used_gpu_compute": true,
+  "intervals": [
+    {
+      "kind": "Motion",
+      "start_ms": 64,
+      "end_ms": 384,
+      "peak_changed_pct": 18.4
+    }
+  ],
+  "keyframes": [0, 3, 7],
+  "strip_path": "/path/to/project/strip.png"
+}
+```
+
+## Racing waits
+
+Skip brittle `sleep` calls when waiting for level loads, combat results, or crash dialogs. `farsite-game wait` polls the live game up to `--timeout` milliseconds (maximum `120000`).
+
+- **Supported conditions:** Combine `--scene`, `--ui-text`, `--entity`, `--prop`, `--ticks`, `--audio`, and `--error`.
+- **Race with `--any`:** Exit the instant the first condition matches.
+- **Require all (default):** Without `--any`, every condition must pass before timeout.
+- **Helpful timeouts:** On timeout, `farsite-game` returns `error [Timeout]` with the active scene, tick, and latest error log.
+
+```sh title="Command"
+farsite-game wait \
+  --scene GameOver \
+  --ui-text "Retry" \
+  --prop @s1:t10:e10.hp<=0 \
+  --audio \
+  --error \
+  --any \
+  --timeout 5000
+```
+
+```json title="Result"
+{
+  "matched": true,
+  "matched_indices": [1, 2],
+  "tick": 184,
+  "scene": "Arena"
+}
+```
+
+## Session traces and failure digests
+
+Record a trace around an automated playtest to log every command, state diff, assertion, and error in one file.
+
+```sh title="Command"
+farsite-game trace start
+# ... run input, waits, and assertions ...
+farsite-game trace stop run-trace.json
+farsite-game trace inspect run-trace.json --failures
+```
+
+```json title="Result"
+{
+  "session": "playtest",
+  "engine": "Godot",
+  "total_steps": 14,
+  "failed_steps": 1,
+  "out_path": "/path/to/project/run-trace.json",
+  "highlights": [
+    {
+      "command": "assert",
+      "passed": false,
+      "summary": "ui audit issues=1",
+      "errors": ["ui audit issues=1"]
+    }
+  ]
+}
+```
+
+- **Small token budget:** `trace inspect --failures` trims bulky diffs so agents can diagnose a broken run in a few hundred tokens.
+
+## Fail-closed batch pipelines
+
+Put multi-step flows (plain CLI lines or JSONL objects) in a file and run them together with `farsite-game batch`.
+
+- **Chain matches with `$last_ref`:** Passes the first ref from the previous `find` straight into the next command.
+- **Fail closed:** Stops immediately on the first error or failed assertion.
+
+```text title="steps.txt"
+# Locate the Play button, click it, and verify runtime wiring
+find "Play" --ui --strict
+ui click $last_ref
+wait --scene Level1 --timeout 5000
+audit wiring
+```
+
+```sh title="Command"
+farsite-game batch --file steps.txt
+# Or pipe commands over stdin
+cat steps.txt | farsite-game batch --session smoke
+```
+
+```json title="Result"
+{
+  "ok": true,
+  "completed": 4,
+  "steps": [ ... ]
+}
+```
+
+## Next steps
+
+- **Browse every flag:** Check the [CLI Commands reference](/farsite/docs/game/reference/cli-commands/).
+- **Fix `Unsupported`, `Timeout`, or `StaleRef`:** Head to [Troubleshooting](/farsite/docs/game/guides/troubleshooting/).

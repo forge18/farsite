@@ -1,0 +1,174 @@
+---
+title: Unity
+description: Launch or attach to Unity 2022.3 LTS and Unity 6 dev builds over Unity's built-in Mono Soft Debugger with zero plugins.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` connects to **Unity 2022.3 LTS** and **Unity 6** development builds (and Editor Play Mode) using Unity's built-in Mono/IL2CPP Soft Debugger (`SDB` over local TCP) and `PlayerConnection` TCP for logs, profiler metrics, and frame debugging.
+
+It never changes your game files or memory, and needs no Unity packages or custom scripts. For each snapshot, it pauses the game for a split second, reads the scene, and resumes, while filmstrips and OS capture run outside the game loop.
+
+## Prerequisites
+
+- **Unity 2022.3 LTS or Unity 6:** Your project must have `ProjectSettings/ProjectVersion.txt`.
+- **Development Build + Script Debugging:** Enable both checkboxes in Unity's Build Settings, and enable at least one scene in `ProjectSettings/EditorBuildSettings.asset`.
+- **Unity Editor path (for project launches):** `farsite-game` checks `UNITY_BIN` first, then standard Unity Hub paths:
+  - **macOS:** `/Applications/Unity/Hub/Editor/<version>/Unity.app/Contents/MacOS/Unity`
+  - **Windows:** `C:\Program Files\Unity\Hub\Editor\<version>\Editor\Unity.exe`
+  - **Linux:** `~/Unity/Hub/Editor/<version>/Editor/Unity`
+- **OS permissions (recommended):** Run `farsite-game setup --project ./MyUnityProject` to unlock screen filmstrips, OS keyboard/mouse fallback, and per-process audio checks.
+
+## Step-by-step setup and attach
+
+<Steps>
+
+1. **Check your host and Unity project**
+
+   Run `doctor` to check your Unity install, `m_EditorVersion`, and enabled scenes in `EditorBuildSettings.asset`.
+
+   ```sh title="Command"
+   farsite-game doctor --project ./MyUnityProject
+   ```
+   ```text title="Result"
+   Detected Game Engines:
+     [OK] unity /Applications/Unity/Hub/Editor/6000.0.23f1/Unity.app/Contents/MacOS/Unity
+
+   Project Check (unity — ./MyUnityProject/ProjectSettings/ProjectVersion.txt):
+     [OK] m_EditorVersion: 6000.0.23f1
+     [OK] EditorBuildSettings.asset has 2 enabled scene(s)
+   ```
+
+2. **List targets, launch a dev build, or attach**
+
+   List running Unity SDB players and editors, launch a standalone dev build (`.app`, `.exe`, or Linux binary), or attach directly. `launch` finds the SDB port (`56000..=56999`) and `PlayerConnection` port (`55000..=55999`) automatically and waits for `UnityEngine.CoreModule` to load.
+
+   ```sh title="Command"
+   farsite-game --engine unity targets
+   farsite-game launch ./Builds/MyGame.app --engine unity
+   # Or attach to a running player or Editor Play Mode:
+   farsite-game --engine unity attach sdb://127.0.0.1:56000
+   ```
+   ```text title="Result"
+   Launching ./Builds/MyGame.app...
+   Found SDB on 127.0.0.1:56142 and PlayerConnection on 127.0.0.1:55210
+   Attached to Unity (SampleScene)
+   ```
+
+3. **Read the scene and click UI**
+
+   Orient with `map`, inspect UI controls, find the start button, and click it:
+
+   ```sh title="Command"
+   farsite-game map
+   farsite-game zoom ui
+   farsite-game find "StartButton" --ui --strict
+   farsite-game ui click @s1:t10:e1
+   ```
+   ```text title="Result"
+   diff t10 -> t12
+     - removed @s1:t10:e1 (StartButton)
+     + spawned @s1:t12:e42 (HUDCanvas)
+   ```
+
+4. **Send gameplay input and check performance**
+
+   Drive gamepad controls, audit UI layout, and check frame time:
+
+   ```sh title="Command"
+   farsite-game input gamepad-state --axis left_x=0.8 --button a --for-ms 150
+   farsite-game audit ui
+   farsite-game assert frame-time-p95 16.7
+   ```
+   ```json title="Result"
+   {
+     "passed": true,
+     "detail": "frame_time_p95_ms <= 16.7",
+     "actual": 12.1
+   }
+   ```
+
+</Steps>
+
+## Sample commands and output
+
+Read the `WorldMap` from a live Unity dev build:
+
+```sh title="Command"
+farsite-game map
+```
+```text title="Result"
+scene: SampleScene (s1:t10, running, 1280x720) ui=5 entities=31
+ui:
+  @s1:t10:e1 [button] StartButton
+  @s1:t10:e2 [button] OptionsButton
+  @s1:t10:e3 [label] Version 0.4-dev
+world:
+  MeshRenderer x18 (frustum=11) nearest=3.1m @s1:t10:e15
+  EnemyAI x5 (frustum=3) nearest=9.4m @s1:t10:e28
+  CharacterController x1 (frustum=1) nearest=4.5m @s1:t10:e10
+```
+
+Find a UI button by name:
+
+```sh title="Command"
+farsite-game find "StartButton" --ui --strict
+```
+```json title="Result"
+{
+  "query": "StartButton",
+  "tick": 10,
+  "count": 1,
+  "hits": [
+    {
+      "ref": "@s1:t10:e1",
+      "domain": "ui",
+      "kind": "button",
+      "label": "StartButton",
+      "score": 105,
+      "rect": { "x": 520.0, "y": 310.0, "width": 240.0, "height": 64.0 }
+    }
+  ]
+}
+```
+
+Verify frame time stays inside a 60 FPS budget:
+
+```sh title="Command"
+farsite-game assert frame-time-p95 16.7
+```
+```json title="Result"
+{
+  "passed": true,
+  "detail": "frame_time_p95_ms <= 16.7",
+  "actual": 12.1
+}
+```
+
+## Optional C# Dev SDK
+
+Unity's built-in SDB connection needs zero code changes. Add the optional single-file C# SDK (`sdks/csharp/FarsiteGameSdk.cs`, .NET 8+, zero NuGet packages) only if you want custom C# RPC commands or custom telemetry outside SDB.
+
+```sh title="Command"
+farsite-game sdk install ./MyUnityProject --language csharp
+```
+```text title="Result"
+C# Dev SDK (manual setup)
+  Source file: sdks/csharp/FarsiteGameSdk.cs
+  Port: sdk://127.0.0.1:9911 (zero NuGet dependencies)
+```
+
+See all callback shapes in the [Dev SDK Guide](/farsite/docs/game/guides/sdk/).
+
+## Tips and caveats
+
+- **SDB timeout on launch:** If `launch` times out after 15 seconds, rebuild the player with both **Development Build** and **Script Debugging** checked.
+- **Dynamic SDB ports:** Standalone Unity builds usually pick `56000 + (PlayerGuid % 1000)` or `56000 + (pid % 1000)`. If a firewall blocks UDP multicast discovery, use `launch` or pass the exact `sdb://127.0.0.1:<port>` address to `attach`.
+- **Built-in gamepad support:** Projects using Unity's `InputSystem` route `input gamepad-state` over SDB, so no OS virtual gamepad driver is needed on macOS or Windows.
+- **Smooth clock control:** `clock pause` and `clock timescale` update Unity's `timeScale` without holding the game frozen between commands.
+
+## Next steps
+
+- **Understand safe refs:** Read [WorldMap & Refs](/farsite/docs/game/concepts/worldmap-and-refs/).
+- **Run quality checks:** Explore UI, speed, and audio gates in [Perf, Audio & Visual Audits](/farsite/docs/game/guides/audits-and-assertions/).
+- **Fix connection issues:** Check [Troubleshooting](/farsite/docs/game/guides/troubleshooting/).

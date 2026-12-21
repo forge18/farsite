@@ -1,0 +1,190 @@
+---
+title: Input & Simulation Clock
+description: Send keyboard, mouse, drag, scroll, and gamepad inputs, record or replay playtests, and pause and step game frames.
+---
+
+import Diagram from '../../../../../components/Diagram.astro';
+
+Real-time game tests break easily. If a script holds `W` for 300ms and sleeps, one frame hitch shifts the player and breaks the check.
+
+Clock control fixes this. You pause the game, press a button, step 5 frames, and check what moved.
+
+<Diagram
+  name="game-clock-loop"
+  caption="Pause the game, send input, step an exact number of frames, and assert what moved."
+/>
+
+## Driving keyboard and mouse input
+
+Every `farsite-game input` command snapshots the game before and after your action. You immediately see a short diff of what moved, spawned, or changed.
+
+- **Track exact fields:** Pass `--watch` to log property changes like `:pos`.
+- **Capture quick motion:** Pass `--filmstrip` to measure visual movement during the press.
+
+```sh title="Command"
+farsite-game input --filmstrip --watch @s1:t10:e10:pos key W --for-ms 300
+```
+
+```text title="Result"
+diff t10 -> t28
+  ~ moved @s1:t28:e10 (Player) d=2.40m -> (4.2,0.0,1.5)
+  ~ @s1:t28:e10.pos = [1.8,0.0,1.5] -> [4.2,0.0,1.5]
+filmstrip: 4 frames (300ms, gpu=true) intervals=1 keyframes=2
+  [Motion] 0..280ms peak=14.2%
+```
+
+Use keyboard and mouse primitives for menus, text boxes, camera turns, and drag-and-drop screens:
+
+```sh title="Command"
+# Hold a key (defaults to 500ms), or split press and release across commands
+farsite-game input hold W --for-ms 500
+farsite-game input down Shift
+farsite-game input up Shift
+
+# Key chords and text entry
+farsite-game input chord Control Shift R --for-ms 100
+farsite-game input type "HeroName"
+
+# Pointer clicks, hover moves, drags, scroll wheels, and raw mouse deltas
+farsite-game input click 320 180 --button left
+farsite-game input move 320 180
+farsite-game input drag 100 100 300 200 --button left --for-ms 150
+farsite-game input scroll 0 -3 --x 320 --y 180
+farsite-game input delta 12 -4
+```
+
+```text title="Result"
+diff t28 -> t34
+  ~ moved @s1:t34:e10 (Player) d=3.10m -> (7.3,0.0,1.5)
+```
+
+:::tip[Prefer semantic UI actions for buttons and menus]
+For known UI controls, run `farsite-game ui click @s1:t10:e1` or `farsite-game ui set @s1:t10:e4 "HeroName"` instead of guessing pixel coordinates. Save raw `input click` and `input drag` for gameplay viewports or canvases.
+:::
+
+## Composite gamepad input
+
+Real games combine sticks, triggers, and buttons at the same time. Use `gamepad-state` for combos, or `gamepad-axis` and `gamepad-button` for single inputs.
+
+```sh title="Command"
+# Sprint right and jump at the same time for 150ms
+farsite-game input gamepad-state --axis left_x=0.8 --axis right_trigger=0.6 --button a --for-ms 150
+
+# Single axis or button input
+farsite-game input gamepad-axis left_y -1.0 --for-ms 250
+farsite-game input gamepad-button start --for-ms 80
+
+# Read OS gamepad state while the game is focused (sends no input)
+farsite-game input gamepad-read
+```
+
+```text title="Result"
+diff t34 -> t43
+  ~ moved @s1:t43:e10 (Player) d=1.85m -> (9.1,1.2,1.5)
+```
+
+`farsite-game` picks the cleanest zero-injection gamepad backend for your engine and OS:
+
+- **Engine-native paths:** Unreal (`Input.+key`), Unity (`InputSystem` over stock Mono SDB), and custom SDK games (via `send_input`).
+- **Linux:** Native `/dev/uinput` virtual controller (requires write access to `/dev/uinput`).
+- **Windows:** Built-in WinRT `InputInjector` when running as Administrator, or `ViGEmClient.dll` without elevation.
+- **macOS:** Entitled `IOHIDUserDevice` or a local broker set with `FARSITE_MACOS_GAMEPAD_SOCKET`.
+
+## Recording and replaying playtests
+
+Save a bug repro or smoke test into a portable JSON file. You can replay it later in CI or on a fresh build.
+
+```sh title="Command"
+farsite-game input record start
+farsite-game input hold W --for-ms 400
+farsite-game input gamepad-state --axis left_x=0.5 --button a --for-ms 150
+farsite-game input record stop run-inputs.json
+```
+
+```json title="Result"
+{
+  "count": 2,
+  "out": "/path/to/project/run-inputs.json"
+}
+```
+
+Replay the saved inputs and check the resulting diff:
+
+```sh title="Command"
+farsite-game input replay run-inputs.json
+```
+
+```json title="Result"
+{
+  "replayed": 2,
+  "file": "/path/to/project/run-inputs.json",
+  "diff": {
+    "from_tick": 12,
+    "to_tick": 41,
+    "moved": [
+      {
+        "ref": "@s1:t41:e10",
+        "name": "Player",
+        "displacement": 3.85
+      }
+    ],
+    "no_effect": false
+  }
+}
+```
+
+- **Flag scope:** `--filmstrip` and `--watch` work on live input actions only. They are not accepted on `input record`, `input replay`, or `input gamepad-read`.
+
+## Stepping the simulation clock
+
+Freeze the game when testing animations, cooldowns, projectiles, or frame-exact physics. You never have to guess sleep times.
+
+```sh title="Command"
+farsite-game clock pause
+farsite-game clock status
+```
+
+```json title="Result"
+{
+  "tick": 120,
+  "sim_time_secs": 2.0,
+  "paused": true,
+  "time_scale": 1.0
+}
+```
+
+Advance an exact number of frames (default `1`) and read the diff right away:
+
+```sh title="Command"
+farsite-game clock step 5
+```
+
+```text title="Result"
+diff t120 -> t125
+  ~ moved @s1:t125:e14 (Fireball) d=1.25m -> (8.5,1.2,0.0)
+  ~ @s1:t125:e10.hp = 100 -> 85
+```
+
+Slow down or speed up real-time playback with `timescale`, then return to normal speed with `resume`:
+
+```sh title="Command"
+farsite-game clock timescale 0.5
+farsite-game clock resume
+```
+
+```json title="Result"
+{
+  "tick": 125,
+  "sim_time_secs": 2.08,
+  "paused": false,
+  "time_scale": 0.5
+}
+```
+
+:::note[Refresh refs after ticking]
+Stepping the clock or sending input bumps the tick counter (`t120` → `t125`). Grab the fresh `@s<scene>:t<tick>:e<id>` ref from the diff, or run `farsite-game find` before your next command. See [WorldMap & Refs](/farsite/docs/game/concepts/worldmap-and-refs/) and [Troubleshooting](/farsite/docs/game/guides/troubleshooting/) if you hit `StaleRef`.
+:::
+
+## Next steps
+
+- **Turn these checks into pass/fail tests:** Continue to [Perf, Audio & Visual Audits](/farsite/docs/game/guides/audits-and-assertions/).

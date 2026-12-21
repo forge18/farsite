@@ -1,0 +1,185 @@
+---
+title: Godot 4
+description: Launch or attach to Godot 4.0+ dev builds over Godot's built-in remote debugger, inspect scenes, or add the optional GDScript SDK.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` talks directly to **Godot 4.0+** dev builds using Godot's built-in `--remote-debug` TCP port (`EngineDebugger` and `SceneDebugger`).
+
+It never changes your game files or memory, needs no editor plugin, and works with both GDScript and Godot C# (`.csproj`) projects out of the box.
+
+## Prerequisites
+
+- **Godot 4.0 or newer:** Your `project.godot` file must include `config_version=5`.
+- **Godot on your path:** `farsite-game` checks `GODOT_BIN`, `godot` or `godot4` on `PATH` (`godot.exe` / `godot4.exe` on Windows), and `/Applications/Godot.app/Contents/MacOS/Godot` (or `Godot_mono.app`) on macOS.
+- **Initial `.godot/` import cache:** On a fresh git clone, run a one-time headless import before launching:
+  ```sh title="Command"
+  godot --headless --path ./my-godot-game --import
+  ```
+  ```text title="Result"
+  Godot Engine v4.3.stable
+  Importing assets... done.
+  ```
+- **Godot C# projects:** Run `dotnet build` first so compiled `.dll` files exist under `.godot/mono/temp/bin`.
+- **OS permissions (optional):** Built-in scene inspection works without extra permissions; run `farsite-game setup --project ./my-godot-game` if you want OS input, filmstrips, or game audio checks.
+
+## Step-by-step setup and launch
+
+<Steps>
+
+1. **Check your host and Godot project**
+
+   Run `doctor` to verify your Godot binary, `config_version=5`, `.godot/` cache, and C# assemblies (if used).
+
+   ```sh title="Command"
+   farsite-game doctor --project ./my-godot-game
+   ```
+   ```text title="Result"
+   Detected Game Engines:
+     [OK] godot /Applications/Godot.app/Contents/MacOS/Godot
+
+   Project Check (godot — ./my-godot-game/project.godot):
+     [OK] config_version=5
+     [OK] .godot/ import cache present
+     [OK] Dev protocol config looks ready.
+   ```
+
+2. **Launch your game or attach to a running session**
+
+   `launch` picks a free local TCP port, starts Godot with `--remote-debug tcp://127.0.0.1:<port>`, turns on profiling, and waits up to 15 seconds for Godot to connect.
+
+   ```sh title="Command"
+   farsite-game launch ./my-godot-game --engine godot
+   # Pass extra Godot flags after -- (for example, windowed mode):
+   farsite-game launch ./my-godot-game --engine godot -- --windowed
+   ```
+   ```text title="Result"
+   Launching Godot 4 (--remote-debug tcp://127.0.0.1:51422)...
+   Connected to res://Main.tscn (session=default)
+   ```
+
+   You can also attach to a Godot instance you launched yourself:
+
+   ```sh title="Command"
+   # Connect to an open debug peer:
+   farsite-game --engine godot attach tcp://127.0.0.1:9001
+
+   # Or listen while you run `godot --path ./my-godot-game --remote-debug tcp://127.0.0.1:9001`:
+   farsite-game --engine godot attach listen://127.0.0.1:9001
+   ```
+   ```text title="Result"
+   Attached to godot at 127.0.0.1:9001
+   ```
+
+3. **Load scenes, inspect nodes, and check values**
+
+   Load a scene, inspect the player, set a property, and assert the new value:
+
+   ```sh title="Command"
+   farsite-game scene load res://Main.tscn
+   farsite-game map
+   farsite-game find "Player" --world --strict
+   farsite-game inspect @s1:t10:e10
+   farsite-game set @s1:t10:e10 hp=100
+   farsite-game assert prop @s1:t11:e10 hp eq 100
+   ```
+   ```json title="Result"
+   {
+     "passed": true,
+     "detail": "prop hp == 100",
+     "actual": 100
+   }
+   ```
+
+</Steps>
+
+## Sample commands and output
+
+Read the `WorldMap` from a running Godot 4 scene:
+
+```sh title="Command"
+farsite-game map
+```
+```text title="Result"
+scene: res://Main.tscn (s1:t10, running, 1152x648) ui=4 entities=19
+ui:
+  @s1:t10:e1 [button] Play
+  @s1:t10:e2 [button] Quit
+  @s1:t10:e3 [label] Score: 0
+world:
+  StaticBody3D x10 (frustum=7) nearest=2.8m @s1:t10:e12
+  Area3D x4 (frustum=3) nearest=5.5m @s1:t10:e21
+  CharacterBody3D x1 (frustum=1) nearest=4.2m @s1:t10:e10
+```
+
+Find the player node:
+
+```sh title="Command"
+farsite-game find "Player" --world --strict
+```
+```json title="Result"
+{
+  "query": "Player",
+  "tick": 10,
+  "count": 1,
+  "hits": [
+    {
+      "ref": "@s1:t10:e10",
+      "domain": "world",
+      "kind": "CharacterBody3D",
+      "label": "Player",
+      "score": 100,
+      "distance": 4.2
+    }
+  ]
+}
+```
+
+Verify frame speed stays under 16.7 ms (60 FPS):
+
+```sh title="Command"
+farsite-game assert frame-time-p95 16.7
+```
+```json title="Result"
+{
+  "passed": true,
+  "detail": "frame_time_p95_ms <= 16.7",
+  "actual": 9.8
+}
+```
+
+## Optional GDScript Dev SDK
+
+Godot's built-in `--remote-debug` port handles most testing by itself. Add the single-file GDScript SDK only if you want custom `call` RPC commands, custom raycasts, or custom audio and frame hooks.
+
+Print the manual setup guide (this command never edits your project):
+
+```sh title="Command"
+farsite-game sdk install ./my-godot-game --language gdscript
+```
+```text title="Result"
+GDScript Dev SDK (manual setup)
+  Source file: sdks/gdscript/farsite_game_sdk.gd
+  Port: sdk://127.0.0.1:9911 (disabled automatically in release builds)
+```
+
+To wire it up after reviewing `sdks/gdscript/farsite_game_sdk.gd`:
+
+- **Add the script:** Copy `farsite_game_sdk.gd` into your project and create an instance in a dev script.
+- **Start safely:** Call `start()` to listen on `127.0.0.1:9911`; it returns `ERR_UNAVAILABLE` in release builds via `OS.is_debug_build()`.
+- **Poll every frame:** Call `poll()` in `_process()` (with `process_mode` set so it runs while paused), honor `clock.paused`, `clock.time_scale`, and `consume_step()`, and call `close()` on exit.
+- **Attach over SDK:** Connect with `farsite-game --engine sdk attach sdk://127.0.0.1:9911`.
+
+## Tips and caveats
+
+- **Embedded display mode:** On Godot versions with `--embedded --display-driver embedded`, `launch` enables embedded input automatically unless you pass `--windowed`, `--fullscreen`, `--headless`, or `--display-driver` after `--`.
+- **Stepping on Godot 4.0–4.3:** Run `farsite-game clock pause` before `clock step` on Godot versions older than 4.4.
+- **Accessibility flags:** `launch` passes AccessKit flags automatically when supported; add `--no-accessibility` to turn them off.
+- **Refresh refs after `scene load`:** Loading a new scene bumps the scene number (`s1` → `s2`), so run `map` or `find` to get fresh refs.
+
+## Next steps
+
+- **Understand refs and diffs:** Read [WorldMap & Refs](/farsite/docs/game/concepts/worldmap-and-refs/).
+- **Explore the GDScript SDK:** See every callback in the [Dev SDK Guide](/farsite/docs/game/guides/sdk/).
+- **Step frames cleanly:** Read [Input & Simulation Clock](/farsite/docs/game/guides/input-and-clock/).

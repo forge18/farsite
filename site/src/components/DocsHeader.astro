@@ -1,0 +1,175 @@
+---
+import Search from '@astrojs/starlight/components/Search.astro';
+import SocialIcons from '@astrojs/starlight/components/SocialIcons.astro';
+import VersionSelect from './VersionSelect.astro';
+import { PRODUCTS, detectProduct, productHref } from '../data/docsNav';
+
+const active = detectProduct(Astro.url.pathname);
+const base = import.meta.env.BASE_URL.endsWith('/')
+  ? import.meta.env.BASE_URL
+  : `${import.meta.env.BASE_URL}/`;
+---
+<div class="fs-header" data-active-product={active.key}>
+  <div class="fs-header-left">
+    <a class="fs-brand" href={base} aria-label="Farsite home">
+      <img src={`${base}logo-mark-dark.svg`} height="24" alt="" aria-hidden="true" />
+      <span>FARSITE</span>
+    </a>
+
+    <nav class="fs-product-tabs" aria-label="Documentation sections">
+      {PRODUCTS.map((p) => (
+        <a
+          href={productHref(p, undefined, base)}
+          class:list={['fs-prod-tab', `prod-${p.key}`, { active: p.key === active.key }]}
+          aria-current={p.key === active.key ? 'true' : undefined}
+        >
+          <span>{p.label}</span>
+        </a>
+      ))}
+    </nav>
+  </div>
+
+  <div class="fs-header-right">
+    <div class="fs-version-desktop">
+      <VersionSelect idSuffix="header" />
+    </div>
+    <Search />
+    <div class="fs-social">
+      <SocialIcons />
+    </div>
+  </div>
+</div>
+
+<script define:vars={{ activeKey: active.key }}>
+  document.documentElement.dataset.product = activeKey;
+</script>
+
+<style>
+  .fs-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    height: 100%;
+    width: 100%;
+  }
+  .fs-header-left {
+    display: flex;
+    align-items: center;
+    gap: 1.5rem;
+    min-width: 0;
+  }
+  .fs-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font-family: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    font-size: 15px;
+    color: #f1f5f9;
+    text-decoration: none;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .fs-product-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .fs-product-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .fs-prod-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 11px;
+    border-radius: 7px;
+    font-family: 'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: #94a3b8;
+    text-decoration: none;
+    white-space: nowrap;
+    border: 1px solid transparent;
+    transition: color 140ms ease, background 140ms ease, border-color 140ms ease;
+  }
+  .fs-prod-tab:hover {
+    color: #f1f5f9;
+    background: rgba(255, 255, 255, 0.04);
+  }
+  .fs-prod-tab.active {
+    color: #f1f5f9;
+    background: rgba(255, 255, 255, 0.06);
+    border-color: #243042;
+  }
+  .fs-prod-tab.prod-web.active {
+    color: #22d3ee;
+    background: rgba(6, 182, 212, 0.1);
+    border-color: rgba(6, 182, 212, 0.35);
+  }
+  .fs-prod-tab.prod-game.active {
+    color: #c4b5fd;
+    background: rgba(139, 92, 246, 0.12);
+    border-color: rgba(139, 92, 246, 0.38);
+  }
+  .fs-prod-tab.prod-app.active {
+    color: #fcd34d;
+    background: rgba(245, 158, 11, 0.1);
+    border-color: rgba(245, 158, 11, 0.35);
+  }
+  .fs-tab-badge {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    color: inherit;
+    opacity: 0.85;
+  }
+  .fs-header-right {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    flex-shrink: 0;
+  }
+  .fs-social {
+    display: flex;
+    align-items: center;
+  }
+  .fs-social :global(a) {
+    color: #f1f5f9 !important;
+    opacity: 0.88;
+    transition: opacity 140ms ease, color 140ms ease;
+  }
+  .fs-social :global(a:hover) {
+    color: #ffffff !important;
+    opacity: 1;
+  }
+  .fs-version-desktop {
+    display: flex;
+    align-items: center;
+  }
+  @media (max-width: 1120px) {
+    .fs-header-left {
+      gap: 0.9rem;
+    }
+    .fs-tab-badge {
+      display: none;
+    }
+  }
+  @media (max-width: 800px) {
+    .fs-product-tabs {
+      display: none;
+    }
+    .fs-version-desktop {
+      display: none;
+    }
+    .fs-social {
+      display: none;
+    }
+  }
+</style>

@@ -1,0 +1,150 @@
+---
+title: Installation
+description: Install the farsite-web Rust binary via curl, Homebrew, or Cargo and check your browser engines.
+---
+
+import { Aside, Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+`farsite-web` is a single native Rust binary. It runs straight from your shell with no Node.js, no Python, and no MCP server.
+
+By default, `farsite-web` drives real Chrome over CDP and prefers `chrome-headless-shell` in headless mode. It also drives real Firefox (WebDriver BiDi) and real WebKit (its inspector pipe, or W3C WebDriver when `FARSITE_WEBKIT_WEBDRIVER=1` is set).
+
+If Chrome, Firefox, or WebKit is already installed, `farsite-web` finds it automatically. You can also download pinned, SHA-256-verified builds into its local cache.
+
+## Install and verify
+
+<Steps>
+
+1. **Install `farsite-web`**
+
+   Pick one of the three supported installation methods:
+
+   <Tabs>
+     <TabItem label="curl">
+       ```sh title="Command"
+       curl -fsSL https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.sh | sh
+       ```
+     </TabItem>
+     <TabItem label="Homebrew">
+       ```sh title="Command"
+       brew install forge18/tap/farsite-web
+       ```
+     </TabItem>
+     <TabItem label="Cargo">
+       ```sh title="Command"
+       cargo install --git https://github.com/forge18/farsite farsite-web
+       ```
+     </TabItem>
+   </Tabs>
+
+   Confirm the binary is on your `PATH`:
+
+   ```sh title="Command"
+   farsite-web --version
+   ```
+
+   ```text title="Result"
+   farsite-web <version>
+   ```
+
+2. **Check your environment**
+
+   Run `doctor` to inspect found browsers, protocol version, cache permissions, and missing Linux libraries:
+
+   ```sh title="Command"
+   farsite-web doctor
+   ```
+
+   ```json title="Result"
+   {
+     "ok": true,
+     "os": "macos",
+     "arch": "aarch64",
+     "version": "<version>",
+     "protocol_version": 2,
+     "browsers": [
+       { "name": "chrome", "installed": true, "executable": true, "source": "system" },
+       { "name": "firefox", "installed": true, "executable": true, "source": "system" },
+       { "name": "webkit", "installed": false, "executable": false, "source": "missing" }
+     ],
+     "cache_dir": { "path": "~/.cache/farsite", "writable": true },
+     "warnings": []
+   }
+   ```
+
+   To see exact binary paths and whether each browser is from your system or the Farsite cache, run:
+
+   ```sh title="Command"
+   farsite-web install --list
+   ```
+
+   ```text title="Result"
+   chrome   system   /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+   firefox  system   /Applications/Firefox.app/Contents/MacOS/firefox
+   webkit   missing  (run: farsite-web install --update webkit)
+   ```
+
+3. **Install managed browsers (optional)**
+
+   Skip this step if `doctor` already found the browser you need. Download a managed build for pinned versions, faster headless launches with `chrome-headless-shell`, or clean CI runners:
+
+   <Tabs>
+     <TabItem label="Chrome">
+       ```sh title="Command"
+       # Includes chrome-headless-shell for fast headless runs
+       farsite-web install --update chrome
+       ```
+     </TabItem>
+     <TabItem label="Firefox">
+       ```sh title="Command"
+       farsite-web install --update firefox
+       ```
+     </TabItem>
+     <TabItem label="WebKit">
+       ```sh title="Command"
+       farsite-web install --update webkit
+       ```
+     </TabItem>
+   </Tabs>
+
+   ```text title="Result"
+   verified sha256 checksum
+   installed chrome -> ~/.cache/farsite/browsers/chrome
+   ```
+
+   Remove cached builds later with `farsite-web install --clean [engine]`. Every download verifies the source host, SHA-256 checksum, and archive paths before extracting.
+
+4. **Add shell completions and the agent skill (optional)**
+
+   Generate tab completions for your shell:
+
+   ```sh title="Command"
+   farsite-web completions zsh   # bash | zsh | fish | powershell
+   ```
+
+   ```text title="Result"
+   #compdef farsite-web
+   ...
+   ```
+
+   If you use a coding agent like Claude Code or Codex, install the built-in skill so it uses short `farsite-web` commands automatically:
+
+   ```sh title="Command"
+   farsite-web skill install --target claude   # claude | codex | agents | all
+   ```
+
+   ```text title="Result"
+   installed skill farsite-web -> ~/.claude/skills/farsite-web/SKILL.md
+   ```
+
+</Steps>
+
+<Aside type="tip" title="Pointing at a custom browser binary">
+Set `FARSITE_CHROME_PATH`, `FARSITE_FIREFOX_PATH`, or `FARSITE_WEBKIT_BIN` to use a specific executable. Setting `FARSITE_CHROME_PATH` (or passing `--headed` or `--extension`) launches full Chrome instead of `chrome-headless-shell`.
+</Aside>
+
+## Where to go next
+
+- **Run your first session:** Open a page, click a button, and extract CSV data in the [Quickstart](/farsite/docs/web/quickstart/).
+- **Wire up your agent:** Set up coding agents, JSON field filtering, and fast `stdio` loops in [Agent Setup](/farsite/docs/web/agent-setup/).
+- **Attach to existing apps:** Connect to a running Chrome, Edge, Electron, or WebView2 window in [Browsers & CDP Attach](/farsite/docs/web/guides/browsers-and-attach/).

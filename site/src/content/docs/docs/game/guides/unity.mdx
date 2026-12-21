@@ -1,0 +1,27 @@
+---
+draft: true
+title: Unity
+description: Connect to Unity 2022.3+ and Unity 6 dev builds over the stock Mono Soft Debugger (SDB).
+---
+
+`farsite-game` attaches to Unity 2022.3+ and Unity 6 development builds using Unity's stock Mono Soft Debugger (SDB) and `InputSystem` — no invasive runtime injection required.
+
+## Verify & attach
+
+```sh
+farsite-game doctor --project ./MyUnityProject
+farsite-game --engine unity targets
+farsite-game --engine unity attach <target>
+```
+
+## Inspect scenes, UI & input
+
+```sh
+farsite-game map
+farsite-game zoom ui
+farsite-game find "StartButton" --ui --strict
+farsite-game ui click @s1:t10:e1
+farsite-game input gamepad-state --axis left_x=0.8 --button a --for-ms 150
+```
+
+For custom C# instrumentation outside Unity's SDB adapter, see the zero-dependency C# SDK (`sdks/csharp/FarsiteGameSdk.cs`) in [Defold & Custom SDKs](/farsite/docs/game/guides/defold-and-sdks/).

@@ -1,0 +1,105 @@
+---
+title: Causal Action Diffs
+description: How one action command clicks, waits for updates, runs inline checks, and prints only what changed.
+---
+
+import Diagram from '../../../../../components/Diagram.astro';
+
+With traditional browser tools, checking one click takes three turns: click the button, sleep a bit, and dump the whole page again to look for a "Saved" banner. Every cycle wastes time and tens of thousands of tokens.
+
+`farsite-web` turns that into **one command** using **causal action diffs**. Commands like `act`, `fill`, `pick`, `set-date`, and `press` run the action, wait for updates, check your `--expect` rules, and print only what changed.
+
+Use causal diffs on every interaction, and add `--expect` whenever you know what a successful click should show.
+
+<Diagram
+  name="causal-diff-flow"
+  caption="One act command runs the click, waits for DOM and network updates, checks --expect rules, and returns only what changed."
+/>
+
+## Four steps inside one `act` command
+
+Here is a single command that saves a form and verifies both the UI text and the API response:
+
+```sh title="Command"
+farsite-web act @g1:e2 click \
+  --expect "text~Saved" \
+  --expect "net-ok:/api/orders"
+```
+
+```text title="Result"
+g1 -> g2
+  ~@t1:d1:g2:e14 text "Saved 1"
+  ~@t1:d1:g2:e2 button "Save Changes"
+  expect PASS text~Saved: matched "Saved 1"
+  expect PASS net-ok:/api/orders: 200 OK
+```
+
+Behind that one command, the daemon runs four predictable steps:
+
+- **1. Run action:** Sends a real browser action, scrolling the control into view and piercing open or closed Shadow DOM if needed.
+- **2. Wait to settle:** Waits briefly for DOM updates and network calls triggered by the click to finish.
+- **3. Check `--expect` rules:** Tests every `--expect` flag against the updated page and network responses.
+- **4. Return the diff:** Compares the before (`g1`) and after (`g2`) snapshots and prints only `+` added, `~` changed, and `-` removed elements.
+
+## Inline `--expect` checks
+
+You can pass multiple `--expect` flags on any action. If all checks pass, the command exits with `0`.
+
+If any check fails, `farsite-web` exits with code `1` and prints the exact mismatch next to the diff. The agent sees what broke without making another call.
+
+| Syntax | Checks that... | Example |
+| :--- | :--- | :--- |
+| `url~<substr>` | Current URL contains `<substr>` | `--expect "url~/checkout/done"` |
+| `url=<exact>` | Current URL matches `<exact>` | `--expect "url=https://app.example/done"` |
+| `text~<substr>` | Visible page text contains `<substr>` | `--expect "text~Order Confirmed"` |
+| `!text~<substr>` | Visible page text does not contain `<substr>` | `--expect "!text~Validation error"` |
+| `title~<substr>` | Document title contains `<substr>` | `--expect "title~Dashboard"` |
+| `selector=<css>` | At least one element matches `<css>` | `--expect "selector=.toast-success"` |
+| `net-ok:<substr>` | A matching network request returned 2xx | `--expect "net-ok:/api/orders"` |
+| `no-net-error` | No failed or 4xx/5xx network responses occurred | `--expect "no-net-error"` |
+
+Here is a failing save. The agent sees both the `422` API error and the failed checks in four short lines:
+
+```sh title="Command"
+farsite-web act @g2:e2 click --expect "text~Saved" --expect "net-ok:/api/orders"
+```
+
+```text title="Result"
+g2 -> g3
+  !error 422 Unprocessable Entity: duplicate order reference
+  expect FAIL text~Saved: text "Saved" not found on page
+  expect FAIL net-ok:/api/orders: status 422
+```
+
+## Reading special diff signals
+
+Causal diffs highlight key side effects so agents never miss them:
+
+- **`NO_EFFECT`:** Prints `g1 -> g2: NO_EFFECT` when an action changed nothing on the page. This immediately catches broken buttons, disabled controls, or swallowed clicks.
+- **`+dialog` and `!error`:** New modals (`+dialog r4 "Confirm deletion"`) and new page or network errors (`!error ...`) appear right at the top of the diff.
+- **`focus:`:** Keyboard actions like `farsite-web press Tab` print the newly focused ref (`focus: @t1:d1:g2:e7 button "Next"`) for reliable keyboard flows.
+- **`+popup tab:<id>`:** Pair `act` with `--wait-popup` on OAuth or SSO buttons to switch to the popup tab automatically and return when it closes.
+
+```sh title="Command"
+farsite-web act @g1:e6 --wait-popup --popup-timeout 5000 click
+```
+
+```text title="Result"
+g1 -> g2
+  +popup tab:2
+  url: https://idp.example/oauth/authorize
+```
+
+## When to use an explicit `wait`
+
+Built-in settling handles normal UI updates and quick API calls. For slow background jobs, long redirects, or racing success and error banners, follow `act` with `wait`:
+
+```sh title="Command"
+farsite-web wait --text "Export Ready" --text "Export Failed" --any --timeout 15000
+```
+
+```text title="Result"
+matched text "Export Ready" in 4.2s
+```
+
+Read [Waiting & Assertions](/farsite/docs/web/guides/waiting-and-assertions/) for all wait flags and standalone `assert` checks, or review [Region Maps & Refs](/farsite/docs/web/concepts/region-maps-and-refs/) to see how snapshot numbers work.

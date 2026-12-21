@@ -6,20 +6,37 @@ Full bundled documentation: https://forge18.github.io/farsite/llms-full.txt
 
 ## Documentation
 
-- [Overview](https://forge18.github.io/farsite/docs/): What Farsite is, how its three domain CLIs fit together, and why compact semantic output beats raw DOM dumps.
-- [Install](https://forge18.github.io/farsite/docs/install/): Install farsite-web via curl, Homebrew, or Cargo and set up managed browser engines.
-- [Agent Integration](https://forge18.github.io/farsite/docs/agent-integration/): Connect Farsite to Claude Code, Codex, OpenCode, Cursor, or any custom AI agent.
-- [farsite-web: Quickstart](https://forge18.github.io/farsite/docs/web/quickstart/): Drive a real browser in 5 minutes using farsite-web's compact RegionMap and causal action diffs.
-- [farsite-web: Engines & Attach](https://forge18.github.io/farsite/docs/web/engines-and-attach/): Drive Chrome (CDP), Firefox (WebDriver BiDi), and WebKit natively, or attach to running Chrome, Edge, Electron, and Windows WebView2 targets.
-- [farsite-web: Workflows](https://forge18.github.io/farsite/docs/web/workflows/): Multi-step agent flows with popups, iframes, Shadow DOM, waits, batch pipelines, stdio streaming, pagination, crawling, and human handoff.
-- [farsite-web: Guardrails & Vault](https://forge18.github.io/farsite/docs/web/guardrails-and-vault/): Restrict unattended agents with origin policies, read-only HTTP, write confirmation, prompt-injection masking, and an encrypted credential/TOTP vault.
-- [farsite-web: Debugging & Audits](https://forge18.github.io/farsite/docs/web/debugging-and-audits/): Inspect failed network requests, HAR/GraphQL cassettes, visual diff-shots, WCAG accessibility audits, layout overlap checks, vitals, and offline HTML traces.
-- [farsite-web: Configuration](https://forge18.github.io/farsite/docs/web/configuration/): Configure project defaults with .farsite.toml, environment variables, sessions, and daemon controls.
-- [farsite-web: CLI Reference](https://forge18.github.io/farsite/docs/web/cli-reference/): Complete farsite-web command and global flag reference for v0.9.0.
-- [farsite-game: Overview](https://forge18.github.io/farsite/docs/game/overview/): Zero-injection, agent-first playtesting and inspection for game development builds (Alpha).
-- [farsite-game: Engines & Dev SDKs](https://forge18.github.io/farsite/docs/game/engines-and-sdks/): Native support for Godot 4, Unreal Engine 5, Unity, Defold, and 14 engine-agnostic dev SDK language bindings.
-- [farsite-game: Workflows](https://forge18.github.io/farsite/docs/game/workflows/): Drive player input, step simulation clocks, audit UI/wiring, assert performance and audio, and capture render buffers.
-- [farsite-game: CLI Reference](https://forge18.github.io/farsite/docs/game/cli-reference/): Complete farsite-game command and global flag reference.
-- [farsite-app: Roadmap](https://forge18.github.io/farsite/docs/app/roadmap/): Planned native desktop app automation for Qt, WinUI, AppKit, and GTK under the Farsite umbrella.
-- [Benchmarks](https://forge18.github.io/farsite/docs/benchmarks/): Reproducible 5-tool token usage and latency benchmarks comparing farsite-web against Playwright CLI, Stagehand, Puppeteer, and WebdriverIO.
-- [Security & Stability Contract](https://forge18.github.io/farsite/docs/security-and-stability/): Exit codes, IPC wire protocol, filesystem permissions, secret redaction, and supply-chain verification.
+- [Farsite Documentation](https://forge18.github.io/farsite/docs/): Fast Rust CLI tools that let AI agents control web browsers, games, and desktop apps using very few tokens.
+- [Benchmarks](https://forge18.github.io/farsite/docs/benchmarks/): Reproducible 5-tool token usage and speed benchmarks comparing farsite-web against Playwright CLI, Stagehand, Puppeteer, and WebdriverIO.
+- [Architecture & Security](https://forge18.github.io/farsite/docs/architecture-and-security/): How farsite-core handles local daemon sessions, IPC v2, exit codes, file permissions, secret redaction, and strict safety rules.
+- [Web CLI: Installation](https://forge18.github.io/farsite/docs/web/installation/): Install the farsite-web Rust binary via curl, Homebrew, or Cargo and check your browser engines.
+- [Web CLI: Quickstart](https://forge18.github.io/farsite/docs/web/quickstart/): Open a real browser, find a control, click and verify in one command, and extract clean data.
+- [Web CLI: Agent Setup](https://forge18.github.io/farsite/docs/web/agent-setup/): Wire farsite-web into Claude Code, Codex, OpenCode, Cursor, or custom agent loops.
+- [Web CLI: Region Maps & Refs](https://forge18.github.io/farsite/docs/web/concepts/region-maps-and-refs/): How farsite-web turns big web pages into short region maps and safe element refs.
+- [Web CLI: Causal Action Diffs](https://forge18.github.io/farsite/docs/web/concepts/causal-diffs/): How one action command clicks, waits for updates, runs inline checks, and prints only what changed.
+- [Web CLI: Sessions & Daemon](https://forge18.github.io/farsite/docs/web/concepts/sessions-and-daemon/): How the local farsite-web daemon runs isolated browser sessions and manages browser processes automatically.
+- [Web CLI: Browsers & CDP Attach](https://forge18.github.io/farsite/docs/web/guides/browsers-and-attach/): Pick Chrome, Firefox, or WebKit natively, watch visible windows, or attach to Edge, Electron, and WebView2.
+- [Web CLI: Locating & Acting](https://forge18.github.io/farsite/docs/web/guides/locating-and-acting/): Find elements inside Shadow DOM and iframes, fill forms, handle OAuth popups, and extract clean data.
+- [Web CLI: Waiting & Assertions](https://forge18.github.io/farsite/docs/web/guides/waiting-and-assertions/): Race wait conditions, check actions inline with --expect, and run standalone CLI assertions.
+- [Web CLI: Batch, Stdio & Recipes](https://forge18.github.io/farsite/docs/web/guides/batch-stdio-and-recipes/): Run multi-step batches in one call, stream commands over stdio, hand off to a human, and replay saved recipes.
+- [Web CLI: Guardrails & Secret Vault](https://forge18.github.io/farsite/docs/web/guides/guardrails-and-vault/): Lock down allowed origins, block unsafe writes, mask prompt injections, and fill encrypted passwords and 2FA codes safely.
+- [Web CLI: Network, HAR & Cassettes](https://forge18.github.io/farsite/docs/web/guides/network-and-mocking/): Spot failed requests, mock or patch API responses, replay saved network recordings offline, and watch WebSockets.
+- [Web CLI: Visuals, A11y & Traces](https://forge18.github.io/farsite/docs/web/guides/visuals-a11y-and-traces/): Take masked screenshots and diffs, run WCAG and layout audits, measure Core Web Vitals, and share offline HTML traces.
+- [Web CLI: Troubleshooting](https://forge18.github.io/farsite/docs/web/guides/troubleshooting/): Fix common farsite-web errors with browsers, stale refs, CDP attach, sessions, guardrails, and Windows WebKit TLS.
+- [Web CLI: CLI Commands](https://forge18.github.io/farsite/docs/web/reference/cli-commands/): Complete farsite-web command, subcommand, global option, and exit-code reference.
+- [Web CLI: Configuration](https://forge18.github.io/farsite/docs/web/reference/configuration/): Precedence rules, .farsite.toml keys, environment variables, guardrails, storage paths, and CI tips for farsite-web.
+- [Game CLI: Installation & Host Setup](https://forge18.github.io/farsite/docs/game/installation/): Install farsite-game from source with Cargo, check OS permissions with doctor, and get your game project ready.
+- [Game CLI: Quickstart](https://forge18.github.io/farsite/docs/game/quickstart/): Connect to a dev game build, read a short WorldMap, find objects, send input, and check UI, speed, and audio health.
+- [Game CLI: WorldMap & Refs](https://forge18.github.io/farsite/docs/game/concepts/worldmap-and-refs/): How farsite-game turns noisy game scenes into a short WorldMap and safe refs that stop if the level reloads.
+- [Game CLI: Zero-Injection Architecture](https://forge18.github.io/farsite/docs/game/concepts/zero-injection/): How farsite-game connects to dev and Play-In-Editor builds without changing your game files or memory.
+- [Game CLI: Defold](https://forge18.github.io/farsite/docs/game/engines/defold/): Add the debug-only Farsite Lua SDK to a Defold project, connect over local TCP, and run automated playtests.
+- [Game CLI: Godot 4](https://forge18.github.io/farsite/docs/game/engines/godot/): Launch or attach to Godot 4.0+ dev builds over Godot's built-in remote debugger, inspect scenes, or add the optional GDScript SDK.
+- [Game CLI: Unity](https://forge18.github.io/farsite/docs/game/engines/unity/): Launch or attach to Unity 2022.3 LTS and Unity 6 dev builds over Unity's built-in Mono Soft Debugger with zero plugins.
+- [Game CLI: Unreal Engine 5](https://forge18.github.io/farsite/docs/game/engines/unreal/): Configure Unreal Engine 5.0+ and 5.6+ Remote Control for your local machine, then launch, inspect, and audit with farsite-game.
+- [Game CLI: Dev SDK Guide](https://forge18.github.io/farsite/docs/game/guides/sdk/): Connect custom engines and Defold using 14 zero-dependency language bindings, Dear ImGui or RmlUi hooks, and localhost JSON-RPC.
+- [Game CLI: Input & Simulation Clock](https://forge18.github.io/farsite/docs/game/guides/input-and-clock/): Send keyboard, mouse, drag, scroll, and gamepad inputs, record or replay playtests, and pause and step game frames.
+- [Game CLI: Perf, Audio & Visual Audits](https://forge18.github.io/farsite/docs/game/guides/audits-and-assertions/): Assert FPS, frame-time p95, hitch rates, memory growth, UI layout, wiring, pixel colors, visual diffs, and audio bands.
+- [Game CLI: Render Buffers & Traces](https://forge18.github.io/farsite/docs/game/guides/buffers-and-traces/): Switch debug draw views, grab render passes, record GPU filmstrips, race waits, and run fail-closed batch scripts.
+- [Game CLI: Troubleshooting](https://forge18.github.io/farsite/docs/game/guides/troubleshooting/): Diagnose and fix common farsite-game permission, attach, engine protocol, audio, and daemon issues.
+- [Game CLI: CLI Commands](https://forge18.github.io/farsite/docs/game/reference/cli-commands/): Complete farsite-game command, subcommand, flag, and exit-code reference.
+- [App CLI: Roadmap](https://forge18.github.io/farsite/docs/app/roadmap/): Planned native desktop app automation for Qt, WinUI, AppKit, and GTK under the Farsite suite.

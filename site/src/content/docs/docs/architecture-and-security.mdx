@@ -1,0 +1,92 @@
+---
+title: Architecture & Security
+description: How farsite-core handles local daemon sessions, IPC v2, exit codes, file permissions, secret redaction, and strict safety rules.
+---
+
+import Diagram from '../../../components/Diagram.astro';
+
+Prompt rules alone cannot keep an AI agent safe in a live browser. One confusing button or hidden prompt injection on a web page can push an agent off track.
+
+Farsite enforces safety rules in Rust inside **`farsite-core`**, shared by `farsite-web` and `farsite-game`. It runs with no Node.js, Python, or MCP server, enforces rules inside a local daemon, and uses strict exit codes.
+
+Use this guide when running unattended agents, setting up CI, auditing credential storage, or locking a session to specific domains.
+
+<Diagram
+  name="guardrails-vault"
+  caption="The local daemon checks allowed domains and fills encrypted secrets without ever exposing them to the AI model."
+/>
+
+## Exit code contract
+
+Every command in `farsite-web` and `farsite-game` returns one of three exit codes:
+
+| Code | Meaning | What the agent should do |
+| :--- | :--- | :--- |
+| `0` | Success, including passing `assert` and `--expect` checks. | Move to the next step. |
+| `1` | Expected check failure: failed `assert`, failed `--expect`, `wait` timeout, or failed `batch` / `replay` step. | Read the diff or error message, then retry or report a bug. |
+| `2` | Usage, connection, guardrail, or runtime error (bad flag, `StaleRef`, blocked origin, crashed browser). | Fix the command, refresh refs, or update session rules. |
+
+For example, a failed `--expect` check exits with `1` and explains what went wrong right away:
+
+```sh title="Command"
+farsite-web act @g1:e2 click --expect "text~Saved"
+echo "exit=$?"
+```
+
+```text title="Result"
+g1 -> g2
+  !error 409 Conflict: workspace slug already exists
+  expect FAIL text~Saved: text "Saved" not found on page
+exit=1
+```
+
+## Local daemon and IPC v2
+
+Starting a fresh browser on every command is slow. Instead, Farsite runs one lightweight background daemon per user and keeps browsers warm across commands.
+
+- **Local connection:** The CLI talks to the daemon over a Unix socket on macOS and Linux, or an authenticated socket on your computer (`127.0.0.1`) on Windows.
+- **Versioned framing:** Client and daemon use **`IPC_PROTOCOL_VERSION = 2`** with a **16 MiB** max frame size. After a CLI upgrade, an idle older daemon restarts automatically.
+- **Parallel sessions:** Named `--session` workspaces run side by side without blocking each other. Each keeps its own cookies, storage, tabs, and safety rules.
+- **Self-healing browsers:** Before reusing a browser, the daemon checks `try_wait()` and connection health. Crashed or frozen browsers are cleaned up so the next `open` starts fresh.
+
+See [Sessions & Daemon](/farsite/docs/web/concepts/sessions-and-daemon/) for day-to-day session commands.
+
+## Rules can only get stricter
+
+When you start a session, `batch` run, or `stdio` stream with safety flags, the daemon locks them in. Later commands can add stricter rules, but they can never weaken or remove the outer rules.
+
+Available safety flags include:
+
+- **Pin allowed sites:** Use `--allow-origin <origin>` and `--block-origin <origin>` to control navigation and network requests.
+- **Block write requests:** Use `--read-only-http` to block `POST`, `PUT`, `PATCH`, and `DELETE` requests.
+- **Gate clicks and submits:** Use `--confirm-writes` to require confirmation or `--dry-run` to preview actions.
+- **Defend against prompt injection:** Use `--mask-untrusted` to hide untrusted page text and flag mismatched `aria-label` or `title` attributes.
+
+If an agent tries to leave an allowed site, the daemon stops the request before it leaves your machine:
+
+```sh title="Command"
+farsite-web --session audit --allow-origin https://staging.example.com open https://staging.example.com
+farsite-web --session audit goto https://external.example.net
+```
+
+```text title="Result"
+error [BlockedByGuardrail]: navigation to https://external.example.net blocked by allow-origin policy
+```
+
+Inside `farsite-web stdio`, JSON options like `"dry_run": false` or an empty `http_policy` cannot weaken flags set when `stdio` started. See [Guardrails & Secret Vault](/farsite/docs/web/guides/guardrails-and-vault/) for full recipes.
+
+## File, credential, and network safety
+
+Farsite is built for shared developer machines and CI runners visiting untrusted pages:
+
+- **No symlink tricks:** Vault files, encrypted `storage-state` files, profile locks, and downloaded browser archives reject symlinks.
+- **Owner-only permissions:** Private files use atomic writes with `0o600` file permissions and `0o700` folder permissions on Unix, and owner-only DACLs on Windows.
+- **Automatic secret scrubbing:** Secrets in `farsite-web vault`, HTTP basic auth, and sensitive headers are scrubbed from HAR exports (`har --scrub-pii`), trace bundles, and daemon logs.
+- **Safe local proxy checks:** Authenticated mTLS proxy paths on your computer (`127.0.0.1`) check for SSRF and bad HTTP framing.
+- **Verified browser downloads:** Managed installers (`farsite-web install --update`) verify download hosts, SHA-256 checksums, and archive paths before extracting.
+
+## Supply chain and licensing
+
+- **Signed releases:** GitHub Actions builds release binaries for macOS (`arm64`, `x64`), Linux (`x64`, `arm64`), and Windows (`x64`) with a signed `SHA256SUMS.txt`.
+- **Dependency audits:** `deny.toml` runs `cargo deny check advisories licenses bans sources` in CI via `.github/workflows/security.yml`.
+- **Open license:** The repository is dual-licensed under `MIT OR Apache-2.0`.

@@ -13,6 +13,23 @@ export default defineConfig({
         src: './src/assets/logo-mark-dark.svg',
         alt: 'Farsite',
       },
+      expressiveCode: {
+        themes: ['github-dark-default'],
+        styleOverrides: {
+          borderRadius: '10px',
+          borderColor: '#1E2A3B',
+          codeBackground: '#0B1220',
+          frames: {
+            frameBoxShadowCssValue: 'none',
+            terminalBackground: '#0B1220',
+            terminalTitlebarBackground: '#080D17',
+            terminalTitlebarBorderBottomColor: '#1B2638',
+            editorTabBarBackground: '#080D17',
+            editorTabBarBorderBottomColor: '#1B2638',
+            editorActiveTabBackground: '#0B1220',
+          },
+        },
+      },
       social: [
         { icon: 'github', label: 'GitHub', href: 'https://github.com/forge18/farsite' },
       ],
@@ -31,6 +48,9 @@ export default defineConfig({
         },
       ],
       components: {
+        Header: './src/components/DocsHeader.astro',
+        Sidebar: './src/components/ProductSidebar.astro',
+        PageTitle: './src/components/DocsPageTitle.astro',
         ThemeSelect: './src/components/EmptyThemeSelect.astro',
       },
       customCss: [
@@ -48,48 +68,11 @@ export default defineConfig({
       ],
       sidebar: [
         {
-          label: 'Start Here',
+          label: 'Overview',
           items: [
-            { label: 'Overview', slug: 'docs' },
-            { label: 'Install', slug: 'docs/install' },
-            { label: 'Agent Integration', slug: 'docs/agent-integration' },
-          ],
-        },
-        {
-          label: 'farsite-web',
-          badge: { text: 'v0.9.0', variant: 'tip' },
-          items: [
-            { label: 'Quickstart', slug: 'docs/web/quickstart' },
-            { label: 'Engines & Attach', slug: 'docs/web/engines-and-attach' },
-            { label: 'Workflows', slug: 'docs/web/workflows' },
-            { label: 'Guardrails & Vault', slug: 'docs/web/guardrails-and-vault' },
-            { label: 'Debugging & Audits', slug: 'docs/web/debugging-and-audits' },
-            { label: 'Configuration', slug: 'docs/web/configuration' },
-            { label: 'CLI Reference', slug: 'docs/web/cli-reference' },
-          ],
-        },
-        {
-          label: 'farsite-game',
-          badge: { text: 'Alpha', variant: 'note' },
-          items: [
-            { label: 'Overview', slug: 'docs/game/overview' },
-            { label: 'Engines & Dev SDKs', slug: 'docs/game/engines-and-sdks' },
-            { label: 'Workflows', slug: 'docs/game/workflows' },
-            { label: 'CLI Reference', slug: 'docs/game/cli-reference' },
-          ],
-        },
-        {
-          label: 'farsite-app',
-          badge: { text: 'Roadmap', variant: 'caution' },
-          items: [
-            { label: 'Roadmap', slug: 'docs/app/roadmap' },
-          ],
-        },
-        {
-          label: 'Reference',
-          items: [
+            { label: 'Introduction', slug: 'docs' },
             { label: 'Benchmarks', slug: 'docs/benchmarks' },
-            { label: 'Security & Stability', slug: 'docs/security-and-stability' },
+            { label: 'Architecture & Security', slug: 'docs/architecture-and-security' },
           ],
         },
       ],

@@ -13,7 +13,9 @@
 </p>
 
 <p align="center">
-  <a href="https://forge18.github.io/farsite/"><strong>Website &amp; Docs</strong></a>
+  <a href="https://forge18.github.io/farsite/"><strong>Website</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://forge18.github.io/farsite/docs/"><strong>Docs</strong></a>
   &nbsp;·&nbsp;
   <a href="#install">Install</a>
   &nbsp;·&nbsp;
@@ -38,7 +40,13 @@ One shared foundation across every surface. Three focused CLI tools, written in 
   </picture>
 </p>
 
-## Install (`farsite-web` v0.9.0)
+- **[Web CLI (`farsite-web`)](https://forge18.github.io/farsite/docs/web/installation/):** Drive real Chrome, Firefox, and WebKit — or attach to Edge, Electron, and WebView2.
+- **[Game CLI (`farsite-game`)](https://forge18.github.io/farsite/docs/game/installation/):** Zero-injection playtesting and inspection for Defold, Godot 4, Unity, Unreal Engine 5, and 14 language SDKs.
+- **[App CLI (`farsite-app`)](https://forge18.github.io/farsite/docs/app/roadmap/):** Planned native desktop app automation for Qt, WinUI, AppKit, and GTK.
+
+## Install
+
+Install `farsite-web` with one command (no Node.js, Python, or MCP server needed):
 
 **curl (macOS / Linux):**
 
@@ -58,26 +66,39 @@ brew install forge18/tap/farsite-web
 cargo install --git https://github.com/forge18/farsite farsite-web
 ```
 
+For `farsite-game` setup and host permissions, see [Game CLI Installation](https://forge18.github.io/farsite/docs/game/installation/).
+
 ## Quick start
 
+Every Farsite tool uses the same three-step loop: **open a compact map**, **locate one target**, and **act with built-in checks**.
+
 ```sh
-# Open real Chrome, Firefox, or WebKit — returns a compact region map
+# 1. Open a real browser and get a compact region map (500-row tables stay collapsed)
 farsite-web open https://app.example/orders
 
-# Locate a control by accessible role & name
+# 2. Locate a button by its accessible role and name
 farsite-web find "Save Changes" --role button
 
-# Click and verify in one turn — returns only what changed
+# 3. Click and check the result in one step — returns only what changed
 farsite-web act @g1:e2 click --expect "text~Saved"
 ```
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/perception-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/perception-light.svg" />
-    <img alt="ARIA/DOM snapshot vs Farsite compact map and diff" src="docs/assets/perception-dark.svg" width="100%" />
-  </picture>
-</p>
+```text
+# Output from step 1
+Orders Dashboard — https://app.example/orders [g1]
+  r1 nav (3 interactive)
+  r2 actions (1 interactive)
+  r3 table "Orders (500)" (500 interactive) — table(500 rows)
+
+# Output from step 3
+g1 -> g2
+  ~@t1:d1:g2:e14 text "Saved 1"
+  expect PASS text~Saved: matched "Saved 1"
+```
+
+That whole 3-step run uses about **221 tokens** on a 500-row dashboard, compared with 35,908 to 134,123 tokens across traditional tools.
+
+Read the full walkthroughs in [Web CLI Quickstart](https://forge18.github.io/farsite/docs/web/quickstart/) and [Game CLI Quickstart](https://forge18.github.io/farsite/docs/game/quickstart/).
 
 ## How Farsite compares
 
@@ -104,22 +125,23 @@ Reproduce locally with `python3 benchmarks/compare_browsers.py` (raw data in [be
 | **Model / vendor lock-in** | None — works with any agent | None | Requires configured LLM for `act`/`observe` | None | None |
 | **Unattended agent guardrails** | Origin allowlist, read-only HTTP, confirm-writes, secret vault & TOTP | External / manual | Domain policy hooks | Manual / external | External / manual |
 
-## Agent workflows (`farsite-web`)
+## Security & stability
 
-- **Real engines & attach:** Chrome (CDP), Firefox (WebDriver BiDi), WebKit (inspector pipe / WebDriver), or `--connect` to running Chrome, Edge, Electron, or Windows WebView2 targets.
-- **Low-latency loops:** `stdio` persistent NDJSON socket (`~3.3 ms` perceive), `batch --file steps.jsonl` (`--save-as`, `$last_ref`, `$last_url`, `$last_text`), and `goto` in-place navigation.
-- **Guardrails & handoff:** `--allow-origin`, `--read-only-http`, `--confirm-writes`, encrypted credential & TOTP `vault`, `handoff --until-url "**/home" --save-state auth.json`, and encrypted `storage-state`.
-- **Verification & debugging:** inline `--expect`, `query --include health,net:failed,console:error`, `diff-shot --mask`, `a11y --wcag aa --check-pixels`, `audit-ui`, `har-replay`, `cassette` GraphQL record/replay, `pdf`, and offline HTML `trace view`.
-- **Agent integration:** install the built-in skill with `farsite-web skill install --target claude|codex|agents|all` and shell completions with `farsite-web completions bash|zsh|fish|powershell`.
+- **Predictable exit codes:** `0` for pass, `1` for failed checks or actions, `2` for bad arguments or connection errors.
+- **Rules only get stricter:** Once you lock down allowed domains or read-only mode in a session, later commands cannot loosen them.
+- **Secrets stay hidden:** The encrypted local vault types passwords and 2FA codes straight into the browser without printing them back to the AI, and scrubs secrets from saved HAR and trace files.
+- **Local-only daemon:** Background sessions listen only on your local computer (`127.0.0.1` / owner-only sockets) with strict file permissions and symlink checks.
+- **Verified releases:** Official binaries are built by GitHub Actions with SHA-256 checksums and automated dependency and license checks.
 
-See [skills/farsite-web/SKILL.md](skills/farsite-web/SKILL.md) for the full command reference.
+See [Architecture & Security](https://forge18.github.io/farsite/docs/architecture-and-security/) for full details.
 
-## Security & stability contract
+## Documentation
 
-- **Exit codes:** `0` success, `1` failed assertion / expectation / step failure, `2` usage / transport / runtime error.
-- **Wire protocol:** `IPC_PROTOCOL_VERSION = 2` with a 16 MiB line cap, automatic restart of idle mismatched daemons, and additive JSON envelope evolution.
-- **Security defaults:** monotonic `HttpPolicy` guardrails across CLI, batch, and `stdio`; authenticated loopback mTLS proxy with SSRF & framing checks; owner-only permissions (`0o600`/`0o700` on Unix, owner DACL on Windows) and symlink rejection on sensitive paths; automatic redaction of vault secrets in HAR exports and trace bundles.
-- **Release verification:** SHA-256 verified release binaries built by [.github/workflows/release-web.yml](.github/workflows/release-web.yml) on `farsite-web-v*` tags; dependency & license checks enforced via `deny.toml` and [.github/workflows/security.yml](.github/workflows/security.yml).
+- [Overview & Benchmarks](https://forge18.github.io/farsite/docs/)
+- [Web CLI Docs & Command Reference](https://forge18.github.io/farsite/docs/web/installation/)
+- [Game CLI Docs & Engine Guides](https://forge18.github.io/farsite/docs/game/installation/)
+- [App CLI Roadmap](https://forge18.github.io/farsite/docs/app/roadmap/)
+- [`llms.txt`](https://forge18.github.io/farsite/llms.txt) and [`llms-full.txt`](https://forge18.github.io/farsite/llms-full.txt) for coding agents
 
 ## License
 

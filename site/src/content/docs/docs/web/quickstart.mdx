@@ -1,92 +1,150 @@
 ---
 title: Quickstart
-description: Drive a real browser in 5 minutes using farsite-web's compact RegionMap and causal action diffs.
+description: Open a real browser, find a control, click and verify in one command, and extract clean data.
 ---
 
-This walkthrough covers the core `farsite-web` agent loop: **open → locate → act & verify → extract**.
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Diagram from '../../../../components/Diagram.astro';
 
-## 1. Check your setup
+This quickstart teaches the five-step loop used in almost every `farsite-web` task: **open**, **find**, **act and verify**, **extract**, and **close**.
 
-```sh
-farsite-web doctor
-```
+Traditional browser tools dump a full page tree before and after every click, burning tens of thousands of tokens. `farsite-web` returns only the short facts you need for the next step.
 
-If you want managed pinned browsers instead of system browsers, run `farsite-web install --update chrome`.
+You only need `farsite-web` installed (see [Installation](/farsite/docs/web/installation/)) and Chrome, Firefox, or WebKit on your machine. You do not need to start a server — the background daemon starts automatically on your first command.
 
-## 2. Open a page and read the RegionMap
+<Diagram
+  name="web-loop"
+  caption="Every web task follows one short loop: open a RegionMap, find a ref, and act with --expect checks."
+/>
 
-```sh
-farsite-web open https://example.com
-```
+## Your first session
 
-Instead of dumping the raw DOM or full accessibility tree, `farsite-web` returns a compact `RegionMap` summarizing top-level landmarks (`r1 nav`, `r2 form`, `r3 table(500 rows)`). Large tables stay collapsed until you ask for them.
+<Steps>
 
-Navigate the active tab in place with `goto`, or pass `--clear-overlays` to dismiss cookie banners automatically:
+1. **Open a page and inspect its `RegionMap`**
 
-```sh
-farsite-web goto https://app.example/orders --clear-overlays
-```
+   Pass any URL to `open`. Later, use `goto` to load another page inside the same tab:
 
-## 3. Locate targets without fragile selectors
+   ```sh title="Command"
+   farsite-web open https://app.example/orders
+   ```
 
-Zoom into a single region when you want its interactive controls:
+   ```text title="Result"
+   Orders Dashboard — https://app.example/orders [g1]
+     r1 nav (3 interactive)
+     r2 actions (2 interactive)
+     r3 table "Orders (500)" (500 interactive) — table(500 rows)
+   ```
 
-```sh
-farsite-web zoom r2
-```
+   Instead of dumping 500 table rows, `farsite-web` prints a four-line **RegionMap**. Main areas get short IDs (`r1`, `r2`, `r3`), and large tables stay collapsed until you ask for them.
 
-Or search across the page by accessible name, role, label, placeholder, test ID, spatial relation, or shadow-piercing CSS/XPath:
+2. **Find an interactive control**
 
-```sh
-farsite-web find "Save Changes" --role button --exact --visible --strict
-farsite-web find --label "Email"
-farsite-web find --css "host >>> .submit-btn"
-farsite-web find --near @g1:e2 --role checkbox
-```
+   Search by visible label and role using `find`. Adding `--exact --visible --strict` succeeds only when one visible control matches:
 
-`find` returns snapshot-qualified refs (`@t1:d1:g1:e2`; compact `@g1:e2` is also accepted).
+   ```sh title="Command"
+   farsite-web find "Save Changes" --role button --exact --visible --strict
+   ```
 
-## 4. Act and verify in one turn
+   ```json title="Result"
+   {
+     "query": "Save Changes",
+     "generation": 1,
+     "hits": [
+       { "ref": "@t1:d1:g1:e2", "role": "button", "name": "Save Changes" }
+     ]
+   }
+   ```
 
-Pass `--expect` on any action to verify state immediately after the page settles — returning only the causal semantic diff:
+   If you do not know the button label yet, run `zoom` on one region to list its controls:
 
-```sh
-farsite-web act @g1:e2 click \
-  --expect "url~/orders" \
-  --expect "text~Saved" \
-  --expect "net-ok:/api/orders"
-```
+   ```sh title="Command"
+   farsite-web zoom r2
+   ```
 
-Common actions:
+   ```text title="Result"
+   r2 actions [g1]
+     @t1:d1:g1:e2 button "Save Changes"
+     @t1:d1:g1:e3 button "Export CSV"
+   ```
 
-```sh
-farsite-web act @g1:e4 type "alice@acme.test" --clear
-farsite-web fill r2 email=alice@acme.test password=vault:demo
-farsite-web act @g1:e6 check
-farsite-web pick @g1:e8 "Austin"
-farsite-web set-date @g1:e9 2026-12-25
-farsite-web act @g1:e10 drag-to @g1:e20
-farsite-web press Tab
-```
+   Every control gets a safe ref (`@t1:d1:g1:e2`). On the active tab, you can also use the short form `@g1:e2`.
 
-## 5. Extract structured data or read clean prose
+3. **Click and verify in one command**
 
-```sh
-# Structured table or CSV written directly to disk (zero context burn)
-farsite-web extract r3 --format table
-farsite-web extract r3 --format csv --out orders.csv
+   Attach `--expect` checks directly to `act`. Farsite clicks, waits for the page and network to settle, checks your rules, and prints only what changed:
 
-# Zero-LLM JSON Schema extraction
-farsite-web extract r2 --schema '{"type":"object","properties":{"title":{"type":"string"},"total":{"type":"number"}},"required":["title","total"]}'
+   ```sh title="Command"
+   farsite-web act @g1:e2 click \
+     --expect "text~Saved" \
+     --expect "net-ok:/api/orders"
+   ```
 
-# Clean Readability Markdown for articles and docs
-farsite-web read --format md
-```
+   ```text title="Result"
+   g1 -> g2
+     ~@t1:d1:g2:e14 text "Saved 1"
+     expect PASS text~Saved: matched "Saved 1"
+     expect PASS net-ok:/api/orders: 200 OK
+   ```
 
-## 6. Clean up your session
+   If a check fails, `farsite-web` exits with code `1` and prints the mismatch next to any new page errors.
 
-```sh
-farsite-web session close
-```
+4. **Extract structured data to disk**
 
-Always pass `--session <name>` when running multiple tasks concurrently.
+   When you need all 500 rows from `r3`, write them straight to disk as CSV, Markdown, JSONL, or JSON Schema instead of flooding chat:
+
+   ```sh title="Command"
+   farsite-web extract r3 --format csv --out orders.csv
+   ```
+
+   ```json title="Result"
+   {
+     "region": "r3",
+     "format": "csv",
+     "rows": 500,
+     "out": "orders.csv"
+   }
+   ```
+
+   For articles or docs, `read --format md` strips navigation bars and returns clean Markdown:
+
+   ```sh title="Command"
+   farsite-web read --format md
+   ```
+
+   ```text title="Result"
+   # Orders Dashboard
+
+   Manage and export recent customer orders...
+   ```
+
+5. **Close the session**
+
+   Close the session when your task is done to clean up tabs, storage, and background browsers:
+
+   ```sh title="Command"
+   farsite-web session close
+   ```
+
+   ```json title="Result"
+   {
+     "session": "default",
+     "closed": true,
+     "active_sessions": 0,
+     "chrome_running": false,
+     "firefox_running": false
+   }
+   ```
+
+</Steps>
+
+<Aside type="tip" title="Running parallel tasks?">
+Pass `--session <name>` on every command when multiple agents or terminals share one machine. Each session gets its own cookies, storage, tabs, and safety rules.
+</Aside>
+
+## Next steps
+
+- **Configure coding agents:** Connect Claude Code, Codex, OpenCode, or custom scripts in [Agent Setup](/farsite/docs/web/agent-setup/).
+- **Learn how maps and refs work:** See how `StaleRef` prevents wrong clicks in [Region Maps & Refs](/farsite/docs/web/concepts/region-maps-and-refs/).
+- **Master inline checks:** Explore every `--expect` rule and diff signal in [Causal Action Diffs](/farsite/docs/web/concepts/causal-diffs/).
+- **Drive complex UI:** Learn selectors, Shadow DOM piercing, forms, and date pickers in [Locating & Acting](/farsite/docs/web/guides/locating-and-acting/).

@@ -1,0 +1,129 @@
+---
+title: Sessions & Daemon
+description: How the local farsite-web daemon runs isolated browser sessions and manages browser processes automatically.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Diagram from '../../../../../components/Diagram.astro';
+
+Starting a fresh browser on every shell command adds half a second or more per step. It also wipes cookies, tabs, and logins between calls.
+
+`farsite-web` avoids that with an **automatic local daemon** and **isolated `--session` workspaces**. You run normal CLI commands while the background daemon keeps browsers warm and cleans up crashes.
+
+Use named sessions whenever multiple agents, terminals, or tests share one machine. Use `daemon` commands to check status, read logs, or shut down cleanly.
+
+<Diagram
+  name="daemon-sessions"
+  caption="Multiple isolated agent sessions share one warm local daemon without colliding."
+/>
+
+## How the background daemon works
+
+You never have to start the daemon by hand. On your first `farsite-web` command:
+
+- **1. Local check:** The CLI looks for a running daemon on a Unix socket (macOS and Linux) or an authenticated socket on your computer (`127.0.0.1`) on Windows.
+- **2. Automatic launch:** If none is running, it starts the daemon in the background using **`IPC_PROTOCOL_VERSION = 2`** (16 MiB max frame size).
+- **3. Warm reuse:** Later commands reuse the live browser over that socket. Warm perceive stays around **9.6 ms via CLI** or **3.3 ms over [`stdio`](/farsite/docs/web/agent-setup/)**.
+- **4. Auto-upgrade and recovery:** After a CLI upgrade, an idle older daemon restarts automatically. Before reusing a browser, the daemon runs `try_wait()` and a health check, cleaning up crashed hosts so the next `open` starts fresh.
+
+## Isolating work with `--session`
+
+Without `--session`, commands use the `default` session. Passing `--session <name>` creates a separate workspace inside the same daemon.
+
+Each managed session keeps its own:
+
+- **Browser storage:** Separate cookies, `localStorage`, `sessionStorage`, and IndexedDB.
+- **Tabs and snapshots:** Separate open tabs, active frames, and `checkpoint` / `fork` states.
+- **Clipboard and dialogs:** Separate virtual clipboard and JavaScript dialog handlers.
+- **Safety rules:** Separate `HttpPolicy` and guardrail flags (`--allow-origin`, `--read-only-http`, `--confirm-writes`, `--mask-untrusted`) where rules can only get stricter.
+
+Sessions run in parallel without blocking each other, so two agents can test different apps at once:
+
+```sh title="Command"
+farsite-web --session checkout-test --owner ci-104 open https://staging.example.com/cart
+farsite-web --session docs-audit --owner ci-105 open https://docs.example.com
+```
+
+```text title="Result"
+Cart — https://staging.example.com/cart [g1]
+  r1 nav (4 interactive)
+  r2 main "Your Cart" (5 interactive)
+
+Docs — https://docs.example.com [g1]
+  r1 nav (6 interactive)
+  r2 main "Getting Started" (2 interactive)
+```
+
+<Aside type="note" title="Isolation notes for WebKit WebDriver, attached browsers, and profiles">
+Managed Chrome, Firefox, and WebKit inspector-pipe sessions isolate state per session. When using WebKit WebDriver (`FARSITE_WEBKIT_WEBDRIVER=1`), isolation depends on the driver (Safari allows one automation session at a time). Connecting with `--connect` or launching with `--profile-dir` keeps that browser's existing profile state on purpose.
+</Aside>
+
+## Inspecting and managing sessions
+
+List active sessions (optionally filtered with `--owner`), close finished sessions, or detach from an external `--connect` browser without closing its window:
+
+```sh title="Command"
+farsite-web session list
+```
+
+```json title="Result"
+{
+  "count": 2,
+  "sessions": [
+    { "name": "checkout-test", "owner": "ci-104", "engine": "chrome", "tabs": 1 },
+    { "name": "docs-audit", "owner": "ci-105", "engine": "chrome", "tabs": 1 }
+  ]
+}
+```
+
+```sh title="Command"
+# Close one managed session (or all managed sessions)
+farsite-web session close checkout-test
+farsite-web session close-all
+
+# Detach from an external --connect browser while keeping its window open
+farsite-web session detach my-attached-session
+```
+
+```json title="Result"
+{
+  "session": "my-attached-session",
+  "detached": true,
+  "external_browser_kept_alive": true
+}
+```
+
+## Inspecting, draining, and stopping the daemon
+
+Use `daemon` commands to debug stuck browsers, view logs, or shut down cleanly in CI:
+
+```sh title="Command"
+farsite-web daemon status
+```
+
+```json title="Result"
+{
+  "protocol_version": 2,
+  "active_sessions": 1,
+  "chrome_pid": 48210,
+  "firefox_pid": null,
+  "draining": false
+}
+```
+
+```sh title="Command"
+# View recent daemon log entries
+farsite-web daemon logs --lines 100
+
+# Stop taking new sessions and wait for active ones to finish
+farsite-web daemon drain --timeout-ms 30000
+
+# Stop the daemon and all managed browsers immediately
+farsite-web daemon stop
+```
+
+```text title="Result"
+farsite daemon stopped cleanly
+```
+
+Read [Architecture & Security](/farsite/docs/architecture-and-security/) for IPC details, file permissions, and safety rules. To attach to an existing Chrome, Edge, Electron, or WebView2 window instead of launching a managed browser, see [Browsers & CDP Attach](/farsite/docs/web/guides/browsers-and-attach/).
