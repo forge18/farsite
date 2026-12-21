@@ -113,6 +113,78 @@ async fn authenticated_http_proxy_forwards_without_leaking_credentials_and_honor
     daemon.shutdown().await;
 }
 
+async fn start_socks5_proxy(target_port: u16) -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move { while let Ok((mut stream, _)) = listener.accept().await {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut head = [0; 2]; if stream.read_exact(&mut head).await.is_err() { return; }
+            let mut methods = vec![0; head[1] as usize]; if stream.read_exact(&mut methods).await.is_err() { return; }
+            if stream.write_all(&[5, 0]).await.is_err() { return; }
+            let mut request = [0; 4]; if stream.read_exact(&mut request).await.is_err() { return; }
+            let host = match request[3] {
+                1 => { let mut ip = [0; 4]; if stream.read_exact(&mut ip).await.is_err() { return; } std::net::Ipv4Addr::from(ip).to_string() }
+                3 => { let mut len = [0]; if stream.read_exact(&mut len).await.is_err() { return; } let mut name = vec![0; len[0] as usize]; if stream.read_exact(&mut name).await.is_err() { return; } String::from_utf8_lossy(&name).into_owned() }
+                _ => return,
+            };
+            let mut dest = [0; 2]; if stream.read_exact(&mut dest).await.is_err() { return; }
+            let dest_port = u16::from_be_bytes(dest);
+            if host != "socks-target.test" && host != "127.0.0.1" {
+                let _ = stream.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                return;
+            }
+            let _ = tx.send(format!("{host}:{dest_port}"));
+            let Ok(mut upstream) = tokio::net::TcpStream::connect(("127.0.0.1", target_port)).await else { return; };
+            if stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.is_ok() { let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await; }
+        });
+    }});
+    (port, rx)
+}
+
+#[tokio::test]
+async fn socks5_proxy_routes_browser_traffic_and_honors_bypass() {
+    use tokio::io::AsyncWriteExt;
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tp = target.local_addr().unwrap().port();
+    tokio::spawn(async move { while let Ok((mut stream, _)) = target.accept().await { let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 24\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n<title>socks5-ok</title>").await; } });
+    let (sp, mut proxy_requests) = start_socks5_proxy(tp).await;
+    let sandbox = TestSandbox::new("socks5-browser");
+    let mut daemon = standalone_daemon(&sandbox);
+    let options = RequestOptions { proxy: Some(format!("socks5://127.0.0.1:{sp}")), proxy_bypass: vec!["127.0.0.1".into()], ..Default::default() };
+    let open = |url: String| req(IpcCommand::Open { url, headed: false }, options.clone());
+    assert!(matches!(daemon.handle_request(open(format!("http://socks-target.test:{tp}/"))).await, IpcResponse::Map(_)));
+    assert_eq!(proxy_requests.recv().await.unwrap(), format!("socks-target.test:{tp}"));
+    assert!(matches!(daemon.handle_request(open(format!("http://127.0.0.1:{tp}/"))).await, IpcResponse::Map(_)));
+    while let Ok(dest) = proxy_requests.try_recv() {
+        assert!(!dest.starts_with("127.0.0.1:"), "bypassed loopback should not hit SOCKS5: {dest}");
+    }
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_connect_tunnel_proxy_routes_requests_and_rejects_bad_auth() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tp = target.local_addr().unwrap().port();
+    let (target_tx, mut target_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move { while let Ok((mut s, _)) = target.accept().await { let _ = target_tx.send(()); let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 25\r\nConnection: close\r\n\r\n<title>connect-ok</title>").await; } });
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pp = proxy.local_addr().unwrap().port();
+    tokio::spawn(async move { while let Ok((mut s, _)) = proxy.accept().await { let mut b = [0; 4096]; let n = s.read(&mut b).await.unwrap_or(0); let request = String::from_utf8_lossy(&b[..n]).to_lowercase(); if !request.contains("proxy-authorization: basic dxnlcjpwyxnz") { let _ = s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await; } else if let Ok(mut upstream) = tokio::net::TcpStream::connect(("127.0.0.1", tp)).await { let _ = s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await; let _ = tokio::io::copy_bidirectional(&mut s, &mut upstream).await; } } });
+    let sandbox = TestSandbox::new("http-connect-browser");
+    let mut daemon = standalone_daemon(&sandbox);
+    let rejected = RequestOptions { proxy: Some(format!("http://127.0.0.1:{pp}")), ..Default::default() };
+    assert!(matches!(daemon.handle_request(req(IpcCommand::Open { url: format!("http://connect-target.test:{tp}/"), headed: false }, rejected)).await, IpcResponse::Map(_)));
+    assert!(target_rx.try_recv().is_err());
+    let accepted = RequestOptions { proxy: Some(format!("http://user:pass@127.0.0.1:{pp}")), ..Default::default() };
+    assert!(matches!(daemon.handle_request(req(IpcCommand::Open { url: format!("http://connect-target.test:{tp}/"), headed: false }, accepted)).await, IpcResponse::Map(_)));
+    target_rx.recv().await.unwrap();
+    daemon.shutdown().await;
+}
+
 #[tokio::test]
 async fn confirm_writes_blocks_image_input_external_form_formmethod_post_and_collect() {
     use farsite_proto::{ActionOp, RegionKind};

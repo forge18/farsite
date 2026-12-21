@@ -74,8 +74,14 @@ mod enterprise_proxy_mtls_guardrails;
 mod input_widgets_media_coverage;
 #[path = "suite/multi_engine_advanced_parity.rs"]
 mod multi_engine_advanced_parity;
+#[path = "suite/multi_engine_attach_and_headed_parity.rs"]
+mod multi_engine_attach_and_headed_parity;
 #[path = "suite/multi_engine_core_parity.rs"]
 mod multi_engine_core_parity;
+#[path = "suite/multi_engine_interact_and_inspect_parity.rs"]
+mod multi_engine_interact_and_inspect_parity;
+#[path = "suite/multi_engine_net_and_realtime_parity.rs"]
+mod multi_engine_net_and_realtime_parity;
 #[path = "suite/nav_and_inspect_coverage.rs"]
 mod nav_and_inspect_coverage;
 #[path = "suite/net_api_storage_coverage.rs"]

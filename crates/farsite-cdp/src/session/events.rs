@@ -212,6 +212,12 @@ pub(super) fn spawn_event_watcher(
                     }
                 }
                 "Page.frameAttached" | "Page.frameNavigated" => {
+                    if ev.method == "Page.frameNavigated"
+                        && let Some(loader_id) = ev.params["frame"]["loaderId"].as_str()
+                        && !loader_id.is_empty()
+                    {
+                        shared.in_flight.lock().unwrap().retain(|(_, id)| id != loader_id);
+                    }
                     if is_main
                         && ev.method == "Page.frameNavigated"
                         && ev.params["frame"].get("parentId").is_none()
@@ -373,11 +379,9 @@ pub(super) fn spawn_event_watcher(
                         .retain(|(session, _), attempt| {
                             session != sid || attempt.network_id.as_deref() != Some(req_id)
                         });
-                    shared
-                        .in_flight
-                        .lock()
-                        .unwrap()
-                        .remove(&(sid.clone(), req_id.to_string()));
+                    if !req_id.is_empty() {
+                        shared.in_flight.lock().unwrap().retain(|(_, id)| id != req_id);
+                    }
                     if let Some(entry) = shared
                         .network_history
                         .lock()
@@ -398,11 +402,9 @@ pub(super) fn spawn_event_watcher(
                         .retain(|(session, _), attempt| {
                             session != sid || attempt.network_id.as_deref() != Some(req_id)
                         });
-                    shared
-                        .in_flight
-                        .lock()
-                        .unwrap()
-                        .remove(&(sid.clone(), req_id.to_string()));
+                    if !req_id.is_empty() {
+                        shared.in_flight.lock().unwrap().retain(|(_, id)| id != req_id);
+                    }
                     let mut hist = shared.network_history.lock().await;
                     if let Some(entry) = hist
                         .iter_mut()

@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import socketserver
 import subprocess
 import sys
@@ -115,6 +116,154 @@ def config_checks() -> None:
     print("PASS formula, factory, workflow, and deny configuration")
 
 
+def tls_material(work: Path) -> tuple[Path, Path, Path]:
+    openssl = shutil.which("openssl") or "/usr/bin/openssl"
+    require(Path(openssl).is_file(), "openssl is required for live TLS checks")
+    ca_key, ca_cert = work / "ca.key", work / "ca.pem"
+    server_key, server_csr, server_cert = work / "server.key", work / "server.csr", work / "server.pem"
+    client_key, client_csr, client_cert = work / "client.key", work / "client.csr", work / "client.pem"
+    def run(*args: str) -> None:
+        subprocess.run([openssl, *args], check=True, capture_output=True, text=True)
+    run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key), "-out", str(ca_cert), "-subj", "/CN=farsite-test-ca", "-days", "1")
+    run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(server_key), "-out", str(server_csr), "-subj", "/CN=localhost")
+    run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(client_key), "-out", str(client_csr), "-subj", "/CN=farsite-test-client")
+    server_ext = work / "server.ext"
+    server_ext.write_text("basicConstraints=CA:FALSE\nsubjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth\n", encoding="utf-8")
+    client_ext = work / "client.ext"
+    client_ext.write_text("basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n", encoding="utf-8")
+    run("x509", "-req", "-in", str(server_csr), "-CA", str(ca_cert), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(server_cert), "-days", "1", "-extfile", str(server_ext))
+    run("x509", "-req", "-in", str(client_csr), "-CA", str(ca_cert), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(client_cert), "-days", "1", "-extfile", str(client_ext))
+    return server_cert, server_key, client_cert
+
+
+class PageHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        body = b"<!doctype html><title>farsite-live-transport-ok</title><main>farsite-live-transport-ok</main>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+
+class SocksHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        client = self.request
+        if client.recv(2) != b"\x05\x01" or client.recv(1) != b"\x00":
+            return
+        client.sendall(b"\x05\x00")
+        header = client.recv(4)
+        if len(header) != 4 or header[1] != 1:
+            return
+        if header[3] == 3:
+            size = client.recv(1)[0]
+            host = client.recv(size).decode("ascii")
+        elif header[3] == 1:
+            host = socket.inet_ntoa(client.recv(4))
+        else:
+            return
+        port = int.from_bytes(client.recv(2), "big")
+        upstream = socket.create_connection(("127.0.0.1", port), timeout=5)
+        client.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+        relay(client, upstream)
+
+
+def relay(left: socket.socket, right: socket.socket) -> None:
+    import select
+    sockets = [left, right]
+    while True:
+        ready, _, _ = select.select(sockets, [], [], 10)
+        if not ready:
+            return
+        for source in ready:
+            data = source.recv(65536)
+            if not data:
+                return
+            (right if source is left else left).sendall(data)
+
+
+class ConnectHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        request = self.request.recv(4096).split(b"\r\n", 1)[0].split()
+        if len(request) != 3 or request[0] != b"CONNECT":
+            return
+        _host, port = request[1].decode("ascii").rsplit(":", 1)
+        upstream = socket.create_connection(("127.0.0.1", int(port)), timeout=5)
+        self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        relay(self.request, upstream)
+
+
+def live_transport_checks(work: Path) -> None:
+    farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite") or str(ROOT / "target/debug/farsite")
+    require(Path(farsite).is_file() or shutil.which(farsite), "compiled farsite binary not found")
+    cert, key, client_cert = tls_material(work)
+    ca = work / "ca.pem"
+    def https_server(require_client: bool = False) -> tuple[http.server.ThreadingHTTPServer, threading.Thread]:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PageHandler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        if require_client:
+            context.verify_mode = ssl.CERT_REQUIRED
+            context.load_verify_locations(cafile=str(ca))
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread
+    socket_path = work / "verify-transport.sock"
+    def invoke(session: str, args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [farsite, "--socket", str(socket_path), "--session", session, *args],
+            capture_output=True, text=True, timeout=30,
+        )
+    try:
+        server, thread = https_server()
+        try:
+            url = f"https://127.0.0.1:{server.server_address[1]}/"
+            require(invoke("tls-strict", ["open", url]).returncode != 0, "self-signed HTTPS unexpectedly succeeded without ignore flag")
+            result = invoke("tls-ignore", ["--ignore-https-errors", "open", url])
+            require(result.returncode == 0, f"self-signed HTTPS with ignore flag failed: {result.stdout} {result.stderr}")
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
+        server, thread = https_server(True)
+        try:
+            port = server.server_address[1]
+            url = f"https://127.0.0.1:{port}/"
+            require(invoke("mtls-none", ["--ignore-https-errors", "req", "GET", url]).returncode != 0, "mTLS unexpectedly succeeded without client certificate")
+            result = invoke("mtls-ok", ["--client-cert", str(client_cert), "--client-key", str(work / "client.key"), "--ignore-https-errors", "req", "GET", url])
+            require(result.returncode == 0 and "farsite-live-transport-ok" in result.stdout, f"mTLS with client certificate failed: {result.stdout} {result.stderr}")
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
+        page = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PageHandler)
+        page_thread = threading.Thread(target=page.serve_forever, daemon=True)
+        page_thread.start()
+        socks = socketserver.ThreadingTCPServer(("127.0.0.1", 0), SocksHandler)
+        socks_thread = threading.Thread(target=socks.serve_forever, daemon=True)
+        socks_thread.start()
+        try:
+            result = invoke("socks-live", ["--proxy", f"socks5://127.0.0.1:{socks.server_address[1]}", "open", f"http://socks-live.test:{page.server_address[1]}/"])
+            require(result.returncode == 0 and "farsite-live-transport-ok" in result.stdout, f"SOCKS5 proxy check failed: {result.stdout} {result.stderr}")
+        finally:
+            socks.shutdown(); socks.server_close(); socks_thread.join()
+            page.shutdown(); page.server_close(); page_thread.join()
+        server, thread = https_server()
+        proxy = socketserver.ThreadingTCPServer(("127.0.0.1", 0), ConnectHandler)
+        proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        proxy_thread.start()
+        try:
+            url = f"https://connect-tls.test:{server.server_address[1]}/"
+            result = invoke("connect-live", ["--proxy", f"http://127.0.0.1:{proxy.server_address[1]}", "--ignore-https-errors", "open", url])
+            require(result.returncode == 0 and "farsite-live-transport-ok" in result.stdout, f"HTTPS CONNECT proxy check failed: {result.stdout} {result.stderr}")
+        finally:
+            proxy.shutdown(); proxy.server_close(); proxy_thread.join()
+            server.shutdown(); server.server_close(); thread.join()
+    finally:
+        subprocess.run([farsite, "--socket", str(socket_path), "daemon", "stop"], capture_output=True, text=True, timeout=10)
+    print("PASS live ephemeral TLS, mTLS, SOCKS5, and HTTPS CONNECT")
+
+
 def electron_check(work: Path) -> None:
     electron = os.environ.get("ELECTRON_BIN") or shutil.which("electron")
     farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite") or str(Path.home() / ".cargo/bin/farsite")
@@ -157,6 +306,7 @@ def main() -> int:
             work = Path(temporary)
             installer_check(work)
             config_checks()
+            live_transport_checks(work)
             electron_check(work)
         return 0
     except Exception as error:

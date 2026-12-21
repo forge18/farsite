@@ -266,11 +266,19 @@ user_pref("browser.download.always_ask_before_handling_new_types", false);
                 .rsplit('@')
                 .next()
                 .unwrap_or(proxy);
-            let mut proxy_obj = json!({
-                "proxyType": "manual",
-                "httpProxy": host_port,
-                "sslProxy": host_port,
-            });
+            let mut proxy_obj = if proxy.starts_with("socks5://") || proxy.starts_with("socks5h://") {
+                json!({
+                    "proxyType": "manual",
+                    "socksProxy": host_port,
+                    "socksVersion": 5,
+                })
+            } else {
+                json!({
+                    "proxyType": "manual",
+                    "httpProxy": host_port,
+                    "sslProxy": host_port,
+                })
+            };
             if !opts.proxy_bypass.is_empty() {
                 proxy_obj["noProxy"] = json!(opts.proxy_bypass);
             }

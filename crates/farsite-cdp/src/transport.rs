@@ -225,3 +225,28 @@ impl CdpConnection {
             .map_err(CdpError::from)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_errors_preserve_code_and_message() {
+        let error = CdpError::from(JsonRpcWsError::Protocol {
+            code: -32601,
+            message: "unknown method".into(),
+            error: String::new(),
+        });
+        assert!(matches!(error, CdpError::Protocol { code: -32601, message } if message == "unknown method"));
+    }
+
+    #[test]
+    fn proxy_credentials_are_removed_from_url_and_decoded() {
+        let (proxy, credentials) = proxy_settings("https://user%2Bname:p%40ss@proxy.test:8443/");
+        let credentials = credentials.unwrap();
+        assert_eq!(proxy, "https://proxy.test:8443");
+        assert_eq!(credentials.username, "user+name");
+        assert_eq!(credentials.password, "p@ss");
+        assert_eq!(credentials.origin, "https://proxy.test:8443");
+    }
+}

@@ -178,3 +178,29 @@ impl BidiConnection {
         Err(last_err.unwrap_or(BidiError::Closed))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_error_identifies_transient_context_failure() {
+        let error = BidiError::from(JsonRpcWsError::Protocol {
+            code: 404,
+            error: "no such frame".into(),
+            message: "context was discarded".into(),
+        });
+        assert!(error.is_transient_context_error());
+        assert!(matches!(error, BidiError::Protocol { error, .. } if error == "no such frame"));
+    }
+
+    #[test]
+    fn proxy_settings_strip_and_decode_credentials() {
+        let (proxy, credentials) = proxy_settings("http://u%26x:p%3Dy@proxy.test:8080");
+        let credentials = credentials.unwrap();
+        assert_eq!(proxy, "http://proxy.test:8080");
+        assert_eq!(credentials.username, "u&x");
+        assert_eq!(credentials.password, "p=y");
+        assert_eq!(credentials.origin, "http://proxy.test:8080");
+    }
+}

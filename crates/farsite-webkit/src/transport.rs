@@ -235,3 +235,21 @@ impl WebDriverClient {
         Ok(value)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constructor_normalizes_base_url() {
+        let client = WebDriverClient::new("http://127.0.0.1:4444///").unwrap();
+        assert_eq!(client.base_url(), "http://127.0.0.1:4444");
+        assert!(client.inspector.is_none());
+    }
+
+    #[test]
+    fn missing_inspector_process_is_a_transport_error() {
+        let error = WebDriverClient::new("inspector-pipe://farsite-test-missing").unwrap_err();
+        assert!(matches!(error, WebKitError::Transport(message) if message == "inspector process is not running"));
+    }
+}
