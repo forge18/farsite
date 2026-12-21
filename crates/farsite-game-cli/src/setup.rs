@@ -652,6 +652,7 @@ fn inspect_sdk_project_config(resolved: &Path) -> Option<ProjectConfigCheck> {
         ("farsite_game_sdk.ts", "typescript"),
         ("farsite_game_sdk.lua", "lua"),
         ("farsite_game_luajit.lua", "luajit"),
+        ("farsite_game_sdk.gd", "gdscript"),
         ("farsite_game_sdk.go", "go"),
         ("farsite_game_sdk.odin", "odin"),
         ("farsite_game_sdk.zig", "zig"),

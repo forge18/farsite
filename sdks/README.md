@@ -52,7 +52,7 @@ Every binding supports attaching an optional `audio` JSON payload (`AudioSnapsho
 
 ## SDK Conformance & Capability Matrix
 
-All 13 language bindings share the same JSON-RPC wire contract over localhost TCP (`sdk://127.0.0.1:<port>`). Unregistered optional callbacks return `-32601` (`method not found`) so `farsite-game` cleanly falls back to Core OS providers or reports `Unsupported`.
+All 14 language bindings share the same JSON-RPC wire contract over localhost TCP (`sdk://127.0.0.1:<port>`). Unregistered optional callbacks return `-32601` (`method not found`) so `farsite-game` cleanly falls back to Core OS providers or reports `Unsupported`.
 
 | Language | `handshake` `pid` | `snapshot` (`camera` & `audio`) | `audio_set_muted` | `audio_capture` | `send_input` | `set_debug_draw` | `capture_buffers` (`deep_buffers`) | `invoke` / `raycast` / `capture_frame` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -67,6 +67,7 @@ All 13 language bindings share the same JSON-RPC wire contract over localhost TC
 | **Ruby** | auto | yes | yes | callback | callback | callback | callback | callback |
 | **Lua** | `M.pid` (opt) | yes | yes | callback | callback | callback | callback | callback |
 | **LuaJIT FFI** | auto (via C) | yes | yes | callback | callback | callback | callback | callback |
+| **GDScript** | auto | yes | yes | callback | callback | callback | callback | callback |
 | **Haxe** | `pid` (opt) | yes | yes | callback | callback | callback | callback | callback |
 | **Odin** | auto | yes | yes | callback | callback | callback | callback | callback |
 | **Zig** | auto | yes | yes | callback | callback | callback | callback | callback |

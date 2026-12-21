@@ -12,12 +12,20 @@ function init(self)
     sdk.init(9911, "Defold")
     sdk.on_invoke = handle_call
     self.farsite_sdk = sdk
+    self.farsite_tick = 0
+    self.farsite_sim_time = 0.0
 end
 
 function update(self, dt)
     if not self.farsite_sdk then return end
-    self.farsite_sdk.begin_frame("Defold")
-    self.farsite_sdk.poll()
+    local sdk = self.farsite_sdk
+    if not sdk.paused or sdk.consume_step() then
+        local scale = sdk.time_scale or 1.0
+        self.farsite_tick = self.farsite_tick + 1
+        self.farsite_sim_time = self.farsite_sim_time + (dt or (1.0 / 60.0)) * scale
+        sdk.begin_frame("Defold", self.farsite_tick, self.farsite_sim_time)
+    end
+    sdk.poll()
 end
 
 function final(self)

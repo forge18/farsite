@@ -10,6 +10,7 @@ var title := "Godot Game"
 var scene := "Main"
 var clock := {"tick": 1, "sim_time_secs": 0.0, "paused": false, "time_scale": 1.0}
 var perf: Dictionary = {}
+var camera: Dictionary = {}
 var audio: Dictionary = {}
 var entities: Array[Dictionary] = []
 var ui: Array[Dictionary] = []
@@ -19,6 +20,10 @@ var on_capture_frame := Callable() # () -> PluginFramePayload dictionary, or nul
 var on_set_prop := Callable() # (id, key, value) -> void
 var on_ui_action := Callable() # (id, op dictionary) -> void
 var on_audio_set_muted := Callable() # (muted) -> void
+var on_send_input := Callable() # (event dictionary) -> void
+var on_audio_capture := Callable() # (duration_ms: int) -> AudioCapture dictionary, or null
+var on_set_debug_draw := Callable() # (mode: String) -> void
+var on_capture_buffers := Callable() # (kinds: Array) -> BuffersCapture dictionary, or null
 
 var _server := TCPServer.new()
 var _client: StreamPeerTCP
@@ -137,14 +142,21 @@ func _reply(line: String) -> Dictionary:
 	match method:
 		"handshake":
 			result = {"title": title, "pid": OS.get_process_id(), "capabilities": {
-				"lifecycle": "sdk", "scene": "sdk", "ui": "sdk", "input": "core_default",
+				"lifecycle": "sdk", "scene": "sdk", "ui": "sdk",
+				"input": "sdk" if on_send_input.is_valid() else "core_default",
 				"renderer": "sdk" if on_capture_frame.is_valid() else "core_default",
-				"clock": "sdk", "telemetry": "sdk", "invoke": on_invoke.is_valid(),
+				"clock": "sdk", "telemetry": "sdk",
+				"deep_buffers": on_capture_buffers.is_valid(),
+				"invoke": on_invoke.is_valid(),
 				"single_step": true,
 			}}
 		"snapshot":
 			result = {"scene": scene, "clock": clock, "entities": entities, "ui": ui,
-				"perf": perf, "logs": _logs}
+				"logs": _logs}
+			if not perf.is_empty():
+				result["perf"] = perf
+			if not camera.is_empty():
+				result["camera"] = camera
 			if not audio.is_empty():
 				result["audio"] = audio
 			_drain_logs = _logs.size()
@@ -194,10 +206,53 @@ func _reply(line: String) -> Dictionary:
 				return _error(id, -32602, "Expected a muted boolean")
 			if on_audio_set_muted.is_valid():
 				on_audio_set_muted.call(muted)
-			audio["muted"] = muted
-			if muted:
-				audio["silent"] = true
+			if audio.is_empty():
+				audio = {
+					"active_sources": [],
+					"silent": muted,
+					"clipping": false,
+					"muted": muted,
+					"source": "sdk",
+				}
+			else:
+				audio["muted"] = muted
+				if muted:
+					audio["silent"] = true
+				elif audio.get("source") == "sdk" and not audio.has("rms_db"):
+					audio["silent"] = false
 			result = {"muted": muted}
+		"send_input":
+			if not on_send_input.is_valid():
+				return _error(id, -32601, "Method not found")
+			var ev: Variant = params.get("event")
+			if not ev is Dictionary:
+				return _error(id, -32602, "Expected an input event object")
+			on_send_input.call(ev)
+			result = {"ok": true}
+		"audio_capture":
+			if not on_audio_capture.is_valid():
+				return _error(id, -32601, "Method not found")
+			var dur := int(params.get("duration_ms", 500))
+			result = on_audio_capture.call(dur)
+			if result == null:
+				return _error(id, -32601, "Method not found")
+		"set_debug_draw":
+			if not on_set_debug_draw.is_valid():
+				return _error(id, -32601, "Method not found")
+			var mode: Variant = params.get("mode", "normal")
+			if not mode is String:
+				return _error(id, -32602, "Expected a debug draw mode string")
+			on_set_debug_draw.call(mode)
+			result = {"ok": true}
+		"capture_buffers":
+			if not on_capture_buffers.is_valid():
+				return _error(id, -32601, "Method not found")
+			var kinds: Variant = params.get("kinds", [])
+			if not kinds is Array:
+				return _error(id, -32602, "Expected a buffer kinds array")
+			result = on_capture_buffers.call(kinds)
+			if result == null:
+				return _error(id, -32601, "Method not found")
 		"invoke":
 			if not on_invoke.is_valid():
 				return _error(id, -32000, "No invoke callback registered")
@@ -231,7 +286,7 @@ func _clock_op(op: Dictionary) -> bool:
 			clock["sim_time_secs"] += float(frames) / 60.0
 		"time_scale":
 			var scale: Variant = op.get("scale")
-			if not (scale is float or scale is int) or not is_finite(scale):
+			if not (scale is float or scale is int) or not is_finite(scale) or scale < 0.0:
 				return false
 			clock["time_scale"] = scale
 		"status": pass

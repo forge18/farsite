@@ -98,7 +98,7 @@ pick_port() {
   python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
 }
 
-echo "=== Part A: Compile & syntax checks across all 13 SDKs ==="
+echo "=== Part A: Compile & syntax checks across all 14 SDKs ==="
 
 # 1. C (DEV=1 & DEV=0)
 if command -v cc >/dev/null 2>&1; then
@@ -202,6 +202,34 @@ else skip "Odin"; fi
 if command -v haxe >/dev/null 2>&1; then
   if haxe -cp "$ROOT/sdks/haxe" --no-output -D FARSITE_GAME_DEV FarsiteGameSdk; then ok "Haxe compile"; else fail "Haxe compile"; fi
 else skip "Haxe"; fi
+
+# 14. GDScript (Godot 4)
+GODOT_CLI=""
+if [[ -n "${GODOT_BIN:-}" && -x "${GODOT_BIN:-}" ]]; then
+  GODOT_CLI="$GODOT_BIN"
+elif command -v godot >/dev/null 2>&1; then
+  GODOT_CLI="$(command -v godot)"
+elif [[ -x "/Applications/Godot_mono.app/Contents/MacOS/Godot" ]]; then
+  GODOT_CLI="/Applications/Godot_mono.app/Contents/MacOS/Godot"
+elif [[ -x "/Applications/Godot.app/Contents/MacOS/Godot" ]]; then
+  GODOT_CLI="/Applications/Godot.app/Contents/MacOS/Godot"
+fi
+if [[ -n "$GODOT_CLI" ]]; then
+  if "$GODOT_CLI" --headless --check-only --script "$ROOT/sdks/gdscript/farsite_game_sdk.gd" >/dev/null 2>&1; then
+    ok "GDScript syntax (Godot headless)"
+  else fail "GDScript syntax"; fi
+else skip "GDScript (Godot)"; fi
+
+# 15. Defold Lua library ZIP packaging
+if command -v zip >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1; then
+  if sh "$ROOT/sdks/lua/defold/package.sh" "$TMP/farsite-defold-test.zip" \
+    && ZIP_LIST="$(unzip -l "$TMP/farsite-defold-test.zip")" \
+    && grep -Fq "farsite-defold/game.project" <<<"$ZIP_LIST" \
+    && grep -Fq "farsite-defold/farsite_lua/farsite_game_sdk.lua" <<<"$ZIP_LIST" \
+    && grep -Fq "farsite-defold/farsite_lua/example.script" <<<"$ZIP_LIST"; then
+    ok "Defold Lua library ZIP packaging"
+  else fail "Defold Lua library ZIP packaging"; fi
+else skip "Defold ZIP packaging (zip/unzip)"; fi
 
 echo ""
 echo "=== Part B: Live TCP JSON-RPC runtime conformance across installed runtimes ==="
