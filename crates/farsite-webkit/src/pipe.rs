@@ -269,6 +269,7 @@ pub(crate) fn spawn(
 pub(crate) fn spawn(
     program: &std::path::Path,
     args: &[&str],
+    extra_env: &[(&str, &std::ffi::OsStr)],
 ) -> Result<(WindowsChild, std::fs::File, std::fs::File), WebKitError> {
     use std::ffi::{OsStr, c_void};
     use std::os::windows::ffi::OsStrExt;
@@ -338,6 +339,7 @@ pub(crate) fn spawn(
     }
     const HANDLE_FLAG_INHERIT: u32 = 1;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
 
     fn wide(value: &OsStr) -> Vec<u16> {
         value.encode_wide().chain(Some(0)).collect()
@@ -460,6 +462,21 @@ pub(crate) fn spawn(
         process_id: 0,
         thread_id: 0,
     };
+    let env_block = if extra_env.is_empty() {
+        None
+    } else {
+        Some(build_windows_env_block(
+            std::env::vars_os().collect(),
+            extra_env,
+        ))
+    };
+    let (flags, env_ptr) = match env_block.as_ref() {
+        Some(block) => (
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            block.as_ptr().cast(),
+        ),
+        None => (CREATE_NO_WINDOW, std::ptr::null()),
+    };
     // SAFETY: all pointers refer to live, NUL-terminated or sized buffers for this call.
     if unsafe {
         CreateProcessW(
@@ -468,8 +485,8 @@ pub(crate) fn spawn(
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             1,
-            CREATE_NO_WINDOW,
-            std::ptr::null(),
+            flags,
+            env_ptr,
             std::ptr::null(),
             &mut startup,
             &mut information,
@@ -582,6 +599,141 @@ impl WindowsChild {
     }
 }
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn export_windows_root_ca_bundle(
+    dest: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use std::ffi::c_void;
+
+    const X509_ASN_ENCODING: u32 = 0x0000_0001;
+    #[repr(C)]
+    struct CertContext {
+        encoding: u32,
+        encoded: *const u8,
+        encoded_len: u32,
+        info: *mut c_void,
+        store: *mut c_void,
+    }
+    #[allow(non_snake_case)]
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CertOpenSystemStoreW(prov: usize, subsystem: *const u16) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            store: *mut c_void,
+            prev: *const CertContext,
+        ) -> *const CertContext;
+        fn CertCloseStore(store: *mut c_void, flags: u32) -> i32;
+    }
+
+    let store_name: Vec<u16> = "ROOT\0".encode_utf16().collect();
+    // SAFETY: store_name is NUL-terminated UTF-16.
+    let store = unsafe { CertOpenSystemStoreW(0, store_name.as_ptr()) };
+    if store.is_null() {
+        return None;
+    }
+    let mut ders: Vec<Vec<u8>> = Vec::new();
+    let mut prev = std::ptr::null();
+    loop {
+        // SAFETY: store is valid and prev is either null or the previous enumerated context.
+        let ctx = unsafe { CertEnumCertificatesInStore(store, prev) };
+        if ctx.is_null() {
+            break;
+        }
+        prev = ctx;
+        // SAFETY: ctx is a valid CERT_CONTEXT owned by the store until the next enumeration step.
+        let (encoding, ptr, len) = unsafe { ((*ctx).encoding, (*ctx).encoded, (*ctx).encoded_len) };
+        if (encoding & X509_ASN_ENCODING) != 0 && !ptr.is_null() && len > 0 {
+            // SAFETY: ptr points to len bytes of DER-encoded X.509 certificate data.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            ders.push(bytes.to_vec());
+        }
+    }
+    // SAFETY: store was opened by CertOpenSystemStoreW and is closed once.
+    unsafe { CertCloseStore(store, 0) };
+    if ders.is_empty() {
+        return None;
+    }
+    let refs: Vec<&[u8]> = ders.iter().map(Vec::as_slice).collect();
+    let pem = encode_pem_bundle(&refs);
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = dest.with_extension(format!("pem.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, pem.as_bytes()).is_ok() {
+        if std::fs::rename(&tmp, dest).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(dest, pem.as_bytes()).ok()?;
+        }
+        return Some(dest.to_path_buf());
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn encode_pem_bundle(certs: &[&[u8]]) -> String {
+    use base64::Engine as _;
+
+    let mut out = String::new();
+    for der in certs {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        out.push_str("-----BEGIN CERTIFICATE-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            if let Ok(line) = std::str::from_utf8(chunk) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out.push_str("-----END CERTIFICATE-----\n");
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn os_to_utf16(value: &std::ffi::OsStr) -> Vec<u16> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        value.encode_wide().collect()
+    }
+    #[cfg(not(windows))]
+    {
+        value.to_string_lossy().encode_utf16().collect()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn build_windows_env_block(
+    mut entries: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    extra: &[(&str, &std::ffi::OsStr)],
+) -> Vec<u16> {
+    for (key, value) in extra {
+        let exists = entries
+            .iter()
+            .any(|(existing, _)| existing.to_string_lossy().eq_ignore_ascii_case(key));
+        if !exists {
+            entries.push((std::ffi::OsString::from(key), value.to_os_string()));
+        }
+    }
+    entries.sort_by(|(a, _), (b, _)| {
+        let ak: Vec<u16> = a.to_string_lossy().to_uppercase().encode_utf16().collect();
+        let bk: Vec<u16> = b.to_string_lossy().to_uppercase().encode_utf16().collect();
+        ak.cmp(&bk)
+    });
+    let mut block = Vec::new();
+    for (key, value) in entries {
+        block.extend(os_to_utf16(&key));
+        block.push(b'=' as u16);
+        block.extend(os_to_utf16(&value));
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 #[cfg(any(windows, test))]
 fn build_crt_stdio_reserved(fd3: usize, fd4: usize) -> Vec<u8> {
     const COUNT: usize = 5;
@@ -676,5 +828,42 @@ mod tests {
         let fd3 = usize::from_ne_bytes(buf[9 + 3 * h_size..9 + 4 * h_size].try_into().unwrap());
         let fd4 = usize::from_ne_bytes(buf[9 + 4 * h_size..9 + 5 * h_size].try_into().unwrap());
         assert_eq!((fd3, fd4), (0x1122, 0x3344));
+    }
+
+    #[test]
+    fn windows_ca_pem_bundle_wraps_der_certificates_at_64_columns() {
+        let cert_a = vec![0x30u8; 60];
+        let cert_b = vec![0x31u8; 12];
+        let pem = encode_pem_bundle(&[&cert_a, &cert_b]);
+        assert_eq!(pem.matches("-----BEGIN CERTIFICATE-----\n").count(), 2);
+        assert_eq!(pem.matches("-----END CERTIFICATE-----\n").count(), 2);
+        for line in pem.lines().filter(|l| !l.starts_with("-----")) {
+            assert!(line.len() <= 64);
+        }
+    }
+
+    #[test]
+    fn windows_env_block_injects_missing_vars_preserves_existing_and_sorts() {
+        use std::ffi::{OsStr, OsString};
+        let base = vec![
+            (OsString::from("Z_VAR"), OsString::from("1")),
+            (OsString::from("curl_ca_bundle"), OsString::from("custom.pem")),
+        ];
+        let extra = [
+            ("CURL_CA_BUNDLE", OsStr::new("fallback.pem")),
+            ("SSL_CERT_FILE", OsStr::new("fallback.pem")),
+        ];
+        let block = build_windows_env_block(base, &extra);
+        assert!(block.ends_with(&[0, 0]));
+        let decoded = String::from_utf16(&block[..block.len() - 2]).unwrap();
+        let vars: Vec<&str> = decoded.split('\0').collect();
+        assert_eq!(
+            vars,
+            vec![
+                "curl_ca_bundle=custom.pem",
+                "SSL_CERT_FILE=fallback.pem",
+                "Z_VAR=1",
+            ]
+        );
     }
 }
