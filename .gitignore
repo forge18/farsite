@@ -10,8 +10,7 @@ site/node_modules/
 site/dist/
 site/.astro/
 
-# Local-only workflow and agent harness config
-factory.yml
+# Local-only agent harness config
 AGENTS.md
 CONTEXT.md
 .agents/
