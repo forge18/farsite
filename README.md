@@ -70,38 +70,6 @@ cargo install --git https://github.com/forge18/farsite farsite-web
 
 For `farsite-game` setup and host permissions, see [Game CLI Installation](https://forge18.github.io/farsite/docs/game/installation/).
 
-## Quick start
-
-Every Farsite tool uses the same three-step loop: **open a compact map**, **locate one target**, and **act with built-in checks**.
-
-```sh
-# 1. Open a real browser and get a compact region map (500-row tables stay collapsed)
-farsite-web open https://app.example/orders
-
-# 2. Locate a button by its accessible role and name
-farsite-web find "Save Changes" --role button
-
-# 3. Click and check the result in one step — returns only what changed
-farsite-web act @g1:e2 click --expect "text~Saved"
-```
-
-```text
-# Output from step 1
-Orders Dashboard — https://app.example/orders [g1]
-  r1 nav (3 interactive)
-  r2 actions (1 interactive)
-  r3 table "Orders (500)" (500 interactive) — table(500 rows)
-
-# Output from step 3
-g1 -> g2
-  ~@t1:d1:g2:e14 text "Saved 1"
-  expect PASS text~Saved: matched "Saved 1"
-```
-
-That whole 3-step run uses about **221 tokens** on a 500-row dashboard, compared with 35,908 to 134,123 tokens across traditional tools.
-
-Read the full walkthroughs in [Web CLI Quickstart](https://forge18.github.io/farsite/docs/web/quickstart/) and [Game CLI Quickstart](https://forge18.github.io/farsite/docs/game/quickstart/).
-
 ## Web Benchmarks
 
 <p align="center">
