@@ -22,7 +22,7 @@ tiers:
     CARGO_PROFILE_DEV_DEBUG=0 cargo test -p farsite-webkit --test webkit_suite -- --skip inspector_
 
 pipeline:
-  stages: [security, verify, live, release]
+  stages: [security, verify, live]
   jobs:
     security:
       stage: security
@@ -48,40 +48,6 @@ pipeline:
           bin="target/debug/farsite-web"
           [ -f "target/debug/farsite-web.exe" ] && bin="target/debug/farsite-web.exe"
           FARSITE_BIN="$bin" python3 tools/verify_web_features.py
-    release-build:
-      stage: release
-      needs: [security, unit-and-protocol]
-      when: manual
-      timeout_minutes: 25
-      script: |
-        set -e
-        if [ -n "${DX_PIPELINE_PR:-}" ]; then
-          exit 0
-        fi
-        sha="$(git rev-parse HEAD)"
-        remote_main="$(git ls-remote --exit-code origin refs/heads/main)"
-        if [ "$sha" != "$(printf '%s\n' "$remote_main" | cut -f1)" ]; then
-          printf '%s\n' 'Refusing release build: only the current origin/main can be packaged.' >&2
-          exit 1
-        fi
-        cargo build --release --locked -p farsite-web
-        mkdir -p dist
-        bin="target/release/farsite-web"
-        [ -f "target/release/farsite-web.exe" ] && bin="target/release/farsite-web.exe"
-        cp "$bin" dist/
-        cp LICENSE-MIT LICENSE-APACHE skills/farsite-web/SKILL.md dist/
-        target="$(rustc -vV | awk '/^host:/ { print $2 }')"
-        if [ -f "dist/farsite-web" ]; then
-          tar -czf "dist/farsite-web-${target}.tar.gz" -C dist farsite-web LICENSE-MIT LICENSE-APACHE SKILL.md
-        fi
-        (
-          cd dist
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum farsite-web* SKILL.md > SHA256SUMS.txt
-          else
-            shasum -a 256 farsite-web* SKILL.md > SHA256SUMS.txt
-          fi
-        )
 
 background: []
 ports: []
