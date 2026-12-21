@@ -6,7 +6,7 @@ Farsite is a Rust workspace housing shared core utilities (`farsite-core`), the 
 
 - **Rust:** stable `>= 1.96` (edition 2024) with `clippy`
 - **Optional security check:** `cargo-deny` (`cargo install cargo-deny`)
-- **Browsers (for live web integration tests):** run `farsite install --list` and install Chrome, Firefox, or WebKit as needed.
+- **Browsers (for live web integration tests):** run `farsite-web install --list` and install Chrome, Firefox, or WebKit as needed.
 
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
@@ -17,7 +17,7 @@ cargo test -p farsite-game-testkit
 ## Workspace boundaries
 
 - `farsite-core` is shared across Farsite CLIs and must never pull in browser/web or `wgpu` crates.
-- Web crates (`farsite-proto`, `farsite-runtime`, `farsite-cdp`, `farsite-bidi`, `farsite-webkit`, `farsite-daemon`, `farsite-cli`, etc.) and game crates (`farsite-game-*`) must remain isolated from each other.
+- Web crates (`farsite-proto`, `farsite-runtime`, `farsite-cdp`, `farsite-bidi`, `farsite-webkit`, `farsite-daemon`, `farsite-web`, etc.) and game crates (`farsite-game-*`) must remain isolated from each other.
 - `farsite-game-testkit` enforces crate boundary isolation automatically during `cargo test`.
 
 ## Test hygiene rules

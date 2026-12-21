@@ -39,12 +39,17 @@ sha256_file() {
 }
 
 target="$(detect_target)"
-archive="farsite-${target}.tar.gz"
+archive="farsite-web-${target}.tar.gz"
 
 if [ "$VERSION" = "latest" ]; then
   base_url="https://github.com/${REPO}/releases/latest/download"
 else
-  base_url="https://github.com/${REPO}/releases/download/${VERSION}"
+  case "$VERSION" in
+    farsite-web-*) tag="$VERSION" ;;
+    v*) tag="farsite-web-${VERSION}" ;;
+    *) tag="farsite-web-v${VERSION}" ;;
+  esac
+  base_url="https://github.com/${REPO}/releases/download/${tag}"
 fi
 
 tmpdir="$(mktemp -d)"
@@ -67,18 +72,16 @@ if [ "$actual" != "$expected" ]; then
 fi
 
 tar -xzf "${tmpdir}/${archive}" -C "$tmpdir"
-if [ ! -f "${tmpdir}/farsite" ]; then
-  printf 'Expected farsite binary not found in archive %s\n' "$archive" >&2
+if [ ! -f "${tmpdir}/farsite-web" ]; then
+  printf 'Expected farsite-web binary not found in archive %s\n' "$archive" >&2
   exit 1
 fi
 
 mkdir -p "$INSTALL_DIR"
-install -m 0755 "${tmpdir}/farsite" "${INSTALL_DIR}/farsite"
+install -m 0755 "${tmpdir}/farsite-web" "${INSTALL_DIR}/farsite-web"
 
-printf 'Installed farsite to %s/farsite\n' "$INSTALL_DIR"
+printf 'Installed farsite-web to %s/farsite-web\n' "$INSTALL_DIR"
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
-  *)
-    printf 'Add %s to your PATH to run `farsite` directly.\n' "$INSTALL_DIR"
-    ;;
+  *) printf 'Add %s to your PATH to run farsite-web directly.\n' "$INSTALL_DIR" ;;
 esac

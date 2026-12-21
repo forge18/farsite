@@ -1,4 +1,4 @@
-//! Shell completion generator and `farsite skill install` helper.
+//! Shell completion generator and `farsite-web skill install` helper.
 
 use crate::commands::{Cli, CliShell, CliSkillTarget};
 use clap::CommandFactory;
@@ -11,18 +11,18 @@ pub fn generate_completions(shell: CliShell) -> String {
     let flags = flags.join(" ");
     match shell {
         CliShell::Bash => format!(
-            "_farsite() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  COMPREPLY=( $(compgen -W '{commands} {flags}' -- \"$cur\") )\n}}\ncomplete -F _farsite farsite\n"
+            "_farsite_web() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n  COMPREPLY=( $(compgen -W '{commands} {flags}' -- \"$cur\") )\n}}\ncomplete -F _farsite_web farsite-web\n"
         ),
-        CliShell::Zsh => format!("#compdef farsite\n_arguments '*:command:({commands} {flags})'\n"),
+        CliShell::Zsh => format!("#compdef farsite-web\n_arguments '*:command:({commands} {flags})'\n"),
         CliShell::Fish => {
-            let mut script = String::from("complete -c farsite -f\n");
+            let mut script = String::from("complete -c farsite-web -f\n");
             for value in commands.split_whitespace().chain(flags.split_whitespace()) {
-                script.push_str(&format!("complete -c farsite -a '{value}'\n"));
+                script.push_str(&format!("complete -c farsite-web -a '{value}'\n"));
             }
             script
         }
         CliShell::Powershell => format!(
-            "Register-ArgumentCompleter -CommandName farsite -ScriptBlock {{\n  param($wordToComplete)\n  @('{commands} {flags}'.Split(' ')) | Where-Object {{ $_.StartsWith($wordToComplete) }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n}}\n"
+            "Register-ArgumentCompleter -CommandName farsite-web -ScriptBlock {{\n  param($wordToComplete)\n  @('{commands} {flags}'.Split(' ')) | Where-Object {{ $_.StartsWith($wordToComplete) }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n}}\n"
         ),
     }
 }
@@ -77,7 +77,7 @@ pub fn install_skill(target: CliSkillTarget, dir: Option<&str>) -> Result<Vec<Pa
     roots
         .into_iter()
         .map(|root| {
-            let path = root.join("farsite").join("SKILL.md");
+            let path = root.join("farsite-web").join("SKILL.md");
             let parent = path
                 .parent()
                 .ok_or_else(|| "invalid skill install path".to_owned())?;

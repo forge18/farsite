@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: forge18.farsite-web
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: forge18
+PublisherUrl: https://github.com/forge18/farsite
+PackageName: Farsite Web
+PackageUrl: https://github.com/forge18/farsite
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/forge18/farsite/blob/main/LICENSE-MIT
+ShortDescription: Agent-first Rust browser automation CLI with semantic perception and diffs
+Tags:
+  - browser
+  - automation
+  - cli
+  - cdp
+  - webdriver
+  - rust
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

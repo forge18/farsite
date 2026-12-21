@@ -760,25 +760,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "farsite-cli"
-version = "1.0.0"
-dependencies = [
- "base64 0.22.1",
- "clap",
- "farsite-bidi",
- "farsite-cdp",
- "farsite-core",
- "farsite-daemon",
- "farsite-net",
- "farsite-proto",
- "farsite-testkit",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "farsite-core"
 version = "1.0.0"
 dependencies = [
@@ -1068,6 +1049,25 @@ name = "farsite-testkit"
 version = "1.0.0"
 dependencies = [
  "farsite-proto",
+ "tokio",
+]
+
+[[package]]
+name = "farsite-web"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "clap",
+ "farsite-bidi",
+ "farsite-cdp",
+ "farsite-core",
+ "farsite-daemon",
+ "farsite-net",
+ "farsite-proto",
+ "farsite-testkit",
+ "serde",
+ "serde_json",
+ "thiserror",
  "tokio",
 ]
 

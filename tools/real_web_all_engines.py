@@ -9,8 +9,9 @@ from pathlib import Path
 
 FARSITE = (
     os.environ.get("FARSITE_BIN")
+    or shutil.which("farsite-web")
     or shutil.which("farsite")
-    or str(Path.home() / ".cargo" / "bin" / ("farsite.exe" if os.name == "nt" else "farsite"))
+    or str(Path.home() / ".cargo" / "bin" / ("farsite-web.exe" if os.name == "nt" else "farsite-web"))
 )
 WORKDIR_PREFIX = os.environ.get("FARSITE_WORKDIR_PREFIX", "farsite-all-engines-")
 def cli(args, timeout=60):

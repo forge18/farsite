@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 
-FARSITE = os.environ.get("FARSITE_BIN") or shutil.which("farsite") or "farsite"
+FARSITE = os.environ.get("FARSITE_BIN") or shutil.which("farsite-web") or shutil.which("farsite") or "farsite-web"
 
 FIXTURES = {
     "/d3-svg": """<!doctype html><html><head><title>D3 SVG Fixture</title></head><body>

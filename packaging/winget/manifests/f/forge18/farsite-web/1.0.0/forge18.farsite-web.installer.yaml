@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: forge18.farsite-web
+PackageVersion: 1.0.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: farsite-web.exe
+    PortableCommandAlias: farsite-web
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/forge18/farsite/releases/download/farsite-web-v1.0.0/farsite-web-x86_64-pc-windows-msvc.zip
+    InstallerSha256: REPLACE_WITH_SHA256_WINDOWS_X86_64
+ManifestType: installer
+ManifestVersion: 1.10.0

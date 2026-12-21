@@ -41,15 +41,15 @@ def installer_check(work: Path) -> None:
     arch = "aarch64" if target in ("arm64", "aarch64") else "x86_64"
     os_name = subprocess.check_output(["uname", "-s"], text=True).strip()
     platform = "apple-darwin" if os_name == "Darwin" else "unknown-linux-gnu"
-    archive_name = f"farsite-{arch}-{platform}.tar.gz"
+    archive_name = f"farsite-web-{arch}-{platform}.tar.gz"
     served = work / "served"
     served.mkdir()
-    binary = served / "farsite"
-    binary.write_text("#!/bin/sh\nprintf 'farsite 1.0.0\\n'\n", encoding="utf-8")
+    binary = served / "farsite-web"
+    binary.write_text("#!/bin/sh\nprintf 'farsite-web 1.0.0\\n'\n", encoding="utf-8")
     binary.chmod(0o755)
     archive = served / archive_name
     with tarfile.open(archive, "w:gz") as bundle:
-        bundle.add(binary, arcname="farsite")
+        bundle.add(binary, arcname="farsite-web")
     checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
     (served / "SHA256SUMS.txt").write_text(f"{checksum}  {archive_name}\n", encoding="utf-8")
 
@@ -85,9 +85,9 @@ def installer_check(work: Path) -> None:
                 require(result.returncode != 0, "installer accepted a bad checksum")
             else:
                 require(result.returncode == 0, f"installer failed: {result.stderr}")
-                installed = prefix / "farsite"
+                installed = prefix / "farsite-web"
                 require(installed.is_file() and os.access(installed, os.X_OK), "installer did not install executable")
-                require(subprocess.check_output([str(installed)], text=True).strip() == "farsite 1.0.0", "installed binary failed")
+                require(subprocess.check_output([str(installed)], text=True).strip() == "farsite-web 1.0.0", "installed binary failed")
         server.shutdown()
         thread.join()
     print("PASS installer local install and checksum rejection")
@@ -95,15 +95,24 @@ def installer_check(work: Path) -> None:
 
 def config_checks() -> None:
     cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    formula = (ROOT / "packaging/homebrew/farsite.rb").read_text(encoding="utf-8")
+    formula = (ROOT / "packaging/homebrew/farsite-web.rb").read_text(encoding="utf-8")
     version = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo)
     require(version and version.group(1) == "1.0.0", "workspace version is not 1.0.0")
     require(re.search(r'(?m)^\s*version\s+"1\.0\.0"', formula) is not None, "Homebrew version mismatch")
-    for field in ('desc "', 'homepage "', 'version "', 'bin.install "farsite"'):
+    for field in ('desc "', 'homepage "', 'version "', 'bin.install "farsite-web"'):
         require(field in formula, f"Homebrew formula missing {field}")
     if shutil.which("ruby"):
-        check = subprocess.run(["ruby", "-c", str(ROOT / "packaging/homebrew/farsite.rb")], capture_output=True, text=True)
+        check = subprocess.run(["ruby", "-c", str(ROOT / "packaging/homebrew/farsite-web.rb")], capture_output=True, text=True)
         require(check.returncode == 0, f"Ruby syntax invalid: {check.stderr}")
+    winget_dir = ROOT / "packaging/winget/manifests/f/forge18/farsite-web/1.0.0"
+    for name in ("forge18.farsite-web.yaml", "forge18.farsite-web.locale.en-US.yaml", "forge18.farsite-web.installer.yaml"):
+        require((winget_dir / name).is_file(), f"Winget manifest missing {name}")
+    require((ROOT / "scripts/install.ps1").is_file(), "Windows install.ps1 missing")
+    release_wf = (ROOT / ".github/workflows/release-web.yml").read_text(encoding="utf-8")
+    require("farsite-web-v*" in release_wf and "SHA256SUMS.txt" in release_wf, "release-web.yml missing tag trigger or checksums")
+    require(not re.search(r"uses:\s+[^\s@]+@(main|master|latest)\b", release_wf), "release-web.yml has unpinned action reference")
+    for doc in ("LICENSE-MIT", "LICENSE-APACHE", "CONTRIBUTING.md"):
+        require((ROOT / doc).is_file(), f"required release file missing: {doc}")
     factory = (ROOT / "factory.yml").read_text(encoding="utf-8")
     for field in ("pipeline:", "stages:", "security:", "hygiene-and-lint:", "unit-and-protocol:", "live-browsers:", "release-build:"):
         require(field in factory, f"factory config missing {field}")
@@ -211,7 +220,7 @@ class ConnectHandler(socketserver.BaseRequestHandler):
 
 
 def live_transport_checks(work: Path) -> None:
-    farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite") or str(ROOT / "target/debug/farsite")
+    farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite-web") or shutil.which("farsite") or str(ROOT / "target/debug/farsite-web")
     require(Path(farsite).is_file() or shutil.which(farsite), "compiled farsite binary not found")
     cert, key, client_cert = tls_material(work)
     ca = work / "ca.pem"
@@ -281,7 +290,7 @@ def live_transport_checks(work: Path) -> None:
 def electron_check(work: Path) -> None:
     import json, urllib.request
     electron = os.environ.get("ELECTRON_BIN") or shutil.which("electron")
-    farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite") or str(ROOT / "target/debug/farsite")
+    farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite-web") or shutil.which("farsite") or str(ROOT / "target/debug/farsite-web")
     if not electron:
         print("SKIP (no Electron binary)")
         return
@@ -342,7 +351,7 @@ def electron_check(work: Path) -> None:
 def webkit_webdriver_check(work: Path) -> None:
     import json, urllib.request
     driver = shutil.which("safaridriver") or shutil.which("WebKitWebDriver")
-    farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite") or str(ROOT / "target/debug/farsite")
+    farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite-web") or shutil.which("farsite") or str(ROOT / "target/debug/farsite-web")
     if not driver:
         print("SKIP (no WebKit WebDriver binary)")
         return
@@ -398,7 +407,7 @@ def webkit_webdriver_check(work: Path) -> None:
 
 def tauri_webdriver_check(work: Path) -> None:
     import json
-    farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite") or str(ROOT / "target/debug/farsite")
+    farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite-web") or shutil.which("farsite") or str(ROOT / "target/debug/farsite-web")
     seen_caps: list[dict] = []
     class MockTauriDriver(http.server.BaseHTTPRequestHandler):
         def _send(self, value: object) -> None:

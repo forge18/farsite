@@ -1,6 +1,6 @@
 //! Local administrative CLI contracts that do not need a browser process.
 use clap::Parser;
-use farsite_cli::{Cli, Commands, CliShell, SkillSubcommand, AGENT_SKILL_MD};
+use farsite_web::{Cli, Commands, CliShell, SkillSubcommand, AGENT_SKILL_MD};
 
 #[test]
 fn completion_scripts_are_generated_for_each_supported_shell() {
@@ -8,9 +8,9 @@ fn completion_scripts_are_generated_for_each_supported_shell() {
         let parsed = Cli::try_parse_from(["farsite", "completions", &format!("{shell:?}").to_ascii_lowercase()]).unwrap();
         let Commands::Completions { shell: actual } = parsed.command else { panic!("completion command"); };
         assert_eq!(actual, shell);
-        let script = farsite_cli::completions::generate_completions(actual);
+        let script = farsite_web::completions::generate_completions(actual);
         assert!(!script.is_empty());
-        assert!(script.contains("farsite"));
+        assert!(script.contains("farsite-web"));
     }
     assert!(Cli::try_parse_from(["farsite", "completions", "unknown"]).is_err());
 }
@@ -19,12 +19,12 @@ fn completion_scripts_are_generated_for_each_supported_shell() {
 fn skill_print_and_install_use_the_embedded_skill() {
     let parsed = Cli::try_parse_from(["farsite", "skill", "print"]).unwrap();
     assert!(matches!(parsed.command, Commands::Skill { op: SkillSubcommand::Print }));
-    assert!(AGENT_SKILL_MD.contains("name: farsite"));
+    assert!(AGENT_SKILL_MD.contains("name: farsite-web"));
     let sandbox = farsite_testkit::TestSandbox::new("cli-admin-skill");
     let dir = sandbox.path().to_str().unwrap();
     let parsed = Cli::try_parse_from(["farsite", "skill", "install", "--target", "all", "--dir", dir]).unwrap();
     let Commands::Skill { op: SkillSubcommand::Install { target, dir } } = parsed.command else { panic!("skill install command"); };
-    let paths = farsite_cli::completions::install_skill(target, dir.as_deref()).unwrap();
+    let paths = farsite_web::completions::install_skill(target, dir.as_deref()).unwrap();
     assert!(!paths.is_empty());
     assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), AGENT_SKILL_MD);
 }
@@ -35,17 +35,17 @@ fn project_config_discovery_override_and_strict_error() {
     let nested = sandbox.dir("parent/child");
     std::fs::write(sandbox.file("parent/.farsite.toml"), "[farsite]\nengine = \"firefox\"\ntimeout = 125\n").unwrap();
     let mut cli = Cli::try_parse_from(["farsite", "--timeout", "200", "map"]).unwrap();
-    farsite_cli::config::apply_project_config_from_dir(&mut cli, nested).unwrap();
-    assert!(matches!(cli.engine, Some(farsite_cli::CliEngineKind::Firefox)));
+    farsite_web::config::apply_project_config_from_dir(&mut cli, nested).unwrap();
+    assert!(matches!(cli.engine, Some(farsite_web::CliEngineKind::Firefox)));
     assert_eq!(cli.timeout, Some(200));
     std::fs::write(sandbox.file("parent/.farsite.toml"), "unknown_key = true\n").unwrap();
-    let error = farsite_cli::config::apply_project_config_from_dir(&mut cli, sandbox.dir("parent/child")).unwrap_err();
+    let error = farsite_web::config::apply_project_config_from_dir(&mut cli, sandbox.dir("parent/child")).unwrap_err();
     assert!(error.contains("unknown config key 'unknown_key'"));
 }
 
 #[tokio::test]
 async fn max_bytes_and_cursor_paginate_real_daemon_response_and_reject_bad_cursor() {
-    use farsite_cli::{SocketTransport, run_with_transport};
+    use farsite_web::{SocketTransport, run_with_transport};
     use farsite_daemon::{DaemonConfig, DaemonServer};
     let sandbox = farsite_testkit::TestSandbox::new("cli-cursor-daemon");
     let socket = sandbox.socket("d.sock");
@@ -66,7 +66,7 @@ async fn max_bytes_and_cursor_paginate_real_daemon_response_and_reject_bad_curso
 
 #[tokio::test]
 async fn json_envelope_preserves_error_diagnostics_and_nonzero_exit() {
-    use farsite_cli::{SocketTransport, run_with_transport_status};
+    use farsite_web::{SocketTransport, run_with_transport_status};
     use farsite_daemon::{DaemonConfig, DaemonServer};
     let sandbox = farsite_testkit::TestSandbox::new("cli-json-envelope");
     let socket = sandbox.socket("d.sock");
@@ -85,7 +85,7 @@ async fn json_envelope_preserves_error_diagnostics_and_nonzero_exit() {
 
 #[tokio::test]
 async fn doctor_and_daemon_logs_execute_over_daemon_socket() {
-    use farsite_cli::{SocketTransport, run_with_transport};
+    use farsite_web::{SocketTransport, run_with_transport};
     use farsite_daemon::{DaemonConfig, DaemonServer};
     let sandbox = farsite_testkit::TestSandbox::new("cli-admin-socket");
     let socket = sandbox.socket("d.sock");
@@ -103,7 +103,7 @@ async fn doctor_and_daemon_logs_execute_over_daemon_socket() {
 
 #[test]
 fn stdio_session_recovers_from_bad_lines_and_enforces_policy_monotonicity() {
-    use farsite_cli::{DaemonTransport, CliError};
+    use farsite_web::{DaemonTransport, CliError};
     use farsite_proto::{IpcRequest, IpcResponse};
     use std::cell::RefCell;
     struct Capture(RefCell<Vec<IpcRequest>>);
@@ -116,7 +116,7 @@ fn stdio_session_recovers_from_bad_lines_and_enforces_policy_monotonicity() {
     let cli = Cli::try_parse_from(["farsite", "--read-only-http", "--allow-origin", "https://allowed.test", "stdio"]).unwrap();
     let capture = Capture(RefCell::new(Vec::new()));
     let mut out = Vec::new();
-    farsite_cli::stdio::run_stdio_loop(&cli, &capture, "daemon status\n{bad json\n--allow-origin https://evil.test daemon status\n".as_bytes(), &mut out).unwrap();
+    farsite_web::stdio::run_stdio_loop(&cli, &capture, "daemon status\n{bad json\n--allow-origin https://evil.test daemon status\n".as_bytes(), &mut out).unwrap();
     assert_eq!(String::from_utf8(out).unwrap().lines().count(), 3);
     let requests = capture.0.borrow();
     assert_eq!(requests.len(), 2);

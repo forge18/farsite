@@ -7,9 +7,12 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$farsiteCmd = Get-Command farsite -ErrorAction SilentlyContinue
+$farsiteCmd = Get-Command farsite-web -ErrorAction SilentlyContinue
 if (-not $farsiteCmd) {
-    throw "farsite executable not found in PATH"
+    $farsiteCmd = Get-Command farsite -ErrorAction SilentlyContinue
+}
+if (-not $farsiteCmd) {
+    throw "farsite-web executable not found in PATH"
 }
 $farsite = $farsiteCmd.Source
 

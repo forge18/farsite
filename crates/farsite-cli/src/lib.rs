@@ -20,7 +20,7 @@ use farsite_proto::{IpcRequest, IpcResponse};
 use base64::Engine as _;
 use thiserror::Error;
 
-pub const AGENT_SKILL_MD: &str = include_str!("../../../skills/farsite/SKILL.md");
+pub const AGENT_SKILL_MD: &str = include_str!("../../../skills/farsite-web/SKILL.md");
 
 #[derive(Debug, Error)]
 pub enum CliError {
