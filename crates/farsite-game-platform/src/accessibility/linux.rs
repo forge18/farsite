@@ -385,6 +385,7 @@ fn get_bus_pid(conn: &mut DbusConn, bus_name: &str) -> Option<u32> {
     (body.len() >= 4).then(|| u32::from_le_bytes(body[0..4].try_into().unwrap()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_atspi(
     conn: &mut DbusConn,
     dest: &str,
