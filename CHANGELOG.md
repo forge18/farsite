@@ -2,7 +2,7 @@
 
 All notable changes to `farsite` are documented in this file.
 
-## [1.0.0] - 2026-12-20
+## [1.0.0] - 2026-12-21
 
 ### Added
 - **Multi-engine browser runtime:** Real Chrome via CDP (with automatic `chrome-headless-shell` preference for headless runs), real Firefox via W3C WebDriver BiDi, and real WebKit via Playwright inspector pipe (with W3C WebDriver fallback).
@@ -22,3 +22,16 @@ All notable changes to `farsite` are documented in this file.
 - Same-origin enforcement on `robots.txt` `Sitemap:` enrichment in `links`.
 - Hardened browser installers (manifest HTTPS/redirect allowlist, bounded response sizes, ZIP central-directory symlink-traversal and special-file validation, private `0o700` staging directories, and post-extraction symlink confinement) plus unpredictable `0o700` ephemeral browser profile directories.
 - `cargo deny check advisories bans licenses sources` clean with zero advisories.
+
+### Fixed
+- **Cross-OS & multi-engine reliability:**
+  - `shot --animations` validates values (`allow` / `disabled`) and rejects unknown options.
+  - `--connect` + `--client-cert` fails immediately with `InvalidQuery` before mutating transport state.
+  - Cross-origin OOPIF navigation handoff in Chrome clears `in_flight` requests by `requestId`/`loaderId`, preventing settle timeouts on Linux Chromium.
+  - External Firefox `--connect` initializes idle `/session` endpoints via `session.new`/`session.subscribe` and releases cleanly via `session.end`.
+  - Firefox BiDi `socks5://` / `socks5h://` proxies emit `socksProxy` + `socksVersion: 5`.
+- **Native Windows runtime (verified on Windows 11 x64 across Chrome, Firefox, WebKit, and Edge CDP attach):**
+  - Fixed `STARTUPINFO.lpReserved2` UCRT handle-count layout (`u32`) for `Playwright.exe` WebKit inspector pipes.
+  - Added 150 ms loopback connect probe timeouts so stale Windows socket files do not stall daemon startup.
+  - Switched managed Firefox Windows installation to a silent NSIS `/INI="..."` config so paths with spaces install cleanly under `%LOCALAPPDATA%\farsite`.
+  - Configured an 8 MiB stack on Windows targets (`msvc` and `gnu`) to match Linux/macOS defaults.

@@ -37,7 +37,9 @@ See [the farsite skill](skills/farsite/SKILL.md) for the full command reference 
 
 Pre-staged distribution helpers live in [scripts/install.sh](scripts/install.sh) (SHA-256 verified release download) and [packaging/homebrew/farsite.rb](packaging/homebrew/farsite.rb). `deny.toml` configures `cargo deny check advisories licenses bans sources`, enforced by the Ubuntu-only [security workflow](.github/workflows/security.yml). Server-side CI/CD jobs (including tarball + `SHA256SUMS.txt` release builds) are prepared in [factory.yml](factory.yml) for when Factory is enabled.
 
-Sensitive files, encrypted storage state, vault entries, and profile locks reject symlinked paths and enforce owner-only permissions (`0o600` on Unix, owner-only DACL on Windows). HAR exports and trace bundles automatically scrub known vault secrets and sensitive headers. The CLI and daemon negotiate `IPC_PROTOCOL_VERSION = 2` (restarting idle mismatched daemons automatically), run independent sessions concurrently without head-of-line blocking, handle `SIGINT`/`SIGTERM` cleanly, verify browser installer SHA-256 digests, and reap crashed browser processes before relaunch. ## 1.0 stability contract
+Sensitive files, encrypted storage state, vault entries, and profile locks reject symlinked paths and enforce owner-only permissions (`0o600` on Unix, owner-only DACL on Windows). HAR exports and trace bundles automatically scrub known vault secrets and sensitive headers. The CLI and daemon negotiate `IPC_PROTOCOL_VERSION = 2` (restarting idle mismatched daemons automatically), run independent sessions concurrently without head-of-line blocking, handle `SIGINT`/`SIGTERM` cleanly, verify browser installer SHA-256 digests, and reap crashed browser processes before relaunch.
+
+## 1.0 stability contract
 
 - **Exit codes:** `0` success, `1` failed assertion / expectation / step failure, `2` usage / transport / runtime error.
 - **Wire protocol:** `IPC_PROTOCOL_VERSION = 2` with a 16 MiB line cap, automatic restart of idle mismatched daemons, and additive JSON envelope evolution.
