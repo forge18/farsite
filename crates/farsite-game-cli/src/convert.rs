@@ -185,6 +185,29 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                             duration_ms: *for_ms,
                         }
                     }
+                    InputSubcommand::GamepadState {
+                        axes,
+                        buttons,
+                        for_ms,
+                    } => {
+                        let mut parsed_axes = Vec::with_capacity(axes.len());
+                        for raw in axes {
+                            let Some((k, v)) = raw.split_once('=') else {
+                                return Err(CliError::Usage(format!(
+                                    "invalid --axis '{raw}': expected axis=value"
+                                )));
+                            };
+                            let val = v.trim().parse::<f32>().map_err(|_| {
+                                CliError::Usage(format!("invalid --axis number '{v}'"))
+                            })?;
+                            parsed_axes.push((k.trim().to_string(), val));
+                        }
+                        InputEvent::GamepadState {
+                            axes: parsed_axes,
+                            buttons: buttons.clone(),
+                            duration_ms: *for_ms,
+                        }
+                    }
                     InputSubcommand::Record { .. } | InputSubcommand::Replay { .. } => {
                         unreachable!()
                     }
@@ -294,6 +317,24 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                     max_pct: *max_pct,
                     threshold_ms: *threshold_ms,
                 },
+                AssertSubcommand::Pixel {
+                    x,
+                    y,
+                    hex,
+                    tolerance,
+                } => GameAssertOp::Pixel {
+                    x: *x,
+                    y: *y,
+                    hex: hex.clone(),
+                    tolerance: *tolerance,
+                },
+                AssertSubcommand::MemGrowth {
+                    max_mb,
+                    max_mb_per_min,
+                } => GameAssertOp::MemGrowth {
+                    max_mb: *max_mb,
+                    max_mb_per_min: *max_mb_per_min,
+                },
                 AssertSubcommand::DiffShot {
                     baseline,
                     crisp_ui,
@@ -318,6 +359,17 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                         AssertAudioSubcommand::Source { name } => {
                             AudioAssertKind::Source { name: name.clone() }
                         }
+                        AssertAudioSubcommand::Band {
+                            min_hz,
+                            max_hz,
+                            min_db,
+                            duration_ms,
+                        } => AudioAssertKind::Band {
+                            min_hz: *min_hz,
+                            max_hz: *max_hz,
+                            min_db: *min_db,
+                            duration_ms: *duration_ms,
+                        },
                     },
                 },
             },
@@ -714,6 +766,27 @@ mod tests {
             parse_cmd(&["assert", "hitch-rate", "5"]),
             GameIpcCommand::Assert { op: GameAssertOp::HitchRate { max_pct, .. }, .. }
                 if (max_pct - 5.0).abs() < 0.01
+        ));
+        assert!(matches!(
+            parse_cmd(&["input", "gamepad-state", "--axis", "left_x=0.75", "--button", "a", "--for-ms", "120"]),
+            GameIpcCommand::Input {
+                event: InputEvent::GamepadState { ref axes, ref buttons, duration_ms: Some(120) },
+                ..
+            } if axes.len() == 1 && axes[0].0 == "left_x" && buttons == &vec!["a".to_string()]
+        ));
+        assert!(matches!(
+            parse_cmd(&["assert", "pixel", "10", "20", "#385f61", "--tolerance", "6"]),
+            GameIpcCommand::Assert { op: GameAssertOp::Pixel { x: 10, y: 20, ref hex, tolerance: 6 }, .. } if hex == "#385f61"
+        ));
+        assert!(matches!(
+            parse_cmd(&["assert", "mem-growth", "25", "--max-mb-per-min", "10"]),
+            GameIpcCommand::Assert { op: GameAssertOp::MemGrowth { max_mb, max_mb_per_min: Some(slope) }, .. }
+                if (max_mb - 25.0).abs() < 0.01 && (slope - 10.0).abs() < 0.01
+        ));
+        assert!(matches!(
+            parse_cmd(&["assert", "audio", "band", "400", "500", "--min-db", "-20"]),
+            GameIpcCommand::Assert { op: GameAssertOp::Audio { check: farsite_game_proto::AudioAssertKind::Band { min_hz, max_hz, min_db, .. } }, .. }
+                if (min_hz - 400.0).abs() < 0.01 && (max_hz - 500.0).abs() < 0.01 && (min_db + 20.0).abs() < 0.01
         ));
     }
 }

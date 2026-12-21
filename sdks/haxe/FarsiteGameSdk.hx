@@ -38,6 +38,9 @@ class FarsiteGameSdk {
     public var onRaycast:(Float, Float) -> Array<Dynamic>;
     public var onCaptureFrame:() -> Dynamic;
     public var onSendInput:(Dynamic) -> Void;
+    public var onAudioCapture:(Int) -> Dynamic;
+    public var onSetDebugDraw:(String) -> Void;
+    public var onCaptureBuffers:(Array<String>) -> Dynamic;
 
     var pendingSteps:Int = 0;
     var entities:Array<Dynamic> = [];
@@ -265,7 +268,7 @@ class FarsiteGameSdk {
                     lifecycle: "sdk", scene: "sdk", ui: "sdk",
                     input: onSendInput != null ? "sdk" : "core_default",
                     renderer: onCaptureFrame != null ? "sdk" : "core_default",
-                    clock: "sdk", telemetry: "sdk", invoke: true, single_step: true
+                    clock: "sdk", telemetry: "sdk", deep_buffers: onCaptureBuffers != null, invoke: true, single_step: true
                 }
             };
             if (pid != null) Reflect.setField(res, "pid", pid);
@@ -371,6 +374,29 @@ class FarsiteGameSdk {
             }
             onSendInput(params.event != null ? params.event : {});
             return { drainLogs: 0, resp: { id: id, result: { ok: true } } };
+        }
+        if (method == "audio_capture") {
+            var dur:Int = params.duration_ms != null ? Std.int(params.duration_ms) : 500;
+            var payload = onAudioCapture != null ? onAudioCapture(dur) : null;
+            if (payload != null) return { drainLogs: 0, resp: { id: id, result: payload } };
+            return { drainLogs: 0, resp: { id: id, error: { code: -32601, message: "method not found" } } };
+        }
+        if (method == "set_debug_draw") {
+            if (onSetDebugDraw == null) {
+                return { drainLogs: 0, resp: { id: id, error: { code: -32601, message: "method not found" } } };
+            }
+            onSetDebugDraw(params.mode != null ? Std.string(params.mode) : "normal");
+            return { drainLogs: 0, resp: { id: id, result: { ok: true } } };
+        }
+        if (method == "capture_buffers") {
+            var kinds:Array<String> = [];
+            if (params.kinds != null && Std.isOfType(params.kinds, Array)) {
+                var arr:Array<Dynamic> = cast params.kinds;
+                for (k in arr) kinds.push(Std.string(k));
+            }
+            var payload = onCaptureBuffers != null ? onCaptureBuffers(kinds) : null;
+            if (payload != null) return { drainLogs: 0, resp: { id: id, result: payload } };
+            return { drainLogs: 0, resp: { id: id, error: { code: -32601, message: "method not found" } } };
         }
         return { drainLogs: 0, resp: { id: id, error: { code: -32601, message: "method not found" } } };
     }

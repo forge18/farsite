@@ -404,6 +404,27 @@ pub fn send_input(pid: Option<u32>, event: &InputEvent) -> Result<(), GameDiagno
             value,
             duration_ms,
         } => send_gamepad_axis(axis, *value, *duration_ms),
+        InputEvent::GamepadState {
+            axes,
+            buttons,
+            duration_ms,
+        } => {
+            for (axis, value) in axes {
+                send_gamepad_axis(axis, *value, None)?;
+            }
+            for button in buttons {
+                send_gamepad_button(button, *duration_ms)?;
+            }
+            if buttons.is_empty()
+                && let Some(ms) = duration_ms.filter(|&d| d > 0)
+            {
+                std::thread::sleep(Duration::from_millis(ms.min(MAX_HOLD_MS)));
+            }
+            for (axis, _) in axes {
+                let _ = send_gamepad_axis(axis, 0.0, None);
+            }
+            Ok(())
+        }
     }
 }
 

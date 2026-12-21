@@ -22,6 +22,7 @@ pub struct GameSession {
     pub active_trace: Option<TraceBundle>,
     pub recorded_inputs: Option<Vec<(u64, InputEvent)>>,
     pub frame_times_ms: VecDeque<f32>,
+    pub memory_samples_mb: VecDeque<(f64, f32)>,
     pub last_activity: tokio::time::Instant,
     created_at: tokio::time::Instant,
     wall_tick: u64,
@@ -42,6 +43,7 @@ impl GameSession {
             active_trace: None,
             recorded_inputs: None,
             frame_times_ms: VecDeque::with_capacity(MAX_PERF_SAMPLES),
+            memory_samples_mb: VecDeque::with_capacity(MAX_PERF_SAMPLES),
             last_activity: now,
             created_at: now,
             wall_tick: 0,
@@ -231,6 +233,19 @@ impl GameSession {
             self.snapshot.telemetry.perf.frame_time_p95_ms = Some(pct(0.95));
             self.snapshot.telemetry.perf.frame_time_p99_ms = Some(pct(0.99));
             self.snapshot.telemetry.perf.hitch_count = Some(hitches);
+        }
+        if let Some(mem_mb) = self
+            .snapshot
+            .telemetry
+            .perf
+            .memory_mb
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            if self.memory_samples_mb.len() >= MAX_PERF_SAMPLES {
+                self.memory_samples_mb.pop_front();
+            }
+            let elapsed_s = self.created_at.elapsed().as_secs_f64();
+            self.memory_samples_mb.push_back((elapsed_s, mem_mb));
         }
     }
 }

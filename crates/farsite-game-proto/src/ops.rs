@@ -177,6 +177,15 @@ pub enum InputEvent {
         #[serde(default)]
         duration_ms: Option<u64>,
     },
+    /// Composite gamepad input applying multiple axes and buttons atomically for `duration_ms`.
+    GamepadState {
+        #[serde(default)]
+        axes: Vec<(String, f32)>,
+        #[serde(default)]
+        buttons: Vec<String>,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+    },
 }
 
 fn default_mouse_button() -> String {

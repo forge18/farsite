@@ -40,6 +40,7 @@ description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot
    farsite-game input move 320 180
    farsite-game input drag 100 100 300 200 --for-ms 150
    farsite-game input scroll 0 -3 --x 320 --y 180
+   farsite-game input gamepad-state --axis left_x=0.8 --button a --for-ms 150
    farsite-game input record start
    farsite-game input record stop run-inputs.json
    farsite-game input replay run-inputs.json
@@ -58,6 +59,8 @@ description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot
    farsite-game assert fps 30
    farsite-game assert frame-time-p95 20.0
    farsite-game assert hitch-rate 5.0 --threshold-ms 33.3
+   farsite-game assert mem-growth 25.0 --max-mb-per-min 10.0
+   farsite-game assert pixel 100 100 "#385f61" --tolerance 8
    farsite-game audio
    farsite-game audio mute
    farsite-game audio unmute
@@ -66,6 +69,7 @@ description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot
    farsite-game assert audio silent
    farsite-game assert audio no-clipping
    farsite-game assert audio source BGM
+   farsite-game assert audio band 400 500 --min-db -20
    farsite-game trace start
    farsite-game trace stop run-trace.json
    farsite-game trace inspect run-trace.json --failures

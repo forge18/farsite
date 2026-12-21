@@ -29,6 +29,9 @@ local M = {
   on_raycast = nil,
   on_capture_frame = nil,
   on_send_input = nil,
+  on_audio_capture = nil,
+  on_set_debug_draw = nil,
+  on_capture_buffers = nil,
 }
 
 local MAX_RX_BYTES = 1024 * 1024
@@ -277,10 +280,11 @@ local function dispatch_line(line)
   if method == "handshake" then
     local inp = M.on_send_input and "sdk" or "core_default"
     local ren = M.on_capture_frame and "sdk" or "core_default"
+    local deep = M.on_capture_buffers and "true" or "false"
     local pid_field = M.pid and string.format(',"pid":%s', fmt_id(M.pid)) or ""
     return string.format(
-      '{"id":%s,"result":{"title":%s%s,"capabilities":{"lifecycle":"sdk","scene":"sdk","ui":"sdk","input":"%s","renderer":"%s","clock":"sdk","telemetry":"sdk","invoke":true,"single_step":true}}}\n',
-      req_id, json_str(M.title), pid_field, inp, ren
+      '{"id":%s,"result":{"title":%s%s,"capabilities":{"lifecycle":"sdk","scene":"sdk","ui":"sdk","input":"%s","renderer":"%s","clock":"sdk","telemetry":"sdk","deep_buffers":%s,"invoke":true,"single_step":true}}}\n',
+      req_id, json_str(M.title), pid_field, inp, ren, deep
     ), false
   elseif method == "snapshot" then
     local log_arr = table.concat(M.logs, ",")
@@ -307,6 +311,33 @@ local function dispatch_line(line)
     local ev = extract_top_field(params, "event") or "{}"
     M.on_send_input(ev)
     return string.format('{"id":%s,"result":{"ok":true}}\n', req_id), false
+  elseif method == "audio_capture" then
+    if not M.on_audio_capture then
+      return string.format('{"id":%s,"error":{"code":-32601,"message":"method not found"}}\n', req_id), false
+    end
+    local dur = tonumber(extract_top_field(params, "duration_ms")) or 500
+    local payload = M.on_audio_capture(dur)
+    if payload then
+      return string.format('{"id":%s,"result":%s}\n', req_id, payload), false
+    end
+    return string.format('{"id":%s,"error":{"code":-32601,"message":"method not found"}}\n', req_id), false
+  elseif method == "set_debug_draw" then
+    if not M.on_set_debug_draw then
+      return string.format('{"id":%s,"error":{"code":-32601,"message":"method not found"}}\n', req_id), false
+    end
+    local mode = parse_json_str_val(extract_top_field(params, "mode"), "normal")
+    M.on_set_debug_draw(mode)
+    return string.format('{"id":%s,"result":{"ok":true}}\n', req_id), false
+  elseif method == "capture_buffers" then
+    if not M.on_capture_buffers then
+      return string.format('{"id":%s,"error":{"code":-32601,"message":"method not found"}}\n', req_id), false
+    end
+    local kinds = extract_top_field(params, "kinds") or "[]"
+    local payload = M.on_capture_buffers(kinds)
+    if payload then
+      return string.format('{"id":%s,"result":%s}\n', req_id, payload), false
+    end
+    return string.format('{"id":%s,"error":{"code":-32601,"message":"method not found"}}\n', req_id), false
   elseif method == "get_props" then
     local eid_str = fmt_id(extract_top_field(params, "id") or "0")
     return string.format('{"id":%s,"result":%s}\n', req_id, M.entity_props[eid_str] or "{}"), false

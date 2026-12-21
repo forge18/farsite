@@ -49,6 +49,21 @@ public final class FarsiteGameSdk implements Closeable {
         void onSendInput(String eventJson);
     }
 
+    @FunctionalInterface
+    public interface AudioCaptureListener {
+        String onAudioCapture(long durationMs);
+    }
+
+    @FunctionalInterface
+    public interface SetDebugDrawListener {
+        void onSetDebugDraw(String mode);
+    }
+
+    @FunctionalInterface
+    public interface CaptureBuffersListener {
+        String onCaptureBuffers(String kindsJson);
+    }
+
     private final Object lock = new Object();
     private final String title;
     private final ServerSocket server;
@@ -80,6 +95,9 @@ public final class FarsiteGameSdk implements Closeable {
     private RaycastListener raycastListener;
     private CaptureFrameListener captureFrameListener;
     private SendInputListener sendInputListener;
+    private AudioCaptureListener audioCaptureListener;
+    private SetDebugDrawListener setDebugDrawListener;
+    private CaptureBuffersListener captureBuffersListener;
 
     public FarsiteGameSdk(String title, int port) throws IOException {
         this.title = title != null ? title : "JavaGame";
@@ -97,6 +115,9 @@ public final class FarsiteGameSdk implements Closeable {
     public void setRaycastListener(RaycastListener listener) { synchronized (lock) { this.raycastListener = listener; } }
     public void setCaptureFrameListener(CaptureFrameListener listener) { synchronized (lock) { this.captureFrameListener = listener; } }
     public void setSendInputListener(SendInputListener listener) { synchronized (lock) { this.sendInputListener = listener; } }
+    public void setAudioCaptureListener(AudioCaptureListener listener) { synchronized (lock) { this.audioCaptureListener = listener; } }
+    public void setSetDebugDrawListener(SetDebugDrawListener listener) { synchronized (lock) { this.setDebugDrawListener = listener; } }
+    public void setCaptureBuffersListener(CaptureBuffersListener listener) { synchronized (lock) { this.captureBuffersListener = listener; } }
     public boolean isPaused() { synchronized (lock) { return paused; } }
     public float getTimeScale() { synchronized (lock) { return timeScale; } }
 
@@ -289,15 +310,55 @@ public final class FarsiteGameSdk implements Closeable {
             listener.onSendInput(evRaw);
             return new DispatchResult("{\"id\":" + reqIdStr + ",\"result\":{\"ok\":true}}", 0);
         }
+        if ("audio_capture".equals(method)) {
+            long dur = 500;
+            String durRaw = extractTopFieldRaw(params, "duration_ms");
+            if (durRaw != null) {
+                try { dur = Long.parseLong(durRaw.trim()); } catch (NumberFormatException ignored) {}
+            }
+            AudioCaptureListener listener;
+            synchronized (lock) { listener = this.audioCaptureListener; }
+            if (listener != null) {
+                String payload = listener.onAudioCapture(dur);
+                if (payload != null && !payload.isBlank()) {
+                    return new DispatchResult("{\"id\":" + reqIdStr + ",\"result\":" + payload + "}", 0);
+                }
+            }
+            return new DispatchResult("{\"id\":" + reqIdStr + ",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}", 0);
+        }
+        if ("set_debug_draw".equals(method)) {
+            String mode = parseJsonString(extractTopFieldRaw(params, "mode"), "normal");
+            SetDebugDrawListener listener;
+            synchronized (lock) { listener = this.setDebugDrawListener; }
+            if (listener == null) {
+                return new DispatchResult("{\"id\":" + reqIdStr + ",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}", 0);
+            }
+            listener.onSetDebugDraw(mode);
+            return new DispatchResult("{\"id\":" + reqIdStr + ",\"result\":{\"ok\":true}}", 0);
+        }
+        if ("capture_buffers".equals(method)) {
+            String kindsRaw = extractTopFieldRaw(params, "kinds");
+            if (kindsRaw == null) kindsRaw = "[]";
+            CaptureBuffersListener listener;
+            synchronized (lock) { listener = this.captureBuffersListener; }
+            if (listener != null) {
+                String payload = listener.onCaptureBuffers(kindsRaw);
+                if (payload != null && !payload.isBlank()) {
+                    return new DispatchResult("{\"id\":" + reqIdStr + ",\"result\":" + payload + "}", 0);
+                }
+            }
+            return new DispatchResult("{\"id\":" + reqIdStr + ",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}", 0);
+        }
 
         synchronized (lock) {
             if ("handshake".equals(method)) {
                 String inp = sendInputListener != null ? "sdk" : "core_default";
                 String ren = captureFrameListener != null ? "sdk" : "core_default";
+                boolean deep = captureBuffersListener != null;
                 return new DispatchResult(String.format(
                     Locale.ROOT,
-                    "{\"id\":%s,\"result\":{\"title\":%s,\"pid\":%d,\"capabilities\":{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":%s,\"renderer\":%s,\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"invoke\":true,\"single_step\":true}}}",
-                    reqIdStr, q(title), ProcessHandle.current().pid(), q(inp), q(ren)
+                    "{\"id\":%s,\"result\":{\"title\":%s,\"pid\":%d,\"capabilities\":{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":%s,\"renderer\":%s,\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"deep_buffers\":%b,\"invoke\":true,\"single_step\":true}}}",
+                    reqIdStr, q(title), ProcessHandle.current().pid(), q(inp), q(ren), deep
                 ), 0);
             }
             if ("snapshot".equals(method)) {

@@ -1513,7 +1513,124 @@ async fn evaluate_assert(
         };
     }
 
+    if let GameAssertOp::Pixel {
+        x,
+        y,
+        hex,
+        tolerance,
+    } = op
+    {
+        let Some(expected) = parse_hex_rgba(hex) else {
+            return err_resp(
+                DiagnosticCode::InvalidQuery,
+                format!("invalid expected pixel hex '{hex}'; use #rrggbb or #rrggbbaa"),
+            );
+        };
+        let frame = match capture_rendered_frame(session, providers).await {
+            Ok(f) => f,
+            Err(diagnostic) => return GameIpcResponse::Error { diagnostic },
+        };
+        let Some(got) = sample_pixel_rgba(&frame, *x, *y) else {
+            return err_resp(
+                DiagnosticCode::InvalidQuery,
+                format!(
+                    "pixel ({x}, {y}) is out of bounds for {}x{} frame",
+                    frame.width, frame.height
+                ),
+            );
+        };
+        let check_alpha = hex.trim_start_matches('#').len() == 8;
+        let channels = if check_alpha { 4 } else { 3 };
+        let max_delta = (0..channels)
+            .map(|i| got[i].abs_diff(expected[i]))
+            .max()
+            .unwrap_or(0);
+        let raw_passed = max_delta <= *tolerance;
+        let passed = if negate { !raw_passed } else { raw_passed };
+        let got_hex = format!("#{:02x}{:02x}{:02x}{:02x}", got[0], got[1], got[2], got[3]);
+        let report = GameAssertReport {
+            passed,
+            detail: format!(
+                "pixel ({x},{y}) {got_hex} ~= {hex} (max_channel_delta={max_delta} <= {tolerance})"
+            ),
+            actual: Some(json!({
+                "x": x,
+                "y": y,
+                "rgba": got,
+                "hex": got_hex,
+                "max_delta": max_delta,
+                "tolerance": tolerance,
+            })),
+        };
+        return GameIpcResponse::Json {
+            value: serde_json::to_value(&report).unwrap_or_default(),
+        };
+    }
+
     if let GameAssertOp::Audio { check } = op {
+        if let AudioAssertKind::Band {
+            min_hz,
+            max_hz,
+            min_db,
+            duration_ms,
+        } = check
+        {
+            let cap = match session.adapter.audio_capture(*duration_ms).await {
+                Ok(AdapterDispatch::Handled(c)) => c,
+                Ok(AdapterDispatch::UseCoreDefault) => {
+                    let Some(audio_prov) = &providers.audio else {
+                        return err_resp(
+                            DiagnosticCode::Unsupported,
+                            "audio band assertion requires engine or OS per-process PCM capture",
+                        );
+                    };
+                    let Some(pid) = session.target_pid() else {
+                        return err_resp(
+                            DiagnosticCode::Unsupported,
+                            "cannot capture OS audio for band assertion: target PID is unknown",
+                        );
+                    };
+                    match audio_prov.capture_process_audio(pid, *duration_ms) {
+                        Ok(c) => c,
+                        Err(diagnostic) => return GameIpcResponse::Error { diagnostic },
+                    }
+                }
+                Ok(AdapterDispatch::Unsupported(msg)) => {
+                    return err_resp(DiagnosticCode::Unsupported, msg);
+                }
+                Err(diagnostic) => return GameIpcResponse::Error { diagnostic },
+            };
+            let wav_bytes = cap.wav_bytes.unwrap_or_else(|| {
+                farsite_game_proto::encode_wav_pcm16(&cap.samples, cap.sample_rate, cap.channels)
+            });
+            let Some(band_db) =
+                farsite_game_proto::band_energy_db_from_wav(&wav_bytes, *min_hz, *max_hz)
+            else {
+                return err_resp(
+                    DiagnosticCode::EngineError,
+                    "failed to decode captured audio WAV for frequency band check",
+                );
+            };
+            let raw_passed = band_db >= *min_db;
+            let passed = if negate { !raw_passed } else { raw_passed };
+            let report = GameAssertReport {
+                passed,
+                detail: format!(
+                    "audio band [{min_hz:.0}..{max_hz:.0} Hz] = {band_db:.1} dBFS >= {min_db:.1} dBFS"
+                ),
+                actual: Some(json!({
+                    "min_hz": min_hz,
+                    "max_hz": max_hz,
+                    "band_db": band_db,
+                    "min_db": min_db,
+                    "sample_rate": cap.sample_rate,
+                    "channels": cap.channels,
+                })),
+            };
+            return GameIpcResponse::Json {
+                value: serde_json::to_value(&report).unwrap_or_default(),
+            };
+        }
         let audio = match collect_audio_snapshot(session, providers).await {
             Ok(a) => a,
             Err(diagnostic) => return GameIpcResponse::Error { diagnostic },
@@ -1555,6 +1672,7 @@ async fn evaluate_assert(
                 });
                 (found, format!("audio source '{name}' playing"))
             }
+            AudioAssertKind::Band { .. } => unreachable!(),
         };
         let passed = if negate { !raw_passed } else { raw_passed };
         let report = GameAssertReport {
@@ -1663,7 +1781,50 @@ async fn evaluate_assert(
                 )
             }
         }
-        GameAssertOp::DiffShot { .. } | GameAssertOp::Audio { .. } => unreachable!(),
+        GameAssertOp::MemGrowth {
+            max_mb,
+            max_mb_per_min,
+        } => {
+            if session.memory_samples_mb.len() < 2 {
+                let single = session.memory_samples_mb.front().map(|(_, m)| *m);
+                (
+                    single.is_some(),
+                    format!(
+                        "mem_growth <= {max_mb}MB ({} sample(s); need >=2 for slope)",
+                        session.memory_samples_mb.len()
+                    ),
+                    Some(json!({
+                        "samples": session.memory_samples_mb.len(),
+                        "delta_mb": 0.0,
+                        "slope_mb_per_min": null,
+                    })),
+                )
+            } else {
+                let (t0, m0) = session.memory_samples_mb.front().copied().unwrap();
+                let (t1, m1) = session.memory_samples_mb.back().copied().unwrap();
+                let delta_mb = (m1 - m0).max(0.0);
+                let dt_min = ((t1 - t0) / 60.0).max(1e-6);
+                let slope = delta_mb / dt_min as f32;
+                let ok_delta = delta_mb <= *max_mb;
+                let ok_slope = max_mb_per_min.is_none_or(|lim| slope <= lim);
+                (
+                    ok_delta && ok_slope,
+                    format!(
+                        "mem_growth delta={delta_mb:.2}MB <= {max_mb:.2}MB, slope={slope:.2}MB/min"
+                    ),
+                    Some(json!({
+                        "samples": session.memory_samples_mb.len(),
+                        "start_mb": m0,
+                        "end_mb": m1,
+                        "delta_mb": delta_mb,
+                        "slope_mb_per_min": slope,
+                    })),
+                )
+            }
+        }
+        GameAssertOp::DiffShot { .. } | GameAssertOp::Audio { .. } | GameAssertOp::Pixel { .. } => {
+            unreachable!()
+        }
     };
     let passed = if negate { !raw_passed } else { raw_passed };
     let report = GameAssertReport {
@@ -2478,6 +2639,25 @@ async fn handle_audio(
                 }),
             }
         }
+    }
+}
+
+fn parse_hex_rgba(raw: &str) -> Option<[u8; 4]> {
+    let s = raw.trim().trim_start_matches('#');
+    match s.len() {
+        6 => Some([
+            u8::from_str_radix(&s[0..2], 16).ok()?,
+            u8::from_str_radix(&s[2..4], 16).ok()?,
+            u8::from_str_radix(&s[4..6], 16).ok()?,
+            255,
+        ]),
+        8 => Some([
+            u8::from_str_radix(&s[0..2], 16).ok()?,
+            u8::from_str_radix(&s[2..4], 16).ok()?,
+            u8::from_str_radix(&s[4..6], 16).ok()?,
+            u8::from_str_radix(&s[6..8], 16).ok()?,
+        ]),
+        _ => None,
     }
 }
 

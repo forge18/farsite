@@ -578,5 +578,59 @@ pub fn send_input(_pid: Option<u32>, event: &InputEvent) -> Result<(), GameDiagn
             }
             Ok(())
         }
+        InputEvent::GamepadState {
+            axes,
+            buttons,
+            duration_ms,
+        } => {
+            let mut axis_codes = Vec::with_capacity(axes.len());
+            for (axis, value) in axes {
+                let code = gamepad_axis_code(axis).ok_or_else(|| {
+                    input_err(
+                        DiagnosticCode::InvalidQuery,
+                        format!("unknown gamepad axis '{axis}'"),
+                    )
+                })?;
+                let scaled = if matches!(code, ABS_Z | ABS_RZ) {
+                    (value.clamp(0.0, 1.0) * 32767.0).round() as i32
+                } else {
+                    (value.clamp(-1.0, 1.0) * 32767.0).round() as i32
+                };
+                axis_codes.push((code, scaled));
+            }
+            let mut btn_codes = Vec::with_capacity(buttons.len());
+            for button in buttons {
+                let code = gamepad_button_code(button).ok_or_else(|| {
+                    input_err(
+                        DiagnosticCode::InvalidQuery,
+                        format!("unknown gamepad button '{button}'"),
+                    )
+                })?;
+                btn_codes.push(code);
+            }
+            with_gamepad_uinput(|dev| {
+                for &(code, scaled) in &axis_codes {
+                    write_ev(dev, EV_ABS, code, scaled)?;
+                }
+                for &code in &btn_codes {
+                    write_ev(dev, EV_KEY, code, 1)?;
+                }
+                sync_ev(dev)
+            })?;
+            let ms = duration_ms.unwrap_or(50).min(MAX_HOLD_MS);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            with_gamepad_uinput(|dev| {
+                for &code in &btn_codes {
+                    write_ev(dev, EV_KEY, code, 0)?;
+                }
+                for &(code, _) in &axis_codes {
+                    write_ev(dev, EV_ABS, code, 0)?;
+                }
+                sync_ev(dev)
+            })?;
+            Ok(())
+        }
     }
 }

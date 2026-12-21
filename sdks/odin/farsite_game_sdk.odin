@@ -44,8 +44,11 @@ Ui_Action_Proc     :: #type proc(ui_id: u64, op: string, value: string, user_dat
 Set_Prop_Proc      :: #type proc(entity_id: u64, key: string, value_json: string, user_data: rawptr)
 Invoke_Proc        :: #type proc(target: string, method: string, args_json: string, user_data: rawptr) -> string
 Raycast_Proc       :: #type proc(x, y: f32, user_data: rawptr) -> string
-Capture_Frame_Proc :: #type proc(user_data: rawptr) -> (string, bool)
-Send_Input_Proc    :: #type proc(event_json: string, user_data: rawptr)
+Capture_Frame_Proc   :: #type proc(user_data: rawptr) -> (string, bool)
+Send_Input_Proc      :: #type proc(event_json: string, user_data: rawptr)
+Audio_Capture_Proc   :: #type proc(duration_ms: u64, user_data: rawptr) -> (string, bool)
+Set_Debug_Draw_Proc  :: #type proc(mode: string, user_data: rawptr)
+Capture_Buffers_Proc :: #type proc(kinds_json: string, user_data: rawptr) -> (string, bool)
 
 Sdk :: struct {
 	title:            string,
@@ -73,8 +76,11 @@ Sdk :: struct {
 	on_set_prop:      Set_Prop_Proc,
 	on_invoke:        Invoke_Proc,
 	on_raycast:       Raycast_Proc,
-	on_capture_frame: Capture_Frame_Proc,
-	on_send_input:    Send_Input_Proc,
+	on_capture_frame:   Capture_Frame_Proc,
+	on_send_input:      Send_Input_Proc,
+	on_audio_capture:   Audio_Capture_Proc,
+	on_set_debug_draw:  Set_Debug_Draw_Proc,
+	on_capture_buffers: Capture_Buffers_Proc,
 	user_data:        rawptr,
 }
 
@@ -373,12 +379,13 @@ handle_rpc_line :: proc(sdk: ^Sdk, line: string) -> (string, bool) {
 	case "handshake":
 		inp := sdk.on_send_input != nil ? "sdk" : "core_default"
 		ren := sdk.on_capture_frame != nil ? "sdk" : "core_default"
+		deep := sdk.on_capture_buffers != nil ? "true" : "false"
 		fmt.sbprintf(&b, "{{\"id\":%d,\"result\":{{\"title\":", req_id)
 		write_json_quoted(&b, sdk.title)
 		fmt.sbprintf(
 			&b,
-			",\"pid\":%d,\"capabilities\":{{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"%s\",\"renderer\":\"%s\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"invoke\":true,\"single_step\":true}}}}}}\n",
-			os.get_pid(), inp, ren,
+			",\"pid\":%d,\"capabilities\":{{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"%s\",\"renderer\":\"%s\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"deep_buffers\":%s,\"invoke\":true,\"single_step\":true}}}}}}\n",
+			os.get_pid(), inp, ren, deep,
 		)
 	case "snapshot":
 		fmt.sbprintf(&b, "{{\"id\":%d,\"result\":{{\"scene\":", req_id)
@@ -476,6 +483,50 @@ handle_rpc_line :: proc(sdk: ^Sdk, line: string) -> (string, bool) {
 			sdk.on_send_input(ev_str, sdk.user_data)
 			fmt.sbprintf(&b, "{{\"id\":%d,\"result\":{{\"ok\":true}}}}\n", req_id)
 		}
+	case "audio_capture":
+		dur := u64(500)
+		if has_params {
+			if v, okv := params_obj["duration_ms"]; okv { dur = json_as_u64(v) }
+		}
+		if sdk.on_audio_capture != nil {
+			if payload, okc := sdk.on_audio_capture(dur, sdk.user_data); okc && len(payload) > 0 {
+				fmt.sbprintf(&b, "{{\"id\":%d,\"result\":%s}}\n", req_id, payload)
+				break
+			}
+		}
+		fmt.sbprintf(&b, "{{\"id\":%d,\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}\n", req_id)
+	case "set_debug_draw":
+		if sdk.on_set_debug_draw == nil {
+			fmt.sbprintf(&b, "{{\"id\":%d,\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}\n", req_id)
+		} else {
+			mode := "normal"
+			if has_params {
+				if v, okv := params_obj["mode"]; okv {
+					if ms, oks := v.(json.String); oks { mode = string(ms) }
+				}
+			}
+			sdk.on_set_debug_draw(mode, sdk.user_data)
+			fmt.sbprintf(&b, "{{\"id\":%d,\"result\":{{\"ok\":true}}}}\n", req_id)
+		}
+	case "capture_buffers":
+		kinds_str := "[]"
+		kinds_owned := false
+		if has_params {
+			if kv, okk := params_obj["kinds"]; okk {
+				if kb, merr := json.marshal(kv); merr == nil {
+					kinds_str = string(kb)
+					kinds_owned = true
+				}
+			}
+		}
+		defer if kinds_owned { delete(kinds_str) }
+		if sdk.on_capture_buffers != nil {
+			if payload, okc := sdk.on_capture_buffers(kinds_str, sdk.user_data); okc && len(payload) > 0 {
+				fmt.sbprintf(&b, "{{\"id\":%d,\"result\":%s}}\n", req_id, payload)
+				break
+			}
+		}
+		fmt.sbprintf(&b, "{{\"id\":%d,\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}\n", req_id)
 	case "get_props":
 		eid := u64(0)
 		if has_params {

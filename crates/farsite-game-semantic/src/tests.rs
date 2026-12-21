@@ -101,4 +101,26 @@ fn ui_and_wiring_audits_catch_overlaps_missing_labels_and_stuck_input() {
     let wiring = audit_wiring(&snap, Some(&no_op), true);
     assert!(wiring.issues.iter().any(|i| i.code == "null_property_ref"));
     assert!(wiring.issues.iter().any(|i| i.code == "zero_displacement_under_input"));
+    assert!(!wiring.healthy);
+
+    // Zero-displacement alone is diagnostic/advisory and must not mark a clean scene unhealthy.
+    let mut clean = WorldSnapshot::empty("Clean", 1, 1);
+    clean.entities.push(WorldEntity {
+        id: 1,
+        parent_id: None,
+        name: "Hero".into(),
+        kind: "Player".into(),
+        path: "/Hero".into(),
+        tags: Vec::new(),
+        components: Vec::new(),
+        active: true,
+        transform: Transform3D::default(),
+        screen_rect: None,
+        in_frustum: true,
+        distance_to_camera: Some(1.0),
+        properties: BTreeMap::new(),
+    });
+    let clean_wiring = audit_wiring(&clean, Some(&no_op), true);
+    assert!(clean_wiring.issues.iter().any(|i| i.code == "zero_displacement_under_input"));
+    assert!(clean_wiring.healthy);
 }

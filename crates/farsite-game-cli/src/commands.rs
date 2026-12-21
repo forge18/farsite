@@ -440,6 +440,17 @@ pub enum InputSubcommand {
         #[arg(long)]
         for_ms: Option<u64>,
     },
+    /// Send composite gamepad state (axes + buttons held simultaneously).
+    GamepadState {
+        /// Axis assignments in `axis=value` form (repeatable, e.g. `--axis left_x=0.8`).
+        #[arg(long = "axis")]
+        axes: Vec<String>,
+        /// Gamepad buttons to hold simultaneously (repeatable, e.g. `--button a`).
+        #[arg(long = "button")]
+        buttons: Vec<String>,
+        #[arg(long)]
+        for_ms: Option<u64>,
+    },
     Record {
         #[command(subcommand)]
         op: InputRecordSubcommand,
@@ -517,6 +528,18 @@ pub enum AssertSubcommand {
         #[arg(long, default_value_t = 33.3)]
         threshold_ms: f32,
     },
+    Pixel {
+        x: u32,
+        y: u32,
+        hex: String,
+        #[arg(long, default_value_t = 8)]
+        tolerance: u8,
+    },
+    MemGrowth {
+        max_mb: f32,
+        #[arg(long)]
+        max_mb_per_min: Option<f32>,
+    },
     DiffShot {
         baseline: String,
         #[arg(long)]
@@ -539,7 +562,17 @@ pub enum AssertAudioSubcommand {
     Playing,
     Silent,
     NoClipping,
-    Source { name: String },
+    Source {
+        name: String,
+    },
+    Band {
+        min_hz: f32,
+        max_hz: f32,
+        #[arg(long, allow_hyphen_values = true, default_value_t = -45.0)]
+        min_db: f32,
+        #[arg(long, default_value_t = 400)]
+        duration_ms: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]

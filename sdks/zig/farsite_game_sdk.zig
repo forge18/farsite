@@ -44,6 +44,9 @@ pub const InvokeCallback = *const fn (target: []const u8, method: []const u8, ar
 pub const RaycastCallback = *const fn (x: f32, y: f32, ctx: ?*anyopaque) []const u8;
 pub const CaptureFrameCallback = *const fn (ctx: ?*anyopaque) ?[]const u8;
 pub const SendInputCallback = *const fn (event_json: []const u8, ctx: ?*anyopaque) void;
+pub const AudioCaptureCallback = *const fn (duration_ms: u64, ctx: ?*anyopaque) ?[]const u8;
+pub const SetDebugDrawCallback = *const fn (mode: []const u8, ctx: ?*anyopaque) void;
+pub const CaptureBuffersCallback = *const fn (kinds_json: []const u8, ctx: ?*anyopaque) ?[]const u8;
 
 pub const Sdk = struct {
     allocator: std.mem.Allocator,
@@ -72,6 +75,9 @@ pub const Sdk = struct {
     raycast_cb: ?RaycastCallback = null,
     capture_cb: ?CaptureFrameCallback = null,
     input_cb: ?SendInputCallback = null,
+    audio_capture_cb: ?AudioCaptureCallback = null,
+    debug_draw_cb: ?SetDebugDrawCallback = null,
+    capture_buffers_cb: ?CaptureBuffersCallback = null,
     cb_ctx: ?*anyopaque = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, title: []const u8, port: u16) !Sdk {
@@ -239,9 +245,10 @@ pub const Sdk = struct {
             try writeJsonString(writer, self.title);
             const inp: []const u8 = if (self.input_cb != null) "sdk" else "core_default";
             const ren: []const u8 = if (self.capture_cb != null) "sdk" else "core_default";
+            const deep: []const u8 = if (self.capture_buffers_cb != null) "true" else "false";
             try writer.print(
-                ",\"pid\":{d},\"capabilities\":{{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"{s}\",\"renderer\":\"{s}\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"invoke\":true,\"single_step\":true}}}}}}\n",
-                .{ currentPid(), inp, ren },
+                ",\"pid\":{d},\"capabilities\":{{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"{s}\",\"renderer\":\"{s}\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"deep_buffers\":{s},\"invoke\":true,\"single_step\":true}}}}}}\n",
+                .{ currentPid(), inp, ren, deep },
             );
             return false;
         }
@@ -357,6 +364,48 @@ pub const Sdk = struct {
             }
             cb(ev_alloc.written(), self.cb_ctx);
             try writer.print("{{\"id\":{d},\"result\":{{\"ok\":true}}}}\n", .{req_id});
+            return false;
+        }
+        if (std.mem.eql(u8, method, "audio_capture")) {
+            const dur: u64 = if (params_opt) |p| jsonU64(p.get("duration_ms"), 500) else 500;
+            if (self.audio_capture_cb) |cb| {
+                if (cb(dur, self.cb_ctx)) |payload| {
+                    try writer.print("{{\"id\":{d},\"result\":{s}}}\n", .{ req_id, payload });
+                    return false;
+                }
+            }
+            try writer.print("{{\"id\":{d},\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}\n", .{req_id});
+            return false;
+        }
+        if (std.mem.eql(u8, method, "set_debug_draw")) {
+            const cb = self.debug_draw_cb orelse {
+                try writer.print("{{\"id\":{d},\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}\n", .{req_id});
+                return false;
+            };
+            const mode = if (params_opt) |p| jsonStr(p.get("mode"), "normal") else "normal";
+            cb(mode, self.cb_ctx);
+            try writer.print("{{\"id\":{d},\"result\":{{\"ok\":true}}}}\n", .{req_id});
+            return false;
+        }
+        if (std.mem.eql(u8, method, "capture_buffers")) {
+            var kinds_alloc: std.Io.Writer.Allocating = .init(self.allocator);
+            defer kinds_alloc.deinit();
+            if (params_opt) |p| {
+                if (p.get("kinds")) |kv| {
+                    try kinds_alloc.writer.print("{f}", .{std.json.fmt(kv, .{})});
+                } else {
+                    try kinds_alloc.writer.writeAll("[]");
+                }
+            } else {
+                try kinds_alloc.writer.writeAll("[]");
+            }
+            if (self.capture_buffers_cb) |cb| {
+                if (cb(kinds_alloc.written(), self.cb_ctx)) |payload| {
+                    try writer.print("{{\"id\":{d},\"result\":{s}}}\n", .{ req_id, payload });
+                    return false;
+                }
+            }
+            try writer.print("{{\"id\":{d},\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}\n", .{req_id});
             return false;
         }
         if (std.mem.eql(u8, method, "get_props")) {

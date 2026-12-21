@@ -33,6 +33,9 @@ type InvokeHandler func(target, method string, args []any) any
 type RaycastHandler func(x, y float32) []map[string]any
 type CaptureFrameHandler func() map[string]any
 type SendInputHandler func(event map[string]any)
+type AudioCaptureHandler func(durationMs uint64) map[string]any
+type SetDebugDrawHandler func(mode string)
+type CaptureBuffersHandler func(kinds []string) map[string]any
 
 type Sdk struct {
 	mu             sync.Mutex
@@ -54,8 +57,11 @@ type Sdk struct {
 	onSetProp      SetPropHandler
 	onInvoke       InvokeHandler
 	onRaycast      RaycastHandler
-	onCaptureFrame CaptureFrameHandler
-	onSendInput    SendInputHandler
+	onCaptureFrame   CaptureFrameHandler
+	onSendInput      SendInputHandler
+	onAudioCapture   AudioCaptureHandler
+	onSetDebugDraw   SetDebugDrawHandler
+	onCaptureBuffers CaptureBuffersHandler
 	listener       net.Listener
 	clients        map[net.Conn]struct{}
 	port           int
@@ -136,6 +142,24 @@ func (s *Sdk) OnSendInput(fn SendInputHandler) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onSendInput = fn
+}
+
+func (s *Sdk) OnAudioCapture(fn AudioCaptureHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onAudioCapture = fn
+}
+
+func (s *Sdk) OnSetDebugDraw(fn SetDebugDrawHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onSetDebugDraw = fn
+}
+
+func (s *Sdk) OnCaptureBuffers(fn CaptureBuffersHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onCaptureBuffers = fn
 }
 
 func (s *Sdk) IsPaused() bool {
@@ -427,6 +451,54 @@ func (s *Sdk) dispatchAndMarshal(id uint64, method string, params map[string]any
 		cb(ev)
 		b, err := json.Marshal(map[string]any{"id": id, "result": map[string]any{"ok": true}})
 		return b, 0, err
+	case "audio_capture":
+		dur := uint64(500)
+		if v, ok := params["duration_ms"].(float64); ok && v > 0 {
+			dur = uint64(v)
+		}
+		s.mu.Lock()
+		cb := s.onAudioCapture
+		s.mu.Unlock()
+		if cb != nil {
+			if payload := cb(dur); payload != nil {
+				b, err := json.Marshal(map[string]any{"id": id, "result": payload})
+				return b, 0, err
+			}
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "error": map[string]any{"code": -32601, "message": "method not found"}})
+		return b, 0, err
+	case "set_debug_draw":
+		mode, _ := params["mode"].(string)
+		s.mu.Lock()
+		cb := s.onSetDebugDraw
+		s.mu.Unlock()
+		if cb != nil {
+			cb(mode)
+			b, err := json.Marshal(map[string]any{"id": id, "result": map[string]any{"ok": true}})
+			return b, 0, err
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "error": map[string]any{"code": -32601, "message": "method not found"}})
+		return b, 0, err
+	case "capture_buffers":
+		var kinds []string
+		if raw, ok := params["kinds"].([]any); ok {
+			for _, item := range raw {
+				if ks, ok := item.(string); ok {
+					kinds = append(kinds, ks)
+				}
+			}
+		}
+		s.mu.Lock()
+		cb := s.onCaptureBuffers
+		s.mu.Unlock()
+		if cb != nil {
+			if payload := cb(kinds); payload != nil {
+				b, err := json.Marshal(map[string]any{"id": id, "result": payload})
+				return b, 0, err
+			}
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "error": map[string]any{"code": -32601, "message": "method not found"}})
+		return b, 0, err
 	}
 
 	// Marshal state snapshots while holding s.mu so concurrent map reads/writes cannot race.
@@ -452,6 +524,7 @@ func (s *Sdk) dispatchAndMarshal(id uint64, method string, params map[string]any
 					"lifecycle": "sdk", "scene": "sdk", "ui": "sdk",
 					"input": inputCap, "renderer": rendererCap,
 					"clock": "sdk", "telemetry": "sdk",
+					"deep_buffers": s.onCaptureBuffers != nil,
 					"invoke": true, "single_step": true,
 				},
 			},

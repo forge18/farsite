@@ -1524,6 +1524,61 @@ impl EngineAdapter for UnrealAdapter {
                     }
                     Ok(AdapterDispatch::Handled(()))
                 }
+                InputEvent::GamepadState {
+                    axes,
+                    buttons,
+                    duration_ms,
+                } => {
+                    let rc = self.require_rc()?;
+                    let wc = self.world_context.clone();
+                    let mut held_keys: Vec<&'static str> = Vec::new();
+                    for (axis, value) in &axes {
+                        if value.abs() > 0.1
+                            && let Some(ue_key) = gamepad_axis_to_ue_fkey(axis, *value)
+                        {
+                            let _ = rc
+                                .exec_console_with_world(
+                                    self.dialect.call_path,
+                                    wc.as_deref(),
+                                    &format!("Input.+key {ue_key}"),
+                                )
+                                .await
+                                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                            held_keys.push(ue_key);
+                        }
+                    }
+                    for button in &buttons {
+                        let Some(ue_key) = gamepad_button_to_ue_fkey(button) else {
+                            return Err(diag(
+                                DiagnosticCode::InvalidQuery,
+                                format!("unknown gamepad button '{button}'"),
+                            ));
+                        };
+                        let _ = rc
+                            .exec_console_with_world(
+                                self.dialect.call_path,
+                                wc.as_deref(),
+                                &format!("Input.+key {ue_key}"),
+                            )
+                            .await
+                            .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                        held_keys.push(ue_key);
+                    }
+                    let ms = duration_ms.unwrap_or(50).min(5_000);
+                    if ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    }
+                    for ue_key in held_keys {
+                        let _ = rc
+                            .exec_console_with_world(
+                                self.dialect.call_path,
+                                wc.as_deref(),
+                                &format!("Input.-key {ue_key}"),
+                            )
+                            .await;
+                    }
+                    Ok(AdapterDispatch::Handled(()))
+                }
             }
         })
     }
@@ -2100,8 +2155,17 @@ impl UnrealAdapter {
         {
             self.ws = Some(ws);
         }
+        let is_pie = info_json
+            .get("IsPIE")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || self
+                .world_context
+                .as_deref()
+                .is_some_and(|w| w.contains("UEDPIE_") || w.contains("UnrealEdEngine"));
         let mut pid = info_json
-            .get("PID")
+            .get("GamePID")
+            .or_else(|| info_json.get("PID"))
             .or_else(|| info_json.get("pid"))
             .and_then(Value::as_u64)
             .map(|p| p as u32);
@@ -2113,12 +2177,27 @@ impl UnrealAdapter {
         {
             pid = farsite_game_platform::resolve_localhost_peer_pid(port);
         }
-        let title = info_json
+        let base_title = info_json
             .get("ProjectName")
             .or_else(|| info_json.get("title"))
             .and_then(Value::as_str)
-            .unwrap_or("Unreal PIE")
+            .unwrap_or(if is_pie { "Unreal PIE" } else { "Unreal Game" })
             .to_string();
+        let title = if is_pie && !base_title.contains("PIE") {
+            format!("{base_title} (PIE)")
+        } else {
+            base_title
+        };
+        if is_pie && let Some(editor_pid) = pid {
+            self.logs.push(
+                LogLevel::Info,
+                "unreal",
+                format!(
+                    "attached to Unreal PIE hosted inside UnrealEditor process pid={editor_pid} (OS fallbacks target the editor process)"
+                ),
+                None,
+            );
+        }
         let endpoint = format!("http://{}", rc.host_port());
         self.rc = Some(rc);
         let info = TargetInfo {

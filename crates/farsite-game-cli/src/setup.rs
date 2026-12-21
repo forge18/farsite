@@ -581,15 +581,92 @@ AllowlistedClients=(LowerBound=(ClassA=127,ClassB=0,ClassC=0,ClassD=1),UpperBoun
         };
     }
 
+    // Custom-engine SDK integration detection (Cargo.toml, package.json, go.mod, or vendored SDK files)
+    if let Some(sdk_check) = inspect_sdk_project_config(&resolved) {
+        return sdk_check;
+    }
+
     ProjectConfigCheck {
         engine: "unknown".into(),
         path: resolved.display().to_string(),
         ready: false,
         issues: vec![
-            "Could not detect a Godot (project.godot), Unity (ProjectSettings/ProjectVersion.txt), or Unreal (.uproject) project at this path.".into(),
+            "Could not detect a Godot (project.godot), Unity (ProjectSettings/ProjectVersion.txt), Unreal (.uproject), or farsite-game SDK project at this path.".into(),
         ],
         fix_snippet: None,
     }
+}
+
+fn inspect_sdk_project_config(resolved: &Path) -> Option<ProjectConfigCheck> {
+    let dir = if resolved.is_dir() {
+        resolved
+    } else {
+        resolved.parent()?
+    };
+    let mut detected: Vec<&'static str> = Vec::new();
+    let cargo = dir.join("Cargo.toml");
+    if cargo.is_file()
+        && std::fs::read_to_string(&cargo)
+            .unwrap_or_default()
+            .contains("farsite-game-sdk")
+    {
+        detected.push("rust");
+    }
+    let pkg_json = dir.join("package.json");
+    if pkg_json.is_file()
+        && std::fs::read_to_string(&pkg_json)
+            .unwrap_or_default()
+            .contains("farsite-game")
+    {
+        detected.push("typescript");
+    }
+    let go_mod = dir.join("go.mod");
+    if go_mod.is_file()
+        && std::fs::read_to_string(&go_mod)
+            .unwrap_or_default()
+            .contains("farsite")
+    {
+        detected.push("go");
+    }
+    let markers: &[(&str, &str)] = &[
+        ("farsite_game_sdk.h", "c"),
+        ("farsite_game_sdk.hpp", "cpp"),
+        ("FarsiteGameSdk.cs", "csharp"),
+        ("FarsiteGameSdk.java", "java"),
+        ("FarsiteGameSdk.hx", "haxe"),
+        ("farsite_game_sdk.py", "python"),
+        ("farsite_game_sdk.rb", "ruby"),
+        ("farsite_game_sdk.ts", "typescript"),
+        ("farsite_game_sdk.lua", "lua"),
+        ("farsite_game_luajit.lua", "luajit"),
+        ("farsite_game_sdk.go", "go"),
+        ("farsite_game_sdk.odin", "odin"),
+        ("farsite_game_sdk.zig", "zig"),
+    ];
+    for sub in ["", "src", "include", "scripts", "third_party", "vendor"] {
+        let base = if sub.is_empty() {
+            dir.to_path_buf()
+        } else {
+            dir.join(sub)
+        };
+        for &(file, lang) in markers {
+            if base.join(file).is_file() && !detected.contains(&lang) {
+                detected.push(lang);
+            }
+        }
+    }
+    if detected.is_empty() {
+        return None;
+    }
+    Some(ProjectConfigCheck {
+        engine: format!("sdk ({})", detected.join(", ")),
+        path: resolved.display().to_string(),
+        ready: true,
+        issues: Vec::new(),
+        fix_snippet: Some(
+            "Launch your dev build with FARSITE_GAME_DEV enabled and run `farsite-game --engine sdk attach tcp://127.0.0.1:47890`.".into(),
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -633,5 +710,19 @@ mod tests {
         assert!(!check.ready);
         assert!(check.issues.iter().any(|i| i.contains(".godot")));
         assert!(check.issues.iter().any(|i| i.contains("C#")));
+    }
+
+    #[test]
+    fn inspect_project_config_detects_sdk_integration() {
+        let sandbox = farsite_game_testkit::GameSandbox::new("doctor-sdk");
+        let proj_dir = sandbox.dir("custom_game");
+        std::fs::create_dir_all(proj_dir.join("include")).unwrap();
+        std::fs::write(proj_dir.join("include/farsite_game_sdk.h"), "// sdk").unwrap();
+
+        let check = inspect_project_config(&proj_dir);
+        assert!(check.engine.starts_with("sdk ("));
+        assert!(check.engine.contains('c'));
+        assert!(check.ready);
+        assert!(check.issues.is_empty());
     }
 }

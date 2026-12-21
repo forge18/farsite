@@ -157,12 +157,15 @@ pub fn audit_wiring(
     if had_input && last_diff.is_some_and(|d| d.no_effect) {
         issues.push(WorldHealthIssue {
             code: "zero_displacement_under_input".into(),
-            message: "input produced no scene, UI, or property change".into(),
+            message: "diagnostic: input produced no observable scene, UI, or property diff (transient effects or uninspected state are not captured in snapshots)".into(),
             target: None,
         });
     }
+    let blocking = issues
+        .iter()
+        .any(|i| i.code != "zero_displacement_under_input");
     WorldHealthReport {
-        healthy: issues.is_empty(),
+        healthy: !blocking,
         issues,
     }
 }

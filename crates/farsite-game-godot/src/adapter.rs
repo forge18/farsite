@@ -159,6 +159,13 @@ impl GodotAdapter {
                 if let Some(arr) = msg.data.first().and_then(GodotVariant::as_array) {
                     for line in arr {
                         if let Some(text) = line.as_str() {
+                            if text.contains("Godot Engine v")
+                                && let Some(ver) = GodotVersion::parse(text)
+                            {
+                                let prev_env = self.dialect.envelope;
+                                self.dialect = GodotDialect::for_version(ver);
+                                self.dialect.envelope = prev_env;
+                            }
                             self.logs.push(LogLevel::Info, "godot", text, None);
                         }
                     }
@@ -600,6 +607,12 @@ impl EngineAdapter for GodotAdapter {
             let mut pid = query
                 .split('&')
                 .find_map(|kv| kv.strip_prefix("pid=").and_then(|v| v.parse::<u32>().ok()));
+            if let Some(ver) = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("version=").and_then(GodotVersion::parse))
+            {
+                self.dialect = GodotDialect::for_version(ver);
+            }
             let (stream, endpoint) = if let Some(addr) = base.strip_prefix("listen://") {
                 let listener = TcpListener::bind(addr).await.map_err(|e| {
                     diag(
@@ -1191,6 +1204,68 @@ impl EngineAdapter for GodotAdapter {
                         tokio::time::sleep(Duration::from_millis(ms.min(5_000))).await;
                         let clr_pkt = encode_godot_joy_motion_event(0, ax, 0.0);
                         self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(clr_pkt)])
+                            .await?;
+                    }
+                }
+                InputEvent::GamepadState {
+                    axes,
+                    buttons,
+                    duration_ms,
+                } => {
+                    let mut set_axes = Vec::with_capacity(axes.len());
+                    for (axis, value) in &axes {
+                        let Some(ax) = godot_joy_axis(axis) else {
+                            return Err(diag(
+                                DiagnosticCode::InvalidQuery,
+                                format!("unknown gamepad axis '{axis}'"),
+                            ));
+                        };
+                        let pkt = encode_godot_joy_motion_event(0, ax, value.clamp(-1.0, 1.0));
+                        self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(pkt)])
+                            .await?;
+                        set_axes.push(ax);
+                    }
+                    let mut pressed_btns = Vec::with_capacity(buttons.len());
+                    for button in &buttons {
+                        let lower = button.trim().to_ascii_lowercase();
+                        if matches!(lower.as_str(), "lt" | "l2" | "lefttrigger" | "left_trigger") {
+                            let pkt = encode_godot_joy_motion_event(0, 4, 1.0);
+                            self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(pkt)])
+                                .await?;
+                            set_axes.push(4);
+                        } else if matches!(
+                            lower.as_str(),
+                            "rt" | "r2" | "righttrigger" | "right_trigger"
+                        ) {
+                            let pkt = encode_godot_joy_motion_event(0, 5, 1.0);
+                            self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(pkt)])
+                                .await?;
+                            set_axes.push(5);
+                        } else {
+                            let Some(btn) = godot_joy_button(&lower) else {
+                                return Err(diag(
+                                    DiagnosticCode::InvalidQuery,
+                                    format!("unknown gamepad button '{button}'"),
+                                ));
+                            };
+                            let pkt = encode_godot_joy_button_event(0, btn, true);
+                            self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(pkt)])
+                                .await?;
+                            pressed_btns.push(btn);
+                        }
+                    }
+                    let hold = duration_ms.unwrap_or(50).min(5_000);
+                    if hold > 0 {
+                        tokio::time::sleep(Duration::from_millis(hold)).await;
+                    }
+                    for btn in pressed_btns {
+                        let pkt = encode_godot_joy_button_event(0, btn, false);
+                        self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(pkt)])
+                            .await?;
+                    }
+                    for ax in set_axes {
+                        let pkt = encode_godot_joy_motion_event(0, ax, 0.0);
+                        self.send_cmd("embed:event", vec![GodotVariant::PackedByteArray(pkt)])
                             .await?;
                     }
                 }

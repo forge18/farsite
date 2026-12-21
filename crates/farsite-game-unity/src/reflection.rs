@@ -60,8 +60,11 @@ struct ResolvedUnityApi {
     go_get_active: Option<u32>,
     go_get_transform: Option<u32>,
     go_get_components: Option<u32>,
+    go_get_scene: Option<u32>,
+    go_system_type_obj: Option<u32>,
     comp_get_game_object: Option<u32>,
     component_system_type_obj: Option<u32>,
+    tf_get_parent: Option<u32>,
     tf_get_position: Option<u32>,
     tf_get_rotation: Option<u32>,
     tf_get_local_scale: Option<u32>,
@@ -475,6 +478,7 @@ impl UnityNativeReflection {
                 .flatten();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.GameObject").await {
+            self.api.go_system_type_obj = sess.type_get_object(t).await.ok();
             self.api.go_get_name = sess.find_method(t, "get_name", 0).await.ok().flatten();
             self.api.go_get_tag = sess.find_method(t, "get_tag", 0).await.ok().flatten();
             self.api.go_get_active = sess
@@ -486,8 +490,10 @@ impl UnityNativeReflection {
                 sess.find_method(t, "get_transform", 0).await.ok().flatten();
             self.api.go_get_components =
                 sess.find_method(t, "GetComponents", 1).await.ok().flatten();
+            self.api.go_get_scene = sess.find_method(t, "get_scene", 0).await.ok().flatten();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.Transform").await {
+            self.api.tf_get_parent = sess.find_method(t, "get_parent", 0).await.ok().flatten();
             self.api.tf_get_position = sess.find_method(t, "get_position", 0).await.ok().flatten();
             self.api.tf_get_rotation = sess.find_method(t, "get_rotation", 0).await.ok().flatten();
             self.api.tf_get_local_scale = sess
@@ -956,6 +962,82 @@ impl UnityNativeReflection {
                         }
                     }
                 }
+            }
+        }
+
+        // Also walk root `DontDestroyOnLoad` GameObjects missed by `SceneManager.GetSceneAt(i)`.
+        if entities.len() < MAX_WALK_ENTITIES
+            && let (Some(m_find), Some(go_ty), Some(m_go_scene), Some(m_scene_name), Some(m_tf)) = (
+                self.api.resources_find_all,
+                self.api.go_system_type_obj,
+                self.api.go_get_scene,
+                self.api.scene_get_name,
+                self.api.go_get_transform,
+            )
+            && let Ok(arr_val) = sess
+                .invoke_method(
+                    m_find,
+                    &SdbWireValue::Null,
+                    &[SdbWireValue::ObjectId(go_ty)],
+                )
+                .await
+            && let Some(arr_id) = arr_val.as_object_id()
+        {
+            let seen_objs: std::collections::HashSet<u32> = object_ids.values().copied().collect();
+            let total = sess.array_get_length(arr_id).await.unwrap_or(0).min(256);
+            let gos = sess
+                .array_get_values(arr_id, 0, total)
+                .await
+                .unwrap_or_default();
+            for gv in gos {
+                if entities.len() >= MAX_WALK_ENTITIES {
+                    break;
+                }
+                let Some(go_obj_id) = gv.as_object_id() else {
+                    continue;
+                };
+                if seen_objs.contains(&go_obj_id) {
+                    continue;
+                }
+                let Ok(sc_val) = sess
+                    .invoke_method(m_go_scene, &SdbWireValue::ObjectId(go_obj_id), &[])
+                    .await
+                else {
+                    continue;
+                };
+                let sc_name = match sess.invoke_method(m_scene_name, &sc_val, &[]).await {
+                    Ok(SdbWireValue::StringId(sid)) => {
+                        sess.string_get_value(sid).await.unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                if sc_name != "DontDestroyOnLoad" {
+                    continue;
+                }
+                // Only walk roots (transform.parent == null) so children are visited once.
+                if let Some(m_parent) = self.api.tf_get_parent
+                    && let Ok(tf_val) = sess
+                        .invoke_method(m_tf, &SdbWireValue::ObjectId(go_obj_id), &[])
+                        .await
+                    && tf_val.as_object_id().is_some()
+                    && let Ok(parent_val) = sess.invoke_method(m_parent, &tf_val, &[]).await
+                    && parent_val.as_object_id().is_some()
+                {
+                    continue;
+                }
+                self.walk_game_object(
+                    sess,
+                    ids,
+                    go_obj_id,
+                    None,
+                    "/DontDestroyOnLoad",
+                    0,
+                    &mut entities,
+                    &mut ui_nodes,
+                    &mut object_ids,
+                    &mut component_ids,
+                )
+                .await;
             }
         }
 
@@ -2103,7 +2185,7 @@ impl UnityNativeReflection {
                 }
             }
 
-            let samples = self.sample_output_data_locked(&mut sess, 512).await.ok();
+            let samples = self.sample_output_data_locked(&mut sess, 512, 0).await.ok();
             let mut snap = if let Some(ref pcm) = samples {
                 AudioSnapshot::from_pcm_f32(pcm, "unity_audio_listener")
             } else {
@@ -2182,16 +2264,17 @@ impl UnityNativeReflection {
         }
     }
 
-    /// Sample `UnityEngine.AudioListener.GetOutputData` over `duration_ms` into a mono WAV clip.
+    /// Sample `UnityEngine.AudioListener.GetOutputData` over `duration_ms` into a stereo
+    /// (channels 0 & 1 interleaved, falling back to mono) WAV clip.
     pub async fn capture_audio_clip(
         &mut self,
         sdb: &SdbClient,
         duration_ms: u64,
     ) -> Result<Option<AudioCapture>, String> {
         let clamped_ms = duration_ms.clamp(50, 5_000);
-        let (sample_rate, first_chunk) = {
+        let (sample_rate, channels, first_chunk) = {
             let mut sess = sdb.lock_session().await;
-            let res: Result<(u32, Option<Vec<f32>>), String> = async {
+            let res: Result<(u32, u16, Option<Vec<f32>>), String> = async {
                 self.ensure_api(&mut sess).await?;
                 let sr = if let Some(m) = self.api.audio_settings_get_sample_rate {
                     sess.invoke_method(m, &SdbWireValue::Null, &[])
@@ -2204,8 +2287,8 @@ impl UnityNativeReflection {
                 } else {
                     48_000
                 };
-                let chunk = self.sample_output_data_locked(&mut sess, 1024).await.ok();
-                Ok((sr, chunk))
+                let (ch, chunk) = self.sample_interleaved_locked(&mut sess, 1024).await;
+                Ok((sr, ch, chunk))
             }
             .await;
             sess.resume().await;
@@ -2216,29 +2299,60 @@ impl UnityNativeReflection {
         };
 
         let hop_ms = ((1024u64 * 1000) / u64::from(sample_rate).max(8_000)).max(15);
-        let target_samples = ((u64::from(sample_rate) * clamped_ms) / 1000).max(1024) as usize;
+        let target_frames = ((u64::from(sample_rate) * clamped_ms) / 1000).max(1024) as usize;
+        let target_samples = target_frames * usize::from(channels);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(clamped_ms);
         while samples.len() < target_samples && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(hop_ms)).await;
             let mut sess = sdb.lock_session().await;
-            let chunk = self.sample_output_data_locked(&mut sess, 1024).await.ok();
+            let (ch, chunk) = self.sample_interleaved_locked(&mut sess, 1024).await;
             sess.resume().await;
             if let Some(c) = chunk {
-                samples.extend(c);
+                if ch == channels {
+                    samples.extend(c);
+                } else if channels == 2 && ch == 1 {
+                    for s in c {
+                        samples.push(s);
+                        samples.push(s);
+                    }
+                } else {
+                    samples.extend(c.chunks(usize::from(ch)).map(|f| f[0]));
+                }
             } else {
                 break;
             }
         }
         samples.truncate(target_samples);
-        let wav = encode_wav_pcm16(&samples, sample_rate, 1);
+        let wav = encode_wav_pcm16(&samples, sample_rate, channels);
         let snapshot = AudioSnapshot::from_pcm_f32(&samples, "unity_audio_listener");
         Ok(Some(AudioCapture {
             sample_rate,
-            channels: 1,
+            channels,
             samples,
             wav_bytes: Some(wav),
             snapshot,
         }))
+    }
+
+    async fn sample_interleaved_locked(
+        &mut self,
+        sess: &mut SdbSession<'_>,
+        num_samples: i32,
+    ) -> (u16, Option<Vec<f32>>) {
+        let Ok(left) = self.sample_output_data_locked(sess, num_samples, 0).await else {
+            return (1, None);
+        };
+        if let Ok(right) = self.sample_output_data_locked(sess, num_samples, 1).await
+            && right.len() == left.len()
+        {
+            let mut interleaved = Vec::with_capacity(left.len() * 2);
+            for (l, r) in left.into_iter().zip(right) {
+                interleaved.push(l);
+                interleaved.push(r);
+            }
+            return (2, Some(interleaved));
+        }
+        (1, Some(left))
     }
 
     /// Pause/unpause Unity's global audio mix via `UnityEngine.AudioListener.set_pause(muted)`.
@@ -2264,6 +2378,7 @@ impl UnityNativeReflection {
         &mut self,
         sess: &mut SdbSession<'_>,
         num_samples: i32,
+        channel: i32,
     ) -> Result<Vec<f32>, String> {
         let arr_id = if let (Some(m_get), Some(m_create), Some(single_ty)) = (
             self.api.audio_listener_get_output_array,
@@ -2287,7 +2402,7 @@ impl UnityNativeReflection {
                 .invoke_method(
                     m_get,
                     &SdbWireValue::Null,
-                    &[SdbWireValue::ObjectId(id), SdbWireValue::I32(0)],
+                    &[SdbWireValue::ObjectId(id), SdbWireValue::I32(channel)],
                 )
                 .await?;
             id
@@ -2296,7 +2411,7 @@ impl UnityNativeReflection {
                 .invoke_method(
                     m_legacy,
                     &SdbWireValue::Null,
-                    &[SdbWireValue::I32(num_samples), SdbWireValue::I32(0)],
+                    &[SdbWireValue::I32(num_samples), SdbWireValue::I32(channel)],
                 )
                 .await?;
             arr_val
@@ -2322,9 +2437,9 @@ impl UnityNativeReflection {
         event: &InputEvent,
     ) -> Result<bool, String> {
         match event {
-            InputEvent::GamepadButton { .. } | InputEvent::GamepadAxis { .. } => {
-                self.send_gamepad_input(sdb, event).await
-            }
+            InputEvent::GamepadButton { .. }
+            | InputEvent::GamepadAxis { .. }
+            | InputEvent::GamepadState { .. } => self.send_gamepad_input(sdb, event).await,
             InputEvent::MouseClick { x, y, button } => {
                 let mask = unity_mouse_button_mask(button);
                 let (lx, ly) = self.api.mouse_pos;
@@ -2773,6 +2888,86 @@ impl UnityNativeReflection {
                     hold_release_ms = Some(ms.min(5_000));
                     release_kind = Some((tag, 0));
                 }
+            }
+            InputEvent::GamepadState {
+                axes,
+                buttons,
+                duration_ms,
+            } => {
+                let mut clear_bits = 0u32;
+                let mut clear_axes: Vec<&'static str> = Vec::new();
+                for (axis, value) in axes {
+                    let v = value.clamp(-1.0, 1.0);
+                    let lower = axis.trim().to_ascii_lowercase();
+                    match lower.as_str() {
+                        "lx" | "left_x" | "leftx" | "left_stick_x" => {
+                            self.api.pad_lx = v;
+                            clear_axes.push("lx");
+                        }
+                        "ly" | "left_y" | "lefty" | "left_stick_y" => {
+                            self.api.pad_ly = v;
+                            clear_axes.push("ly");
+                        }
+                        "rx" | "right_x" | "rightx" | "right_stick_x" => {
+                            self.api.pad_rx = v;
+                            clear_axes.push("rx");
+                        }
+                        "ry" | "right_y" | "righty" | "right_stick_y" => {
+                            self.api.pad_ry = v;
+                            clear_axes.push("ry");
+                        }
+                        "lt" | "l2" | "left_trigger" | "lefttrigger" => {
+                            self.api.pad_lt = v.clamp(0.0, 1.0);
+                            clear_axes.push("lt");
+                        }
+                        "rt" | "r2" | "right_trigger" | "righttrigger" => {
+                            self.api.pad_rt = v.clamp(0.0, 1.0);
+                            clear_axes.push("rt");
+                        }
+                        _ => return Err(format!("unknown gamepad axis '{axis}'")),
+                    }
+                }
+                for button in buttons {
+                    let lower = button.trim().to_ascii_lowercase();
+                    if matches!(lower.as_str(), "lt" | "l2" | "lefttrigger" | "left_trigger") {
+                        self.api.pad_lt = 1.0;
+                        clear_axes.push("lt");
+                    } else if matches!(
+                        lower.as_str(),
+                        "rt" | "r2" | "righttrigger" | "right_trigger"
+                    ) {
+                        self.api.pad_rt = 1.0;
+                        clear_axes.push("rt");
+                    } else {
+                        let Some(bit) = unity_gamepad_button_bit(&lower) else {
+                            return Err(format!("unknown gamepad button '{button}'"));
+                        };
+                        self.api.pad_buttons |= bit;
+                        clear_bits |= bit;
+                    }
+                }
+                let handled = self.flush_gamepad_state(sdb).await?;
+                if !handled {
+                    return Ok(false);
+                }
+                let ms = duration_ms.unwrap_or(50).min(5_000);
+                if ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                self.api.pad_buttons &= !clear_bits;
+                for ax in clear_axes {
+                    match ax {
+                        "lx" => self.api.pad_lx = 0.0,
+                        "ly" => self.api.pad_ly = 0.0,
+                        "rx" => self.api.pad_rx = 0.0,
+                        "ry" => self.api.pad_ry = 0.0,
+                        "lt" => self.api.pad_lt = 0.0,
+                        "rt" => self.api.pad_rt = 0.0,
+                        _ => {}
+                    }
+                }
+                let _ = self.flush_gamepad_state(sdb).await;
+                return Ok(true);
             }
             _ => return Ok(false),
         }

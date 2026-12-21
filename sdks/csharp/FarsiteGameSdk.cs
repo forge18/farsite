@@ -46,6 +46,9 @@ namespace FarsiteGame
         public Func<float, float, List<Dictionary<string, object?>>>? OnRaycast;
         public Func<Dictionary<string, object?>?>? OnCaptureFrame;
         public Action<JsonElement>? OnSendInput;
+        public Func<ulong, Dictionary<string, object?>?>? OnAudioCapture;
+        public Action<string>? OnSetDebugDraw;
+        public Func<List<string>, Dictionary<string, object?>?>? OnCaptureBuffers;
 
         public int Port { get; }
         public string Endpoint => $"sdk://127.0.0.1:{Port}";
@@ -341,6 +344,44 @@ namespace FarsiteGame
                 cb(evEl);
                 return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["result"] = new Dictionary<string, object?> { ["ok"] = true } }), 0);
             }
+            if (method == "audio_capture")
+            {
+                ulong dur = prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("duration_ms", out var dEl) && dEl.TryGetUInt64(out var d) ? d : 500UL;
+                Func<ulong, Dictionary<string, object?>?>? cb;
+                lock (_gate) { cb = OnAudioCapture; }
+                var payload = cb?.Invoke(dur);
+                if (payload != null)
+                    return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["result"] = payload }), 0);
+                return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["error"] = new Dictionary<string, object?> { ["code"] = -32601, ["message"] = "method not found" } }), 0);
+            }
+            if (method == "set_debug_draw")
+            {
+                string mode = prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("mode", out var modeEl) ? (modeEl.GetString() ?? "normal") : "normal";
+                Action<string>? cb;
+                lock (_gate) { cb = OnSetDebugDraw; }
+                if (cb == null)
+                    return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["error"] = new Dictionary<string, object?> { ["code"] = -32601, ["message"] = "method not found" } }), 0);
+                cb(mode);
+                return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["result"] = new Dictionary<string, object?> { ["ok"] = true } }), 0);
+            }
+            if (method == "capture_buffers")
+            {
+                var kinds = new List<string>();
+                if (prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("kinds", out var kEl) && kEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in kEl.EnumerateArray())
+                    {
+                        var ks = item.GetString();
+                        if (ks != null) kinds.Add(ks);
+                    }
+                }
+                Func<List<string>, Dictionary<string, object?>?>? cb;
+                lock (_gate) { cb = OnCaptureBuffers; }
+                var payload = cb?.Invoke(kinds);
+                if (payload != null)
+                    return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["result"] = payload }), 0);
+                return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["error"] = new Dictionary<string, object?> { ["code"] = -32601, ["message"] = "method not found" } }), 0);
+            }
 
             lock (_gate)
             {
@@ -360,6 +401,7 @@ namespace FarsiteGame
                                     ["input"] = OnSendInput != null ? "sdk" : "core_default",
                                     ["renderer"] = OnCaptureFrame != null ? "sdk" : "core_default",
                                     ["clock"] = "sdk", ["telemetry"] = "sdk",
+                                    ["deep_buffers"] = OnCaptureBuffers != null,
                                     ["invoke"] = true, ["single_step"] = true
                                 }
                             }

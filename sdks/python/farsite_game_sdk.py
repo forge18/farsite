@@ -35,6 +35,9 @@ class FarsiteGameSdk:
         self.on_raycast: Callable[[float, float], list[dict[str, Any]]] | None = None
         self.on_capture_frame: Callable[[], dict[str, Any] | None] | None = None
         self.on_send_input: Callable[[dict[str, Any]], None] | None = None
+        self.on_audio_capture: Callable[[int], dict[str, Any] | None] | None = None
+        self.on_set_debug_draw: Callable[[str], None] | None = None
+        self.on_capture_buffers: Callable[[list[str]], dict[str, Any] | None] | None = None
         self._lock = threading.Lock()
         self._clients: list[socket.socket] = []
         self._running = True
@@ -253,6 +256,30 @@ class FarsiteGameSdk:
                 cb(ev)
                 return {"id": req_id, "result": {"ok": True}}, 0
             return {"id": req_id, "error": {"code": -32601, "message": "method not found"}}, 0
+        if method == "audio_capture":
+            dur = int(params.get("duration_ms", 500))
+            with self._lock:
+                cb = self.on_audio_capture
+            payload = cb(dur) if cb else None
+            if payload is not None:
+                return {"id": req_id, "result": payload}, 0
+            return {"id": req_id, "error": {"code": -32601, "message": "method not found"}}, 0
+        if method == "set_debug_draw":
+            mode = str(params.get("mode", "normal"))
+            with self._lock:
+                cb = self.on_set_debug_draw
+            if cb:
+                cb(mode)
+                return {"id": req_id, "result": {"ok": True}}, 0
+            return {"id": req_id, "error": {"code": -32601, "message": "method not found"}}, 0
+        if method == "capture_buffers":
+            kinds = [str(k) for k in (params.get("kinds") or [])]
+            with self._lock:
+                cb = self.on_capture_buffers
+            payload = cb(kinds) if cb else None
+            if payload is not None:
+                return {"id": req_id, "result": payload}, 0
+            return {"id": req_id, "error": {"code": -32601, "message": "method not found"}}, 0
 
         with self._lock:
             if method == "handshake":
@@ -269,6 +296,7 @@ class FarsiteGameSdk:
                             "renderer": "sdk" if self.on_capture_frame else "core_default",
                             "clock": "sdk",
                             "telemetry": "sdk",
+                            "deep_buffers": self.on_capture_buffers is not None,
                             "invoke": True,
                             "single_step": True,
                         },

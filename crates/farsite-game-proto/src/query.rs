@@ -122,13 +122,31 @@ fn default_wait_timeout() -> u64 {
     5000
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "check", rename_all = "snake_case")]
 pub enum AudioAssertKind {
     Playing,
     Silent,
     NoClipping,
-    Source { name: String },
+    Source {
+        name: String,
+    },
+    Band {
+        min_hz: f32,
+        max_hz: f32,
+        #[serde(default = "default_band_min_db")]
+        min_db: f32,
+        #[serde(default = "default_band_duration_ms")]
+        duration_ms: u64,
+    },
+}
+
+fn default_band_min_db() -> f32 {
+    -45.0
+}
+
+fn default_band_duration_ms() -> u64 {
+    400
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -173,6 +191,22 @@ pub enum GameAssertOp {
         #[serde(default = "default_hitch_threshold_ms")]
         threshold_ms: f32,
     },
+    Pixel {
+        x: u32,
+        y: u32,
+        hex: String,
+        #[serde(default = "default_pixel_tolerance")]
+        tolerance: u8,
+    },
+    MemGrowth {
+        max_mb: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_mb_per_min: Option<f32>,
+    },
+}
+
+fn default_pixel_tolerance() -> u8 {
+    8
 }
 
 fn default_hitch_threshold_ms() -> f32 {

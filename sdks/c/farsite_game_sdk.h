@@ -32,6 +32,9 @@ typedef void (*FgInvokeCb)(const char* target, const char* method, const char* a
 typedef void (*FgRaycastCb)(float x, float y, char* out_hits_json, size_t out_cap, void* user_data);
 typedef bool (*FgCaptureFrameCb)(char* out_payload_json, size_t out_cap, void* user_data);
 typedef void (*FgSendInputCb)(const char* event_json, void* user_data);
+typedef bool (*FgAudioCaptureCb)(uint64_t duration_ms, char* out_json, size_t out_cap, void* user_data);
+typedef void (*FgSetDebugDrawCb)(const char* mode, void* user_data);
+typedef bool (*FgCaptureBuffersCb)(const char* kinds_json, char* out_json, size_t out_cap, void* user_data);
 
 #ifdef FARSITE_GAME_SDK_EXPORT_ABI
   #ifdef _WIN32
@@ -67,6 +70,9 @@ FG_API void fg_set_ext_callbacks(FgInvokeCb invoke_cb, FgRaycastCb raycast_cb, F
 }
 FG_API void fg_set_input_callback(FgSendInputCb input_cb, void* user_data) {
     (void)input_cb; (void)user_data;
+}
+FG_API void fg_set_media_callbacks(FgAudioCaptureCb audio_cb, FgSetDebugDrawCb debug_draw_cb, FgCaptureBuffersCb buffers_cb, void* user_data) {
+    (void)audio_cb; (void)debug_draw_cb; (void)buffers_cb; (void)user_data;
 }
 FG_API void fg_poll(void) {}
 FG_API bool fg_is_paused(void) { return false; }
@@ -162,9 +168,13 @@ typedef struct {
     FgRaycastCb raycast_cb;
     FgCaptureFrameCb capture_cb;
     FgSendInputCb input_cb;
+    FgAudioCaptureCb audio_capture_cb;
+    FgSetDebugDrawCb debug_draw_cb;
+    FgCaptureBuffersCb capture_buffers_cb;
     void* user_data;
     void* ext_user_data;
     void* input_user_data;
+    void* media_user_data;
 } FgState;
 
 #if (defined(__cplusplus) && __cplusplus >= 201703L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201703L)
@@ -327,6 +337,13 @@ FG_API void fg_set_ext_callbacks(FgInvokeCb invoke_cb, FgRaycastCb raycast_cb, F
 FG_API void fg_set_input_callback(FgSendInputCb input_cb, void* user_data) {
     g_fg.input_cb = input_cb;
     g_fg.input_user_data = user_data;
+}
+
+FG_API void fg_set_media_callbacks(FgAudioCaptureCb audio_cb, FgSetDebugDrawCb debug_draw_cb, FgCaptureBuffersCb buffers_cb, void* user_data) {
+    g_fg.audio_capture_cb = audio_cb;
+    g_fg.debug_draw_cb = debug_draw_cb;
+    g_fg.capture_buffers_cb = buffers_cb;
+    g_fg.media_user_data = user_data;
 }
 
 static inline unsigned long fg_current_pid(void) {
@@ -597,9 +614,10 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
         fg_escape_json(g_fg.title, esc_title, sizeof(esc_title));
         char buf[640];
         snprintf(buf, sizeof(buf),
-            "{\"id\":%llu,\"result\":{\"title\":\"%s\",\"pid\":%lu,\"capabilities\":{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"%s\",\"renderer\":\"%s\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"invoke\":true,\"single_step\":true}}}\n",
+            "{\"id\":%llu,\"result\":{\"title\":\"%s\",\"pid\":%lu,\"capabilities\":{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"%s\",\"renderer\":\"%s\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"deep_buffers\":%s,\"invoke\":true,\"single_step\":true}}}\n",
             req_id, esc_title, fg_current_pid(), g_fg.input_cb ? "sdk" : "core_default",
-            g_fg.capture_cb ? "sdk" : "core_default");
+            g_fg.capture_cb ? "sdk" : "core_default",
+            g_fg.capture_buffers_cb ? "true" : "false");
         return fg_send_str(slot, buf);
     } else if (strcmp(method, "snapshot") == 0) {
         char esc_scene[160];
@@ -681,6 +699,53 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
         g_fg.input_cb(ev_raw, g_fg.input_user_data);
         char buf[128];
         snprintf(buf, sizeof(buf), "{\"id\":%llu,\"result\":{\"ok\":true}}\n", req_id);
+        return fg_send_str(slot, buf);
+    } else if (strcmp(method, "audio_capture") == 0) {
+        if (!g_fg.audio_capture_cb) {
+            char buf[192];
+            snprintf(buf, sizeof(buf), "{\"id\":%llu,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\n", req_id);
+            return fg_send_str(slot, buf);
+        }
+        uint64_t dur = fg_extract_obj_u64(params, "duration_ms", 500);
+        char out_json[8192] = "";
+        if (g_fg.audio_capture_cb(dur, out_json, sizeof(out_json), g_fg.media_user_data) && out_json[0]) {
+            char hdr[64];
+            snprintf(hdr, sizeof(hdr), "{\"id\":%llu,\"result\":", req_id);
+            return fg_send_str(slot, hdr) && fg_send_str(slot, out_json) && fg_send_str(slot, "}\n");
+        }
+        char buf[192];
+        snprintf(buf, sizeof(buf), "{\"id\":%llu,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\n", req_id);
+        return fg_send_str(slot, buf);
+    } else if (strcmp(method, "set_debug_draw") == 0) {
+        if (!g_fg.debug_draw_cb) {
+            char buf[192];
+            snprintf(buf, sizeof(buf), "{\"id\":%llu,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\n", req_id);
+            return fg_send_str(slot, buf);
+        }
+        char mode[64] = "normal";
+        fg_extract_obj_str(params, "mode", mode, sizeof(mode));
+        g_fg.debug_draw_cb(mode, g_fg.media_user_data);
+        char buf[128];
+        snprintf(buf, sizeof(buf), "{\"id\":%llu,\"result\":{\"ok\":true}}\n", req_id);
+        return fg_send_str(slot, buf);
+    } else if (strcmp(method, "capture_buffers") == 0) {
+        if (!g_fg.capture_buffers_cb) {
+            char buf[192];
+            snprintf(buf, sizeof(buf), "{\"id\":%llu,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\n", req_id);
+            return fg_send_str(slot, buf);
+        }
+        char kinds_raw[512] = "[]";
+        if (!fg_extract_obj_raw(params, "kinds", kinds_raw, sizeof(kinds_raw))) {
+            snprintf(kinds_raw, sizeof(kinds_raw), "[]");
+        }
+        char out_json[8192] = "";
+        if (g_fg.capture_buffers_cb(kinds_raw, out_json, sizeof(out_json), g_fg.media_user_data) && out_json[0]) {
+            char hdr[64];
+            snprintf(hdr, sizeof(hdr), "{\"id\":%llu,\"result\":", req_id);
+            return fg_send_str(slot, hdr) && fg_send_str(slot, out_json) && fg_send_str(slot, "}\n");
+        }
+        char buf[192];
+        snprintf(buf, sizeof(buf), "{\"id\":%llu,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\n", req_id);
         return fg_send_str(slot, buf);
     } else if (strcmp(method, "get_props") == 0) {
         uint64_t eid = fg_extract_obj_u64(params, "id", 0);
