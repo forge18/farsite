@@ -3023,7 +3023,7 @@ It works with **Defold**, **Godot 4**, **Unity**, and **Unreal Engine 5**, plus 
 _Diagram: farsite-game connects through built-in engine dev ports, optional debug SDKs, and native OS tools._
 
 :::note[Alpha release status]
-`farsite-game` is in **Alpha**, so you install it from source with Cargo today. Prebuilt downloads, the `curl` script, and Homebrew currently ship [`farsite-web`](/farsite/docs/web/installation/) only; packaged `farsite-game` builds will arrive toward Beta.
+`farsite-game` is in **Alpha**, so you install it from source with Cargo today. Prebuilt downloads, the `curl` script, and Homebrew currently ship [`farsite-web`](/farsite/docs/web/installation/) only; packaged `farsite-game` builds will arrive toward Beta. Live-engine verification currently covers macOS (Godot 4, Unity 6, and Unreal Engine 5); Windows, Linux, and live Defold engine smoke testing are in progress for Beta.
 :::
 
 ## Prerequisites
@@ -3583,15 +3583,14 @@ _Diagram: How Defold, Godot 4, Unity, and Unreal Engine 5 each connect to farsit
 
 1. **Check your host and Defold project**
 
-   Run `doctor` on the folder containing `game.project`. It is read-only and never edits your files.
+   Run `doctor` on the folder containing `game.project`. It is read-only, never edits files, and does not offer SDK installation.
 
    ```sh title="Command"
    farsite-game doctor --project ./my-defold-game
    ```
    ```text title="Result"
    Project Check (defold — ./my-defold-game/game.project):
-     [OK] Defold project detected.
-     [INFO] Run `farsite-game sdk install ./my-defold-game` to add the Lua Dev SDK.
+     [ACTION]   Project detected; running dev-protocol availability was not checked.
    ```
 
 2. **Preview and add the Lua SDK dependency**
@@ -3604,10 +3603,22 @@ _Diagram: How Defold, Godot 4, Unity, and Unreal Engine 5 each connect to farsit
    ```text title="Result"
    Defold Lua SDK
      File: ./my-defold-game/game.project
-     Add project dependency: https://github.com/forge18/farsite/releases/download/<tag>/farsite-defold.zip
+     Add project dependency: https://github.com/forge18/farsite/releases/download/v0.9.0/farsite-defold-0.9.0.zip
      No script will be attached or activated.
    Add this dependency? [y/N]
    ```
+
+   :::note[Alpha: use `--library-url` until `farsite-game` releases ship]
+   Prebuilt `farsite-game` GitHub releases (including `farsite-defold-0.9.0.zip`) are not published yet during Alpha. To test Defold now from a local clone, package the zip, serve it on loopback, and pass `--library-url`:
+
+   ```sh title="Command"
+   sh sdks/lua/defold/package.sh /tmp/farsite-defold-0.9.0.zip
+   python3 -m http.server 8000 --bind 127.0.0.1 --directory /tmp &
+   farsite-game sdk install ./my-defold-game --library-url http://127.0.0.1:8000/farsite-defold-0.9.0.zip
+   ```
+
+   Alternatively, copy `sdks/lua/farsite_game_sdk.lua` directly into your project's `farsite_lua/` directory.
+   :::
 
    Running with `--json` or in a non-interactive shell only prints the preview. Re-running `sdk install` after upgrading `farsite-game` updates the existing `farsite-defold-*.zip` line in place.
 
@@ -3644,7 +3655,7 @@ _Diagram: How Defold, Godot 4, Unity, and Unreal Engine 5 each connect to farsit
    ```
    ```text title="Result"
    Attached to sdk://127.0.0.1:9911 (Defold)
-   {"ok": true, "pong": true}
+   {"ok": true}
    ```
 
 </Steps>
@@ -4292,15 +4303,14 @@ farsite-game sdk install ./my-defold-game --library-url http://127.0.0.1:8000/fa
 ```
 
 ```text title="Result"
-detected: rust (manual setup)
-binding:  sdks/rust/farsite-game-sdk
-next:     add farsite-game-sdk behind #[cfg(debug_assertions)] and attach on sdk://127.0.0.1:9911
+rust SDK: https://github.com/forge18/farsite/tree/main/sdks/rust
+No automatic install recipe for this project. No files changed.
 ```
 
-- **Defold projects:** `sdk install` previews the `game.project` dependency line and waits for `y` in an interactive terminal.
+- **Defold projects:** `sdk install` previews the `game.project` dependency line and waits for `y` in an interactive terminal. During Alpha (before packaged `farsite-game` GitHub releases are published), package the zip locally with `sh sdks/lua/defold/package.sh` and pass `--library-url`.
 - **CI and `--json` runs:** Non-interactive runs only print the preview and change zero files.
 - **After approving Defold:** Run **Project → Fetch Libraries** in Defold, then attach the listener script in dev scenes.
-- **Other languages:** Pass `--language <name>` to print the exact repo path for that binding.
+- **Other languages:** Pass `--language <name>` to print the exact repo URL for that binding.
 
 ## 14 language bindings
 
