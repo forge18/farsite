@@ -21,6 +21,7 @@ pub struct MockEngineAdapter {
     pub use_core_input: bool,
     pub use_core_renderer: bool,
     pub inputs_received: Vec<InputEvent>,
+    pub console_commands: Vec<String>,
     pub frame: Option<FrameCapture>,
     pub frame_queue: VecDeque<FrameCapture>,
 }
@@ -35,6 +36,7 @@ impl MockEngineAdapter {
             use_core_input: false,
             use_core_renderer: false,
             inputs_received: Vec::new(),
+            console_commands: Vec::new(),
             frame: None,
             frame_queue: VecDeque::new(),
         }
@@ -295,5 +297,17 @@ impl EngineAdapter for MockEngineAdapter {
     fn perf_metrics(&mut self) -> AdapterFuture<'_, AdapterResult<PerfMetrics>> {
         let perf = self.snapshot.telemetry.perf.clone();
         Box::pin(async move { Ok(AdapterDispatch::Handled(perf)) })
+    }
+
+    fn scene_load(&mut self, path: &str) -> AdapterFuture<'_, AdapterResult<()>> {
+        self.snapshot.scene = path.to_string();
+        self.snapshot.scene_epoch += 1;
+        Box::pin(async move { Ok(AdapterDispatch::Handled(())) })
+    }
+
+    fn console_command(&mut self, command: &str) -> AdapterFuture<'_, AdapterResult<Value>> {
+        self.console_commands.push(command.to_string());
+        let out = serde_json::json!({ "echo": command });
+        Box::pin(async move { Ok(AdapterDispatch::Handled(out)) })
     }
 }

@@ -253,14 +253,21 @@ pub async fn ensure_firefox(force_download: bool) -> Result<InstalledFirefox, Bi
         let installer_path = target_dir.join("firefox-setup.exe");
         std::fs::write(&installer_path, &bytes)
             .map_err(|e| BidiError::Install(format!("write installer: {e}")))?;
-        let install_arg = format!(
-            "/InstallDirectoryPath={}",
-            farsite_proto::format_display_path(&target_dir)
-        );
-        let status = std::process::Command::new(&installer_path)
-            .args(["/S", &install_arg])
+        let ini_path = target_dir.join("install.ini");
+        std::fs::write(&ini_path, windows_firefox_install_ini(&target_dir))
+            .map_err(|e| BidiError::Install(format!("write installer ini: {e}")))?;
+        let mut cmd = std::process::Command::new(&installer_path);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.raw_arg(format!("/INI=\"{}\"", ini_path.display()));
+        }
+        #[cfg(not(windows))]
+        cmd.arg(format!("/INI={}", ini_path.display()));
+        let status = cmd
             .status()
             .map_err(|e| BidiError::Install(format!("failed to run Firefox installer: {e}")))?;
+        let _ = std::fs::remove_file(&ini_path);
         let _ = std::fs::remove_file(&installer_path);
         if !status.success() {
             return Err(BidiError::Install(format!(
@@ -340,6 +347,13 @@ fn cached_browser_dirs(root: &Path) -> Result<Vec<PathBuf>, BidiError> {
         .collect()
 }
 
+fn windows_firefox_install_ini(target_dir: &Path) -> String {
+    format!(
+        "[Install]\r\nInstallDirectoryPath={}\r\nDesktopShortcut=false\r\nStartMenuShortcuts=false\r\nTaskbarShortcut=false\r\nMaintenanceService=false\r\nRegisterDefaultAgent=false\r\nPreventRebootRequired=true\r\n",
+        target_dir.display()
+    )
+}
+
 // Reject remote metadata and archive paths that could escape the browser cache.
 #[cfg(test)]
 mod tests {
@@ -400,5 +414,13 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn windows_install_ini_preserves_spaces_and_disables_shortcuts() {
+        let ini = windows_firefox_install_ini(Path::new(r"C:\Users\me space\farsite\162.0.2"));
+        assert!(ini.contains("InstallDirectoryPath=C:\\Users\\me space\\farsite\\162.0.2\r\n"));
+        assert!(ini.contains("DesktopShortcut=false\r\n"));
+        assert!(ini.contains("MaintenanceService=false\r\n"));
     }
 }

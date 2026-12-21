@@ -120,16 +120,47 @@ pub enum InputEvent {
         #[serde(default)]
         duration_ms: Option<u64>,
     },
+    KeyDown {
+        key: String,
+    },
+    KeyUp {
+        key: String,
+    },
+    TextType {
+        text: String,
+    },
     KeyChord {
         keys: Vec<String>,
         #[serde(default)]
         duration_ms: Option<u64>,
+    },
+    MouseMove {
+        x: f32,
+        y: f32,
     },
     MouseClick {
         x: f32,
         y: f32,
         #[serde(default = "default_mouse_button")]
         button: String,
+    },
+    MouseDrag {
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+        #[serde(default = "default_mouse_button")]
+        button: String,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+    },
+    MouseScroll {
+        dx: f32,
+        dy: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<f32>,
     },
     MouseDelta {
         dx: f32,
@@ -143,6 +174,15 @@ pub enum InputEvent {
     },
     GamepadButton {
         button: String,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+    },
+    /// Composite gamepad input applying multiple axes and buttons atomically for `duration_ms`.
+    GamepadState {
+        #[serde(default)]
+        axes: Vec<(String, f32)>,
+        #[serde(default)]
+        buttons: Vec<String>,
         #[serde(default)]
         duration_ms: Option<u64>,
     },
@@ -283,6 +323,12 @@ pub enum GameIpcCommand {
     },
     Clock(ClockOp),
     Audio(AudioOp),
+    SceneLoad {
+        path: String,
+    },
+    Console {
+        command: String,
+    },
     Wait(WaitGameSpec),
     Assert {
         op: GameAssertOp,
@@ -317,6 +363,8 @@ pub enum GameIpcCommand {
         crisp_ui: bool,
         #[serde(default = "default_diff_threshold")]
         threshold: f64,
+        #[serde(default)]
+        masks: Vec<Rect>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         out: Option<String>,
         #[serde(default)]

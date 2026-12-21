@@ -26,7 +26,7 @@ pub use query::{
 pub use snapshot::{
     AudioSnapshot, AudioSourceState, CameraState, ClockState, LogEntry, LogLevel, PerfMetrics,
     Quat, TelemetrySlice, Transform3D, UiNode, UiState, Vec3, WorldEntity, WorldHealthIssue,
-    WorldHealthReport, WorldSnapshot, decode_wav_to_f32, encode_wav_pcm16,
+    WorldHealthReport, WorldSnapshot, band_energy_db_from_wav, decode_wav_to_f32, encode_wav_pcm16,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

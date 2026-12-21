@@ -273,7 +273,7 @@ impl Session {
             );
             self.bridge = bridge::Bridge::discover(get, &instance);
             self.instance = Some(instance);
-            return Ok(json!({
+            let mut response = json!({
                 "title": format!("Defold {}", info.version),
                 "pid": verified.then_some(pid.get()),
                 "audio_snapshot_rpc": self.audio.is_some(),
@@ -290,7 +290,11 @@ impl Session {
                     "invoke": false,
                     "single_step": false
                 }
-            }));
+            });
+            if !verified {
+                response["pid_unverified"] = json!(true);
+            }
+            return Ok(response);
         }
         if self.instance.is_none() {
             return Err("Defold plugin is not attached".into());

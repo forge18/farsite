@@ -66,3 +66,31 @@ fn baseline_diff_supports_3d_perceptual_and_crisp_ui_modes_with_memcmp_fast_path
     let small = downscale_rgba(&a, 64, 32).unwrap();
     assert_eq!((small.width, small.height), (64, 32));
 }
+
+#[test]
+fn sample_pixel_rgba_and_masked_diff_work_as_expected() {
+    let base = solid_frame(64, 64, [10, 20, 30, 255]);
+    assert_eq!(sample_pixel_rgba(&base, 0, 0), Some([10, 20, 30, 255]));
+    assert_eq!(sample_pixel_rgba(&base, 63, 63), Some([10, 20, 30, 255]));
+    assert_eq!(sample_pixel_rgba(&base, 64, 0), None);
+    assert_eq!(sample_pixel_rgba(&base, 0, 64), None);
+
+    let mut modified = base.clone();
+    // Paint a bright HUD box at (8..24, 8..24)
+    for y in 8..24usize {
+        for x in 8..24usize {
+            let i = (y * 64 + x) * 4;
+            modified.rgba[i..i + 4].copy_from_slice(&[250, 10, 10, 255]);
+        }
+    }
+    assert_eq!(sample_pixel_rgba(&modified, 10, 10), Some([250, 10, 10, 255]));
+
+    let unmasked =
+        diff_baseline_masked(&base, &modified, VisualDiffMode::Crisp2dUi, 0.01, &[]).unwrap();
+    assert!(!unmasked.0.matched);
+
+    let mask = Rect { x: 8.0, y: 8.0, width: 16.0, height: 16.0 };
+    let masked =
+        diff_baseline_masked(&base, &modified, VisualDiffMode::Crisp2dUi, 0.01, &[mask]).unwrap();
+    assert!(masked.0.matched, "masked HUD region should be ignored");
+}

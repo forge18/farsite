@@ -28,6 +28,12 @@ pub async fn apply_session_policy_and_transport(
     req: &farsite_proto::IpcRequest,
 ) -> Result<(), ActionDiagnostic> {
     let opts = &req.options;
+    if opts.connect.is_some() && !opts.client_certificates.is_empty() {
+        return Err(bridge_diag(
+            DiagnosticCode::InvalidQuery,
+            "--connect cannot be combined with --client-cert",
+        ));
+    }
     let has_existing_tabs = match opts.engine {
         farsite_proto::EngineKind::Chrome => !session.chrome_tabs.is_empty(),
         farsite_proto::EngineKind::Firefox => !session.firefox_tabs.is_empty(),

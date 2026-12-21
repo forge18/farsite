@@ -47,7 +47,7 @@ fn game_crates_never_depend_on_web_or_browser_crates() {
     let forbidden = [
         "farsite-proto", "farsite-runtime", "farsite-net", "farsite-paint",
         "farsite-semantic", "farsite-cache", "farsite-scan", "farsite-cdp",
-        "farsite-bidi", "farsite-webkit", "farsite-daemon", "farsite-cli",
+        "farsite-bidi", "farsite-webkit", "farsite-daemon", "farsite-cli", "farsite-web",
         "oxc_", "reqwest", "scraper",
     ];
     for entry in std::fs::read_dir(&dir).unwrap().flatten() {

@@ -224,3 +224,60 @@ mod windows_acl {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/core-fs-tests")
+                .join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn random_bytes_and_hex_encode() {
+        let bytes = random_bytes::<32>().unwrap();
+        assert!(bytes.iter().any(|byte| *byte != 0));
+        assert_eq!(hex_encode(&[0, 1, 0xab, 0xff]), "0001abff");
+        assert_eq!(hex_encode(&[]), "");
+    }
+
+    #[test]
+    fn owner_only_file_writes_bytes_and_private_mode() {
+        let dir = TestDir::new();
+        let path = dir.0.join("secret");
+        write_owner_only_file(&path, b"credential", false).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"credential");
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn owner_only_file_rejects_symlink_and_invalid_targets() {
+        let dir = TestDir::new();
+        let target = dir.0.join("target");
+        std::fs::write(&target, b"keep").unwrap();
+        #[cfg(unix)] {
+            let link = dir.0.join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(write_owner_only_file(&link, b"replace", false).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        }
+        assert!(write_owner_only_file(&dir.0.join("absent").join("child"), b"x", false).is_err());
+        assert!(write_owner_only_file(&dir.0, b"x", false).is_err());
+    }
+}

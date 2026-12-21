@@ -5,9 +5,9 @@
 //! pay zero cost.
 
 use farsite_game_proto::{
-    AudioSnapshot, CapabilitySet, CapabilitySource, ClockOp, ClockState, LogEntry, LogLevel,
-    PerfMetrics, PluginFramePayload, PluginRpcError, PluginRpcRequest, PluginRpcResponse,
-    UiActionOp, UiNode, WorldEntity,
+    AudioSnapshot, CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState,
+    DebugDrawMode, InputEvent, LogEntry, LogLevel, PerfMetrics, PluginFramePayload,
+    PluginRpcError, PluginRpcRequest, PluginRpcResponse, UiActionOp, UiNode, WorldEntity,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,6 +21,10 @@ const MAX_LINE_BYTES: u64 = 4 * 1024 * 1024;
 pub type InvokeCallback = Arc<dyn Fn(&str, &str, &[Value]) -> Value + Send + Sync>;
 pub type RaycastCallback = Arc<dyn Fn(f32, f32) -> Value + Send + Sync>;
 pub type CaptureFrameCallback = Arc<dyn Fn() -> Option<PluginFramePayload> + Send + Sync>;
+pub type SendInputCallback = Arc<dyn Fn(&InputEvent) + Send + Sync>;
+pub type AudioCaptureCallback = Arc<dyn Fn(u64) -> Option<Value> + Send + Sync>;
+pub type SetDebugDrawCallback = Arc<dyn Fn(DebugDrawMode) + Send + Sync>;
+pub type CaptureBuffersCallback = Arc<dyn Fn(&[String]) -> Value + Send + Sync>;
 
 /// Shared dev-only state exposed by a custom Rust game to `farsite-game`.
 #[derive(Clone)]
@@ -28,6 +32,7 @@ pub struct SdkWorldState {
     pub title: String,
     pub scene: String,
     pub clock: ClockState,
+    pub camera: Option<CameraState>,
     pub entities: Vec<WorldEntity>,
     pub ui: Vec<UiNode>,
     pub perf: PerfMetrics,
@@ -37,6 +42,10 @@ pub struct SdkWorldState {
     pub on_invoke: Option<InvokeCallback>,
     pub on_raycast: Option<RaycastCallback>,
     pub on_capture_frame: Option<CaptureFrameCallback>,
+    pub on_send_input: Option<SendInputCallback>,
+    pub on_audio_capture: Option<AudioCaptureCallback>,
+    pub on_set_debug_draw: Option<SetDebugDrawCallback>,
+    pub on_capture_buffers: Option<CaptureBuffersCallback>,
 }
 
 impl std::fmt::Debug for SdkWorldState {
@@ -60,6 +69,7 @@ impl SdkWorldState {
                 tick: 1,
                 ..ClockState::default()
             },
+            camera: None,
             entities: Vec::new(),
             ui: Vec::new(),
             perf: PerfMetrics::default(),
@@ -69,6 +79,10 @@ impl SdkWorldState {
             on_invoke: None,
             on_raycast: None,
             on_capture_frame: None,
+            on_send_input: None,
+            on_audio_capture: None,
+            on_set_debug_draw: None,
+            on_capture_buffers: None,
         }
     }
 
@@ -275,6 +289,71 @@ fn dispatch_rpc(
                 Err("no capture_frame callback registered".into())
             }
         }
+        "send_input" => {
+            let cb = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.on_send_input.clone()
+            };
+            if let Some(cb) = cb {
+                match serde_json::from_value::<InputEvent>(req.params["event"].clone()) {
+                    Ok(ev) => {
+                        cb(&ev);
+                        Ok(json!({ "ok": true }))
+                    }
+                    Err(e) => Err(format!("invalid send_input event: {e}")),
+                }
+            } else {
+                Err("no send_input callback registered".into())
+            }
+        }
+        "audio_capture" => {
+            let cb = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.on_audio_capture.clone()
+            };
+            let duration_ms = req.params["duration_ms"].as_u64().unwrap_or(500);
+            if let Some(cb) = cb
+                && let Some(val) = cb(duration_ms)
+            {
+                Ok(val)
+            } else {
+                Err("method not found".into())
+            }
+        }
+        "set_debug_draw" => {
+            let cb = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.on_set_debug_draw.clone()
+            };
+            if let Some(cb) = cb {
+                let mode: DebugDrawMode = serde_json::from_value(req.params["mode"].clone())
+                    .unwrap_or(DebugDrawMode::Normal);
+                cb(mode);
+                Ok(json!({ "ok": true }))
+            } else {
+                Err("method not found".into())
+            }
+        }
+        "capture_buffers" => {
+            let cb = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.on_capture_buffers.clone()
+            };
+            if let Some(cb) = cb {
+                let kinds: Vec<String> = req.params["kinds"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(cb(&kinds))
+            } else {
+                Err("method not found".into())
+            }
+        }
         _ => {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             match req.method.as_str() {
@@ -285,7 +364,11 @@ fn dispatch_rpc(
                         lifecycle: CapabilitySource::Sdk,
                         scene: CapabilitySource::Sdk,
                         ui: CapabilitySource::Sdk,
-                        input: CapabilitySource::CoreDefault,
+                        input: if st.on_send_input.is_some() {
+                            CapabilitySource::Sdk
+                        } else {
+                            CapabilitySource::CoreDefault
+                        },
                         renderer: if st.on_capture_frame.is_some() {
                             CapabilitySource::Sdk
                         } else {
@@ -293,7 +376,7 @@ fn dispatch_rpc(
                         },
                         clock: CapabilitySource::Sdk,
                         telemetry: CapabilitySource::Sdk,
-                        deep_buffers: false,
+                        deep_buffers: st.on_capture_buffers.is_some(),
                         invoke: true,
                         single_step: true,
                     }
@@ -308,6 +391,9 @@ fn dispatch_rpc(
                         "perf": st.perf,
                         "logs": st.logs,
                     });
+                    if let Some(ref cam) = st.camera {
+                        obj["camera"] = serde_json::to_value(cam).unwrap_or(Value::Null);
+                    }
                     if let Some(ref audio) = st.audio {
                         obj["audio"] = serde_json::to_value(audio).unwrap_or(Value::Null);
                     }
@@ -401,7 +487,12 @@ fn dispatch_rpc(
                 | "invoke"
                 | "raycast"
                 | "capture_frame"
+                | "send_input"
+                | "audio_capture"
+                | "set_debug_draw"
+                | "capture_buffers"
         )
+        || result.as_ref().is_err_and(|m| m == "method not found")
     {
         -32601
     } else {

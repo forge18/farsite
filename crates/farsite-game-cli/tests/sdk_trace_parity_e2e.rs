@@ -193,3 +193,108 @@ async fn external_plugin_and_degraded_non_a11y_mode_preserve_cli_parity() {
     .await
     .unwrap();
 }
+
+type RecordedEvents = Arc<std::sync::Mutex<Vec<String>>>;
+
+fn build_conformance_sdk_state(
+    buf_png: &std::path::Path,
+) -> (SdkWorldState, RecordedEvents, RecordedEvents) {
+    let mut st = build_sdk_state();
+    st.perf.memory_mb = Some(64.0);
+    st.camera = Some(farsite_game_proto::CameraState {
+        name: "MainCam".into(),
+        transform: Transform3D::default(),
+        fov_deg: 60.0,
+        orthographic: false,
+        viewport: (32, 32),
+    });
+    let got_input = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let got_input_c = Arc::clone(&got_input);
+    st.on_send_input = Some(Arc::new(move |ev| {
+        got_input_c.lock().unwrap().push(format!("{ev:?}"));
+    }));
+    let got_dd = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let got_dd_c = Arc::clone(&got_dd);
+    st.on_set_debug_draw = Some(Arc::new(move |mode| {
+        got_dd_c.lock().unwrap().push(format!("{mode:?}"));
+    }));
+    let buf_png_s = buf_png.to_string_lossy().to_string();
+    st.on_capture_buffers = Some(Arc::new(move |_kinds| {
+        json!({
+            "buffers": [{
+                "kind": "depth",
+                "frame": { "transport": "file_path", "path": buf_png_s, "width": 32, "height": 32 }
+            }]
+        })
+    }));
+    st.on_audio_capture = Some(Arc::new(move |_dur| {
+        let sr = 16_000u32;
+        let samples: Vec<f32> = (0..4096)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let wav = farsite_game_proto::encode_wav_pcm16(&samples, sr, 1);
+        let snap = farsite_game_proto::AudioSnapshot::from_pcm_f32(&samples, "sdk");
+        Some(json!({
+            "sample_rate": sr,
+            "channels": 1,
+            "samples": samples,
+            "wav_bytes": wav,
+            "snapshot": snap,
+        }))
+    }));
+    (st, got_input, got_dd)
+}
+
+#[tokio::test]
+async fn rust_sdk_conformance_covers_audio_input_debug_draw_buffers_and_new_asserts() {
+    let sandbox = GameSandbox::new("sdk-conf");
+    let sock = sandbox.socket("c.sock");
+    let buf_png = sandbox.file("depth.png");
+    let png = farsite_core::image_ops::encode_png(&solid_frame(32, 32, [40, 80, 120, 255])).unwrap();
+    std::fs::write(&buf_png, &png).unwrap();
+
+    let (st, got_input, got_dd) = build_conformance_sdk_state(&buf_png);
+    let sdk = SdkServer::start("127.0.0.1:0", st).unwrap();
+    let endpoint = sdk.endpoint().to_string();
+    let providers = CoreProviders {
+        accessibility: None,
+        audio: None,
+        os_input: None,
+        compositor: Some(Arc::new(StubComp)),
+        telemetry: None,
+    };
+    let state = Arc::new(GameDaemonState::new(
+        providers,
+        Arc::new(|_| Some(Box::new(SdkAdapter::new_sdk()))),
+    ));
+    let _server = GameDaemonServer::start(&sock, state).await.unwrap();
+    let sock_c = sock.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let tx = GameSocketTransport::new(&sock_c, false);
+        assert_eq!(run_cmd(&tx, &["--engine", "sdk", "attach", &endpoint]).0, 0);
+        assert_eq!(
+            run_cmd(&tx, &["input", "gamepad-state", "--axis", "left_x=0.8", "--button", "a", "--for-ms", "10"]).0,
+            0
+        );
+        assert_eq!(run_cmd(&tx, &["debug-draw", "wireframe"]).0, 0);
+        let (c, bufs) = run_cmd(&tx, &["--json", "buffers", "depth"]);
+        assert_eq!(c, 0);
+        assert!(bufs.contains("depth"));
+        assert_eq!(run_cmd(&tx, &["audio", "mute"]).0, 0);
+        let (c, band_ok) = run_cmd(&tx, &["--json", "assert", "audio", "band", "400", "500", "--min-db", "-15"]);
+        assert_eq!(c, 0);
+        assert!(band_ok.contains("\"passed\": true") || band_ok.contains("\"passed\":true"));
+        let (c, pix_ok) = run_cmd(&tx, &["--json", "assert", "pixel", "4", "4", "#1e5078", "--tolerance", "4"]);
+        assert_eq!(c, 0);
+        assert!(pix_ok.contains("\"passed\": true") || pix_ok.contains("\"passed\":true"));
+        let (c, mem_ok) = run_cmd(&tx, &["--json", "assert", "mem-growth", "10"]);
+        assert_eq!(c, 0);
+        assert!(mem_ok.contains("\"passed\": true") || mem_ok.contains("\"passed\":true"));
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(got_input.lock().unwrap().len(), 1);
+    assert_eq!(got_dd.lock().unwrap().as_slice(), &["Wireframe"]);
+}

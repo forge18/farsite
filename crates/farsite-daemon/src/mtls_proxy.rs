@@ -688,8 +688,15 @@ mod tests {
         assert!(response.to_ascii_lowercase().contains("x-route: ok"));
         assert!(response.ends_with("proxied"));
         drop(guard);
-        let stopped = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while TcpStream::connect(&addr).await.is_ok() {
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(150),
+                    TcpStream::connect(&addr),
+                )
+                .await,
+                Ok(Ok(_))
+            ) {
                 tokio::task::yield_now().await;
             }
         }).await;

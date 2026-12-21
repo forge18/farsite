@@ -254,3 +254,92 @@ async fn filmstrip_detects_flicker_and_diff_shot_flags_regression() {
     .await
     .unwrap();
 }
+
+fn build_tier1_fixture(base_file: &std::path::Path) -> MockEngineAdapter {
+    let mut mock = build_mock_adapter(false);
+    mock.snapshot.telemetry.perf.fps = Some(60.0);
+    mock.snapshot.telemetry.perf.frame_time_ms = Some(16.6);
+    mock.snapshot.telemetry.perf.memory_mb = Some(128.0);
+    let base_frame = solid_frame(64, 64, [20, 40, 60, 255]);
+    std::fs::write(base_file, farsite_core::image_ops::encode_png(&base_frame).unwrap()).unwrap();
+    let mut hud_frame = base_frame.clone();
+    for y in 8..24usize {
+        for x in 8..24usize {
+            let i = (y * 64 + x) * 4;
+            hud_frame.rgba[i..i + 4].copy_from_slice(&[240, 20, 20, 255]);
+        }
+    }
+    mock.frame = Some(FrameCapture::Rgba {
+        width: hud_frame.width,
+        height: hud_frame.height,
+        bytes: hud_frame.rgba,
+    });
+    mock
+}
+
+#[tokio::test]
+async fn tier1_covers_scene_load_console_record_replay_wait_any_masks_and_perf_asserts() {
+    let sandbox = GameSandbox::new("tier1-full");
+    let sock = sandbox.socket("game.sock");
+    let rec_file = sandbox.file("recorded.json");
+    let base_file = sandbox.file("base.png");
+
+    let mock = build_tier1_fixture(&base_file);
+    let state = Arc::new(GameDaemonState::new(
+        CoreProviders::default(),
+        Arc::new(move |_| Some(Box::new(mock.clone()))),
+    ));
+    let _server = GameDaemonServer::start(&sock, state).await.unwrap();
+    let sock_c = sock.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let tx = GameSocketTransport::new(&sock_c, false);
+        assert_eq!(run_cmd(&tx, &["attach", "mock-1"]).0, 0);
+
+        assert_eq!(run_cmd(&tx, &["scene", "load", "Arena2"]).0, 0);
+        let (c, out) = run_cmd(&tx, &["wait", "--scene", "Arena2", "--error", "--any", "--timeout", "300"]);
+        assert_eq!(c, 0);
+        assert!(out.contains("Arena2"));
+        let (c, cons) = run_cmd(&tx, &["--json", "console", "stat fps"]);
+        assert_eq!(c, 0);
+        assert!(cons.contains("stat fps"));
+
+        // Input recording + all extended input variants + replay
+        assert_eq!(run_cmd(&tx, &["input", "record", "start"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["input", "down", "w"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["input", "up", "w"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["input", "type", "hi"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["input", "move", "10", "20"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["input", "drag", "10", "20", "40", "50", "--for-ms", "10"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["input", "scroll", "0", "-2"]).0, 0);
+        assert_eq!(
+            run_cmd(&tx, &["input", "gamepad-state", "--axis", "left_x=0.5", "--button", "a", "--for-ms", "10"]).0,
+            0
+        );
+        assert_eq!(run_cmd(&tx, &["input", "record", "stop", &rec_file.to_string_lossy()]).0, 0);
+        assert!(rec_file.is_file());
+        assert_eq!(run_cmd(&tx, &["input", "replay", &rec_file.to_string_lossy()]).0, 0);
+
+        // Pixel probe + pixel assert + masked diff-shot
+        let (c, px) = run_cmd(&tx, &["--json", "probe", "--pixel", "12,12"]);
+        assert_eq!(c, 0);
+        assert!(px.contains("#f01414ff"));
+        assert_eq!(run_cmd(&tx, &["assert", "pixel", "12", "12", "#f01414", "--tolerance", "2"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["diff-shot", &base_file.to_string_lossy(), "--mode", "ui"]).0, 1);
+        assert_eq!(
+            run_cmd(&tx, &["diff-shot", &base_file.to_string_lossy(), "--mode", "ui", "--mask", "8,8,16,16"]).0,
+            0
+        );
+
+        assert_windowed_perf(&tx);
+    })
+    .await
+    .unwrap();
+}
+
+fn assert_windowed_perf(tx: &GameSocketTransport) {
+    // Windowed perf & memory assertions
+    assert_eq!(run_cmd(tx, &["assert", "frame-time-p95", "25"]).0, 0);
+    assert_eq!(run_cmd(tx, &["assert", "hitch-rate", "10", "--threshold-ms", "33.3"]).0, 0);
+    assert_eq!(run_cmd(tx, &["assert", "mem-growth", "25", "--max-mb-per-min", "10"]).0, 0);
+}

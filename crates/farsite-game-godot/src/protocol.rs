@@ -5,8 +5,8 @@
 
 use crate::variant::{GodotVariant, VariantError, decode_variant, encode_packet};
 use farsite_game_proto::{
-    CameraState, DebugDrawMode, LogEntry, LogLevel, PerfMetrics, Rect, Transform3D, UiNode,
-    UiState, Vec3, WorldEntity,
+    BufferKind, CameraState, DebugDrawMode, LogEntry, LogLevel, PerfMetrics, Rect, Transform3D,
+    UiNode, UiState, Vec3, WorldEntity,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -71,6 +71,8 @@ pub struct GodotDialect {
     pub supports_rq_screenshot: bool,
     /// Godot 4.4+ `SceneDebugger` `scene:speed_changed` (`Engine.time_scale`).
     pub supports_speed_changed: bool,
+    /// Godot 4.4+ `SceneDebugger` `scene:suspend_changed` + `scene:next_frame` frame stepping.
+    pub supports_suspend_step: bool,
 }
 
 impl Default for GodotDialect {
@@ -96,6 +98,7 @@ impl GodotDialect {
             supports_embedded_input: false,
             supports_rq_screenshot: false,
             supports_speed_changed: false,
+            supports_suspend_step: false,
         };
 
         // Godot 4.1+: SceneDebuggerTree adds a 6th `view_flags` field per node (replacement).
@@ -107,11 +110,12 @@ impl GodotDialect {
             d.envelope = EnvelopeFormat::V42Threaded;
         }
         // Godot 4.4+: Embedded game window debugger (`embed:event`), `scene:rq_screenshot`,
-        // and `scene:speed_changed` (`Engine.time_scale`).
+        // `scene:speed_changed` (`Engine.time_scale`), and `scene:suspend_changed`/`scene:next_frame`.
         if version >= GodotVersion::V4_4 {
             d.supports_embedded_input = true;
             d.supports_rq_screenshot = true;
             d.supports_speed_changed = true;
+            d.supports_suspend_step = true;
         }
         // Godot 4.5+: Native AccessKit UI exposed via `--accessibility always`, and batched
         // `scene:inspect_objects` replaces single `scene:inspect_object`.
@@ -441,6 +445,7 @@ pub fn apply_object_props(
     entity: &mut WorldEntity,
     props: &BTreeMap<String, Value>,
     camera: &mut Option<CameraState>,
+    viewport: (u32, u32),
 ) {
     for (k, v) in props {
         entity.properties.insert(k.clone(), v.clone());
@@ -490,7 +495,7 @@ pub fn apply_object_props(
             transform: entity.transform,
             fov_deg: fov,
             orthographic: entity.kind == "Camera2D",
-            viewport: (1280, 720),
+            viewport,
         });
     }
 }
@@ -502,13 +507,16 @@ pub fn synthesize_ui_from_scene_entities(entities: &[WorldEntity]) -> Vec<UiNode
         .iter()
         .filter_map(|e| {
             let role = godot_control_role(&e.kind)?;
-            let name = e
-                .properties
-                .get("text")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| Some(e.name.clone()));
+            let name = if role == "textbox" {
+                Some(e.name.clone())
+            } else {
+                e.properties
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| Some(e.name.clone()))
+            };
             let value = e
                 .properties
                 .get("value")
@@ -589,6 +597,14 @@ pub fn parse_error_log(seq: u64, data: &[GodotVariant]) -> Option<LogEntry> {
 }
 
 /// Update `PerfMetrics` from Godot `performance:profile_frame` or `servers:memory_usage`.
+///
+/// Real Godot 4 `Performance::Monitor` payloads carry 24+ floats in enum order:
+/// - `0` = `TIME_FPS`
+/// - `1` = `TIME_PROCESS` (seconds)
+/// - `4` = `MEMORY_STATIC` (bytes)
+/// - `13` = `RENDER_TOTAL_DRAW_CALLS_IN_FRAME`
+/// - `14` = `RENDER_VIDEO_MEM_USED` (bytes)
+/// - `23` = `AUDIO_OUTPUT_LATENCY` (seconds)
 pub fn apply_perf_message(name: &str, data: &[GodotVariant], perf: &mut PerfMetrics) {
     match name {
         "performance:profile_frame" => {
@@ -598,11 +614,23 @@ pub fn apply_perf_message(name: &str, data: &[GodotVariant], perf: &mut PerfMetr
             if let Some(ft) = data.get(1).and_then(GodotVariant::as_f64) {
                 perf.frame_time_ms = Some((ft * 1000.0) as f32);
             }
-            if let Some(draws) = data.get(2).and_then(GodotVariant::as_u64) {
-                perf.draw_calls = Some(draws as u32);
-            }
-            if let Some(mem_bytes) = data.get(3).and_then(GodotVariant::as_u64) {
-                perf.memory_mb = Some((mem_bytes as f64 / (1024.0 * 1024.0)) as f32);
+            if data.len() >= 15 {
+                if let Some(mem_bytes) = data.get(4).and_then(GodotVariant::as_f64) {
+                    perf.memory_mb = Some((mem_bytes / (1024.0 * 1024.0)) as f32);
+                }
+                if let Some(draws) = data.get(13).and_then(GodotVariant::as_f64) {
+                    perf.draw_calls = Some(draws.max(0.0).round() as u32);
+                }
+                if let Some(vram_bytes) = data.get(14).and_then(GodotVariant::as_f64) {
+                    perf.vram_mb = Some((vram_bytes / (1024.0 * 1024.0)) as f32);
+                }
+            } else {
+                if let Some(draws) = data.get(2).and_then(GodotVariant::as_u64) {
+                    perf.draw_calls = Some(draws as u32);
+                }
+                if let Some(mem_bytes) = data.get(3).and_then(GodotVariant::as_u64) {
+                    perf.memory_mb = Some((mem_bytes as f64 / (1024.0 * 1024.0)) as f32);
+                }
             }
         }
         "servers:memory_usage" => {
@@ -611,6 +639,16 @@ pub fn apply_perf_message(name: &str, data: &[GodotVariant], perf: &mut PerfMetr
             }
         }
         _ => {}
+    }
+}
+
+/// Map `BufferKind` to a Godot 4 `Viewport::DebugDraw` mode for zero-injection buffer capture.
+pub const fn debug_draw_for_buffer_kind(kind: BufferKind) -> Option<i64> {
+    match kind {
+        BufferKind::Color => Some(0),     // DEBUG_DRAW_DISABLED
+        BufferKind::BaseColor => Some(1), // DEBUG_DRAW_UNSHADED
+        BufferKind::Normals | BufferKind::GBuffer => Some(5), // DEBUG_DRAW_NORMAL_BUFFER
+        BufferKind::Depth | BufferKind::Roughness | BufferKind::CustomDepth => None,
     }
 }
 
@@ -735,27 +773,37 @@ pub fn encode_godot_joy_motion_event(device: u64, axis: u8, value: f32) -> Vec<u
 
 /// Map a normalized key name to Godot 4 `(Key enum u32, unicode char32_t)`.
 pub fn godot_keycode(raw: &str) -> Option<(u32, u32)> {
-    let trimmed = raw.trim();
-    if trimmed.len() == 1 {
+    let trimmed = if raw == " " { " " } else { raw.trim() };
+    if trimmed.chars().count() == 1 {
         let ch = trimmed.chars().next()?;
         if ch.is_ascii_alphabetic() {
             let upper = ch.to_ascii_uppercase() as u32;
             return Some((upper, ch as u32));
         }
-        if ch.is_ascii_digit() {
+        if ch.is_ascii_graphic() || ch == ' ' {
             return Some((ch as u32, ch as u32));
-        }
-        if ch == ' ' {
-            return Some((32, 32));
         }
     }
     const KEY_SPECIAL: u32 = 1 << 22; // Godot 4 `Key::SPECIAL = 0x400000`
     match trimmed.to_ascii_lowercase().as_str() {
         "space" => Some((32, 32)),
+        "minus" | "hyphen" => Some((b'-' as u32, b'-' as u32)),
+        "equal" | "equals" => Some((b'=' as u32, b'=' as u32)),
+        "plus" => Some((b'+' as u32, b'+' as u32)),
+        "comma" => Some((b',' as u32, b',' as u32)),
+        "period" | "dot" => Some((b'.' as u32, b'.' as u32)),
+        "slash" => Some((b'/' as u32, b'/' as u32)),
+        "backslash" => Some((b'\\' as u32, b'\\' as u32)),
+        "semicolon" => Some((b';' as u32, b';' as u32)),
+        "apostrophe" | "quote" => Some((b'\'' as u32, b'\'' as u32)),
+        "grave" | "backtick" | "tilde" => Some((b'`' as u32, b'`' as u32)),
+        "bracketleft" | "lbracket" => Some((b'[' as u32, b'[' as u32)),
+        "bracketright" | "rbracket" => Some((b']' as u32, b']' as u32)),
         "escape" | "esc" => Some((KEY_SPECIAL | 0x01, 0)),
         "tab" => Some((KEY_SPECIAL | 0x02, 0)),
         "backspace" | "bksp" => Some((KEY_SPECIAL | 0x04, 0)),
         "enter" | "return" => Some((KEY_SPECIAL | 0x05, 0)),
+        "kp_enter" | "kpenter" | "numpad_enter" => Some((KEY_SPECIAL | 0x06, 0)),
         "insert" => Some((KEY_SPECIAL | 0x07, 0)),
         "delete" | "del" => Some((KEY_SPECIAL | 0x08, 0)),
         "home" => Some((KEY_SPECIAL | 0x0d, 0)),
@@ -782,6 +830,21 @@ pub fn godot_keycode(raw: &str) -> Option<(u32, u32)> {
         "f10" => Some((KEY_SPECIAL | 0x29, 0)),
         "f11" => Some((KEY_SPECIAL | 0x2a, 0)),
         "f12" => Some((KEY_SPECIAL | 0x2b, 0)),
+        "kp_multiply" => Some((KEY_SPECIAL | 0x81, b'*' as u32)),
+        "kp_divide" => Some((KEY_SPECIAL | 0x82, b'/' as u32)),
+        "kp_subtract" => Some((KEY_SPECIAL | 0x83, b'-' as u32)),
+        "kp_period" => Some((KEY_SPECIAL | 0x84, b'.' as u32)),
+        "kp_add" => Some((KEY_SPECIAL | 0x85, b'+' as u32)),
+        "kp_0" | "kp0" | "numpad0" => Some((KEY_SPECIAL | 0x86, b'0' as u32)),
+        "kp_1" | "numpad1" => Some((KEY_SPECIAL | 0x87, b'1' as u32)),
+        "kp_2" | "numpad2" => Some((KEY_SPECIAL | 0x88, b'2' as u32)),
+        "kp_3" | "numpad3" => Some((KEY_SPECIAL | 0x89, b'3' as u32)),
+        "kp_4" | "numpad4" => Some((KEY_SPECIAL | 0x8a, b'4' as u32)),
+        "kp_5" | "numpad5" => Some((KEY_SPECIAL | 0x8b, b'5' as u32)),
+        "kp_6" | "numpad6" => Some((KEY_SPECIAL | 0x8c, b'6' as u32)),
+        "kp_7" | "numpad7" => Some((KEY_SPECIAL | 0x8d, b'7' as u32)),
+        "kp_8" | "numpad8" => Some((KEY_SPECIAL | 0x8e, b'8' as u32)),
+        "kp_9" | "numpad9" => Some((KEY_SPECIAL | 0x8f, b'9' as u32)),
         _ => None,
     }
 }
@@ -875,5 +938,35 @@ mod tests {
         assert_eq!(scene2, "Hero");
         assert_eq!(ents2.len(), 1);
         assert_eq!(ents2[0].id, 200);
+    }
+
+    #[test]
+    fn godot_perf_monitor_indices_keycode_and_suspend_step_dialect_are_accurate() {
+        let d43 = GodotDialect::for_version(GodotVersion::parse("4.3.stable").unwrap());
+        let d44 = GodotDialect::for_version(GodotVersion::parse("4.4.stable").unwrap());
+        assert!(!d43.supports_suspend_step);
+        assert!(d44.supports_suspend_step);
+
+        let mut monitors = vec![GodotVariant::Float(0.0); 24];
+        monitors[0] = GodotVariant::Float(60.0);
+        monitors[1] = GodotVariant::Float(0.0165);
+        monitors[4] = GodotVariant::Float(128.0 * 1024.0 * 1024.0);
+        monitors[13] = GodotVariant::Int(19);
+        monitors[14] = GodotVariant::Float(64.0 * 1024.0 * 1024.0);
+        let mut perf = PerfMetrics::default();
+        apply_perf_message("performance:profile_frame", &monitors, &mut perf);
+        assert!((perf.fps.unwrap_or(0.0) - 60.0).abs() < 0.01);
+        assert!((perf.frame_time_ms.unwrap_or(0.0) - 16.5).abs() < 0.01);
+        assert!((perf.memory_mb.unwrap_or(0.0) - 128.0).abs() < 0.1);
+        assert_eq!(perf.draw_calls, Some(19));
+        assert!((perf.vram_mb.unwrap_or(0.0) - 64.0).abs() < 0.1);
+
+        // Punctuation & numpad keycode coverage
+        assert_eq!(godot_keycode("-").map(|k| k.0), Some(0x2d));
+        assert_eq!(godot_keycode("=").map(|k| k.0), Some(0x3d));
+        assert_eq!(godot_keycode("[").map(|k| k.0), Some(0x5b));
+        assert_eq!(godot_keycode("kp0").map(|k| k.0), Some(0x0040_0086));
+        assert_eq!(godot_keycode("kp_0").map(|k| k.0), Some(0x0040_0086));
+        assert_eq!(godot_keycode("kpenter").map(|k| k.0), Some(0x0040_0006));
     }
 }

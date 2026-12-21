@@ -169,6 +169,8 @@ async fn unreal_e2e_covers_auto_infer_uproperty_call_buffers_input_and_nonfatal_
         assert_eq!(run_cmd(&tx, &["set", &hero_ref, "Health=42"]).0, 0);
         assert_eq!(run_cmd(&tx, &["call", &hero_ref, "TriggerAbility", r#"{"Slot":1}"#]).0, 0);
         assert_eq!(run_cmd(&tx, &["input", "key", "W"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["console", "stat fps"]).0, 0);
+        assert_eq!(run_cmd(&tx, &["scene", "load", "ArenaMap"]).0, 0);
         assert_eq!(run_cmd(&tx, &["debug-draw", "wireframe"]).0, 0);
         let (c, buf_out) = run_cmd(&tx, &["--json", "buffers", "depth", "basecolor"]);
         assert_eq!(c, 0);

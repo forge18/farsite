@@ -62,6 +62,59 @@ pub fn downscale_rgba(
     })
 }
 
+/// Sample a single RGBA pixel at `(x, y)` from a rendered frame.
+pub fn sample_pixel_rgba(frame: &RenderedFrame, x: u32, y: u32) -> Option<[u8; 4]> {
+    if x >= frame.width || y >= frame.height {
+        return None;
+    }
+    let idx = ((y as usize) * (frame.width as usize) + (x as usize)) * 4;
+    if idx + 4 > frame.rgba.len() {
+        return None;
+    }
+    Some([
+        frame.rgba[idx],
+        frame.rgba[idx + 1],
+        frame.rgba[idx + 2],
+        frame.rgba[idx + 3],
+    ])
+}
+
+/// Compare two RGBA frames while zeroing out any excluded ignore `masks` (e.g. dynamic HUD clocks).
+pub fn diff_baseline_masked(
+    expected: &RenderedFrame,
+    actual: &RenderedFrame,
+    mode: VisualDiffMode,
+    max_dissimilarity: f64,
+    masks: &[Rect],
+) -> Result<(BaselineDiffReport, Option<RenderedFrame>), PaintError> {
+    if masks.is_empty() {
+        return diff_baseline(expected, actual, mode, max_dissimilarity);
+    }
+    let mut exp = expected.clone();
+    let mut act = actual.clone();
+    apply_ignore_masks(&mut exp, masks);
+    apply_ignore_masks(&mut act, masks);
+    diff_baseline(&exp, &act, mode, max_dissimilarity)
+}
+
+fn apply_ignore_masks(frame: &mut RenderedFrame, masks: &[Rect]) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    for r in masks {
+        let x0 = (r.x.max(0.0).floor() as usize).min(w);
+        let y0 = (r.y.max(0.0).floor() as usize).min(h);
+        let x1 = ((r.x + r.width).max(0.0).ceil() as usize).min(w);
+        let y1 = ((r.y + r.height).max(0.0).ceil() as usize).min(h);
+        for y in y0..y1 {
+            let start = (y * w + x0) * 4;
+            let end = (y * w + x1) * 4;
+            if end <= frame.rgba.len() {
+                frame.rgba[start..end].fill(0);
+            }
+        }
+    }
+}
+
 /// Compare two RGBA frames using vectorized `memcmp` early exit followed by either
 /// `image-compare` (AA 3D) or `rendiff` (crisp 2D/UI). Allocates a highlight image only on failure.
 pub fn diff_baseline(

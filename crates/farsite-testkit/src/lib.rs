@@ -439,7 +439,8 @@ mod hygiene {
                 .strip_prefix(crates_dir)
                 .unwrap_or(&path)
                 .display()
-                .to_string();
+                .to_string()
+                .replace('\\', "/");
             if standalone_test_file(&path) {
                 if lines.len() > 400 {
                     violations.push(format!(
@@ -485,7 +486,8 @@ mod hygiene {
                         .strip_prefix(crates_dir)
                         .unwrap_or(&path)
                         .display()
-                        .to_string();
+                        .to_string()
+                        .replace('\\', "/");
                     let lines: Vec<&str> = source.lines().collect();
                     if lines.len() > 400 {
                         violations.push(format!(

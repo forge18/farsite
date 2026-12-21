@@ -1,0 +1,10 @@
+# Match Linux/macOS 8 MiB default stack size on Windows (MSVC defaults to 1 MiB,
+# which debug builds of the large clap CLI grammar can exceed).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+[target.'cfg(all(windows, target_env = "gnu"))']
+rustflags = ["-C", "link-arg=-Wl,--stack,8388608"]
+
+[env]
+RUST_MIN_STACK = { value = "8388608", force = false }

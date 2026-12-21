@@ -209,6 +209,14 @@ pub struct PerfMetrics {
     pub vram_mb: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draw_calls: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_time_p50_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_time_p95_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_time_p99_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hitch_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -367,6 +375,63 @@ pub fn decode_wav_to_f32(wav: &[u8]) -> Option<(u32, u16, Vec<f32>)> {
     None
 }
 
+/// Measure peak spectral energy (dBFS) within `[min_hz, max_hz]` from a PCM16/F32 WAV clip
+/// using Goertzel probes across the requested band on a Hann-windowed mono downmix.
+pub fn band_energy_db_from_wav(wav: &[u8], min_hz: f32, max_hz: f32) -> Option<f32> {
+    let (sample_rate, channels, samples) = decode_wav_to_f32(wav)?;
+    if sample_rate == 0 || channels == 0 || samples.is_empty() {
+        return None;
+    }
+    let ch = channels as usize;
+    let nyquist = sample_rate as f32 * 0.5;
+    let lo = min_hz.clamp(1.0, nyquist);
+    let hi = max_hz.clamp(lo, nyquist);
+    let mut mono: Vec<f32> = samples
+        .chunks(ch)
+        .take(16_384)
+        .map(|frame| frame.iter().copied().sum::<f32>() / frame.len() as f32)
+        .collect();
+    let n = mono.len();
+    if n < 16 {
+        return Some(-120.0);
+    }
+    let denom = (n - 1) as f32;
+    for (i, s) in mono.iter_mut().enumerate() {
+        let w = 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / denom).cos());
+        *s *= w;
+    }
+    let bin_hz = sample_rate as f32 / n as f32;
+    let steps = (((hi - lo) / bin_hz.max(1.0)).ceil() as usize).clamp(1, 32);
+    let mut best_amp = 0.0f64;
+    for i in 0..=steps {
+        let frac = if steps == 0 {
+            0.0
+        } else {
+            i as f32 / steps as f32
+        };
+        let freq = lo + (hi - lo) * frac;
+        let omega = 2.0 * std::f64::consts::PI * f64::from(freq) / f64::from(sample_rate);
+        let coeff = 2.0 * omega.cos();
+        let (mut q1, mut q2) = (0.0f64, 0.0f64);
+        for &x in &mono {
+            let q0 = coeff * q1 - q2 + f64::from(x);
+            q2 = q1;
+            q1 = q0;
+        }
+        let mag = (q1 * q1 + q2 * q2 - coeff * q1 * q2).max(0.0).sqrt();
+        let amp = (4.0 * mag) / n as f64;
+        if amp > best_amp {
+            best_amp = amp;
+        }
+    }
+    let db = if best_amp > 1e-6 {
+        (20.0 * best_amp.log10()).clamp(-120.0, 0.0) as f32
+    } else {
+        -120.0
+    };
+    Some(db)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySlice {
     #[serde(default)]
@@ -469,5 +534,18 @@ mod tests {
         for (a, b) in src.iter().zip(decoded.iter()) {
             assert!((a - b).abs() < 1e-3, "sample drift {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn band_energy_db_distinguishes_in_band_and_out_of_band_tones() {
+        let sr = 16_000u32;
+        let sine: Vec<f32> = (0..4096)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let wav = encode_wav_pcm16(&sine, sr, 1);
+        let in_band = band_energy_db_from_wav(&wav, 400.0, 500.0).expect("in-band energy");
+        let out_band = band_energy_db_from_wav(&wav, 2000.0, 2600.0).expect("out-of-band energy");
+        assert!(in_band > -12.0, "expected strong 440Hz energy, got {in_band}");
+        assert!(out_band < -35.0, "expected quiet 2kHz band, got {out_band}");
     }
 }

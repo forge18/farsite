@@ -196,6 +196,7 @@ fn cache_writable(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
+        let _ = metadata;
         true
     }
 }

@@ -32,27 +32,36 @@ type SetPropHandler func(entityID uint64, key string, value any)
 type InvokeHandler func(target, method string, args []any) any
 type RaycastHandler func(x, y float32) []map[string]any
 type CaptureFrameHandler func() map[string]any
+type SendInputHandler func(event map[string]any)
+type AudioCaptureHandler func(durationMs uint64) map[string]any
+type SetDebugDrawHandler func(mode string)
+type CaptureBuffersHandler func(kinds []string) map[string]any
 
 type Sdk struct {
-	mu           sync.Mutex
-	title        string
-	scene        string
-	tick         uint64
-	simTimeSecs  float64
-	paused       bool
-	timeScale    float32
-	pendingSteps uint32
-	fps          float32
-	frameTimeMs  float32
-	audio        map[string]any
-	entities     []map[string]any
-	ui           []map[string]any
-	logs         []map[string]any
+	mu             sync.Mutex
+	title          string
+	scene          string
+	tick           uint64
+	simTimeSecs    float64
+	paused         bool
+	timeScale      float32
+	pendingSteps   uint32
+	fps            float32
+	frameTimeMs    float32
+	camera         map[string]any
+	audio          map[string]any
+	entities       []map[string]any
+	ui             []map[string]any
+	logs           []map[string]any
 	onUiAction     UiActionHandler
 	onSetProp      SetPropHandler
 	onInvoke       InvokeHandler
 	onRaycast      RaycastHandler
-	onCaptureFrame CaptureFrameHandler
+	onCaptureFrame   CaptureFrameHandler
+	onSendInput      SendInputHandler
+	onAudioCapture   AudioCaptureHandler
+	onSetDebugDraw   SetDebugDrawHandler
+	onCaptureBuffers CaptureBuffersHandler
 	listener       net.Listener
 	clients        map[net.Conn]struct{}
 	port           int
@@ -127,6 +136,30 @@ func (s *Sdk) OnCaptureFrame(fn CaptureFrameHandler) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onCaptureFrame = fn
+}
+
+func (s *Sdk) OnSendInput(fn SendInputHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onSendInput = fn
+}
+
+func (s *Sdk) OnAudioCapture(fn AudioCaptureHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onAudioCapture = fn
+}
+
+func (s *Sdk) OnSetDebugDraw(fn SetDebugDrawHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onSetDebugDraw = fn
+}
+
+func (s *Sdk) OnCaptureBuffers(fn CaptureBuffersHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onCaptureBuffers = fn
 }
 
 func (s *Sdk) IsPaused() bool {
@@ -206,6 +239,20 @@ func (s *Sdk) SetPerf(fps, frameTimeMs float32) {
 	defer s.mu.Unlock()
 	s.fps = fps
 	s.frameTimeMs = frameTimeMs
+}
+
+func (s *Sdk) SetCamera(camera map[string]any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if camera == nil {
+		s.camera = nil
+		return
+	}
+	copied := make(map[string]any, len(camera))
+	for k, v := range camera {
+		copied[k] = v
+	}
+	s.camera = copied
 }
 
 func (s *Sdk) SetAudio(audio map[string]any) {
@@ -392,6 +439,66 @@ func (s *Sdk) dispatchAndMarshal(id uint64, method string, params map[string]any
 		}
 		b, err := json.Marshal(map[string]any{"id": id, "error": map[string]any{"code": -32000, "message": "capture_frame unsupported"}})
 		return b, 0, err
+	case "send_input":
+		ev, _ := params["event"].(map[string]any)
+		s.mu.Lock()
+		cb := s.onSendInput
+		s.mu.Unlock()
+		if cb == nil {
+			b, err := json.Marshal(map[string]any{"id": id, "error": map[string]any{"code": -32601, "message": "method not found"}})
+			return b, 0, err
+		}
+		cb(ev)
+		b, err := json.Marshal(map[string]any{"id": id, "result": map[string]any{"ok": true}})
+		return b, 0, err
+	case "audio_capture":
+		dur := uint64(500)
+		if v, ok := params["duration_ms"].(float64); ok && v > 0 {
+			dur = uint64(v)
+		}
+		s.mu.Lock()
+		cb := s.onAudioCapture
+		s.mu.Unlock()
+		if cb != nil {
+			if payload := cb(dur); payload != nil {
+				b, err := json.Marshal(map[string]any{"id": id, "result": payload})
+				return b, 0, err
+			}
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "error": map[string]any{"code": -32601, "message": "method not found"}})
+		return b, 0, err
+	case "set_debug_draw":
+		mode, _ := params["mode"].(string)
+		s.mu.Lock()
+		cb := s.onSetDebugDraw
+		s.mu.Unlock()
+		if cb != nil {
+			cb(mode)
+			b, err := json.Marshal(map[string]any{"id": id, "result": map[string]any{"ok": true}})
+			return b, 0, err
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "error": map[string]any{"code": -32601, "message": "method not found"}})
+		return b, 0, err
+	case "capture_buffers":
+		var kinds []string
+		if raw, ok := params["kinds"].([]any); ok {
+			for _, item := range raw {
+				if ks, ok := item.(string); ok {
+					kinds = append(kinds, ks)
+				}
+			}
+		}
+		s.mu.Lock()
+		cb := s.onCaptureBuffers
+		s.mu.Unlock()
+		if cb != nil {
+			if payload := cb(kinds); payload != nil {
+				b, err := json.Marshal(map[string]any{"id": id, "result": payload})
+				return b, 0, err
+			}
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "error": map[string]any{"code": -32601, "message": "method not found"}})
+		return b, 0, err
 	}
 
 	// Marshal state snapshots while holding s.mu so concurrent map reads/writes cannot race.
@@ -400,6 +507,10 @@ func (s *Sdk) dispatchAndMarshal(id uint64, method string, params map[string]any
 
 	switch method {
 	case "handshake":
+		inputCap := "core_default"
+		if s.onSendInput != nil {
+			inputCap = "sdk"
+		}
 		rendererCap := "core_default"
 		if s.onCaptureFrame != nil {
 			rendererCap = "sdk"
@@ -411,8 +522,9 @@ func (s *Sdk) dispatchAndMarshal(id uint64, method string, params map[string]any
 				"pid":   os.Getpid(),
 				"capabilities": map[string]any{
 					"lifecycle": "sdk", "scene": "sdk", "ui": "sdk",
-					"input": "core_default", "renderer": rendererCap,
+					"input": inputCap, "renderer": rendererCap,
 					"clock": "sdk", "telemetry": "sdk",
+					"deep_buffers": s.onCaptureBuffers != nil,
 					"invoke": true, "single_step": true,
 				},
 			},
@@ -430,6 +542,9 @@ func (s *Sdk) dispatchAndMarshal(id uint64, method string, params map[string]any
 			"entities": s.entities,
 			"ui":       s.ui,
 			"logs":     s.logs,
+		}
+		if s.camera != nil {
+			res["camera"] = s.camera
 		}
 		if s.audio != nil {
 			res["audio"] = s.audio

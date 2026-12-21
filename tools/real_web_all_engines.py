@@ -9,8 +9,9 @@ from pathlib import Path
 
 FARSITE = (
     os.environ.get("FARSITE_BIN")
+    or shutil.which("farsite-web")
     or shutil.which("farsite")
-    or str(Path.home() / ".cargo" / "bin" / ("farsite.exe" if os.name == "nt" else "farsite"))
+    or str(Path.home() / ".cargo" / "bin" / ("farsite-web.exe" if os.name == "nt" else "farsite-web"))
 )
 WORKDIR_PREFIX = os.environ.get("FARSITE_WORKDIR_PREFIX", "farsite-all-engines-")
 def cli(args, timeout=60):
@@ -449,10 +450,7 @@ def main() -> int:
                             assert d1["match"] is True, d1
                             must_ok(eng_args(e, s) + ["eval", "document.body.innerHTML='<div style=\"background:#000;color:#fff;font-size:64px;padding:60px\">CHANGED</div>';'ok'"])
                             d2 = must_json(eng_args(e, s) + ["diff-shot", str(base), "--threshold", "0.5"])["value"]
-                            if e != "webkit":
-                                assert d2["match"] is False and d2["changed_pixels"] > 500, d2
-                            else:
-                                assert "CHANGED" in must_ok(eng_args(e, s) + ["eval", "document.body.innerText"]), "DOM did not mutate"
+                            assert d2["match"] is False and d2["changed_pixels"] > 500, d2
                             must_ok(eng_args(e, s) + ["emulate", "--color-scheme", "dark", "--media", "print", "--tz", "Europe/Paris"])
                             chk = json.loads(must_ok(eng_args(e, s) + ["eval", "JSON.stringify({dark:matchMedia('(prefers-color-scheme:dark)').matches, print:matchMedia('print').matches})"]))
                             assert chk["dark"] is True and chk["print"] is True, (dims, chk)

@@ -36,6 +36,10 @@ export type SetPropHandler = (entityId: number, key: string, value: unknown) => 
 export type InvokeHandler = (target: string, method: string, args: unknown[]) => unknown;
 export type RaycastHandler = (x: number, y: number) => Record<string, unknown>[];
 export type CaptureFrameHandler = () => Record<string, unknown> | null;
+export type SendInputHandler = (event: Record<string, unknown>) => void;
+export type AudioCaptureHandler = (durationMs: number) => Record<string, unknown> | null;
+export type SetDebugDrawHandler = (mode: string) => void;
+export type CaptureBuffersHandler = (kinds: string[]) => Record<string, unknown> | null;
 
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 
@@ -54,6 +58,7 @@ export class FarsiteGameSdk {
   private pendingSteps = 0;
   private fps = 60.0;
   private frameTimeMs = 16.6;
+  private camera: Record<string, unknown> | null = null;
   private audio: Record<string, unknown> | null = null;
   private entities: Record<string, unknown>[] = [];
   private ui: Record<string, unknown>[] = [];
@@ -63,6 +68,10 @@ export class FarsiteGameSdk {
   private invokeHandler?: InvokeHandler;
   private raycastHandler?: RaycastHandler;
   private captureFrameHandler?: CaptureFrameHandler;
+  private sendInputHandler?: SendInputHandler;
+  private audioCaptureHandler?: AudioCaptureHandler;
+  private setDebugDrawHandler?: SetDebugDrawHandler;
+  private captureBuffersHandler?: CaptureBuffersHandler;
   private sockets = new Set<net.Socket>();
   private readyPromise: Promise<number>;
 
@@ -131,6 +140,22 @@ export class FarsiteGameSdk {
     this.captureFrameHandler = handler;
   }
 
+  onSendInput(handler: SendInputHandler): void {
+    this.sendInputHandler = handler;
+  }
+
+  onAudioCapture(handler: AudioCaptureHandler): void {
+    this.audioCaptureHandler = handler;
+  }
+
+  onSetDebugDraw(handler: SetDebugDrawHandler): void {
+    this.setDebugDrawHandler = handler;
+  }
+
+  onCaptureBuffers(handler: CaptureBuffersHandler): void {
+    this.captureBuffersHandler = handler;
+  }
+
   beginFrame(scene: string, tick: number, simTimeSecs = tick / 60): void {
     this.scene = scene;
     this.tick = finiteOr(tick, this.tick);
@@ -178,6 +203,10 @@ export class FarsiteGameSdk {
   setPerf(fps: number, frameTimeMs: number): void {
     this.fps = finiteOr(fps, this.fps);
     this.frameTimeMs = finiteOr(frameTimeMs, this.frameTimeMs);
+  }
+
+  setCamera(camera: Record<string, unknown> | null): void {
+    this.camera = camera ? { ...camera } : null;
   }
 
   setAudio(audio: Record<string, unknown> | null): void {
@@ -259,10 +288,11 @@ export class FarsiteGameSdk {
               lifecycle: "sdk",
               scene: "sdk",
               ui: "sdk",
-              input: "core_default",
+              input: this.sendInputHandler ? "sdk" : "core_default",
               renderer: this.captureFrameHandler ? "sdk" : "core_default",
               clock: "sdk",
               telemetry: "sdk",
+              deep_buffers: Boolean(this.captureBuffersHandler),
               invoke: true,
               single_step: true,
             },
@@ -285,6 +315,7 @@ export class FarsiteGameSdk {
         ui: this.ui,
         logs: logSnapshot,
       };
+      if (this.camera !== null) result.camera = this.camera;
       if (this.audio !== null) result.audio = this.audio;
       return { drainLogs: logSnapshot.length, resp: { id, result } };
     }
@@ -367,6 +398,32 @@ export class FarsiteGameSdk {
       const payload = this.captureFrameHandler ? this.captureFrameHandler() : null;
       if (payload) return { drainLogs: 0, resp: { id, result: payload } };
       return { drainLogs: 0, resp: { id, error: { code: -32000, message: "capture_frame unsupported" } } };
+    }
+    if (method === "send_input") {
+      if (!this.sendInputHandler) {
+        return { drainLogs: 0, resp: { id, error: { code: -32601, message: "method not found" } } };
+      }
+      this.sendInputHandler((params.event as Record<string, unknown>) ?? {});
+      return { drainLogs: 0, resp: { id, result: { ok: true } } };
+    }
+    if (method === "audio_capture") {
+      const dur = Number(params.duration_ms ?? 500);
+      const payload = this.audioCaptureHandler ? this.audioCaptureHandler(dur) : null;
+      if (payload) return { drainLogs: 0, resp: { id, result: payload } };
+      return { drainLogs: 0, resp: { id, error: { code: -32601, message: "method not found" } } };
+    }
+    if (method === "set_debug_draw") {
+      if (!this.setDebugDrawHandler) {
+        return { drainLogs: 0, resp: { id, error: { code: -32601, message: "method not found" } } };
+      }
+      this.setDebugDrawHandler(String(params.mode ?? "normal"));
+      return { drainLogs: 0, resp: { id, result: { ok: true } } };
+    }
+    if (method === "capture_buffers") {
+      const kinds = Array.isArray(params.kinds) ? params.kinds.map(String) : [];
+      const payload = this.captureBuffersHandler ? this.captureBuffersHandler(kinds) : null;
+      if (payload) return { drainLogs: 0, resp: { id, result: payload } };
+      return { drainLogs: 0, resp: { id, error: { code: -32601, message: "method not found" } } };
     }
     return { drainLogs: 0, resp: { id, error: { code: -32601, message: "method not found" } } };
   }

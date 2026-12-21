@@ -15,6 +15,7 @@ live-unreal = []
 [dependencies]
 farsite-core = { workspace = true, features = ["image-ops"] }
 farsite-game-adapter.workspace = true
+farsite-game-platform.workspace = true
 farsite-game-proto.workspace = true
 futures-util.workspace = true
 serde.workspace = true

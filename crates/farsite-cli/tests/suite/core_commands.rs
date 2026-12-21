@@ -1,7 +1,7 @@
 //! Keep the CLI table inspection, diagnostics, attachment, and image output contracts covered.
 use clap::Parser;
 use crate::run_cli;
-use farsite_cli::{Cli, Commands, SkillSubcommand, SocketTransport, run_with_transport_status};
+use farsite_web::{Cli, Commands, SkillSubcommand, SocketTransport, run_with_transport_status};
 use farsite_daemon::{DaemonConfig, DaemonServer};
 use farsite_net::corpus_server::CorpusServer;
 use farsite_testkit::{TestSandbox, corpus_root};
@@ -139,7 +139,7 @@ fn completions_skill_install_and_output_cursor_are_usable() {
     let Commands::Completions { shell } = parsed.command else {
         panic!("completion command");
     };
-    let script = farsite_cli::completions::generate_completions(shell);
+    let script = farsite_web::completions::generate_completions(shell);
     assert!(script.contains("audit-ui") && script.contains("--max-bytes"));
     let sandbox = TestSandbox::new("cli-ergonomics");
     let dir = sandbox.path().to_str().unwrap();
@@ -153,8 +153,8 @@ fn completions_skill_install_and_output_cursor_are_usable() {
     else {
         panic!("skill install command");
     };
-    let paths = farsite_cli::completions::install_skill(target, dir.as_deref()).unwrap();
-    assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), farsite_cli::AGENT_SKILL_MD);
+    let paths = farsite_web::completions::install_skill(target, dir.as_deref()).unwrap();
+    assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), farsite_web::AGENT_SKILL_MD);
     let response = farsite_proto::IpcResponse::Text { content: "abcdef".into() };
     let first = Cli::try_parse_from(["farsite", "--max-bytes", "3", "eval", "true"])
         .unwrap()

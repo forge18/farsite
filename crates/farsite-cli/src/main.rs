@@ -1,5 +1,5 @@
 use clap::Parser;
-use farsite_cli::{
+use farsite_web::{
     AGENT_SKILL_MD, Cli, Commands, DaemonSubcommand, SkillSubcommand, run_with_transport_status,
     SocketTransport,
 };
@@ -8,7 +8,7 @@ use std::io::Write;
 
 fn main() {
     let mut cli = Cli::parse();
-    if let Err(err) = farsite_cli::config::apply_project_config(&mut cli) {
+    if let Err(err) = farsite_web::config::apply_project_config(&mut cli) {
         eprintln!("error: {err}");
         std::process::exit(2);
     }
@@ -19,7 +19,7 @@ fn main() {
         .unwrap_or_else(default_socket_path);
 
     if let Commands::Completions { shell } = cli.command {
-        print!("{}", farsite_cli::completions::generate_completions(shell));
+        print!("{}", farsite_web::completions::generate_completions(shell));
         return;
     }
 
@@ -30,7 +30,7 @@ fn main() {
                 return;
             }
             SkillSubcommand::Install { target, dir } => {
-                match farsite_cli::completions::install_skill(*target, dir.as_deref()) {
+                match farsite_web::completions::install_skill(*target, dir.as_deref()) {
                     Ok(paths) => {
                         if cli.json {
                             let list: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
@@ -88,7 +88,7 @@ fn main() {
         let transport = SocketTransport::new(socket, true).persistent();
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
-        if let Err(err) = farsite_cli::stdio::run_stdio_loop(
+        if let Err(err) = farsite_web::stdio::run_stdio_loop(
             &cli,
             &transport,
             stdin.lock(),

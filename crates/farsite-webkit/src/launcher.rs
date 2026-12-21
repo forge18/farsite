@@ -266,14 +266,35 @@ impl WebKitProcess {
         #[cfg(unix)]
         let (child, reader, writer) = pipe::spawn(&mut cmd)?;
         #[cfg(windows)]
-        let (child, reader, writer) = pipe::spawn(
-            &binary,
-            if opts.headed {
-                &["--inspector-pipe", "--no-startup-window"]
+        let (child, reader, writer) = {
+            let need_curl_ca = std::env::var_os("CURL_CA_BUNDLE").is_none();
+            let need_ssl_ca = std::env::var_os("SSL_CERT_FILE").is_none();
+            let ca_bundle = if need_curl_ca || need_ssl_ca {
+                pipe::export_windows_root_ca_bundle(
+                    &farsite_proto::farsite_cache_dir().join("windows-root-ca-bundle.pem"),
+                )
             } else {
-                &["--inspector-pipe", "--no-startup-window", "--headless"]
-            },
-        )?;
+                None
+            };
+            let mut extra_env: Vec<(&str, &std::ffi::OsStr)> = Vec::new();
+            if let Some(path) = ca_bundle.as_deref() {
+                if need_curl_ca {
+                    extra_env.push(("CURL_CA_BUNDLE", path.as_os_str()));
+                }
+                if need_ssl_ca {
+                    extra_env.push(("SSL_CERT_FILE", path.as_os_str()));
+                }
+            }
+            pipe::spawn(
+                &binary,
+                if opts.headed {
+                    &["--inspector-pipe", "--no-startup-window"]
+                } else {
+                    &["--inspector-pipe", "--no-startup-window", "--headless"]
+                },
+                &extra_env,
+            )?
+        };
         #[cfg(unix)]
         let child = WebKitChild::Standard(child);
         #[cfg(windows)]

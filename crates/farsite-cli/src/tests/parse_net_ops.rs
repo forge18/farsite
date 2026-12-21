@@ -30,7 +30,7 @@ fn parse_batch_input_and_embedded_skill() {
     assert_eq!(batch.len(), 3);
     assert!(matches!(&batch[0], IpcCommand::BatchStep(step) if step.command["type"] == "open"));
     assert!(matches!(&batch[1], IpcCommand::BatchStep(step) if step.command["type"] == "frames"));
-    assert!(AGENT_SKILL_MD.contains("name: farsite") && AGENT_SKILL_MD.contains("farsite batch") && !AGENT_SKILL_MD.contains("mcp_server"));
+    assert!(AGENT_SKILL_MD.contains("name: farsite-web") && AGENT_SKILL_MD.contains("farsite-web batch") && !AGENT_SKILL_MD.contains("mcp_server"));
 }
 
 #[test]

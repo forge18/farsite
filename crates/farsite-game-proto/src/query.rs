@@ -122,13 +122,31 @@ fn default_wait_timeout() -> u64 {
     5000
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "check", rename_all = "snake_case")]
 pub enum AudioAssertKind {
     Playing,
     Silent,
     NoClipping,
-    Source { name: String },
+    Source {
+        name: String,
+    },
+    Band {
+        min_hz: f32,
+        max_hz: f32,
+        #[serde(default = "default_band_min_db")]
+        min_db: f32,
+        #[serde(default = "default_band_duration_ms")]
+        duration_ms: u64,
+    },
+}
+
+fn default_band_min_db() -> f32 {
+    -45.0
+}
+
+fn default_band_duration_ms() -> u64 {
+    400
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -159,10 +177,40 @@ pub enum GameAssertOp {
         crisp_ui: bool,
         #[serde(default = "default_assert_diff_threshold")]
         threshold: f64,
+        #[serde(default)]
+        masks: Vec<Rect>,
     },
     Audio {
         check: AudioAssertKind,
     },
+    FrameTimeP95 {
+        max_ms: f32,
+    },
+    HitchRate {
+        max_pct: f32,
+        #[serde(default = "default_hitch_threshold_ms")]
+        threshold_ms: f32,
+    },
+    Pixel {
+        x: u32,
+        y: u32,
+        hex: String,
+        #[serde(default = "default_pixel_tolerance")]
+        tolerance: u8,
+    },
+    MemGrowth {
+        max_mb: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_mb_per_min: Option<f32>,
+    },
+}
+
+fn default_pixel_tolerance() -> u8 {
+    8
+}
+
+fn default_hitch_threshold_ms() -> f32 {
+    33.3
 }
 
 fn default_assert_diff_threshold() -> f64 {
@@ -181,5 +229,6 @@ pub struct GameAssertReport {
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum GameProbeOp {
     Point { x: f32, y: f32 },
+    Pixel { x: u32, y: u32 },
     Refs { refs: Vec<EntityRef>, padding: u32, out: Option<String>, base64: bool },
 }

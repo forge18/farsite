@@ -12,6 +12,10 @@ typedef void (*FgSetPropCb)(uint64_t entity_id, const char* key, const char* val
 typedef void (*FgInvokeCb)(const char* target, const char* method, const char* args_json, char* out_json, size_t out_cap, void* user_data);
 typedef void (*FgRaycastCb)(float x, float y, char* out_hits_json, size_t out_cap, void* user_data);
 typedef bool (*FgCaptureFrameCb)(char* out_payload_json, size_t out_cap, void* user_data);
+typedef void (*FgSendInputCb)(const char* event_json, void* user_data);
+typedef bool (*FgAudioCaptureCb)(uint64_t duration_ms, char* out_json, size_t out_cap, void* user_data);
+typedef void (*FgSetDebugDrawCb)(const char* mode, void* user_data);
+typedef bool (*FgCaptureBuffersCb)(const char* kinds_json, char* out_json, size_t out_cap, void* user_data);
 bool fg_init(uint16_t port, const char* title);
 void fg_shutdown(void);
 void fg_set_scene(const char* name);
@@ -20,9 +24,12 @@ void fg_register_entity(uint64_t id, const char* name, const char* kind, float x
 void fg_register_ui(uint64_t id, const char* role, const char* name, const char* value, FgRect rect, bool visible, bool enabled);
 void fg_log(const char* level, const char* message);
 void fg_set_perf(float fps, float frame_time_ms);
+void fg_set_camera(const char* camera_json);
 void fg_set_audio(const char* audio_json);
 void fg_set_callbacks(FgUiActionCb ui_cb, FgSetPropCb prop_cb, void* user_data);
 void fg_set_ext_callbacks(FgInvokeCb invoke_cb, FgRaycastCb raycast_cb, FgCaptureFrameCb capture_cb, void* user_data);
+void fg_set_input_callback(FgSendInputCb input_cb, void* user_data);
+void fg_set_media_callbacks(FgAudioCaptureCb audio_cb, FgSetDebugDrawCb debug_draw_cb, FgCaptureBuffersCb buffers_cb, void* user_data);
 void fg_poll(void);
 bool fg_is_paused(void);
 bool fg_consume_step(void);
@@ -54,16 +61,23 @@ function M.bind(lib_path)
     invoke = nil,
     raycast = nil,
     capture = nil,
+    input = nil,
+    audio_capture = nil,
+    debug_draw = nil,
+    capture_buffers = nil,
   }
 
   local function clear_all_callbacks()
     C.fg_set_callbacks(nil, nil, nil)
     C.fg_set_ext_callbacks(nil, nil, nil, nil)
+    C.fg_set_input_callback(nil, nil)
+    C.fg_set_media_callbacks(nil, nil, nil, nil)
     free_cb_slot(anchored.ui); anchored.ui = nil
     free_cb_slot(anchored.prop); anchored.prop = nil
     free_cb_slot(anchored.invoke); anchored.invoke = nil
     free_cb_slot(anchored.raycast); anchored.raycast = nil
     free_cb_slot(anchored.capture); anchored.capture = nil
+    free_cb_slot(anchored.input); anchored.input = nil
   end
 
   local handle = {
@@ -84,6 +98,7 @@ function M.bind(lib_path)
     end,
     log = function(level, msg) C.fg_log(level or "info", msg or "") end,
     set_perf = function(fps, frame_ms) C.fg_set_perf(fps or 60.0, frame_ms or 16.6) end,
+    set_camera = function(camera_json) C.fg_set_camera(camera_json or "") end,
     set_audio = function(audio_json) C.fg_set_audio(audio_json or "") end,
     set_callbacks = function(ui_cb, prop_cb, ud)
       local new_ui, own_ui = wrap_cb("FgUiActionCb", ui_cb)
@@ -107,6 +122,26 @@ function M.bind(lib_path)
       free_cb_slot(old_inv)
       free_cb_slot(old_rc)
       free_cb_slot(old_cap)
+    end,
+    set_input_callback = function(in_cb, ud)
+      local new_in, own_in = wrap_cb("FgSendInputCb", in_cb)
+      local old_in = anchored.input
+      anchored.input = new_in and { cb = new_in, owned = own_in } or nil
+      C.fg_set_input_callback(new_in, ud)
+      free_cb_slot(old_in)
+    end,
+    set_media_callbacks = function(ac_cb, dd_cb, buf_cb, ud)
+      local new_ac, own_ac = wrap_cb("FgAudioCaptureCb", ac_cb)
+      local new_dd, own_dd = wrap_cb("FgSetDebugDrawCb", dd_cb)
+      local new_buf, own_buf = wrap_cb("FgCaptureBuffersCb", buf_cb)
+      local old_ac, old_dd, old_buf = anchored.audio_capture, anchored.debug_draw, anchored.capture_buffers
+      anchored.audio_capture = new_ac and { cb = new_ac, owned = own_ac } or nil
+      anchored.debug_draw = new_dd and { cb = new_dd, owned = own_dd } or nil
+      anchored.capture_buffers = new_buf and { cb = new_buf, owned = own_buf } or nil
+      C.fg_set_media_callbacks(new_ac, new_dd, new_buf, ud)
+      free_cb_slot(old_ac)
+      free_cb_slot(old_dd)
+      free_cb_slot(old_buf)
     end,
     poll = function() C.fg_poll() end,
     is_paused = function() return C.fg_is_paused() end,

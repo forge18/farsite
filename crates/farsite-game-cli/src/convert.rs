@@ -4,7 +4,7 @@ use crate::CliError;
 use crate::commands::{
     AssertAudioSubcommand, AssertSubcommand, AudioSubcommand, AuditSubcommand, CliDiffMode,
     ClockSubcommand, DaemonSubcommand, GameCli, GameCommand, InputRecordSubcommand,
-    InputSubcommand, SessionSubcommand, TraceSubcommand, UiSubcommand,
+    InputSubcommand, SceneSubcommand, SessionSubcommand, TraceSubcommand, UiSubcommand,
 };
 use farsite_game_proto::{
     AudioAssertKind, AudioOp, BufferKind, ClockOp, CompareOp, EntityRef, FindGameQuery,
@@ -141,6 +141,9 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                         key: key.clone(),
                         duration_ms: Some(*for_ms),
                     },
+                    InputSubcommand::Down { key } => InputEvent::KeyDown { key: key.clone() },
+                    InputSubcommand::Up { key } => InputEvent::KeyUp { key: key.clone() },
+                    InputSubcommand::Type { text } => InputEvent::TextType { text: text.clone() },
                     InputSubcommand::Chord { keys, for_ms } => InputEvent::KeyChord {
                         keys: keys.clone(),
                         duration_ms: *for_ms,
@@ -149,6 +152,28 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                         x: *x,
                         y: *y,
                         button: button.clone(),
+                    },
+                    InputSubcommand::Move { x, y } => InputEvent::MouseMove { x: *x, y: *y },
+                    InputSubcommand::Drag {
+                        from_x,
+                        from_y,
+                        to_x,
+                        to_y,
+                        button,
+                        for_ms,
+                    } => InputEvent::MouseDrag {
+                        from_x: *from_x,
+                        from_y: *from_y,
+                        to_x: *to_x,
+                        to_y: *to_y,
+                        button: button.clone(),
+                        duration_ms: *for_ms,
+                    },
+                    InputSubcommand::Scroll { dx, dy, x, y } => InputEvent::MouseScroll {
+                        dx: *dx,
+                        dy: *dy,
+                        x: *x,
+                        y: *y,
                     },
                     InputSubcommand::Delta { dx, dy } => {
                         InputEvent::MouseDelta { dx: *dx, dy: *dy }
@@ -165,6 +190,29 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                     InputSubcommand::GamepadButton { button, for_ms } => {
                         InputEvent::GamepadButton {
                             button: button.clone(),
+                            duration_ms: *for_ms,
+                        }
+                    }
+                    InputSubcommand::GamepadState {
+                        axes,
+                        buttons,
+                        for_ms,
+                    } => {
+                        let mut parsed_axes = Vec::with_capacity(axes.len());
+                        for raw in axes {
+                            let Some((k, v)) = raw.split_once('=') else {
+                                return Err(CliError::Usage(format!(
+                                    "invalid --axis '{raw}': expected axis=value"
+                                )));
+                            };
+                            let val = v.trim().parse::<f32>().map_err(|_| {
+                                CliError::Usage(format!("invalid --axis number '{v}'"))
+                            })?;
+                            parsed_axes.push((k.trim().to_string(), val));
+                        }
+                        InputEvent::GamepadState {
+                            axes: parsed_axes,
+                            buttons: buttons.clone(),
                             duration_ms: *for_ms,
                         }
                     }
@@ -271,16 +319,50 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                 AssertSubcommand::Wiring => GameAssertOp::WiringHealthy,
                 AssertSubcommand::Fps { min } => GameAssertOp::FpsMin { min_fps: *min },
                 AssertSubcommand::Vram { max_mb } => GameAssertOp::VramMax { max_mb: *max_mb },
+                AssertSubcommand::FrameTimeP95 { max_ms } => {
+                    GameAssertOp::FrameTimeP95 { max_ms: *max_ms }
+                }
+                AssertSubcommand::HitchRate {
+                    max_pct,
+                    threshold_ms,
+                } => GameAssertOp::HitchRate {
+                    max_pct: *max_pct,
+                    threshold_ms: *threshold_ms,
+                },
+                AssertSubcommand::Pixel {
+                    x,
+                    y,
+                    hex,
+                    tolerance,
+                } => GameAssertOp::Pixel {
+                    x: *x,
+                    y: *y,
+                    hex: hex.clone(),
+                    tolerance: *tolerance,
+                },
+                AssertSubcommand::MemGrowth {
+                    max_mb,
+                    max_mb_per_min,
+                } => GameAssertOp::MemGrowth {
+                    max_mb: *max_mb,
+                    max_mb_per_min: *max_mb_per_min,
+                },
                 AssertSubcommand::DiffShot {
                     baseline,
                     crisp_ui,
                     mode,
                     threshold,
-                } => GameAssertOp::DiffShot {
-                    baseline: baseline.clone(),
-                    crisp_ui: *crisp_ui || matches!(mode, Some(CliDiffMode::CrispUi)),
-                    threshold: *threshold,
-                },
+                    masks,
+                } => {
+                    let parsed_masks: Result<Vec<_>, _> =
+                        masks.iter().map(|m| parse_roi_rect(m)).collect();
+                    GameAssertOp::DiffShot {
+                        baseline: baseline.clone(),
+                        crisp_ui: *crisp_ui || matches!(mode, Some(CliDiffMode::CrispUi)),
+                        threshold: *threshold,
+                        masks: parsed_masks?,
+                    }
+                }
                 AssertSubcommand::Audio { check } => GameAssertOp::Audio {
                     check: match check {
                         AssertAudioSubcommand::Playing => AudioAssertKind::Playing,
@@ -289,6 +371,17 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                         AssertAudioSubcommand::Source { name } => {
                             AudioAssertKind::Source { name: name.clone() }
                         }
+                        AssertAudioSubcommand::Band {
+                            min_hz,
+                            max_hz,
+                            min_db,
+                            duration_ms,
+                        } => AudioAssertKind::Band {
+                            min_hz: *min_hz,
+                            max_hz: *max_hz,
+                            min_db: *min_db,
+                            duration_ms: *duration_ms,
+                        },
                     },
                 },
             },
@@ -296,11 +389,25 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
         GameCommand::Probe {
             refs,
             at,
+            pixel,
             padding,
             out,
             base64,
         } => {
-            let op = if let Some(point) = at {
+            let op = if let Some(px) = pixel {
+                let (xs, ys) = px
+                    .split_once(',')
+                    .ok_or_else(|| CliError::Usage(format!("expected --pixel x,y, got '{px}'")))?;
+                let x = xs
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| CliError::Usage("invalid pixel x".into()))?;
+                let y = ys
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| CliError::Usage("invalid pixel y".into()))?;
+                GameProbeOp::Pixel { x, y }
+            } else if let Some(point) = at {
                 let (xs, ys) = point
                     .split_once(',')
                     .ok_or_else(|| CliError::Usage(format!("expected --at x,y, got '{point}'")))?;
@@ -394,14 +501,25 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
             crisp_ui,
             mode,
             threshold,
+            masks,
             out,
             base64,
-        } => GameIpcCommand::DiffShot {
-            baseline: baseline.clone(),
-            crisp_ui: *crisp_ui || matches!(mode, Some(CliDiffMode::CrispUi)),
-            threshold: *threshold,
-            out: out.clone(),
-            base64: *base64,
+        } => {
+            let parsed_masks: Result<Vec<_>, _> = masks.iter().map(|m| parse_roi_rect(m)).collect();
+            GameIpcCommand::DiffShot {
+                baseline: baseline.clone(),
+                crisp_ui: *crisp_ui || matches!(mode, Some(CliDiffMode::CrispUi)),
+                threshold: *threshold,
+                masks: parsed_masks?,
+                out: out.clone(),
+                base64: *base64,
+            }
+        }
+        GameCommand::Scene { op } => match op {
+            SceneSubcommand::Load { path } => GameIpcCommand::SceneLoad { path: path.clone() },
+        },
+        GameCommand::Console { command } => GameIpcCommand::Console {
+            command: command.join(" "),
         },
         GameCommand::Audit { op } => match op {
             AuditSubcommand::Ui => GameIpcCommand::AuditUi,
@@ -595,5 +713,113 @@ fn parse_buffer_kind(raw: &str) -> Result<BufferKind, CliError> {
         "customdepth" | "custom_depth" | "custom-depth" => Ok(BufferKind::CustomDepth),
         "gbuffer" | "g_buffer" | "g-buffer" => Ok(BufferKind::GBuffer),
         other => Err(CliError::Usage(format!("unknown buffer kind '{other}'"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cli_to_request;
+    use crate::commands::GameCli;
+    use clap::Parser;
+    use farsite_game_proto::{GameAssertOp, GameIpcCommand, GameProbeOp, InputEvent};
+
+    fn parse_cmd(args: &[&str]) -> GameIpcCommand {
+        let mut full = vec!["farsite-game"];
+        full.extend_from_slice(args);
+        let cli = GameCli::try_parse_from(full).expect("CLI should parse");
+        cli_to_request(&cli)
+            .expect("command should convert")
+            .command
+    }
+
+    #[test]
+    fn new_input_cli_commands_convert_to_expected_ipc_payloads() {
+        assert!(matches!(
+            parse_cmd(&["input", "down", "w"]),
+            GameIpcCommand::Input { event: InputEvent::KeyDown { ref key }, .. } if key == "w"
+        ));
+        assert!(matches!(
+            parse_cmd(&["input", "up", "w"]),
+            GameIpcCommand::Input { event: InputEvent::KeyUp { ref key }, .. } if key == "w"
+        ));
+        assert!(matches!(
+            parse_cmd(&["input", "type", "hello"]),
+            GameIpcCommand::Input { event: InputEvent::TextType { ref text }, .. } if text == "hello"
+        ));
+        assert!(matches!(
+            parse_cmd(&["input", "move", "100", "200"]),
+            GameIpcCommand::Input { event: InputEvent::MouseMove { x, y }, .. }
+                if (x - 100.0).abs() < 0.01 && (y - 200.0).abs() < 0.01
+        ));
+        assert!(matches!(
+            parse_cmd(&["input", "drag", "10", "20", "80", "90", "--for-ms", "250"]),
+            GameIpcCommand::Input {
+                event: InputEvent::MouseDrag {
+                    duration_ms: Some(250),
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cmd(&["input", "scroll", "0", "-3"]),
+            GameIpcCommand::Input { event: InputEvent::MouseScroll { dy, .. }, .. }
+                if (dy + 3.0).abs() < 0.01
+        ));
+    }
+
+    #[test]
+    fn new_scene_probe_and_perf_assert_cli_commands_convert() {
+        assert!(matches!(
+            parse_cmd(&["scene", "load", "res://Main.tscn"]),
+            GameIpcCommand::SceneLoad { ref path } if path == "res://Main.tscn"
+        ));
+        assert!(matches!(
+            parse_cmd(&["console", "stat fps"]),
+            GameIpcCommand::Console { ref command } if command == "stat fps"
+        ));
+        assert!(matches!(
+            parse_cmd(&["probe", "--pixel", "32,64"]),
+            GameIpcCommand::Probe(GameProbeOp::Pixel { x: 32, y: 64 })
+        ));
+        assert!(matches!(
+            parse_cmd(&["diff-shot", "base.png", "--mask", "0,0,100,40"]),
+            GameIpcCommand::DiffShot { ref masks, .. } if masks.len() == 1
+        ));
+        assert!(matches!(
+            parse_cmd(&["assert", "frame-time-p95", "16.7"]),
+            GameIpcCommand::Assert { op: GameAssertOp::FrameTimeP95 { max_ms }, .. }
+                if (max_ms - 16.7).abs() < 0.01
+        ));
+        assert!(matches!(
+            parse_cmd(&["assert", "hitch-rate", "5"]),
+            GameIpcCommand::Assert { op: GameAssertOp::HitchRate { max_pct, .. }, .. }
+                if (max_pct - 5.0).abs() < 0.01
+        ));
+    }
+
+    #[test]
+    fn new_gamepad_pixel_mem_and_audio_band_cli_commands_convert() {
+        assert!(matches!(
+            parse_cmd(&["input", "gamepad-state", "--axis", "left_x=0.75", "--button", "a", "--for-ms", "120"]),
+            GameIpcCommand::Input {
+                event: InputEvent::GamepadState { ref axes, ref buttons, duration_ms: Some(120) },
+                ..
+            } if axes.len() == 1 && axes[0].0 == "left_x" && buttons == &vec!["a".to_string()]
+        ));
+        assert!(matches!(
+            parse_cmd(&["assert", "pixel", "10", "20", "#385f61", "--tolerance", "6"]),
+            GameIpcCommand::Assert { op: GameAssertOp::Pixel { x: 10, y: 20, ref hex, tolerance: 6 }, .. } if hex == "#385f61"
+        ));
+        assert!(matches!(
+            parse_cmd(&["assert", "mem-growth", "25", "--max-mb-per-min", "10"]),
+            GameIpcCommand::Assert { op: GameAssertOp::MemGrowth { max_mb, max_mb_per_min: Some(slope) }, .. }
+                if (max_mb - 25.0).abs() < 0.01 && (slope - 10.0).abs() < 0.01
+        ));
+        assert!(matches!(
+            parse_cmd(&["assert", "audio", "band", "400", "500", "--min-db", "-20"]),
+            GameIpcCommand::Assert { op: GameAssertOp::Audio { check: farsite_game_proto::AudioAssertKind::Band { min_hz, max_hz, min_db, .. } }, .. }
+                if (min_hz - 400.0).abs() < 0.01 && (max_hz - 500.0).abs() < 0.01 && (min_db + 20.0).abs() < 0.01
+        ));
     }
 }

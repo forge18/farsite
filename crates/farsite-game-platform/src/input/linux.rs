@@ -20,6 +20,8 @@ const SYN_REPORT: u16 = 0;
 
 const REL_X: u16 = 0x00;
 const REL_Y: u16 = 0x01;
+const REL_HWHEEL: u16 = 0x06;
+const REL_WHEEL: u16 = 0x08;
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
@@ -190,6 +192,8 @@ fn create_kb_mouse_uinput() -> Result<PersistentUinput, GameDiagnostic> {
         }
         let _ = ioctl(fd, UI_SET_RELBIT, usize::from(REL_X));
         let _ = ioctl(fd, UI_SET_RELBIT, usize::from(REL_Y));
+        let _ = ioctl(fd, UI_SET_RELBIT, usize::from(REL_WHEEL));
+        let _ = ioctl(fd, UI_SET_RELBIT, usize::from(REL_HWHEEL));
     }
     setup_abs_axis(fd, ABS_X, 0, 65535);
     setup_abs_axis(fd, ABS_Y, 0, 65535);
@@ -325,6 +329,20 @@ fn gamepad_axis_code(name: &str) -> Option<u16> {
     }
 }
 
+fn linux_abs_coords(x: f32, y: f32) -> (i32, i32) {
+    let (sw, sh) = std::env::var("FARSITE_LINUX_SCREEN_SIZE")
+        .ok()
+        .and_then(|s| {
+            let (w, h) = s.split_once('x').or_else(|| s.split_once('X'))?;
+            Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+        })
+        .filter(|&(w, h)| w > 0.0 && h > 0.0)
+        .unwrap_or((1920.0, 1080.0));
+    let abs_x = ((x / sw) * 65535.0).clamp(0.0, 65535.0).round() as i32;
+    let abs_y = ((y / sh) * 65535.0).clamp(0.0, 65535.0).round() as i32;
+    (abs_x, abs_y)
+}
+
 pub fn send_input(_pid: Option<u32>, event: &InputEvent) -> Result<(), GameDiagnostic> {
     match event {
         InputEvent::KeyPress { key, duration_ms } => {
@@ -339,6 +357,124 @@ pub fn send_input(_pid: Option<u32>, event: &InputEvent) -> Result<(), GameDiagn
             }
             with_uinput(|dev| {
                 write_ev(dev, EV_KEY, code, 0)?;
+                sync_ev(dev)
+            })
+        }
+        InputEvent::KeyDown { key } => {
+            let code = key_to_linux_evdev(key)
+                .ok_or_else(|| input_err(DiagnosticCode::InvalidQuery, format!("unknown key '{key}'")))?;
+            with_uinput(|dev| {
+                write_ev(dev, EV_KEY, code, 1)?;
+                sync_ev(dev)
+            })
+        }
+        InputEvent::KeyUp { key } => {
+            let code = key_to_linux_evdev(key)
+                .ok_or_else(|| input_err(DiagnosticCode::InvalidQuery, format!("unknown key '{key}'")))?;
+            with_uinput(|dev| {
+                write_ev(dev, EV_KEY, code, 0)?;
+                sync_ev(dev)
+            })
+        }
+        InputEvent::TextType { text } => {
+            for ch in text.chars() {
+                let s = if ch == ' ' {
+                    "space".to_string()
+                } else if ch == '\n' {
+                    "enter".to_string()
+                } else if ch == '\t' {
+                    "tab".to_string()
+                } else {
+                    ch.to_ascii_lowercase().to_string()
+                };
+                if let Some(code) = key_to_linux_evdev(&s) {
+                    let need_shift = ch.is_ascii_uppercase();
+                    with_uinput(|dev| {
+                        if need_shift {
+                            write_ev(dev, EV_KEY, 42, 1)?;
+                        }
+                        write_ev(dev, EV_KEY, code, 1)?;
+                        sync_ev(dev)?;
+                        write_ev(dev, EV_KEY, code, 0)?;
+                        if need_shift {
+                            write_ev(dev, EV_KEY, 42, 0)?;
+                        }
+                        sync_ev(dev)
+                    })?;
+                }
+            }
+            Ok(())
+        }
+        InputEvent::MouseMove { x, y } => {
+            let (abs_x, abs_y) = linux_abs_coords(*x, *y);
+            with_uinput(|dev| {
+                write_ev(dev, EV_ABS, ABS_X, abs_x)?;
+                write_ev(dev, EV_ABS, ABS_Y, abs_y)?;
+                sync_ev(dev)
+            })
+        }
+        InputEvent::MouseDrag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            button,
+            duration_ms,
+        } => {
+            let btn = MouseButton::parse(button).ok_or_else(|| {
+                input_err(DiagnosticCode::InvalidQuery, format!("unknown mouse button '{button}'"))
+            })?;
+            let code = match btn {
+                MouseButton::Left => BTN_LEFT,
+                MouseButton::Right => BTN_RIGHT,
+                MouseButton::Middle => BTN_MIDDLE,
+            };
+            let (x0, y0) = linux_abs_coords(*from_x, *from_y);
+            with_uinput(|dev| {
+                write_ev(dev, EV_ABS, ABS_X, x0)?;
+                write_ev(dev, EV_ABS, ABS_Y, y0)?;
+                sync_ev(dev)?;
+                write_ev(dev, EV_KEY, code, 1)?;
+                sync_ev(dev)
+            })?;
+            let steps = 8usize;
+            let step_ms = duration_ms.unwrap_or(160).min(MAX_HOLD_MS) / (steps as u64);
+            for i in 1..=steps {
+                if step_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(step_ms));
+                }
+                let t = i as f32 / steps as f32;
+                let (ax, ay) = linux_abs_coords(
+                    *from_x + (*to_x - *from_x) * t,
+                    *from_y + (*to_y - *from_y) * t,
+                );
+                with_uinput(|dev| {
+                    write_ev(dev, EV_ABS, ABS_X, ax)?;
+                    write_ev(dev, EV_ABS, ABS_Y, ay)?;
+                    sync_ev(dev)
+                })?;
+            }
+            with_uinput(|dev| {
+                write_ev(dev, EV_KEY, code, 0)?;
+                sync_ev(dev)
+            })
+        }
+        InputEvent::MouseScroll { dx, dy, x, y } => {
+            if let (Some(mx), Some(my)) = (*x, *y) {
+                let (ax, ay) = linux_abs_coords(mx, my);
+                with_uinput(|dev| {
+                    write_ev(dev, EV_ABS, ABS_X, ax)?;
+                    write_ev(dev, EV_ABS, ABS_Y, ay)?;
+                    sync_ev(dev)
+                })?;
+            }
+            with_uinput(|dev| {
+                if dy.abs() > f32::EPSILON {
+                    write_ev(dev, EV_REL, REL_WHEEL, dy.round() as i32)?;
+                }
+                if dx.abs() > f32::EPSILON {
+                    write_ev(dev, EV_REL, REL_HWHEEL, dx.round() as i32)?;
+                }
                 sync_ev(dev)
             })
         }
@@ -440,6 +576,60 @@ pub fn send_input(_pid: Option<u32>, event: &InputEvent) -> Result<(), GameDiagn
                     sync_ev(dev)
                 })?;
             }
+            Ok(())
+        }
+        InputEvent::GamepadState {
+            axes,
+            buttons,
+            duration_ms,
+        } => {
+            let mut axis_codes = Vec::with_capacity(axes.len());
+            for (axis, value) in axes {
+                let code = gamepad_axis_code(axis).ok_or_else(|| {
+                    input_err(
+                        DiagnosticCode::InvalidQuery,
+                        format!("unknown gamepad axis '{axis}'"),
+                    )
+                })?;
+                let scaled = if matches!(code, ABS_Z | ABS_RZ) {
+                    (value.clamp(0.0, 1.0) * 32767.0).round() as i32
+                } else {
+                    (value.clamp(-1.0, 1.0) * 32767.0).round() as i32
+                };
+                axis_codes.push((code, scaled));
+            }
+            let mut btn_codes = Vec::with_capacity(buttons.len());
+            for button in buttons {
+                let code = gamepad_button_code(button).ok_or_else(|| {
+                    input_err(
+                        DiagnosticCode::InvalidQuery,
+                        format!("unknown gamepad button '{button}'"),
+                    )
+                })?;
+                btn_codes.push(code);
+            }
+            with_gamepad_uinput(|dev| {
+                for &(code, scaled) in &axis_codes {
+                    write_ev(dev, EV_ABS, code, scaled)?;
+                }
+                for &code in &btn_codes {
+                    write_ev(dev, EV_KEY, code, 1)?;
+                }
+                sync_ev(dev)
+            })?;
+            let ms = duration_ms.unwrap_or(50).min(MAX_HOLD_MS);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            with_gamepad_uinput(|dev| {
+                for &code in &btn_codes {
+                    write_ev(dev, EV_KEY, code, 0)?;
+                }
+                for &(code, _) in &axis_codes {
+                    write_ev(dev, EV_ABS, code, 0)?;
+                }
+                sync_ev(dev)
+            })?;
             Ok(())
         }
     }

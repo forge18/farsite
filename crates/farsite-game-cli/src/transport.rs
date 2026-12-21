@@ -6,7 +6,9 @@ use farsite_core::{
     open_socket_lock, spawn_detached_daemon,
 };
 use farsite_game_daemon::GameWireRequest;
-use farsite_game_proto::{GAME_IPC_PROTOCOL_VERSION, GameIpcRequest, GameIpcResponse};
+use farsite_game_proto::{
+    GAME_IPC_PROTOCOL_VERSION, GameIpcCommand, GameIpcRequest, GameIpcResponse, GameRequestOptions,
+};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -115,6 +117,39 @@ impl GameDaemonTransport for GameSocketTransport {
         );
         let mut stream =
             connect_endpoint_stream(&self.socket_path, timeout).map_err(CliError::Transport)?;
-        self.exchange(&mut stream, request)
+        let resp = self.exchange(&mut stream, request)?;
+
+        // Auto-restart a stale CLI-owned daemon when protocol versions diverge.
+        if self.auto_start
+            && !matches!(
+                request.command,
+                GameIpcCommand::DaemonStop | GameIpcCommand::DaemonStatus
+            )
+            && matches!(
+                &resp,
+                GameIpcResponse::Error { diagnostic }
+                    if diagnostic.message.contains("IPC protocol version mismatch")
+            )
+        {
+            if let Ok(mut stop_stream) =
+                connect_endpoint_stream(&self.socket_path, Duration::from_secs(2))
+            {
+                let stop_req = GameIpcRequest {
+                    options: GameRequestOptions::default(),
+                    command: GameIpcCommand::DaemonStop,
+                };
+                let _ = self.exchange(&mut stop_stream, &stop_req);
+            }
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline && can_connect_endpoint(&self.socket_path) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            self.ensure_daemon_running()?;
+            let mut retry_stream =
+                connect_endpoint_stream(&self.socket_path, timeout).map_err(CliError::Transport)?;
+            return self.exchange(&mut retry_stream, request);
+        }
+
+        Ok(resp)
     }
 }

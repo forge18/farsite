@@ -35,3 +35,5 @@ url.workspace = true
 
 [dev-dependencies]
 farsite-testkit.workspace = true
+futures-util.workspace = true
+tokio-tungstenite.workspace = true

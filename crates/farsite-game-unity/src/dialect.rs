@@ -15,9 +15,24 @@ impl UnityVersion {
     pub const V6000_0: Self = Self { major: 6000, minor: 0, patch: 0 };
     pub const V6000_1: Self = Self { major: 6000, minor: 1, patch: 0 };
 
-    /// Parse Unity version strings like `"2022.3.45f1"`, `"6000.0.23f1"`, `"6000.1.0b4"`, or `"6.0"`.
+    /// Parse Unity version strings like `"2022.3.45f1"`, `"6000.0.23f1"`, `"6000.1.0b4"`,
+    /// `"Unity 6000.0.85f2"`, or `"6.0"`. Rejects non-Unity Mono runtime banners such as
+    /// `"Mono 6.13.0"` so they are not misread as Unity 6000.13.
     pub fn parse(raw: &str) -> Option<Self> {
-        let first = raw.split_whitespace().next()?;
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("mono") && !lower.contains("unity") {
+            return None;
+        }
+        let after_prefix = if let Some(rest) = trimmed
+            .strip_prefix("Unity ")
+            .or_else(|| trimmed.strip_prefix("unity "))
+        {
+            rest.trim_start()
+        } else {
+            trimmed
+        };
+        let first = after_prefix.split_whitespace().next()?;
         let mut parts = first.split('.');
         let mut major: u32 = parts.next()?.parse().ok()?;
         let minor: u32 = parts.next()?.parse().ok()?;
@@ -31,6 +46,9 @@ impl UnityVersion {
         // Normalize shorthand `"6.0"` → `"6000.0"` to match Unity 6's official version numbering.
         if (6..=9).contains(&major) {
             major *= 1000;
+        }
+        if major < 2019 {
+            return None;
         }
         Some(Self { major, minor, patch })
     }
@@ -104,5 +122,15 @@ mod tests {
         assert_eq!(d60.version.patch, 23);
         assert!(!d60.uses_render_graph_buffers);
         assert!(d61.uses_render_graph_buffers);
+    }
+
+    #[test]
+    fn unity_version_parse_rejects_mono_runtime_banner() {
+        assert!(UnityVersion::parse("Mono 6.13.0").is_none());
+        assert!(UnityVersion::parse("Mono Soft Debugger 6.12").is_none());
+        let v = UnityVersion::parse("Unity 6000.0.85f2").unwrap();
+        assert_eq!((v.major, v.minor, v.patch), (6000, 0, 85));
+        let v2 = UnityVersion::parse("2022.3.50f1").unwrap();
+        assert_eq!((v2.major, v2.minor, v2.patch), (2022, 3, 50));
     }
 }

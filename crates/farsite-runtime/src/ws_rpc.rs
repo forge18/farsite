@@ -235,3 +235,33 @@ async fn dispatch_incoming(
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn routes_responses_by_id_and_delivers_events() {
+        let (a_tx, a_rx) = oneshot::channel();
+        let (b_tx, b_rx) = oneshot::channel();
+        let pending = Arc::new(Mutex::new(HashMap::from([(1, a_tx), (2, b_tx)])));
+        let (events, _) = broadcast::channel(4);
+        let mut subscribed = events.subscribe();
+        dispatch_incoming(RpcDialect::Cdp, json!({"id":2,"result":{"n":2}}), &pending, &events).await;
+        dispatch_incoming(RpcDialect::Cdp, json!({"method":"Page.ready","params":{"ok":true}}), &pending, &events).await;
+        assert_eq!(b_rx.await.unwrap().unwrap()["n"], 2);
+        assert_eq!(subscribed.recv().await.unwrap().method, "Page.ready");
+        dispatch_incoming(RpcDialect::Cdp, json!({"id":1,"result":{"n":1}}), &pending, &events).await;
+        assert_eq!(a_rx.await.unwrap().unwrap()["n"], 1);
+    }
+
+    #[tokio::test]
+    async fn ignores_malformed_shape_and_propagates_protocol_errors() {
+        let (tx, rx) = oneshot::channel();
+        let pending = Arc::new(Mutex::new(HashMap::from([(7, tx)])));
+        let (events, _) = broadcast::channel(2);
+        assert!(serde_json::from_str::<Value>("{").is_err());
+        dispatch_incoming(RpcDialect::Cdp, json!({"id":7,"error":{"code":-9,"message":"denied"}}), &pending, &events).await;
+        assert!(matches!(rx.await.unwrap(), Err(JsonRpcWsError::Protocol { code: -9, .. })));
+    }
+}

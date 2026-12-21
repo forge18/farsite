@@ -63,5 +63,40 @@ pub async fn endpoint_is_live(socket: &Path) -> bool {
     let Some(addr) = raw.split_whitespace().next() else {
         return false;
     };
-    tokio::net::TcpStream::connect(addr).await.is_ok()
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn reads_line_eof_malformed_json_and_oversize() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        tx.write_all(b"{bad}\n").await.unwrap();
+        drop(tx);
+        let mut reader = tokio::io::BufReader::new(rx);
+        let WireLine::Line(line) = read_wire_line(&mut reader).await.unwrap() else { panic!() };
+        assert!(serde_json::from_slice::<serde_json::Value>(&line).is_err());
+        assert!(matches!(read_wire_line(&mut reader).await.unwrap(), WireLine::Eof));
+    }
+
+    #[tokio::test]
+    async fn drains_oversized_line_and_recovers() {
+        let (mut tx, rx) = tokio::io::duplex(1024);
+        let mut payload = vec![b'x'; MAX_IPC_LINE_BYTES + 1];
+        payload.extend_from_slice(b"\nnext\n");
+        tokio::spawn(async move { tx.write_all(&payload).await.unwrap(); });
+        let mut reader = tokio::io::BufReader::new(rx);
+        assert!(matches!(read_wire_line(&mut reader).await.unwrap(), WireLine::TooLarge));
+        assert!(matches!(read_wire_line(&mut reader).await.unwrap(), WireLine::Line(v) if v == b"next\n"));
+    }
 }

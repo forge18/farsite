@@ -37,6 +37,10 @@ public:
     using InvokeHandler = std::function<std::string(std::string_view target, std::string_view method, std::string_view args_json)>;
     using RaycastHandler = std::function<std::string(float x, float y)>;
     using CaptureFrameHandler = std::function<std::string()>;
+    using SendInputHandler = std::function<void(std::string_view event_json)>;
+    using AudioCaptureHandler = std::function<std::string(uint64_t duration_ms)>;
+    using SetDebugDrawHandler = std::function<void(std::string_view mode)>;
+    using CaptureBuffersHandler = std::function<std::string(std::string_view kinds_json)>;
 
     explicit Sdk(uint16_t port = 9911, std::string_view title = "CustomGame") {
 #ifdef FARSITE_GAME_DEV
@@ -56,6 +60,8 @@ public:
         if (active_) {
             fg_set_callbacks(nullptr, nullptr, nullptr);
             fg_set_ext_callbacks(nullptr, nullptr, nullptr, nullptr);
+            fg_set_input_callback(nullptr, nullptr);
+            fg_set_media_callbacks(nullptr, nullptr, nullptr, nullptr);
             fg_shutdown();
         }
     }
@@ -126,6 +132,15 @@ public:
 
     void set_perf(float fps, float frame_time_ms) { fg_set_perf(fps, frame_time_ms); }
 
+    void set_camera(std::string_view camera_json) {
+#ifdef FARSITE_GAME_DEV
+        std::string c(camera_json);
+        fg_set_camera(c.c_str());
+#else
+        (void)camera_json;
+#endif
+    }
+
     void set_audio(std::string_view audio_json) {
 #ifdef FARSITE_GAME_DEV
         std::string a(audio_json);
@@ -153,6 +168,28 @@ public:
         sync_ext_callbacks();
     }
 
+    void on_send_input(SendInputHandler handler) {
+        input_handler_ = std::move(handler);
+        if (active_) {
+            fg_set_input_callback(input_handler_ ? &Sdk::input_trampoline : nullptr, this);
+        }
+    }
+
+    void on_audio_capture(AudioCaptureHandler handler) {
+        audio_capture_handler_ = std::move(handler);
+        sync_media_callbacks();
+    }
+
+    void on_set_debug_draw(SetDebugDrawHandler handler) {
+        debug_draw_handler_ = std::move(handler);
+        sync_media_callbacks();
+    }
+
+    void on_capture_buffers(CaptureBuffersHandler handler) {
+        capture_buffers_handler_ = std::move(handler);
+        sync_media_callbacks();
+    }
+
     void poll() { fg_poll(); }
     bool is_paused() const noexcept { return fg_is_paused(); }
     bool consume_step() noexcept { return fg_consume_step(); }
@@ -165,6 +202,16 @@ private:
             invoke_handler_ ? &Sdk::invoke_trampoline : nullptr,
             raycast_handler_ ? &Sdk::raycast_trampoline : nullptr,
             capture_handler_ ? &Sdk::capture_trampoline : nullptr,
+            this
+        );
+    }
+
+    void sync_media_callbacks() {
+        if (!active_) return;
+        fg_set_media_callbacks(
+            audio_capture_handler_ ? &Sdk::audio_capture_trampoline : nullptr,
+            debug_draw_handler_ ? &Sdk::debug_draw_trampoline : nullptr,
+            capture_buffers_handler_ ? &Sdk::capture_buffers_trampoline : nullptr,
             this
         );
     }
@@ -238,12 +285,66 @@ private:
         return false;
     }
 
+    static void input_trampoline(const char* event_json, void* ud) noexcept {
+        try {
+            auto* self = static_cast<Sdk*>(ud);
+            if (self && self->input_handler_) {
+                self->input_handler_(event_json ? event_json : "{}");
+            }
+        } catch (...) {
+        }
+    }
+
+    static bool audio_capture_trampoline(uint64_t duration_ms, char* out, size_t cap, void* ud) noexcept {
+        try {
+            auto* self = static_cast<Sdk*>(ud);
+            if (self && self->audio_capture_handler_) {
+                std::string res = self->audio_capture_handler_(duration_ms);
+                if (!res.empty() && res.size() < cap) {
+                    std::snprintf(out, cap, "%s", res.c_str());
+                    return true;
+                }
+            }
+        } catch (...) {
+        }
+        return false;
+    }
+
+    static void debug_draw_trampoline(const char* mode, void* ud) noexcept {
+        try {
+            auto* self = static_cast<Sdk*>(ud);
+            if (self && self->debug_draw_handler_) {
+                self->debug_draw_handler_(mode ? mode : "normal");
+            }
+        } catch (...) {
+        }
+    }
+
+    static bool capture_buffers_trampoline(const char* kinds_json, char* out, size_t cap, void* ud) noexcept {
+        try {
+            auto* self = static_cast<Sdk*>(ud);
+            if (self && self->capture_buffers_handler_) {
+                std::string res = self->capture_buffers_handler_(kinds_json ? kinds_json : "[]");
+                if (!res.empty() && res.size() < cap) {
+                    std::snprintf(out, cap, "%s", res.c_str());
+                    return true;
+                }
+            }
+        } catch (...) {
+        }
+        return false;
+    }
+
     bool active_ = false;
     UiActionHandler ui_handler_;
     SetPropHandler prop_handler_;
     InvokeHandler invoke_handler_;
     RaycastHandler raycast_handler_;
     CaptureFrameHandler capture_handler_;
+    SendInputHandler input_handler_;
+    AudioCaptureHandler audio_capture_handler_;
+    SetDebugDrawHandler debug_draw_handler_;
+    CaptureBuffersHandler capture_buffers_handler_;
 };
 
 } // namespace farsite::game

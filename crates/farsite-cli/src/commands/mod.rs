@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "farsite",
+    name = "farsite-web",
     version,
     about = "Agent-first Rust browser with native semantic perception, diffs, and caching"
 )]

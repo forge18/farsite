@@ -23,7 +23,9 @@ pub use permissions::{
     OsEnvironment, PermissionCheck, PermissionStatus, check_os_permissions, detect_os_environment,
     open_settings_url, recheck_permission,
 };
-pub use telemetry::{NativeProcessTelemetryProvider, ProcessTelemetryProvider};
+pub use telemetry::{
+    NativeProcessTelemetryProvider, ProcessTelemetryProvider, resolve_localhost_peer_pid,
+};
 
 use std::sync::Arc;
 

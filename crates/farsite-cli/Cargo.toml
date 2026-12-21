@@ -1,6 +1,7 @@
 [package]
-name = "farsite-cli"
+name = "farsite-web"
 description = "Agent-first Rust browser automation CLI with semantic perception, diffs, and multi-engine support"
+homepage = "https://github.com/forge18/farsite"
 repository = "https://github.com/forge18/farsite"
 readme = "../../README.md"
 keywords = ["browser", "automation", "cli", "cdp", "webdriver"]
@@ -18,7 +19,7 @@ default = []
 live-firefox = ["farsite-daemon/live-firefox"]
 
 [[bin]]
-name = "farsite"
+name = "farsite-web"
 path = "src/main.rs"
 
 [dependencies]

@@ -156,7 +156,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bench-runner"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-daemon",
  "farsite-net",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-bidi"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "farsite-net",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-cache"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-proto",
  "farsite-testkit",
@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-cdp"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "farsite-net",
@@ -760,27 +760,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "farsite-cli"
-version = "1.0.0"
-dependencies = [
- "base64 0.22.1",
- "clap",
- "farsite-bidi",
- "farsite-cdp",
- "farsite-core",
- "farsite-daemon",
- "farsite-net",
- "farsite-proto",
- "farsite-testkit",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "farsite-core"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -794,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-daemon"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "farsite-bidi",
@@ -809,17 +790,19 @@ dependencies = [
  "farsite-semantic",
  "farsite-testkit",
  "farsite-webkit",
+ "futures-util",
  "getrandom 0.2.17",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "url",
 ]
 
 [[package]]
 name = "farsite-game-adapter"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-core",
  "farsite-game-proto",
@@ -831,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-cli"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "clap",
  "farsite-core",
@@ -854,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-daemon"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-core",
  "farsite-game-adapter",
@@ -870,10 +853,11 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-godot"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-core",
  "farsite-game-adapter",
+ "farsite-game-platform",
  "farsite-game-proto",
  "serde_json",
  "thiserror",
@@ -882,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-platform"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-core",
  "farsite-game-adapter",
@@ -899,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-proto"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-core",
  "serde",
@@ -909,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-sdk"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-game-proto",
  "serde",
@@ -918,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-semantic"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-core",
  "farsite-game-proto",
@@ -928,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-testkit"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-core",
  "farsite-game-adapter",
@@ -938,10 +922,11 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-unity"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-core",
  "farsite-game-adapter",
+ "farsite-game-platform",
  "farsite-game-proto",
  "serde",
  "serde_json",
@@ -952,10 +937,11 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-unreal"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-core",
  "farsite-game-adapter",
+ "farsite-game-platform",
  "farsite-game-proto",
  "futures-util",
  "serde",
@@ -968,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-visual"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "bytemuck",
  "farsite-core",
@@ -986,7 +972,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-net"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "farsite-proto",
@@ -1000,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-paint"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-core",
  "farsite-proto",
@@ -1009,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-proto"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-core",
  "serde",
@@ -1020,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-runtime"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-core",
  "farsite-proto",
@@ -1036,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-scan"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-net",
  "farsite-proto",
@@ -1053,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-semantic"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-proto",
  "regex",
@@ -1065,15 +1051,34 @@ dependencies = [
 
 [[package]]
 name = "farsite-testkit"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "farsite-proto",
  "tokio",
 ]
 
 [[package]]
+name = "farsite-web"
+version = "0.9.0"
+dependencies = [
+ "base64 0.22.1",
+ "clap",
+ "farsite-bidi",
+ "farsite-cdp",
+ "farsite-core",
+ "farsite-daemon",
+ "farsite-net",
+ "farsite-proto",
+ "farsite-testkit",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "farsite-webkit"
-version = "1.0.0"
+version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "farsite-net",

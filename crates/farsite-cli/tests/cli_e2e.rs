@@ -1,8 +1,10 @@
 //! CLI contracts exercised through isolated daemon sockets.
 
 use clap::Parser;
-use farsite_cli::{Cli, SocketTransport, run_with_transport};
+use farsite_web::{Cli, SocketTransport, run_with_transport};
 
+#[path = "suite/cli_config_and_admin.rs"]
+mod cli_config_and_admin;
 #[path = "suite/core_commands.rs"]
 mod core_commands;
 #[path = "suite/cross_engine.rs"]
