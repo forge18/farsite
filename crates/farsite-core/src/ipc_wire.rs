@@ -66,7 +66,11 @@ pub fn can_connect_endpoint(socket_path: &Path) -> bool {
     let Some(addr) = raw.split_whitespace().next() else {
         return false;
     };
-    std::net::TcpStream::connect(addr).is_ok()
+    if let Ok(sock_addr) = addr.parse::<std::net::SocketAddr>() {
+        std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_millis(150)).is_ok()
+    } else {
+        std::net::TcpStream::connect(addr).is_ok()
+    }
 }
 
 /// Open a synchronous local socket stream to a daemon endpoint, sending the Windows auth token
@@ -291,5 +295,20 @@ mod tests {
             r#""C:\dir with space\\""#
         );
         assert_eq!(quote_windows_arg(r#"a "b" c"#), r#""a \"b\" c""#);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn stale_loopback_endpoint_probe_returns_false() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp-ipc-stale");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join(format!("stale-{}.sock", std::process::id()));
+        std::fs::write(&sock, format!("{addr} deadbeef\n")).unwrap();
+        assert!(!can_connect_endpoint(&sock));
+        let _ = std::fs::remove_file(&sock);
     }
 }

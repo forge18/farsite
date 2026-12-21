@@ -63,7 +63,14 @@ pub async fn endpoint_is_live(socket: &Path) -> bool {
     let Some(addr) = raw.split_whitespace().next() else {
         return false;
     };
-    tokio::net::TcpStream::connect(addr).await.is_ok()
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await,
+        Ok(Ok(_))
+    )
 }
 
 #[cfg(test)]

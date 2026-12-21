@@ -258,13 +258,27 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def find_chromium() -> str | None:
+def find_chromium(inventory: dict | None = None) -> str | None:
     candidates = [
+        os.environ.get("FARSITE_CHROME_PATH"),
+    ]
+    if inventory:
+        for browser in inventory.get("browsers", []):
+            if browser.get("engine") == "chrome" and browser.get("path"):
+                candidates.append(browser["path"])
+    candidates.extend([
         shutil.which("chromium"),
         shutil.which("chromium-browser"),
         shutil.which("google-chrome"),
+        shutil.which("chrome"),
+        shutil.which("chrome.exe"),
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    ]
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ])
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(os.path.join(local, "Google", "Chrome", "Application", "chrome.exe"))
     for c in candidates:
         if c and os.path.exists(c):
             return c
@@ -325,7 +339,7 @@ def main() -> int:
 
             # Live CDP targets + attach-target against standalone Chrome (Electron/WebView2/CEF/MAUI attach path)
             def test_cdp_attach_target():
-                chrome = find_chromium()
+                chrome = find_chromium(inventory)
                 if not chrome:
                     raise RuntimeError("Chromium binary not found for CDP attach-target test")
                 port = free_port()

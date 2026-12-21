@@ -34,6 +34,9 @@ def require(condition: bool, message: str) -> None:
 
 
 def installer_check(work: Path) -> None:
+    if os.name == "nt":
+        print("SKIP installer local install and checksum rejection (Unix scripts/install.sh on Windows)")
+        return
     target = subprocess.check_output(["uname", "-m"], text=True).strip()
     arch = "aarch64" if target in ("arm64", "aarch64") else "x86_64"
     os_name = subprocess.check_output(["uname", "-s"], text=True).strip()
@@ -117,7 +120,18 @@ def config_checks() -> None:
 
 
 def tls_material(work: Path) -> tuple[Path, Path, Path]:
-    openssl = shutil.which("openssl") or "/usr/bin/openssl"
+    openssl = shutil.which("openssl") or next(
+        (
+            cand
+            for cand in (
+                "/usr/bin/openssl",
+                r"C:\Program Files\Git\usr\bin\openssl.exe",
+                r"C:\Program Files\Git\mingw64\bin\openssl.exe",
+            )
+            if Path(cand).is_file()
+        ),
+        "/usr/bin/openssl",
+    )
     require(Path(openssl).is_file(), "openssl is required for live TLS checks")
     ca_key, ca_cert = work / "ca.key", work / "ca.pem"
     server_key, server_csr, server_cert = work / "server.key", work / "server.csr", work / "server.pem"

@@ -146,10 +146,10 @@ async fn start_socks5_proxy(target_port: u16) -> (u16, tokio::sync::mpsc::Unboun
 
 #[tokio::test]
 async fn socks5_proxy_routes_browser_traffic_and_honors_bypass() {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tp = target.local_addr().unwrap().port();
-    tokio::spawn(async move { while let Ok((mut stream, _)) = target.accept().await { let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 24\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n<title>socks5-ok</title>").await; } });
+    tokio::spawn(async move { while let Ok((mut stream, _)) = target.accept().await { let mut buf = [0u8; 1024]; let _ = stream.read(&mut buf).await; let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 24\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n<title>socks5-ok</title>").await; } });
     let (sp, mut proxy_requests) = start_socks5_proxy(tp).await;
     let sandbox = TestSandbox::new("socks5-browser");
     let mut daemon = standalone_daemon(&sandbox);

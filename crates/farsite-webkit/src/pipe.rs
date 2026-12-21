@@ -423,26 +423,10 @@ pub(crate) fn spawn(
         ));
     }
 
-    let mut reserved = vec![0u8; 1 + 5 + 5 * std::mem::size_of::<Handle>()];
-    reserved[0] = 5;
-    reserved[1 + 3] = 0x09;
-    reserved[1 + 4] = 0x09;
-    let handle_offset = 1 + 5;
-    for (slot, handle) in [
-        (3usize, child_read.as_raw_handle() as Handle),
-        (4usize, child_write.as_raw_handle() as Handle),
-    ] {
-        // SAFETY: the reserved block has space for five pointer-sized handle slots.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                (&handle as *const Handle).cast::<u8>(),
-                reserved
-                    .as_mut_ptr()
-                    .add(handle_offset + slot * std::mem::size_of::<Handle>()),
-                std::mem::size_of::<Handle>(),
-            );
-        }
-    }
+    let mut reserved = build_crt_stdio_reserved(
+        child_read.as_raw_handle() as usize,
+        child_write.as_raw_handle() as usize,
+    );
     let mut startup = StartupInfoW {
         cb: std::mem::size_of::<StartupInfoW>() as u32,
         reserved: std::ptr::null_mut(),
@@ -598,6 +582,23 @@ impl WindowsChild {
     }
 }
 
+#[cfg(any(windows, test))]
+fn build_crt_stdio_reserved(fd3: usize, fd4: usize) -> Vec<u8> {
+    const COUNT: usize = 5;
+    const FOPEN_FPIPE: u8 = 0x01 | 0x08;
+    let handle_size = std::mem::size_of::<usize>();
+    let mut reserved = vec![0u8; 4 + COUNT + COUNT * handle_size];
+    reserved[..4].copy_from_slice(&(COUNT as u32).to_le_bytes());
+    reserved[4 + 3] = FOPEN_FPIPE;
+    reserved[4 + 4] = FOPEN_FPIPE;
+    let handle_offset = 4 + COUNT;
+    for (slot, handle) in [(3usize, fd3), (4usize, fd4)] {
+        let start = handle_offset + slot * handle_size;
+        reserved[start..start + handle_size].copy_from_slice(&handle.to_ne_bytes());
+    }
+    reserved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,5 +664,17 @@ mod tests {
             .unwrap();
         assert_eq!(result["value"], 42);
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn windows_crt_stdio_reserved_uses_u32_count_and_aligned_offsets() {
+        let h_size = std::mem::size_of::<usize>();
+        let buf = build_crt_stdio_reserved(0x1122, 0x3344);
+        assert_eq!(buf.len(), 4 + 5 + 5 * h_size);
+        assert_eq!(&buf[..4], &5u32.to_le_bytes());
+        assert_eq!(&buf[4..9], &[0, 0, 0, 0x09, 0x09]);
+        let fd3 = usize::from_ne_bytes(buf[9 + 3 * h_size..9 + 4 * h_size].try_into().unwrap());
+        let fd4 = usize::from_ne_bytes(buf[9 + 4 * h_size..9 + 5 * h_size].try_into().unwrap());
+        assert_eq!((fd3, fd4), (0x1122, 0x3344));
     }
 }
