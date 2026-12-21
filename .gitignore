@@ -13,4 +13,5 @@ site/.astro/
 # Local-only workflow and agent harness config
 factory.yml
 AGENTS.md
+CONTEXT.md
 .agents/
