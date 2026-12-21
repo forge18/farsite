@@ -265,39 +265,171 @@ def live_transport_checks(work: Path) -> None:
 
 
 def electron_check(work: Path) -> None:
+    import json, urllib.request
     electron = os.environ.get("ELECTRON_BIN") or shutil.which("electron")
-    farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite") or str(Path.home() / ".cargo/bin/farsite")
+    farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite") or str(ROOT / "target/debug/farsite")
     if not electron:
         print("SKIP (no Electron binary)")
         return
     require(Path(farsite).is_file() or shutil.which(farsite), "farsite CLI not found for Electron attach check")
+    html = b"<!doctype html><title>Electron Live App</title><main><button id=btn onclick=\"this.textContent='ElectronClicked'\">PressMe</button></main>"
+    class ElectronPage(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(html))); self.end_headers(); self.wfile.write(html)
+        def log_message(self, *_args: object) -> None: pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ElectronPage)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    app_js = work / "electron-main.js"
+    app_js.write_text(f'const {{ app, BrowserWindow }} = require("electron");\napp.whenReady().then(() => {{ const w = new BrowserWindow({{ width: 800, height: 600, show: false }}); w.loadURL({json.dumps(url)}); }});\n', encoding="utf-8")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     profile = work / "electron-profile"
-    process = subprocess.Popen([electron, "--headless", "--no-sandbox", f"--remote-debugging-port={port}", f"--user-data-dir={profile}", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sock = work / "electron-attach.sock"
+    process = subprocess.Popen([electron, str(app_js), f"--remote-debugging-port={port}", f"--user-data-dir={profile}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([farsite, "--socket", str(sock), "--session", "verify-electron-attach", "--engine", "chrome", "--connect", f"http://127.0.0.1:{port}", *args], capture_output=True, text=True, timeout=20)
     try:
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            if process.poll() is not None:
-                raise RuntimeError("Electron exited before CDP became available")
+            require(process.poll() is None, "Electron exited before CDP became available")
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                    break
-            except OSError:
-                time.sleep(0.1)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1) as response:
+                    if any(url in item.get("url", "") for item in json.loads(response.read())):
+                        break
+            except Exception:
+                time.sleep(0.15)
         else:
-            raise RuntimeError("Electron CDP endpoint did not start")
-        result = subprocess.run([farsite, "--session", "verify-electron-attach", "--engine", "chrome", "--connect", f"http://127.0.0.1:{port}", "targets"], capture_output=True, text=True, timeout=20)
-        require(result.returncode == 0 and '"count"' in result.stdout, f"farsite Electron attach failed: {result.stderr}")
+            raise RuntimeError("Electron BrowserWindow target did not appear")
+        targets = run("--json", "targets")
+        require(targets.returncode == 0 and url in targets.stdout, f"farsite Electron targets failed: {targets.stdout} {targets.stderr}")
+        require(run("attach-target", "--url-match", url).returncode == 0, "farsite Electron attach-target failed")
+        found = run("--json", "find", "PressMe")
+        require(found.returncode == 0, f"farsite Electron find failed: {found.stdout} {found.stderr}")
+        ref = json.loads(found.stdout)["value"]["hits"][0]["ref"]
+        require(run("act", ref, "click").returncode == 0, "farsite Electron click failed")
+        evaluated = run("eval", "document.querySelector('#btn').textContent")
+        require(evaluated.returncode == 0 and "ElectronClicked" in evaluated.stdout, f"farsite Electron eval failed: {evaluated.stdout}")
+        require(run("session", "detach").returncode == 0 and process.poll() is None, "Electron must remain alive after detach")
         print("PASS farsite attach to Electron")
     finally:
+        subprocess.run([farsite, "--socket", str(sock), "daemon", "stop"], capture_output=True, text=True, timeout=10)
         process.terminate()
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+        server.shutdown(); server.server_close(); thread.join()
+
+
+def webkit_webdriver_check(work: Path) -> None:
+    import json, urllib.request
+    driver = shutil.which("safaridriver") or shutil.which("WebKitWebDriver")
+    farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite") or str(ROOT / "target/debug/farsite")
+    if not driver:
+        print("SKIP (no WebKit WebDriver binary)")
+        return
+    if Path(driver).name == "safaridriver":
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        drv = subprocess.Popen([driver, "-p", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.8)
+        enabled = False
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/session", data=b'{"capabilities":{}}', headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                sid = json.loads(resp.read()).get("value", {}).get("sessionId")
+                enabled = bool(sid)
+                if sid:
+                    urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/session/{sid}", method="DELETE"), timeout=5)
+        except Exception:
+            enabled = False
+        finally:
+            drv.terminate(); drv.wait(timeout=5)
+        if not enabled:
+            print("SKIP (safaridriver not enabled)")
+            return
+    html = b"<!doctype html><title>WebKit WebDriver Live</title><main><button id=go onclick=\"this.textContent='Clicked'\">Ready</button><input id=inp></main>"
+    class WdPage(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(html))); self.end_headers(); self.wfile.write(html)
+        def log_message(self, *_args: object) -> None: pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), WdPage)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    sock = work / "webkit-wd.sock"
+    env = dict(os.environ, FARSITE_WEBKIT_WEBDRIVER="1")
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([farsite, "--socket", str(sock), "--session", "webkit-wd-live", "--engine", "webkit", *args], env=env, capture_output=True, text=True, timeout=30)
+    try:
+        require(run("open", url).returncode == 0, "WebKit WebDriver open failed")
+        ref = json.loads(run("--json", "find", "Ready").stdout)["value"]["hits"][0]["ref"]
+        require(run("act", ref, "click").returncode == 0, "WebKit WebDriver click failed")
+        require("Clicked" in run("eval", "document.querySelector('#go').textContent").stdout, "WebKit WebDriver click did not mutate DOM")
+        iref = json.loads(run("--json", "find", "--css", "#inp").stdout)["value"]["hits"][0]["ref"]
+        require(run("act", iref, "type", "wd-typed").returncode == 0, "WebKit WebDriver type failed")
+        require("wd-typed" in run("eval", "document.querySelector('#inp').value").stdout, "WebKit WebDriver type did not mutate input")
+        shot = work / "webkit-wd.png"
+        require(run("shot", "--out", str(shot)).returncode == 0 and shot.is_file() and shot.stat().st_size > 100, "WebKit WebDriver screenshot failed")
+        print(f"PASS live WebKit WebDriver ({Path(driver).name})")
+    finally:
+        subprocess.run([farsite, "--socket", str(sock), "daemon", "stop"], env=env, capture_output=True, text=True, timeout=10)
+        server.shutdown(); server.server_close(); thread.join()
+
+
+def tauri_webdriver_check(work: Path) -> None:
+    import json
+    farsite = os.environ.get("FARSITE_BIN") or shutil.which("farsite") or str(ROOT / "target/debug/farsite")
+    seen_caps: list[dict] = []
+    class MockTauriDriver(http.server.BaseHTTPRequestHandler):
+        def _send(self, value: object) -> None:
+            raw = json.dumps({"value": value}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+        def do_GET(self) -> None:
+            self._send({"ready": True} if self.path == "/status" else None)
+        def do_DELETE(self) -> None:
+            self._send(None)
+        def do_POST(self) -> None:
+            size = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(size) or b"{}")
+            if self.path == "/session":
+                seen_caps.append(body)
+                self._send({"sessionId": "tauri-sess-1", "capabilities": {}})
+            elif self.path.endswith("/execute/sync"):
+                script = body.get("script", "")
+                if "__farsiteCollectSnapshot(" in script and script.startswith("return "):
+                    self._send(json.dumps({"url": "tauri://localhost/", "title": "Tauri App", "viewport": [800, 600], "nodes": [], "dirty_ids": [], "removed_refs": [], "iframe_rects": []}))
+                else:
+                    self._send("ok")
+            elif self.path.endswith("/execute/async"):
+                script = body.get("script", "")
+                self._send({"ok": True, "value": "true" if "document.readyState" in script else "Tauri App"})
+            else:
+                self._send(None)
+        def log_message(self, *_args: object) -> None: pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockTauriDriver)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    sock = work / "tauri-wd.sock"
+    app_path = str(work / "demo-tauri-app")
+    env = dict(os.environ, FARSITE_TAURI_APP=app_path)
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([farsite, "--socket", str(sock), "--session", "tauri-wd", "--engine", "webkit", "--connect", f"http://127.0.0.1:{server.server_address[1]}", *args], env=env, capture_output=True, text=True, timeout=20)
+    try:
+        opened = run("open", "http://127.0.0.1/")
+        require(opened.returncode == 0, f"Tauri WebDriver open failed: {opened.stdout} {opened.stderr}")
+        require(seen_caps and seen_caps[0]["capabilities"]["alwaysMatch"].get("tauri:options") == {"application": app_path}, f"missing tauri:options in {seen_caps}")
+        evaluated = run("eval", "document.title")
+        require(evaluated.returncode == 0 and "Tauri App" in evaluated.stdout, f"Tauri eval failed: {evaluated.stdout}")
+        print("PASS Tauri WebDriver capability forwarding (FARSITE_TAURI_APP)")
+    finally:
+        subprocess.run([farsite, "--socket", str(sock), "daemon", "stop"], env=env, capture_output=True, text=True, timeout=10)
+        server.shutdown(); server.server_close(); thread.join()
 
 
 def main() -> int:
@@ -307,6 +439,8 @@ def main() -> int:
             installer_check(work)
             config_checks()
             live_transport_checks(work)
+            tauri_webdriver_check(work)
+            webkit_webdriver_check(work)
             electron_check(work)
         return 0
     except Exception as error:
