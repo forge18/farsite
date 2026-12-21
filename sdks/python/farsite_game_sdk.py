@@ -27,12 +27,14 @@ class FarsiteGameSdk:
         self.ui: list[dict[str, Any]] = []
         self.logs: list[dict[str, Any]] = []
         self.perf: dict[str, Any] = {"fps": 60.0, "frame_time_ms": 16.6}
+        self.camera: dict[str, Any] | None = None
         self.audio: dict[str, Any] | None = None
         self.on_ui_action: Callable[[int, dict[str, Any]], None] | None = None
         self.on_set_prop: Callable[[int, str, Any], None] | None = None
         self.on_invoke: Callable[[str, str, list[Any]], Any] | None = None
         self.on_raycast: Callable[[float, float], list[dict[str, Any]]] | None = None
         self.on_capture_frame: Callable[[], dict[str, Any] | None] | None = None
+        self.on_send_input: Callable[[dict[str, Any]], None] | None = None
         self._lock = threading.Lock()
         self._clients: list[socket.socket] = []
         self._running = True
@@ -128,6 +130,10 @@ class FarsiteGameSdk:
                 self.perf["fps"] = float(fps)
             if math.isfinite(frame_time_ms):
                 self.perf["frame_time_ms"] = float(frame_time_ms)
+
+    def set_camera(self, camera: dict[str, Any] | None) -> None:
+        with self._lock:
+            self.camera = dict(camera) if camera is not None else None
 
     def set_audio(self, audio: dict[str, Any] | None) -> None:
         with self._lock:
@@ -239,6 +245,14 @@ class FarsiteGameSdk:
             if payload is not None:
                 return {"id": req_id, "result": payload}, 0
             return {"id": req_id, "error": {"code": -32000, "message": "capture_frame unsupported"}}, 0
+        if method == "send_input":
+            ev = params.get("event") if isinstance(params.get("event"), dict) else {}
+            with self._lock:
+                cb = self.on_send_input
+            if cb:
+                cb(ev)
+                return {"id": req_id, "result": {"ok": True}}, 0
+            return {"id": req_id, "error": {"code": -32601, "message": "method not found"}}, 0
 
         with self._lock:
             if method == "handshake":
@@ -251,7 +265,7 @@ class FarsiteGameSdk:
                             "lifecycle": "sdk",
                             "scene": "sdk",
                             "ui": "sdk",
-                            "input": "core_default",
+                            "input": "sdk" if self.on_send_input else "core_default",
                             "renderer": "sdk" if self.on_capture_frame else "core_default",
                             "clock": "sdk",
                             "telemetry": "sdk",
@@ -275,6 +289,8 @@ class FarsiteGameSdk:
                     "perf": dict(self.perf),
                     "logs": logs,
                 }
+                if self.camera is not None:
+                    res["camera"] = dict(self.camera)
                 if self.audio is not None:
                     res["audio"] = dict(self.audio)
                 return {"id": req_id, "result": res}, len(logs)

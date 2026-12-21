@@ -13,6 +13,8 @@ local M = {
   pending_steps = 0,
   fps = 60.0,
   frame_time_ms = 16.6,
+  pid = nil,
+  camera_json = nil,
   audio_json = nil,
   entities = {},
   entity_props = {},
@@ -26,6 +28,7 @@ local M = {
   on_invoke = nil,
   on_raycast = nil,
   on_capture_frame = nil,
+  on_send_input = nil,
 }
 
 local MAX_RX_BYTES = 1024 * 1024
@@ -248,6 +251,14 @@ function M.set_perf(fps, frame_time_ms)
   M.frame_time_ms = frame_time_ms or M.frame_time_ms
 end
 
+function M.set_camera(camera_json)
+  M.camera_json = (camera_json and camera_json ~= "") and camera_json or nil
+end
+
+function M.set_pid(pid)
+  M.pid = pid
+end
+
 function M.set_audio(audio_json)
   M.audio_json = (audio_json and audio_json ~= "") and audio_json or nil
 end
@@ -264,21 +275,38 @@ local function dispatch_line(line)
   local params = extract_top_field(line, "params") or "{}"
 
   if method == "handshake" then
+    local inp = M.on_send_input and "sdk" or "core_default"
     local ren = M.on_capture_frame and "sdk" or "core_default"
+    local pid_field = M.pid and string.format(',"pid":%s', fmt_id(M.pid)) or ""
     return string.format(
-      '{"id":%s,"result":{"title":%s,"capabilities":{"lifecycle":"sdk","scene":"sdk","ui":"sdk","input":"core_default","renderer":"%s","clock":"sdk","telemetry":"sdk","invoke":true,"single_step":true}}}\n',
-      req_id, json_str(M.title), ren
+      '{"id":%s,"result":{"title":%s%s,"capabilities":{"lifecycle":"sdk","scene":"sdk","ui":"sdk","input":"%s","renderer":"%s","clock":"sdk","telemetry":"sdk","invoke":true,"single_step":true}}}\n',
+      req_id, json_str(M.title), pid_field, inp, ren
     ), false
   elseif method == "snapshot" then
     local log_arr = table.concat(M.logs, ",")
+    local cam_field = M.camera_json and (',"camera":' .. M.camera_json) or ""
     local audio_field = M.audio_json and (',"audio":' .. M.audio_json) or ""
     return string.format(
-      '{"id":%s,"result":{"scene":%s,"clock":{"tick":%s,"sim_time_secs":%.3f,"paused":%s,"time_scale":%.3f},"perf":{"fps":%.2f,"frame_time_ms":%.2f},"entities":[%s],"ui":[%s],"logs":[%s]%s}}\n',
+      '{"id":%s,"result":{"scene":%s,"clock":{"tick":%s,"sim_time_secs":%.3f,"paused":%s,"time_scale":%.3f},"perf":{"fps":%.2f,"frame_time_ms":%.2f},"entities":[%s],"ui":[%s],"logs":[%s]%s%s}}\n',
       req_id, json_str(M.scene), fmt_id(M.tick), finite_or(M.sim_time_secs, 0),
       M.paused and "true" or "false", finite_or(M.time_scale, 1.0),
       finite_or(M.fps, 60.0), finite_or(M.frame_time_ms, 16.6),
-      table.concat(M.entities, ","), table.concat(M.ui, ","), log_arr, audio_field
+      table.concat(M.entities, ","), table.concat(M.ui, ","), log_arr, cam_field, audio_field
     ), true
+  elseif method == "audio_set_muted" then
+    local muted = extract_top_field(params, "muted") == "true"
+    M.audio_json = string.format(
+      '{"active_sources":[],"silent":%s,"clipping":false,"muted":%s,"source":"sdk"}',
+      muted and "true" or "false", muted and "true" or "false"
+    )
+    return string.format('{"id":%s,"result":{"muted":%s}}\n', req_id, muted and "true" or "false"), false
+  elseif method == "send_input" then
+    if not M.on_send_input then
+      return string.format('{"id":%s,"error":{"code":-32601,"message":"method not found"}}\n', req_id), false
+    end
+    local ev = extract_top_field(params, "event") or "{}"
+    M.on_send_input(ev)
+    return string.format('{"id":%s,"result":{"ok":true}}\n', req_id), false
   elseif method == "get_props" then
     local eid_str = fmt_id(extract_top_field(params, "id") or "0")
     return string.format('{"id":%s,"result":%s}\n', req_id, M.entity_props[eid_str] or "{}"), false

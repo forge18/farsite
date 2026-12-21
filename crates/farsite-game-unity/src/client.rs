@@ -43,6 +43,7 @@ pub const CMD_THREAD_GET_INFO: u8 = 4;
 pub const CMD_SET_ARRAY_REF: u8 = 13;
 pub const CMD_ARRAY_REF_GET_LENGTH: u8 = 1;
 pub const CMD_ARRAY_REF_GET_VALUES: u8 = 2;
+pub const CMD_ARRAY_REF_SET_VALUES: u8 = 3;
 
 pub const CMD_SET_EVENT_REQUEST: u8 = 15;
 pub const CMD_EVENT_REQUEST_SET: u8 = 1;
@@ -126,6 +127,8 @@ pub enum SdbWireValue {
     Void,
     Null,
     Bool(bool),
+    U8(u8),
+    U16(u16),
     I32(i32),
     U32(u32),
     I64(i64),
@@ -139,6 +142,16 @@ pub enum SdbWireValue {
         klass: u32,
         fields: Vec<SdbWireValue>,
     },
+}
+
+/// Decoded Mono SDB property metadata (`CMD_TYPE_GET_PROPERTIES`).
+#[derive(Debug, Clone)]
+pub struct SdbPropertyInfo {
+    pub id: u32,
+    pub name: String,
+    pub get_method: u32,
+    pub set_method: u32,
+    pub attrs: u32,
 }
 
 /// Decoded Mono SDB type metadata (`CMD_TYPE_GET_INFO`).
@@ -205,6 +218,14 @@ pub fn encode_sdb_value(out: &mut Vec<u8>, val: &SdbWireValue) {
         SdbWireValue::Bool(b) => {
             out.push(SDB_TYPE_BOOLEAN);
             out.extend_from_slice(&(i32::from(*b)).to_be_bytes());
+        }
+        SdbWireValue::U8(v) => {
+            out.push(SDB_TYPE_U1);
+            out.extend_from_slice(&i32::from(*v).to_be_bytes());
+        }
+        SdbWireValue::U16(v) => {
+            out.push(SDB_TYPE_U2);
+            out.extend_from_slice(&i32::from(*v).to_be_bytes());
         }
         SdbWireValue::I32(v) => {
             out.push(SDB_TYPE_I4);
@@ -288,7 +309,17 @@ fn decode_sdb_value_proto(
             *pos += 4;
             Some(SdbWireValue::Bool(v != 0))
         }
-        SDB_TYPE_I1 | SDB_TYPE_U1 | SDB_TYPE_I2 | SDB_TYPE_U2 | SDB_TYPE_CHAR | SDB_TYPE_I4 => {
+        SDB_TYPE_U1 => {
+            let v = i32::from_be_bytes(buf.get(*pos..*pos + 4)?.try_into().ok()?);
+            *pos += 4;
+            Some(SdbWireValue::U8(v as u8))
+        }
+        SDB_TYPE_U2 => {
+            let v = i32::from_be_bytes(buf.get(*pos..*pos + 4)?.try_into().ok()?);
+            *pos += 4;
+            Some(SdbWireValue::U16(v as u16))
+        }
+        SDB_TYPE_I1 | SDB_TYPE_I2 | SDB_TYPE_CHAR | SDB_TYPE_I4 => {
             let v = i32::from_be_bytes(buf.get(*pos..*pos + 4)?.try_into().ok()?);
             *pos += 4;
             Some(SdbWireValue::I32(v))
@@ -412,6 +443,8 @@ impl SdbWireValue {
         match *self {
             Self::F32(v) => Some(v),
             Self::F64(v) => Some(v as f32),
+            Self::U8(v) => Some(f32::from(v)),
+            Self::U16(v) => Some(f32::from(v)),
             Self::I32(v) => Some(v as f32),
             Self::U32(v) => Some(v as f32),
             Self::I64(v) => Some(v as f32),
@@ -422,6 +455,8 @@ impl SdbWireValue {
 
     pub fn as_i32(&self) -> Option<i32> {
         match *self {
+            Self::U8(v) => Some(i32::from(v)),
+            Self::U16(v) => Some(i32::from(v)),
             Self::I32(v) => Some(v),
             Self::U32(v) => i32::try_from(v).ok(),
             Self::I64(v) => i32::try_from(v).ok(),
@@ -432,6 +467,8 @@ impl SdbWireValue {
     pub fn as_bool(&self) -> Option<bool> {
         match *self {
             Self::Bool(b) => Some(b),
+            Self::U8(v) => Some(v != 0),
+            Self::U16(v) => Some(v != 0),
             Self::I32(v) => Some(v != 0),
             _ => None,
         }
@@ -448,6 +485,8 @@ impl SdbWireValue {
         match self {
             Self::Void | Self::Null => Value::Null,
             Self::Bool(b) => json!(b),
+            Self::U8(v) => json!(v),
+            Self::U16(v) => json!(v),
             Self::I32(v) => json!(v),
             Self::U32(v) => json!(v),
             Self::I64(v) => json!(v),
@@ -674,7 +713,11 @@ impl SdbClient {
         let host_port = addr
             .trim()
             .trim_start_matches("sdb://")
-            .trim_start_matches("unity://");
+            .trim_start_matches("unity://")
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .trim();
         let mut stream = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(host_port))
             .await
             .map_err(|_| format!("timeout connecting to Unity SDB at {host_port}"))?
@@ -1203,19 +1246,25 @@ impl SdbSession<'_> {
                 .and_then(|r| r.payload.first().copied())
                 .is_some_and(|b| b != 0);
             if !is_pool {
-                if fallback.is_none() {
-                    fallback = Some(tid);
-                }
-                if let Ok(nr) = self
+                let name = self
                     .send_raw(CMD_SET_THREAD, CMD_THREAD_GET_NAME, &tid.to_be_bytes())
                     .await
-                {
-                    let mut np = 0;
-                    let name = decode_sdb_string(&nr.payload, &mut np).unwrap_or_default();
-                    if name.to_ascii_lowercase().contains("main") {
-                        self.safepoint_thread_id = Some(tid);
-                        return Ok(tid);
-                    }
+                    .ok()
+                    .map(|nr| {
+                        let mut np = 0;
+                        decode_sdb_string(&nr.payload, &mut np).unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                let low = name.to_ascii_lowercase();
+                if low.contains("main") {
+                    self.safepoint_thread_id = Some(tid);
+                    return Ok(tid);
+                }
+                let is_runtime_helper = low.contains("finalizer")
+                    || low.contains("debugger")
+                    || low.contains("timer");
+                if fallback.is_none() && !is_runtime_helper {
+                    fallback = Some(tid);
                 }
             }
         }
@@ -1368,6 +1417,129 @@ impl SdbSession<'_> {
             });
         }
         Ok(out)
+    }
+
+    /// Walk `base_type` chain (up to 8 levels, stopping at Unity/System base object types)
+    /// to collect inherited + declared fields.
+    pub async fn type_get_all_fields(&mut self, type_id: u32) -> Result<Vec<SdbFieldInfo>, String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut cur = type_id;
+        for _ in 0..8 {
+            if cur == 0 {
+                break;
+            }
+            if let Ok(info) = self.type_get_info(cur).await {
+                if matches!(
+                    info.full_name.as_str(),
+                    "System.Object"
+                        | "UnityEngine.Object"
+                        | "UnityEngine.Component"
+                        | "UnityEngine.Behaviour"
+                        | "UnityEngine.MonoBehaviour"
+                ) {
+                    break;
+                }
+                if let Ok(fields) = self.type_get_fields(cur).await {
+                    for f in fields {
+                        if seen.insert(f.name.clone()) {
+                            out.push(f);
+                        }
+                    }
+                }
+                cur = info.base_type;
+            } else {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn type_get_properties(
+        &mut self,
+        type_id: u32,
+    ) -> Result<Vec<SdbPropertyInfo>, String> {
+        let reply = self
+            .send_raw(CMD_SET_TYPE, CMD_TYPE_GET_PROPERTIES, &type_id.to_be_bytes())
+            .await?;
+        let mut pos = 0;
+        let count = read_be_u32(&reply.payload, &mut pos).unwrap_or(0) as usize;
+        let mut out = Vec::with_capacity(count.min(4096));
+        for _ in 0..count.min(4096) {
+            let Some(id) = read_be_u32(&reply.payload, &mut pos) else {
+                break;
+            };
+            let Some(name) = decode_sdb_string(&reply.payload, &mut pos) else {
+                break;
+            };
+            let get_method = read_be_u32(&reply.payload, &mut pos).unwrap_or(0);
+            let set_method = read_be_u32(&reply.payload, &mut pos).unwrap_or(0);
+            let attrs = read_be_u32(&reply.payload, &mut pos).unwrap_or(0);
+            out.push(SdbPropertyInfo {
+                id,
+                name,
+                get_method,
+                set_method,
+                attrs,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn type_get_all_properties(
+        &mut self,
+        type_id: u32,
+    ) -> Result<Vec<SdbPropertyInfo>, String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut cur = type_id;
+        for _ in 0..6 {
+            if cur == 0 {
+                break;
+            }
+            if let Ok(info) = self.type_get_info(cur).await {
+                if matches!(
+                    info.full_name.as_str(),
+                    "System.Object"
+                        | "UnityEngine.Object"
+                        | "UnityEngine.Component"
+                        | "UnityEngine.Behaviour"
+                        | "UnityEngine.MonoBehaviour"
+                ) {
+                    break;
+                }
+                if let Ok(props) = self.type_get_properties(cur).await {
+                    for p in props {
+                        if seen.insert(p.name.clone()) {
+                            out.push(p);
+                        }
+                    }
+                }
+                cur = info.base_type;
+            } else {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn find_ctor(
+        &mut self,
+        type_id: u32,
+        expected_params: usize,
+    ) -> Result<Option<u32>, String> {
+        let methods = self.type_get_methods(type_id).await?;
+        for mid in methods {
+            if let Ok(mname) = self.method_get_name(mid).await
+                && mname == ".ctor"
+                && let Ok((pcount, gcount)) = self.method_get_param_count(mid).await
+                && pcount == expected_params
+                && gcount == 0
+            {
+                return Ok(Some(mid));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn method_get_name(&mut self, method_id: u32) -> Result<String, String> {
@@ -1610,6 +1782,28 @@ impl SdbSession<'_> {
         Ok(out)
     }
 
+    pub async fn array_set_values(
+        &mut self,
+        array_id: u32,
+        index: usize,
+        values: &[SdbWireValue],
+    ) -> Result<(), String> {
+        if array_id == 0 || values.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::with_capacity(12 + values.len() * 8);
+        payload.extend_from_slice(&array_id.to_be_bytes());
+        payload.extend_from_slice(&(index as u32).to_be_bytes());
+        payload.extend_from_slice(&(values.len() as u32).to_be_bytes());
+        for v in values {
+            encode_sdb_value(&mut payload, v);
+        }
+        let _ = self
+            .send_raw(CMD_SET_ARRAY_REF, CMD_ARRAY_REF_SET_VALUES, &payload)
+            .await?;
+        Ok(())
+    }
+
     /// Invoke a resolved Mono `MethodID` on Unity's main thread.
     ///
     /// Automatically acquires a managed `EVENT_KIND_METHOD_ENTRY` safepoint if async
@@ -1658,8 +1852,18 @@ impl SdbSession<'_> {
                     return Ok(val);
                 }
                 Err((SDB_ERR_NOT_SUSPENDED, _)) if attempt == 0 => {
-                    // Main thread was in native C++ code; pause on next managed frame entry.
-                    tid = self.pause_at_managed_safepoint(Some(tid)).await?;
+                    // Main thread was in native C++ code (or guessed fallback thread is idle,
+                    // e.g. Mono Finalizer). Pause on the next active managed frame entry without
+                    // locking to an unconfirmed thread ID, and cache the hitting thread.
+                    let filter_tid = self.inner.vm_start_thread_id;
+                    tid = match self.pause_at_managed_safepoint(filter_tid).await {
+                        Ok(hit) => hit,
+                        Err(_) if filter_tid.is_some() => {
+                            self.pause_at_managed_safepoint(None).await?
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    self.safepoint_thread_id = Some(tid);
                 }
                 Err((_, msg)) => return Err(msg),
             }
@@ -2073,5 +2277,18 @@ mod tests {
         let pc = encode_player_conn_packet(&PC_GUID_LOG, b"{}");
         assert_eq!(&pc[0..16], &PC_GUID_LOG);
         assert_eq!(u32::from_le_bytes(pc[16..20].try_into().unwrap()), 2);
+    }
+
+    #[test]
+    fn sdb_wire_value_u8_and_u16_roundtrip() {
+        let mut buf = Vec::new();
+        encode_sdb_value(&mut buf, &SdbWireValue::U8(200));
+        encode_sdb_value(&mut buf, &SdbWireValue::U16(0x0007));
+        let mut pos = 0;
+        let v1 = decode_sdb_value(&buf, &mut pos).unwrap();
+        let v2 = decode_sdb_value(&buf, &mut pos).unwrap();
+        assert!(matches!(v1, SdbWireValue::U8(200)));
+        assert!(matches!(v2, SdbWireValue::U16(7)));
+        assert_eq!(pos, buf.len());
     }
 }

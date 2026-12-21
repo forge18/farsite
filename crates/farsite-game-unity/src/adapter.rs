@@ -15,12 +15,13 @@ use farsite_game_adapter::{
 use farsite_game_proto::{
     AudioSnapshot, BufferKind, CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState,
     DebugDrawMode, DiagnosticCode, EntityRef, GameDiagnostic, GameEngineKind, InputEvent,
-    LaunchConfig, LogEntry, PerfMetrics, Rect, TargetInfo, Transform3D, UiActionOp, UiNode,
-    UiState, Vec3, WorldEntity,
+    LaunchConfig, LogEntry, LogLevel, PerfMetrics, Rect, TargetInfo, Transform3D, UiActionOp,
+    UiNode, UiState, Vec3, WorldEntity,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use tokio::process::{Child, Command};
 
 /// Engine adapter for Unity 2022.3 LTS through Unity 6.x+ dev / Play Mode builds.
@@ -40,6 +41,7 @@ pub struct UnityAdapter {
     ui_nodes: Vec<UiNode>,
     camera: Option<CameraState>,
     perf: PerfMetrics,
+    log_file_offset: u64,
 }
 
 impl Default for UnityAdapter {
@@ -69,6 +71,7 @@ impl UnityAdapter {
             ui_nodes: Vec::new(),
             camera: None,
             perf: PerfMetrics::default(),
+            log_file_offset: 0,
         }
     }
 
@@ -118,7 +121,10 @@ impl UnityAdapter {
             self.clock.paused = ts == 0.0;
         }
         if let Some(objs) = snap.get("gameObjects").and_then(Value::as_array) {
-            self.entities = objs.iter().filter_map(|o| self.parse_game_object(o)).collect();
+            self.entities = objs
+                .iter()
+                .filter_map(|o| self.parse_game_object(o))
+                .collect();
         }
         if let Some(ui) = snap.get("ui").and_then(Value::as_array) {
             self.ui_nodes = ui.iter().filter_map(|u| self.parse_ui_element(u)).collect();
@@ -148,7 +154,12 @@ impl UnityAdapter {
         let components = obj
             .get("components")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
             .unwrap_or_else(|| vec!["Transform".into()]);
         let kind = components
             .iter()
@@ -182,8 +193,14 @@ impl UnityAdapter {
                 ..Transform3D::default()
             },
             screen_rect: None,
-            in_frustum: obj.get("inFrustum").and_then(Value::as_bool).unwrap_or(true),
-            distance_to_camera: obj.get("distance").and_then(Value::as_f64).map(|d| d as f32),
+            in_frustum: obj
+                .get("inFrustum")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            distance_to_camera: obj
+                .get("distance")
+                .and_then(Value::as_f64)
+                .map(|d| d as f32),
             properties,
         })
     }
@@ -193,7 +210,11 @@ impl UnityAdapter {
             .get("id")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .or_else(|| item.get("instanceId").and_then(Value::as_i64).map(|i| format!("ui:{i}")))?;
+            .or_else(|| {
+                item.get("instanceId")
+                    .and_then(Value::as_i64)
+                    .map(|i| format!("ui:{i}"))
+            })?;
         let id = self.ids.intern(&key);
         let role = item
             .get("role")
@@ -201,7 +222,10 @@ impl UnityAdapter {
             .unwrap_or("button")
             .to_string();
         let name = item.get("name").and_then(Value::as_str).map(str::to_string);
-        let value = item.get("value").and_then(Value::as_str).map(str::to_string);
+        let value = item
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let rect = item.get("rect").and_then(|r| {
             Some(Rect {
                 x: r.get("x")?.as_f64()? as f32,
@@ -214,7 +238,11 @@ impl UnityAdapter {
         if item.get("visible").and_then(Value::as_bool).unwrap_or(true) {
             states.push(UiState::Visible);
         }
-        if item.get("interactable").and_then(Value::as_bool).unwrap_or(true) {
+        if item
+            .get("interactable")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        {
             states.push(UiState::Enabled);
         }
         let actions = match role.as_str() {
@@ -241,17 +269,29 @@ impl EngineAdapter for UnityAdapter {
     }
 
     fn capabilities(&self) -> CapabilitySet {
+        let is_native = self
+            .sdb
+            .as_ref()
+            .is_some_and(|s| matches!(s.wire_format(), SdbWireFormat::NativeBinary { .. }));
         CapabilitySet {
             lifecycle: CapabilitySource::EngineNative,
             scene: CapabilitySource::EngineNative,
             ui: CapabilitySource::EngineNative,
-            input: CapabilitySource::CoreDefault,
-            renderer: CapabilitySource::CoreDefault,
+            input: if is_native && self.native_refl.has_input_system() {
+                CapabilitySource::EngineNative
+            } else {
+                CapabilitySource::CoreDefault
+            },
+            renderer: if !is_native || self.native_refl.has_screen_capture() {
+                CapabilitySource::EngineNative
+            } else {
+                CapabilitySource::CoreDefault
+            },
             clock: CapabilitySource::EngineNative,
             telemetry: CapabilitySource::EngineNative,
             deep_buffers: self.dialect.supports_frame_debugger && self.player_conn.is_some(),
             invoke: true,
-            single_step: true,
+            single_step: !is_native || self.native_refl.has_editor_step(),
         }
     }
 
@@ -269,7 +309,9 @@ impl EngineAdapter for UnityAdapter {
                     endpoint: Some(sdb.endpoint().to_string()),
                 });
             }
-            for udp_player in discover_unity_players_udp(std::time::Duration::from_millis(1200)).await {
+            for udp_player in
+                discover_unity_players_udp(std::time::Duration::from_millis(1200)).await
+            {
                 if !out.iter().any(|t| t.id == udp_player.id) {
                     out.push(udp_player);
                 }
@@ -292,28 +334,156 @@ impl EngineAdapter for UnityAdapter {
         config: LaunchConfig,
     ) -> AdapterFuture<'_, Result<TargetInfo, GameDiagnostic>> {
         Box::pin(async move {
-            let bin = discover_unity_binary().ok_or_else(|| {
-                diag(
-                    DiagnosticCode::Detached,
-                    "Unity binary not found; set UNITY_BIN or attach to a running sdb://127.0.0.1:56000 player",
-                )
-            })?;
-            let mut cmd = Command::new(&bin);
-            if !config.target_path.is_empty() {
-                cmd.arg("-projectPath").arg(&config.target_path);
-            }
-            cmd.args(&config.args);
-            let child = cmd
+            let target_p = Path::new(&config.target_path);
+            let standalone_bin = resolve_unity_standalone_executable(target_p);
+            let mut cmd = if let Some(exe) = standalone_bin {
+                let mut c = Command::new(exe);
+                c.args(&config.args);
+                c
+            } else {
+                let bin = discover_unity_binary().ok_or_else(|| {
+                    diag(
+                        DiagnosticCode::Detached,
+                        "Unity binary not found; set UNITY_BIN, pass a standalone Unity player executable/.app, or attach to sdb://127.0.0.1:56000",
+                    )
+                })?;
+                let mut c = Command::new(&bin);
+                if !config.target_path.is_empty() {
+                    c.arg("-projectPath").arg(&config.target_path);
+                }
+                c.args(&config.args);
+                c
+            };
+
+            let mut child = cmd
                 .spawn()
                 .map_err(|e| diag(DiagnosticCode::EngineError, format!("spawn Unity: {e}")))?;
             let pid = child.id();
+
+            // Poll for the spawned Unity player/editor SDB TCP endpoint (up to 15s).
+            let mut candidate_ports = Vec::new();
+            if let Some(p) = pid {
+                candidate_ports.push(56000 + (p % 1000) as u16);
+            }
+            candidate_ports.push(self.dialect.default_sdb_port);
+            for offset in 1..=8u16 {
+                candidate_ports.push(56000 + offset);
+            }
+            candidate_ports.sort_unstable();
+            candidate_ports.dedup();
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            let mut connected_sdb: Option<SdbClient> = None;
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(diag(
+                        DiagnosticCode::EngineError,
+                        format!("Unity process exited before SDB connected (status={status})"),
+                    ));
+                }
+                // First inspect listening TCP ports directly owned by the spawned Unity child PID:
+                // Unity standalone players bind SDB to `56000 + (PlayerGuid % 1000)` and PlayerConnection
+                // to `55000..=55999`, which avoids macOS/Windows UDP multicast flakiness.
+                let mut ports_to_try = candidate_ports.clone();
+                let mut discovered_player_ep: Option<String> = None;
+                if let Some(p) = pid {
+                    for lp in resolve_pid_listening_ports(p) {
+                        if (56000..=56999).contains(&lp) && !ports_to_try.contains(&lp) {
+                            ports_to_try.insert(0, lp);
+                        } else if (55000..=55999).contains(&lp) && discovered_player_ep.is_none() {
+                            discovered_player_ep = Some(format!("127.0.0.1:{lp}"));
+                        }
+                    }
+                }
+                for &port in &ports_to_try {
+                    let addr = format!("127.0.0.1:{port}");
+                    if let Ok(sdb) = SdbClient::connect(&addr).await {
+                        connected_sdb = Some(sdb);
+                        break;
+                    }
+                }
+                if connected_sdb.is_some() {
+                    if let Some(player_ep) = discovered_player_ep
+                        && let Ok(pc) = PlayerConnectionClient::connect(&player_ep).await
+                    {
+                        self.player_conn = Some(pc);
+                    }
+                    break;
+                }
+                for udp_player in
+                    discover_unity_players_udp(std::time::Duration::from_millis(250)).await
+                {
+                    if let Some(ep) = udp_player.endpoint
+                        && let Ok(sdb) = SdbClient::connect(&ep).await
+                    {
+                        if let Some((_, query)) = ep.split_once('?') {
+                            for kv in query.split('&') {
+                                if let Some(val) = kv.strip_prefix("player=")
+                                    && !val.is_empty()
+                                {
+                                    discovered_player_ep = Some(val.to_string());
+                                }
+                            }
+                        }
+                        connected_sdb = Some(sdb);
+                        break;
+                    }
+                }
+                if let Some(player_ep) = discovered_player_ep
+                    && let Ok(pc) = PlayerConnectionClient::connect(&player_ep).await
+                {
+                    self.player_conn = Some(pc);
+                }
+                if connected_sdb.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+
+            let Some(sdb) = connected_sdb else {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(diag(
+                    DiagnosticCode::Timeout,
+                    "Unity did not expose an SDB debugger port within 15s (ensure Development Build + Script Debugging is enabled)",
+                ));
+            };
+
+            if let Some(ver) = UnityVersion::parse(sdb.vm_version()) {
+                self.dialect = UnityDialect::for_version(ver);
+            }
+            let endpoint = sdb.endpoint().to_string();
+            self.sdb = Some(sdb);
+            self.native_refl.clear();
+            self.log_file_offset = 0;
             self.child = Some(child);
-            let endpoint = format!("sdb://127.0.0.1:{}", self.dialect.default_sdb_port);
+
+            // Wait briefly for `MonoManager ReloadAssembly` to load `UnityEngine.CoreModule`
+            // on freshly spawned standalone builds before the daemon requests its first snapshot.
+            if let Some(ref sdb_ref) = self.sdb
+                && matches!(sdb_ref.wire_format(), SdbWireFormat::NativeBinary { .. })
+            {
+                let _ = self
+                    .native_refl
+                    .wait_until_scene_ready(sdb_ref, std::time::Duration::from_secs(10))
+                    .await;
+            }
+
+            let resolved_pid = if pid.is_some() {
+                pid
+            } else if let Some(ref sdb_ref) = self.sdb
+                && matches!(sdb_ref.wire_format(), SdbWireFormat::NativeBinary { .. })
+            {
+                self.native_refl.read_process_pid(sdb_ref).await
+            } else {
+                None
+            };
+
             let info = TargetInfo {
-                id: format!("unity-{}", pid.unwrap_or(0)),
+                id: format!("unity-{}", resolved_pid.unwrap_or(0)),
                 engine: GameEngineKind::Unity,
                 title: config.target_path,
-                pid,
+                pid: resolved_pid,
                 endpoint: Some(endpoint),
             };
             self.target = Some(info.clone());
@@ -337,8 +507,10 @@ impl EngineAdapter for UnityAdapter {
             } else {
                 format!("Unity {}", sdb.vm_version())
             };
+            let is_native = matches!(sdb.wire_format(), SdbWireFormat::NativeBinary { .. });
             self.sdb = Some(sdb);
             self.native_refl.clear();
+            self.log_file_offset = 0;
 
             if let Some(p_addr) = player_part {
                 let pc = PlayerConnectionClient::connect(p_addr)
@@ -347,11 +519,22 @@ impl EngineAdapter for UnityAdapter {
                 self.player_conn = Some(pc);
             }
 
+            let mut pid = if is_native && let Some(ref sdb_ref) = self.sdb {
+                self.native_refl.read_process_pid(sdb_ref).await
+            } else {
+                None
+            };
+            if pid.is_none()
+                && let Some(port) = extract_port_from_endpoint(sdb_part)
+            {
+                pid = farsite_game_platform::resolve_localhost_peer_pid(port);
+            }
+
             let info = TargetInfo {
                 id: endpoint.clone(),
                 engine: GameEngineKind::Unity,
                 title,
-                pid: None,
+                pid,
                 endpoint: Some(endpoint),
             };
             self.target = Some(info.clone());
@@ -366,8 +549,18 @@ impl EngineAdapter for UnityAdapter {
             self.player_conn = None;
             if let Some(mut child) = self.child.take() {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
             }
             self.target = None;
+            self.entities.clear();
+            self.ui_nodes.clear();
+            self.camera = None;
+            self.perf = PerfMetrics::default();
+            self.log_file_offset = 0;
+            self.clock = ClockState {
+                tick: 1,
+                ..ClockState::default()
+            };
             Ok(())
         })
     }
@@ -394,6 +587,21 @@ impl EngineAdapter for UnityAdapter {
                     self.scene_name = snap.scene_name;
                     self.clock.time_scale = snap.time_scale;
                     self.clock.paused = snap.time_scale == 0.0;
+                    if let Some(fc) = snap.frame_count {
+                        self.clock.tick = fc.max(1);
+                    }
+                    if let Some(t) = snap.sim_time_secs {
+                        self.clock.sim_time_secs = t;
+                    }
+                    if let Some(ft) = snap.frame_time_ms {
+                        self.perf.frame_time_ms = Some(ft);
+                        if ft > 0.0 {
+                            self.perf.fps = Some(1000.0 / ft);
+                        }
+                    }
+                    if let Some(mem) = snap.memory_mb {
+                        self.perf.memory_mb = Some(mem);
+                    }
                     // Preserve hydrated properties for entities still present in the live snapshot.
                     let prev_props: std::collections::HashMap<u64, BTreeMap<String, Value>> = self
                         .entities
@@ -446,12 +654,20 @@ impl EngineAdapter for UnityAdapter {
 
     fn raycast(&mut self, x: f32, y: f32) -> AdapterFuture<'_, AdapterResult<Vec<RaycastHit>>> {
         Box::pin(async move {
-            let sdb = self.require_sdb()?;
-            if matches!(sdb.wire_format(), SdbWireFormat::NativeBinary { .. }) {
-                return Ok(AdapterDispatch::Unsupported(
-                    "screen-point raycast over stock Mono SDB requires Physics.Raycast out-param marshaling; use JsonBridge or OS probe".into(),
-                ));
+            let is_native = matches!(
+                self.require_sdb()?.wire_format(),
+                SdbWireFormat::NativeBinary { .. }
+            );
+            if is_native {
+                let sdb = self.sdb.as_ref().unwrap();
+                let hits = self
+                    .native_refl
+                    .raycast_screen_point(sdb, &mut self.ids, x, y)
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                return Ok(AdapterDispatch::Handled(hits));
             }
+            let sdb = self.require_sdb()?;
             let res = sdb
                 .invoke_suspended(
                     "UnityEngine.Physics",
@@ -470,14 +686,17 @@ impl EngineAdapter for UnityAdapter {
                                 .get("instanceId")
                                 .and_then(Value::as_i64)
                                 .map(|i| format!("go:{i}"))
-                                .or_else(|| h.get("path").and_then(Value::as_str).map(str::to_string))?;
+                                .or_else(|| {
+                                    h.get("path").and_then(Value::as_str).map(str::to_string)
+                                })?;
                             let entity_id = self.ids.intern(&key);
                             let name = h
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .unwrap_or("GameObject")
                                 .to_string();
-                            let distance = h.get("distance").and_then(Value::as_f64).map(|d| d as f32);
+                            let distance =
+                                h.get("distance").and_then(Value::as_f64).map(|d| d as f32);
                             Some(RaycastHit {
                                 entity_id,
                                 name,
@@ -500,8 +719,16 @@ impl EngineAdapter for UnityAdapter {
                 .ids
                 .resolve(entity_id)
                 .map(str::to_string)
-                .ok_or_else(|| diag(DiagnosticCode::Detached, format!("Unity entity {entity_id} not found")))?;
-            let is_native = matches!(self.require_sdb()?.wire_format(), SdbWireFormat::NativeBinary { .. });
+                .ok_or_else(|| {
+                    diag(
+                        DiagnosticCode::Detached,
+                        format!("Unity entity {entity_id} not found"),
+                    )
+                })?;
+            let is_native = matches!(
+                self.require_sdb()?.wire_format(),
+                SdbWireFormat::NativeBinary { .. }
+            );
             let props = if is_native {
                 let sdb = self.sdb.as_ref().unwrap();
                 self.native_refl
@@ -543,8 +770,16 @@ impl EngineAdapter for UnityAdapter {
                 .ids
                 .resolve(entity_id)
                 .map(str::to_string)
-                .ok_or_else(|| diag(DiagnosticCode::Detached, format!("Unity entity {entity_id} not found")))?;
-            let is_native = matches!(self.require_sdb()?.wire_format(), SdbWireFormat::NativeBinary { .. });
+                .ok_or_else(|| {
+                    diag(
+                        DiagnosticCode::Detached,
+                        format!("Unity entity {entity_id} not found"),
+                    )
+                })?;
+            let is_native = matches!(
+                self.require_sdb()?.wire_format(),
+                SdbWireFormat::NativeBinary { .. }
+            );
             if is_native {
                 let sdb = self.sdb.as_ref().unwrap();
                 self.native_refl
@@ -570,7 +805,10 @@ impl EngineAdapter for UnityAdapter {
     ) -> AdapterFuture<'_, AdapterResult<BTreeMap<u64, BTreeMap<String, Value>>>> {
         let ids = entity_ids.to_vec();
         Box::pin(async move {
-            let is_native = matches!(self.require_sdb()?.wire_format(), SdbWireFormat::NativeBinary { .. });
+            let is_native = matches!(
+                self.require_sdb()?.wire_format(),
+                SdbWireFormat::NativeBinary { .. }
+            );
             let mut out = BTreeMap::new();
             let mut seen = std::collections::HashSet::new();
             for entity_id in ids {
@@ -618,7 +856,10 @@ impl EngineAdapter for UnityAdapter {
         let args = args.to_vec();
         Box::pin(async move {
             let key = self.resolve_target_key(&target)?;
-            let is_native = matches!(self.require_sdb()?.wire_format(), SdbWireFormat::NativeBinary { .. });
+            let is_native = matches!(
+                self.require_sdb()?.wire_format(),
+                SdbWireFormat::NativeBinary { .. }
+            );
             let res = if is_native {
                 let sdb = self.sdb.as_ref().unwrap();
                 self.native_refl
@@ -662,11 +903,7 @@ impl EngineAdapter for UnityAdapter {
         })
     }
 
-    fn ui_action(
-        &mut self,
-        ui_id: u64,
-        op: &UiActionOp,
-    ) -> AdapterFuture<'_, AdapterResult<()>> {
+    fn ui_action(&mut self, ui_id: u64, op: &UiActionOp) -> AdapterFuture<'_, AdapterResult<()>> {
         let op = op.clone();
         Box::pin(async move {
             let Some(key) = self.ids.resolve(ui_id).map(str::to_string) else {
@@ -708,9 +945,15 @@ impl EngineAdapter for UnityAdapter {
                         }));
                     }
                 } else if let Ok(val) = sdb
-                    .invoke_suspended("UnityEngine.ScreenCapture", "CaptureScreenshotAsPngPath", &json!([]))
+                    .invoke_suspended(
+                        "UnityEngine.ScreenCapture",
+                        "CaptureScreenshotAsPngPath",
+                        &json!([]),
+                    )
                     .await
-                    && let Some(path) = val.as_str().or_else(|| val.get("path").and_then(Value::as_str))
+                    && let Some(path) = val
+                        .as_str()
+                        .or_else(|| val.get("path").and_then(Value::as_str))
                     && let Ok(raw) = std::fs::read(path)
                     && let Ok(frame) = decode_image_to_frame(&raw)
                 {
@@ -725,12 +968,12 @@ impl EngineAdapter for UnityAdapter {
         })
     }
 
-    fn set_debug_draw(
-        &mut self,
-        mode: DebugDrawMode,
-    ) -> AdapterFuture<'_, AdapterResult<()>> {
+    fn set_debug_draw(&mut self, mode: DebugDrawMode) -> AdapterFuture<'_, AdapterResult<()>> {
         Box::pin(async move {
-            let is_native = matches!(self.require_sdb()?.wire_format(), SdbWireFormat::NativeBinary { .. });
+            let is_native = matches!(
+                self.require_sdb()?.wire_format(),
+                SdbWireFormat::NativeBinary { .. }
+            );
             if is_native {
                 let sdb = self.sdb.as_ref().unwrap();
                 self.native_refl
@@ -780,7 +1023,10 @@ impl EngineAdapter for UnityAdapter {
     fn clock_op(&mut self, op: &ClockOp) -> AdapterFuture<'_, AdapterResult<ClockState>> {
         let op = op.clone();
         Box::pin(async move {
-            let is_native = matches!(self.require_sdb()?.wire_format(), SdbWireFormat::NativeBinary { .. });
+            let is_native = matches!(
+                self.require_sdb()?.wire_format(),
+                SdbWireFormat::NativeBinary { .. }
+            );
             if is_native {
                 let sdb = self.sdb.as_ref().unwrap();
                 self.native_refl
@@ -851,13 +1097,48 @@ impl EngineAdapter for UnityAdapter {
     }
 
     fn drain_logs(&mut self, since_seq: u64) -> AdapterFuture<'_, AdapterResult<Vec<LogEntry>>> {
-        let logs = self.logs.drain_since(since_seq);
-        Box::pin(async move { Ok(AdapterDispatch::Handled(logs)) })
+        Box::pin(async move {
+            if let Some(log_path) = self.native_refl.console_log_path().map(str::to_string) {
+                tail_unity_log_file(&log_path, &mut self.log_file_offset, &mut self.logs);
+            }
+            if self.player_conn.is_none() && self.native_refl.console_log_path().is_none() {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            }
+            Ok(AdapterDispatch::Handled(self.logs.drain_since(since_seq)))
+        })
     }
 
     fn perf_metrics(&mut self) -> AdapterFuture<'_, AdapterResult<PerfMetrics>> {
         let p = self.perf.clone();
         Box::pin(async move { Ok(AdapterDispatch::Handled(p)) })
+    }
+
+    fn scene_load(&mut self, path: &str) -> AdapterFuture<'_, AdapterResult<()>> {
+        let scene = path.to_string();
+        Box::pin(async move {
+            let is_native = matches!(
+                self.require_sdb()?.wire_format(),
+                SdbWireFormat::NativeBinary { .. }
+            );
+            if is_native {
+                let sdb = self.sdb.as_ref().unwrap();
+                self.native_refl
+                    .load_scene(sdb, &scene)
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            } else {
+                let sdb = self.require_sdb()?;
+                let _ = sdb
+                    .invoke_suspended(
+                        "UnityEngine.SceneManagement.SceneManager",
+                        "LoadScene",
+                        &json!([scene]),
+                    )
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            }
+            Ok(AdapterDispatch::Handled(()))
+        })
     }
 
     fn audio_snapshot(&mut self) -> AdapterFuture<'_, AdapterResult<AudioSnapshot>> {
@@ -897,11 +1178,7 @@ impl EngineAdapter for UnityAdapter {
             if !matches!(sdb.wire_format(), SdbWireFormat::NativeBinary { .. }) {
                 return Ok(AdapterDispatch::UseCoreDefault);
             }
-            match self
-                .native_refl
-                .capture_audio_clip(sdb, duration_ms)
-                .await
-            {
+            match self.native_refl.capture_audio_clip(sdb, duration_ms).await {
                 Ok(Some(cap)) => Ok(AdapterDispatch::Handled(cap)),
                 Ok(None) => Ok(AdapterDispatch::UseCoreDefault),
                 Err(e) => Err(diag(DiagnosticCode::EngineError, e)),
@@ -944,12 +1221,158 @@ fn diag(code: DiagnosticCode, message: impl Into<String>) -> GameDiagnostic {
 
 fn split_player_query(raw: &str) -> (&str, Option<&str>) {
     if let Some((base, query)) = raw.split_once('?') {
-        let player = query
-            .split('&')
-            .find_map(|kv| kv.strip_prefix("player="));
+        let player = query.split('&').find_map(|kv| kv.strip_prefix("player="));
         (base, player)
     } else {
         (raw, None)
+    }
+}
+
+fn extract_port_from_endpoint(raw: &str) -> Option<u16> {
+    let stripped = raw
+        .trim()
+        .trim_start_matches("sdb://")
+        .trim_start_matches("unity://");
+    stripped.rsplit_once(':')?.1.parse::<u16>().ok()
+}
+
+fn resolve_pid_listening_ports(pid: u32) -> Vec<u16> {
+    let mut ports = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("lsof")
+            .args(["-nP", "-a", "-p", &pid.to_string(), "-iTCP", "-sTCP:LISTEN"])
+            .output()
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
+                if let Some(port) = line
+                    .split_whitespace()
+                    .find(|tok| tok.contains(':'))
+                    .and_then(|tok| tok.rsplit(':').next())
+                    .and_then(|p| p.parse::<u16>().ok())
+                    && !ports.contains(&port)
+                {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("ss").args(["-tlnp"]).output()
+            && out.status.success()
+        {
+            let needle = format!("pid={pid},");
+            let needle_end = format!("pid={pid})");
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if !line.contains(&needle) && !line.contains(&needle_end) {
+                    continue;
+                }
+                if let Some(port) = line
+                    .split_whitespace()
+                    .nth(3)
+                    .and_then(|tok| tok.rsplit(':').next())
+                    .and_then(|p| p.parse::<u16>().ok())
+                    && !ports.contains(&port)
+                {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = std::process::Command::new("netstat")
+            .args(["-ano", "-p", "tcp"])
+            .output()
+            && out.status.success()
+        {
+            let pid_s = pid.to_string();
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 5
+                    && cols[3].eq_ignore_ascii_case("LISTENING")
+                    && cols[4] == pid_s
+                    && let Some(port) = cols[1]
+                        .rsplit(':')
+                        .next()
+                        .and_then(|p| p.parse::<u16>().ok())
+                    && !ports.contains(&port)
+                {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = pid;
+    }
+    ports
+}
+
+fn resolve_unity_standalone_executable(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    #[cfg(target_os = "macos")]
+    if path.extension().and_then(|e| e.to_str()) == Some("app") && path.is_dir() {
+        let macos_dir = path.join("Contents/MacOS");
+        if let Ok(entries) = std::fs::read_dir(&macos_dir) {
+            for e in entries.flatten() {
+                if e.path().is_file() {
+                    return Some(e.path());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn tail_unity_log_file(path: &str, offset: &mut u64, logs: &mut LogRingBuffer) {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    let len = meta.len();
+    if len < *offset {
+        *offset = 0;
+    }
+    if len == *offset {
+        return;
+    }
+    // Cap initial read on huge pre-existing logs to the last 32 KiB.
+    if *offset == 0 && len > 32 * 1024 {
+        *offset = len - 32 * 1024;
+    }
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return;
+    }
+    let mut chunk = String::new();
+    if file.read_to_string(&mut chunk).is_ok() {
+        *offset = len;
+        for line in chunk.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let lower = t.to_ascii_lowercase();
+            let level = if lower.contains("exception")
+                || lower.contains("error:")
+                || lower.starts_with("error ")
+                || lower.contains("assert")
+            {
+                LogLevel::Error
+            } else if lower.contains("warning:") || lower.starts_with("warning ") {
+                LogLevel::Warn
+            } else {
+                LogLevel::Info
+            };
+            logs.push(level, "unity", t, None);
+        }
     }
 }
 
@@ -989,7 +1412,10 @@ fn parse_camera(v: &Value) -> Option<CameraState> {
             ..Transform3D::default()
         },
         fov_deg: obj.get("fov").and_then(Value::as_f64).unwrap_or(60.0) as f32,
-        orthographic: obj.get("orthographic").and_then(Value::as_bool).unwrap_or(false),
+        orthographic: obj
+            .get("orthographic")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         viewport: (
             obj.get("width").and_then(Value::as_u64).unwrap_or(1280) as u32,
             obj.get("height").and_then(Value::as_u64).unwrap_or(720) as u32,

@@ -8,13 +8,13 @@
 //! inside a single managed safepoint window with zero helper scripts or injection.
 
 use crate::client::{SdbClient, SdbSession, SdbWireValue};
-use farsite_game_adapter::{AudioCapture, EntityIdTable};
+use farsite_game_adapter::{AudioCapture, EntityIdTable, RaycastHit};
 use farsite_game_proto::{
-    AudioSnapshot, AudioSourceState, CameraState, ClockOp, DebugDrawMode, InputEvent, Quat,
+    AudioSnapshot, AudioSourceState, CameraState, ClockOp, DebugDrawMode, InputEvent, Quat, Rect,
     Transform3D, UiActionOp, UiNode, UiState, Vec3, WorldEntity, encode_wav_pcm16,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_WALK_ENTITIES: usize = 512;
 const MAX_WALK_DEPTH: usize = 16;
@@ -23,6 +23,11 @@ const MAX_WALK_DEPTH: usize = 16;
 pub struct NativeUnitySnapshot {
     pub scene_name: String,
     pub time_scale: f32,
+    pub frame_count: Option<u64>,
+    pub sim_time_secs: Option<f64>,
+    pub frame_time_ms: Option<f32>,
+    pub memory_mb: Option<f32>,
+    pub console_log_path: Option<String>,
     pub entities: Vec<WorldEntity>,
     pub ui_nodes: Vec<UiNode>,
     pub camera: Option<CameraState>,
@@ -35,17 +40,27 @@ pub struct NativeUnitySnapshot {
 #[derive(Default)]
 struct ResolvedUnityApi {
     root_domain: u32,
+    // Process / Application / Profiler
+    proc_get_current: Option<u32>,
+    proc_get_id: Option<u32>,
+    app_get_console_log_path: Option<u32>,
+    cached_console_log_path: Option<String>,
+    profiler_get_total_alloc: Option<u32>,
     // SceneManager / Scene
     scene_mgr_get_active: Option<u32>,
+    scene_mgr_get_count: Option<u32>,
+    scene_mgr_get_at: Option<u32>,
+    scene_mgr_load_scene: Option<u32>,
     scene_get_name: Option<u32>,
     scene_get_roots: Option<u32>,
-    // UnityEngine.Object / GameObject / Transform
+    // UnityEngine.Object / GameObject / Transform / Component
     obj_get_instance_id: Option<u32>,
     go_get_name: Option<u32>,
     go_get_tag: Option<u32>,
     go_get_active: Option<u32>,
     go_get_transform: Option<u32>,
     go_get_components: Option<u32>,
+    comp_get_game_object: Option<u32>,
     component_system_type_obj: Option<u32>,
     tf_get_position: Option<u32>,
     tf_get_rotation: Option<u32>,
@@ -53,21 +68,46 @@ struct ResolvedUnityApi {
     tf_get_child_count: Option<u32>,
     tf_get_child: Option<u32>,
     tf_get_game_object: Option<u32>,
-    // Camera
+    // Camera / Physics / Math structs
     cam_get_main: Option<u32>,
     cam_get_fov: Option<u32>,
     cam_get_ortho: Option<u32>,
     cam_get_pixel_w: Option<u32>,
     cam_get_pixel_h: Option<u32>,
     cam_get_transform: Option<u32>,
+    cam_world_to_screen: Option<u32>,
+    cam_screen_to_ray: Option<u32>,
+    vector3_type_id: Option<u32>,
+    vector3_system_type_obj: Option<u32>,
+    quat_type_id: Option<u32>,
+    color_type_id: Option<u32>,
+    physics_raycast_all: Option<u32>,
+    raycast_hit_get_collider: Option<u32>,
+    raycast_hit_get_distance: Option<u32>,
+    physics2d_ray_all: Option<u32>,
+    raycast_hit2d_get_collider: Option<u32>,
+    raycast_hit2d_get_distance: Option<u32>,
+    // UI (UGUI + UI Toolkit)
+    rect_tf_get_world_corners: Option<u32>,
+    ui_doc_get_root: Option<u32>,
+    ve_get_name: Option<u32>,
+    ve_get_world_bound: Option<u32>,
+    ve_get_child_count: Option<u32>,
+    ve_element_at: Option<u32>,
+    ve_get_visible: Option<u32>,
     // Time / GL / EditorApplication / ScreenCapture
     time_get_scale: Option<u32>,
     time_set_scale: Option<u32>,
+    time_get_frame_count: Option<u32>,
+    time_get_time: Option<u32>,
+    time_get_unscaled_dt: Option<u32>,
     gl_set_wireframe: Option<u32>,
     editor_step: Option<u32>,
     screen_capture_shot: Option<u32>,
     shot_seq: u64,
-    // UnityEngine.AudioListener / AudioSource / AudioSettings / System.Array
+    // UnityEngine.AudioListener / AudioSource / AudioSettings / Resources / System.Array
+    resources_find_all: Option<u32>,
+    audio_source_system_type_obj: Option<u32>,
     audio_listener_get_pause: Option<u32>,
     audio_listener_set_pause: Option<u32>,
     audio_listener_get_output_array: Option<u32>,
@@ -84,13 +124,17 @@ struct ResolvedUnityApi {
     input_add_device: Option<u32>,
     input_queue_gamepad_state: Option<u32>,
     input_queue_mouse_state: Option<u32>,
+    input_queue_keyboard_state: Option<u32>,
     input_queue_text_event: Option<u32>,
     gamepad_state_type_id: Option<u32>,
     mouse_state_type_id: Option<u32>,
+    keyboard_state_ctor_keys: Option<u32>,
+    key_system_type_obj: Option<u32>,
     vector2_type_id: Option<u32>,
     virtual_gamepad_obj_id: Option<u32>,
     virtual_mouse_obj_id: Option<u32>,
     virtual_keyboard_obj_id: Option<u32>,
+    held_keys: Vec<i32>,
     mouse_pos: (f32, f32),
     mouse_buttons: u16,
     pad_buttons: u32,
@@ -123,61 +167,499 @@ impl UnityNativeReflection {
         self.type_names.clear();
     }
 
+    pub fn has_input_system(&self) -> bool {
+        self.api.input_add_device.is_some()
+            && (self.api.input_queue_keyboard_state.is_some()
+                || self.api.input_queue_mouse_state.is_some()
+                || self.api.input_queue_gamepad_state.is_some()
+                || self.api.input_queue_text_event.is_some())
+    }
+
+    pub fn has_screen_capture(&self) -> bool {
+        self.api.screen_capture_shot.is_some()
+    }
+
+    pub fn has_editor_step(&self) -> bool {
+        self.api.editor_step.is_some()
+    }
+
+    pub fn console_log_path(&self) -> Option<&str> {
+        self.api.cached_console_log_path.as_deref()
+    }
+
+    /// Resolve the live OS process ID of the attached Unity player via `Process.GetCurrentProcess().Id`.
+    pub async fn read_process_pid(&mut self, sdb: &SdbClient) -> Option<u32> {
+        let mut sess = sdb.lock_session().await;
+        let res = async {
+            self.ensure_api(&mut sess).await.ok()?;
+            let m_cur = self.api.proc_get_current?;
+            let m_id = self.api.proc_get_id?;
+            let proc_val = sess
+                .invoke_method(m_cur, &SdbWireValue::Null, &[])
+                .await
+                .ok()?;
+            proc_val.as_object_id()?;
+            let id_val = sess.invoke_method(m_id, &proc_val, &[]).await.ok()?;
+            id_val.as_i32().filter(|&p| p > 0).map(|p| p as u32)
+        }
+        .await;
+        sess.resume().await;
+        res
+    }
+
+    /// Load a scene by name or build path via `UnityEngine.SceneManagement.SceneManager.LoadScene(string)`.
+    pub async fn load_scene(&mut self, sdb: &SdbClient, scene_name: &str) -> Result<(), String> {
+        let mut sess = sdb.lock_session().await;
+        let res = async {
+            self.ensure_api(&mut sess).await?;
+            let mid = self
+                .api
+                .scene_mgr_load_scene
+                .ok_or_else(|| "SceneManager.LoadScene(string) not found in VM".to_string())?;
+            let sid = sess
+                .domain_create_string(self.api.root_domain, scene_name)
+                .await?;
+            let _ = sess
+                .invoke_method(mid, &SdbWireValue::Null, &[SdbWireValue::StringId(sid)])
+                .await?;
+            Ok(())
+        }
+        .await;
+        sess.resume().await;
+        res
+    }
+
+    /// Native 3D + 2D screen-point raycast via `Camera.main.ScreenPointToRay` + `Physics.RaycastAll`
+    /// and `Physics2D.GetRayIntersectionAll` (zero `out` parameters).
+    pub async fn raycast_screen_point(
+        &mut self,
+        sdb: &SdbClient,
+        ids: &mut EntityIdTable,
+        x: f32,
+        y: f32,
+    ) -> Result<Vec<RaycastHit>, String> {
+        let mut sess = sdb.lock_session().await;
+        let res = async {
+            self.ensure_api(&mut sess).await?;
+            let (Some(m_main), Some(m_ray), Some(v3_ty)) = (
+                self.api.cam_get_main,
+                self.api.cam_screen_to_ray,
+                self.api.vector3_type_id,
+            ) else {
+                return Err("Camera.main.ScreenPointToRay not found in VM".into());
+            };
+            let cam_val = sess.invoke_method(m_main, &SdbWireValue::Null, &[]).await?;
+            if cam_val.as_object_id().is_none() {
+                return Ok(Vec::new());
+            }
+            let pixel_h = match self.api.cam_get_pixel_h {
+                Some(m) => sess
+                    .invoke_method(m, &cam_val, &[])
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_i32())
+                    .unwrap_or(720) as f32,
+                None => 720.0,
+            };
+            // Unity screen coordinates have origin at bottom-left; farsite uses top-left.
+            let unity_y = (pixel_h - y).max(0.0);
+            let screen_pt = SdbWireValue::ValueType {
+                is_enum: false,
+                klass: v3_ty,
+                fields: vec![
+                    SdbWireValue::F32(x),
+                    SdbWireValue::F32(unity_y),
+                    SdbWireValue::F32(0.0),
+                ],
+            };
+            let ray_val = sess.invoke_method(m_ray, &cam_val, &[screen_pt]).await?;
+            let mut hits = Vec::new();
+            let mut seen = HashSet::new();
+
+            if let (Some(m_rc3), Some(m_col), Some(m_dist)) = (
+                self.api.physics_raycast_all,
+                self.api.raycast_hit_get_collider,
+                self.api.raycast_hit_get_distance,
+            ) && let Ok(arr_val) = sess
+                .invoke_method(m_rc3, &SdbWireValue::Null, std::slice::from_ref(&ray_val))
+                .await
+                && let Some(arr_id) = arr_val.as_object_id()
+            {
+                let len = sess.array_get_length(arr_id).await.unwrap_or(0).min(32);
+                let items = sess
+                    .array_get_values(arr_id, 0, len)
+                    .await
+                    .unwrap_or_default();
+                for hit_v in items {
+                    if let Some(hit) = self
+                        .decode_raycast_hit(&mut sess, ids, &hit_v, m_col, m_dist)
+                        .await
+                        && seen.insert(hit.entity_id)
+                    {
+                        hits.push(hit);
+                    }
+                }
+            }
+
+            if let (Some(m_rc2), Some(m_col2), Some(m_dist2)) = (
+                self.api.physics2d_ray_all,
+                self.api.raycast_hit2d_get_collider,
+                self.api.raycast_hit2d_get_distance,
+            ) && let Ok(arr_val) = sess
+                .invoke_method(m_rc2, &SdbWireValue::Null, std::slice::from_ref(&ray_val))
+                .await
+                && let Some(arr_id) = arr_val.as_object_id()
+            {
+                let len = sess.array_get_length(arr_id).await.unwrap_or(0).min(32);
+                let items = sess
+                    .array_get_values(arr_id, 0, len)
+                    .await
+                    .unwrap_or_default();
+                for hit_v in items {
+                    if let Some(hit) = self
+                        .decode_raycast_hit(&mut sess, ids, &hit_v, m_col2, m_dist2)
+                        .await
+                        && seen.insert(hit.entity_id)
+                    {
+                        hits.push(hit);
+                    }
+                }
+            }
+
+            hits.sort_by(|a, b| {
+                a.distance
+                    .unwrap_or(f32::MAX)
+                    .total_cmp(&b.distance.unwrap_or(f32::MAX))
+            });
+            Ok(hits)
+        }
+        .await;
+        sess.resume().await;
+        res
+    }
+
+    async fn decode_raycast_hit(
+        &self,
+        sess: &mut SdbSession<'_>,
+        ids: &mut EntityIdTable,
+        hit_val: &SdbWireValue,
+        m_get_collider: u32,
+        m_get_distance: u32,
+    ) -> Option<RaycastHit> {
+        let col_val = sess
+            .invoke_method(m_get_collider, hit_val, &[])
+            .await
+            .ok()?;
+        col_val.as_object_id()?;
+        let m_go = self.api.comp_get_game_object?;
+        let go_val = sess.invoke_method(m_go, &col_val, &[]).await.ok()?;
+        let go_oid = go_val.as_object_id()?;
+        let instance_id = match self.api.obj_get_instance_id {
+            Some(m) => sess
+                .invoke_method(m, &go_val, &[])
+                .await
+                .ok()
+                .and_then(|v| v.as_i32())
+                .unwrap_or(go_oid as i32),
+            None => go_oid as i32,
+        };
+        let name = match self.api.go_get_name {
+            Some(m) => match sess.invoke_method(m, &go_val, &[]).await {
+                Ok(SdbWireValue::StringId(sid)) => sess
+                    .string_get_value(sid)
+                    .await
+                    .unwrap_or_else(|_| format!("GameObject#{instance_id}")),
+                _ => format!("GameObject#{instance_id}"),
+            },
+            None => format!("GameObject#{instance_id}"),
+        };
+        let distance = sess
+            .invoke_method(m_get_distance, hit_val, &[])
+            .await
+            .ok()
+            .and_then(|v| v.as_f32());
+        let entity_id = ids.intern(&format!("go:{instance_id}"));
+        Some(RaycastHit {
+            entity_id,
+            name,
+            distance,
+        })
+    }
+
     async fn ensure_api(&mut self, sess: &mut SdbSession<'_>) -> Result<(), String> {
         if self.api.initialized {
             return Ok(());
         }
         self.api.root_domain = sess.domain_get_root().await.unwrap_or(0);
 
-        if let Ok(Some(t)) = sess.find_type("UnityEngine.SceneManagement.SceneManager").await {
-            self.api.scene_mgr_get_active = sess.find_method(t, "GetActiveScene", 0).await.ok().flatten();
+        if let Ok(Some(t)) = sess.find_type("System.Diagnostics.Process").await {
+            self.api.proc_get_current = sess
+                .find_method(t, "GetCurrentProcess", 0)
+                .await
+                .ok()
+                .flatten();
+            self.api.proc_get_id = sess.find_method(t, "get_Id", 0).await.ok().flatten();
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.Application").await {
+            self.api.app_get_console_log_path = sess
+                .find_method(t, "get_consoleLogPath", 0)
+                .await
+                .ok()
+                .flatten();
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.Profiling.Profiler").await {
+            self.api.profiler_get_total_alloc = sess
+                .find_method(t, "GetTotalAllocatedMemoryLong", 0)
+                .await
+                .ok()
+                .flatten();
+        }
+        if let Ok(Some(t)) = sess
+            .find_type("UnityEngine.SceneManagement.SceneManager")
+            .await
+        {
+            self.api.scene_mgr_get_active = sess
+                .find_method(t, "GetActiveScene", 0)
+                .await
+                .ok()
+                .flatten();
+            self.api.scene_mgr_get_count = sess
+                .find_method(t, "get_sceneCount", 0)
+                .await
+                .ok()
+                .flatten();
+            self.api.scene_mgr_get_at = sess.find_method(t, "GetSceneAt", 1).await.ok().flatten();
+            if let Ok(methods) = sess.type_get_methods(t).await {
+                for mid in methods {
+                    if sess.method_get_name(mid).await.ok().as_deref() == Some("LoadScene")
+                        && let Ok((pt, 0)) = sess.method_get_param_types(mid).await
+                        && pt.len() == 1
+                        && sess
+                            .type_get_info(pt[0])
+                            .await
+                            .ok()
+                            .is_some_and(|i| i.full_name == "System.String")
+                    {
+                        self.api.scene_mgr_load_scene = Some(mid);
+                        break;
+                    }
+                }
+            }
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.SceneManagement.Scene").await {
             self.api.scene_get_name = sess.find_method(t, "get_name", 0).await.ok().flatten();
-            self.api.scene_get_roots = sess.find_method(t, "GetRootGameObjects", 0).await.ok().flatten();
+            self.api.scene_get_roots = sess
+                .find_method(t, "GetRootGameObjects", 0)
+                .await
+                .ok()
+                .flatten();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.Object").await {
-            self.api.obj_get_instance_id = sess.find_method(t, "GetInstanceID", 0).await.ok().flatten();
+            self.api.obj_get_instance_id =
+                sess.find_method(t, "GetInstanceID", 0).await.ok().flatten();
             self.api.obj_get_name = sess.find_method(t, "get_name", 0).await.ok().flatten();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.Component").await {
             self.api.component_system_type_obj = sess.type_get_object(t).await.ok();
+            self.api.comp_get_game_object = sess
+                .find_method(t, "get_gameObject", 0)
+                .await
+                .ok()
+                .flatten();
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.Resources").await {
+            self.api.resources_find_all = sess
+                .find_method(t, "FindObjectsOfTypeAll", 1)
+                .await
+                .ok()
+                .flatten();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.GameObject").await {
             self.api.go_get_name = sess.find_method(t, "get_name", 0).await.ok().flatten();
             self.api.go_get_tag = sess.find_method(t, "get_tag", 0).await.ok().flatten();
-            self.api.go_get_active = sess.find_method(t, "get_activeInHierarchy", 0).await.ok().flatten();
-            self.api.go_get_transform = sess.find_method(t, "get_transform", 0).await.ok().flatten();
-            self.api.go_get_components = sess.find_method(t, "GetComponents", 1).await.ok().flatten();
+            self.api.go_get_active = sess
+                .find_method(t, "get_activeInHierarchy", 0)
+                .await
+                .ok()
+                .flatten();
+            self.api.go_get_transform =
+                sess.find_method(t, "get_transform", 0).await.ok().flatten();
+            self.api.go_get_components =
+                sess.find_method(t, "GetComponents", 1).await.ok().flatten();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.Transform").await {
             self.api.tf_get_position = sess.find_method(t, "get_position", 0).await.ok().flatten();
             self.api.tf_get_rotation = sess.find_method(t, "get_rotation", 0).await.ok().flatten();
-            self.api.tf_get_local_scale = sess.find_method(t, "get_localScale", 0).await.ok().flatten();
-            self.api.tf_get_child_count = sess.find_method(t, "get_childCount", 0).await.ok().flatten();
+            self.api.tf_get_local_scale = sess
+                .find_method(t, "get_localScale", 0)
+                .await
+                .ok()
+                .flatten();
+            self.api.tf_get_child_count = sess
+                .find_method(t, "get_childCount", 0)
+                .await
+                .ok()
+                .flatten();
             self.api.tf_get_child = sess.find_method(t, "GetChild", 1).await.ok().flatten();
-            self.api.tf_get_game_object = sess.find_method(t, "get_gameObject", 0).await.ok().flatten();
+            self.api.tf_get_game_object = sess
+                .find_method(t, "get_gameObject", 0)
+                .await
+                .ok()
+                .flatten();
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.RectTransform").await {
+            self.api.rect_tf_get_world_corners = sess
+                .find_method(t, "GetWorldCorners", 1)
+                .await
+                .ok()
+                .flatten();
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.Vector2").await {
+            self.api.vector2_type_id = Some(t);
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.Vector3").await {
+            self.api.vector3_type_id = Some(t);
+            self.api.vector3_system_type_obj = sess.type_get_object(t).await.ok();
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.Quaternion").await {
+            self.api.quat_type_id = Some(t);
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.Color").await {
+            self.api.color_type_id = Some(t);
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.Camera").await {
             self.api.cam_get_main = sess.find_method(t, "get_main", 0).await.ok().flatten();
-            self.api.cam_get_fov = sess.find_method(t, "get_fieldOfView", 0).await.ok().flatten();
-            self.api.cam_get_ortho = sess.find_method(t, "get_orthographic", 0).await.ok().flatten();
-            self.api.cam_get_pixel_w = sess.find_method(t, "get_pixelWidth", 0).await.ok().flatten();
-            self.api.cam_get_pixel_h = sess.find_method(t, "get_pixelHeight", 0).await.ok().flatten();
-            self.api.cam_get_transform = sess.find_method(t, "get_transform", 0).await.ok().flatten();
+            self.api.cam_get_fov = sess
+                .find_method(t, "get_fieldOfView", 0)
+                .await
+                .ok()
+                .flatten();
+            self.api.cam_get_ortho = sess
+                .find_method(t, "get_orthographic", 0)
+                .await
+                .ok()
+                .flatten();
+            self.api.cam_get_pixel_w = sess
+                .find_method(t, "get_pixelWidth", 0)
+                .await
+                .ok()
+                .flatten();
+            self.api.cam_get_pixel_h = sess
+                .find_method(t, "get_pixelHeight", 0)
+                .await
+                .ok()
+                .flatten();
+            self.api.cam_get_transform =
+                sess.find_method(t, "get_transform", 0).await.ok().flatten();
+            self.api.cam_world_to_screen = sess
+                .find_method(t, "WorldToScreenPoint", 1)
+                .await
+                .ok()
+                .flatten();
+            self.api.cam_screen_to_ray = sess
+                .find_method(t, "ScreenPointToRay", 1)
+                .await
+                .ok()
+                .flatten();
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.Physics").await
+            && let Ok(methods) = sess.type_get_methods(t).await
+        {
+            for mid in methods {
+                if sess.method_get_name(mid).await.ok().as_deref() == Some("RaycastAll")
+                    && let Ok((pt, 0)) = sess.method_get_param_types(mid).await
+                    && pt.len() == 1
+                    && sess
+                        .type_get_info(pt[0])
+                        .await
+                        .ok()
+                        .is_some_and(|i| i.full_name == "UnityEngine.Ray")
+                {
+                    self.api.physics_raycast_all = Some(mid);
+                    break;
+                }
+            }
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.RaycastHit").await {
+            self.api.raycast_hit_get_collider =
+                sess.find_method(t, "get_collider", 0).await.ok().flatten();
+            self.api.raycast_hit_get_distance =
+                sess.find_method(t, "get_distance", 0).await.ok().flatten();
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.Physics2D").await
+            && let Ok(methods) = sess.type_get_methods(t).await
+        {
+            for mid in methods {
+                if sess.method_get_name(mid).await.ok().as_deref() == Some("GetRayIntersectionAll")
+                    && let Ok((pt, 0)) = sess.method_get_param_types(mid).await
+                    && pt.len() == 1
+                    && sess
+                        .type_get_info(pt[0])
+                        .await
+                        .ok()
+                        .is_some_and(|i| i.full_name == "UnityEngine.Ray")
+                {
+                    self.api.physics2d_ray_all = Some(mid);
+                    break;
+                }
+            }
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.RaycastHit2D").await {
+            self.api.raycast_hit2d_get_collider =
+                sess.find_method(t, "get_collider", 0).await.ok().flatten();
+            self.api.raycast_hit2d_get_distance =
+                sess.find_method(t, "get_distance", 0).await.ok().flatten();
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.UIElements.UIDocument").await {
+            self.api.ui_doc_get_root = sess
+                .find_method(t, "get_rootVisualElement", 0)
+                .await
+                .ok()
+                .flatten();
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.UIElements.VisualElement").await {
+            self.api.ve_get_name = sess.find_method(t, "get_name", 0).await.ok().flatten();
+            self.api.ve_get_world_bound = sess
+                .find_method(t, "get_worldBound", 0)
+                .await
+                .ok()
+                .flatten();
+            self.api.ve_get_child_count = sess
+                .find_method(t, "get_childCount", 0)
+                .await
+                .ok()
+                .flatten();
+            self.api.ve_element_at = sess.find_method(t, "ElementAt", 1).await.ok().flatten();
+            self.api.ve_get_visible = sess.find_method(t, "get_visible", 0).await.ok().flatten();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.Time").await {
             self.api.time_get_scale = sess.find_method(t, "get_timeScale", 0).await.ok().flatten();
             self.api.time_set_scale = sess.find_method(t, "set_timeScale", 1).await.ok().flatten();
+            self.api.time_get_frame_count = sess
+                .find_method(t, "get_frameCount", 0)
+                .await
+                .ok()
+                .flatten();
+            self.api.time_get_time = sess.find_method(t, "get_time", 0).await.ok().flatten();
+            self.api.time_get_unscaled_dt = sess
+                .find_method(t, "get_unscaledDeltaTime", 0)
+                .await
+                .ok()
+                .flatten();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.GL").await {
-            self.api.gl_set_wireframe = sess.find_method(t, "set_wireframe", 1).await.ok().flatten();
+            self.api.gl_set_wireframe =
+                sess.find_method(t, "set_wireframe", 1).await.ok().flatten();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEditor.EditorApplication").await {
             self.api.editor_step = sess.find_method(t, "Step", 0).await.ok().flatten();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.ScreenCapture").await {
-            self.api.screen_capture_shot = sess.find_method(t, "CaptureScreenshot", 1).await.ok().flatten();
+            self.api.screen_capture_shot = sess
+                .find_method(t, "CaptureScreenshot", 1)
+                .await
+                .ok()
+                .flatten();
         }
         if let Ok(Some(t)) = sess.find_type("System.Single").await {
             self.api.single_system_type_obj = sess.type_get_object(t).await.ok();
@@ -201,12 +683,17 @@ impl UnityNativeReflection {
             }
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.AudioSettings").await {
-            self.api.audio_settings_get_sample_rate =
-                sess.find_method(t, "get_outputSampleRate", 0).await.ok().flatten();
+            self.api.audio_settings_get_sample_rate = sess
+                .find_method(t, "get_outputSampleRate", 0)
+                .await
+                .ok()
+                .flatten();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.AudioListener").await {
-            self.api.audio_listener_get_pause = sess.find_method(t, "get_pause", 0).await.ok().flatten();
-            self.api.audio_listener_set_pause = sess.find_method(t, "set_pause", 1).await.ok().flatten();
+            self.api.audio_listener_get_pause =
+                sess.find_method(t, "get_pause", 0).await.ok().flatten();
+            self.api.audio_listener_set_pause =
+                sess.find_method(t, "set_pause", 1).await.ok().flatten();
             if let Ok(methods) = sess.type_get_methods(t).await {
                 for mid in methods {
                     if sess.method_get_name(mid).await.ok().as_deref() == Some("GetOutputData")
@@ -224,40 +711,86 @@ impl UnityNativeReflection {
             }
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.AudioSource").await {
-            self.api.audio_source_is_playing = sess.find_method(t, "get_isPlaying", 0).await.ok().flatten();
-            self.api.audio_source_get_volume = sess.find_method(t, "get_volume", 0).await.ok().flatten();
-            self.api.audio_source_get_mute = sess.find_method(t, "get_mute", 0).await.ok().flatten();
-            self.api.audio_source_get_clip = sess.find_method(t, "get_clip", 0).await.ok().flatten();
+            self.api.audio_source_system_type_obj = sess.type_get_object(t).await.ok();
+            self.api.audio_source_is_playing =
+                sess.find_method(t, "get_isPlaying", 0).await.ok().flatten();
+            self.api.audio_source_get_volume =
+                sess.find_method(t, "get_volume", 0).await.ok().flatten();
+            self.api.audio_source_get_mute =
+                sess.find_method(t, "get_mute", 0).await.ok().flatten();
+            self.api.audio_source_get_clip =
+                sess.find_method(t, "get_clip", 0).await.ok().flatten();
+        }
+        if let Ok(Some(t)) = sess.find_type("UnityEngine.InputSystem.Key").await {
+            self.api.key_system_type_obj = sess.type_get_object(t).await.ok();
         }
         if let Ok(Some(t)) = sess.find_type("UnityEngine.InputSystem.InputSystem").await {
             // `InputSystem.AddDevice(string layout, string name = null, string variants = null)` has 3 IL params.
             self.api.input_add_device = sess.find_method(t, "AddDevice", 3).await.ok().flatten();
-            self.api.input_queue_text_event = sess.find_method(t, "QueueTextEvent", 3).await.ok().flatten();
-            if let Ok(Some(v2_ty)) = sess.find_type("UnityEngine.Vector2").await {
-                self.api.vector2_type_id = Some(v2_ty);
-                if let Ok(Some(gen_mid)) = sess.find_generic_method(t, "QueueStateEvent", 3, 1).await {
-                    if let Ok(Some(gs_ty)) = sess
-                        .find_type("UnityEngine.InputSystem.LowLevel.GamepadState")
-                        .await
-                        && let Ok(inst_mid) = sess.method_make_generic(gen_mid, &[gs_ty]).await
-                    {
-                        self.api.gamepad_state_type_id = Some(gs_ty);
-                        self.api.input_queue_gamepad_state = Some(inst_mid);
-                    }
-                    if let Ok(Some(ms_ty)) = sess
-                        .find_type("UnityEngine.InputSystem.LowLevel.MouseState")
-                        .await
-                        && let Ok(inst_mid) = sess.method_make_generic(gen_mid, &[ms_ty]).await
-                    {
-                        self.api.mouse_state_type_id = Some(ms_ty);
-                        self.api.input_queue_mouse_state = Some(inst_mid);
-                    }
+            self.api.input_queue_text_event = sess
+                .find_method(t, "QueueTextEvent", 3)
+                .await
+                .ok()
+                .flatten();
+            if let Ok(Some(gen_mid)) = sess.find_generic_method(t, "QueueStateEvent", 3, 1).await {
+                if let Ok(Some(gs_ty)) = sess
+                    .find_type("UnityEngine.InputSystem.LowLevel.GamepadState")
+                    .await
+                    && let Ok(inst_mid) = sess.method_make_generic(gen_mid, &[gs_ty]).await
+                {
+                    self.api.gamepad_state_type_id = Some(gs_ty);
+                    self.api.input_queue_gamepad_state = Some(inst_mid);
+                }
+                if let Ok(Some(ms_ty)) = sess
+                    .find_type("UnityEngine.InputSystem.LowLevel.MouseState")
+                    .await
+                    && let Ok(inst_mid) = sess.method_make_generic(gen_mid, &[ms_ty]).await
+                {
+                    self.api.mouse_state_type_id = Some(ms_ty);
+                    self.api.input_queue_mouse_state = Some(inst_mid);
+                }
+                if let Ok(Some(ks_ty)) = sess
+                    .find_type("UnityEngine.InputSystem.LowLevel.KeyboardState")
+                    .await
+                    && let Ok(inst_mid) = sess.method_make_generic(gen_mid, &[ks_ty]).await
+                {
+                    self.api.input_queue_keyboard_state = Some(inst_mid);
+                    self.api.keyboard_state_ctor_keys =
+                        sess.find_ctor(ks_ty, 1).await.ok().flatten();
                 }
             }
         }
 
-        self.api.initialized = true;
+        self.api.initialized = self.api.scene_mgr_get_active.is_some();
         Ok(())
+    }
+
+    /// Wait until Unity finishes loading `UnityEngine.CoreModule` (`SceneManager`) into Mono
+    /// so freshly launched standalone players don't race `MonoManager ReloadAssembly`.
+    pub async fn wait_until_scene_ready(
+        &mut self,
+        sdb: &SdbClient,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            let ready = {
+                let mut sess = sdb.lock_session().await;
+                let found = sess
+                    .find_type("UnityEngine.SceneManagement.SceneManager")
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
+                sess.resume().await;
+                found
+            };
+            if ready {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        false
     }
 
     /// Capture a complete scene snapshot from an unmodified stock Unity player inside one VM pause.
@@ -285,7 +818,9 @@ impl UnityNativeReflection {
         let get_active = self.api.scene_mgr_get_active.ok_or_else(|| {
             "UnityEngine.SceneManagement.SceneManager.GetActiveScene not found in VM".to_string()
         })?;
-        let scene_val = sess.invoke_method(get_active, &SdbWireValue::Null, &[]).await?;
+        let scene_val = sess
+            .invoke_method(get_active, &SdbWireValue::Null, &[])
+            .await?;
 
         let scene_name = if let Some(m) = self.api.scene_get_name {
             match sess.invoke_method(m, &scene_val, &[]).await {
@@ -308,45 +843,174 @@ impl UnityNativeReflection {
         } else {
             1.0
         };
+        let frame_count = match self.api.time_get_frame_count {
+            Some(m) => sess
+                .invoke_method(m, &SdbWireValue::Null, &[])
+                .await
+                .ok()
+                .and_then(|v| v.as_i32())
+                .filter(|&c| c >= 0)
+                .map(|c| c as u64),
+            None => None,
+        };
+        let sim_time_secs = match self.api.time_get_time {
+            Some(m) => sess
+                .invoke_method(m, &SdbWireValue::Null, &[])
+                .await
+                .ok()
+                .and_then(|v| v.as_f32())
+                .map(f64::from),
+            None => None,
+        };
+        let frame_time_ms = match self.api.time_get_unscaled_dt {
+            Some(m) => sess
+                .invoke_method(m, &SdbWireValue::Null, &[])
+                .await
+                .ok()
+                .and_then(|v| v.as_f32())
+                .filter(|&dt| dt > 0.0 && dt.is_finite())
+                .map(|dt| dt * 1000.0),
+            None => None,
+        };
+        let memory_mb = match self.api.profiler_get_total_alloc {
+            Some(m) => sess
+                .invoke_method(m, &SdbWireValue::Null, &[])
+                .await
+                .ok()
+                .and_then(|v| match v {
+                    SdbWireValue::I64(b) if b > 0 => Some((b as f64 / (1024.0 * 1024.0)) as f32),
+                    SdbWireValue::U64(b) if b > 0 => Some((b as f64 / (1024.0 * 1024.0)) as f32),
+                    _ => None,
+                }),
+            None => None,
+        };
+        if self.api.cached_console_log_path.is_none()
+            && let Some(m) = self.api.app_get_console_log_path
+            && let Ok(SdbWireValue::StringId(sid)) =
+                sess.invoke_method(m, &SdbWireValue::Null, &[]).await
+            && let Ok(p) = sess.string_get_value(sid).await
+            && !p.trim().is_empty()
+        {
+            self.api.cached_console_log_path = Some(p);
+        }
 
         let mut entities = Vec::new();
         let mut ui_nodes = Vec::new();
         let mut object_ids = HashMap::new();
         let mut component_ids = HashMap::new();
 
-        if let Some(m_roots) = self.api.scene_get_roots
-            && let Ok(roots_val) = sess.invoke_method(m_roots, &scene_val, &[]).await
-            && let Some(arr_id) = roots_val.as_object_id()
+        // Enumerate all loaded scenes (supports additive scenes), falling back to GetActiveScene.
+        let mut scenes_to_walk = Vec::new();
+        if let (Some(m_cnt), Some(m_at)) = (self.api.scene_mgr_get_count, self.api.scene_mgr_get_at)
+            && let Ok(cnt_v) = sess.invoke_method(m_cnt, &SdbWireValue::Null, &[]).await
         {
-            let root_len = sess.array_get_length(arr_id).await.unwrap_or(0).min(MAX_WALK_ENTITIES);
-            let roots = sess.array_get_values(arr_id, 0, root_len).await.unwrap_or_default();
-            for root_v in roots {
+            let count = cnt_v.as_i32().unwrap_or(0).clamp(0, 16);
+            for i in 0..count {
+                if let Ok(sv) = sess
+                    .invoke_method(m_at, &SdbWireValue::Null, &[SdbWireValue::I32(i)])
+                    .await
+                {
+                    scenes_to_walk.push(sv);
+                }
+            }
+        }
+        if scenes_to_walk.is_empty() {
+            scenes_to_walk.push(scene_val);
+        }
+
+        if let Some(m_roots) = self.api.scene_get_roots {
+            for sv in &scenes_to_walk {
                 if entities.len() >= MAX_WALK_ENTITIES {
                     break;
                 }
-                if let Some(go_obj_id) = root_v.as_object_id() {
-                    self.walk_game_object(
-                        sess,
-                        ids,
-                        go_obj_id,
-                        None,
-                        "",
-                        0,
-                        &mut entities,
-                        &mut ui_nodes,
-                        &mut object_ids,
-                        &mut component_ids,
-                    )
-                    .await;
+                if let Ok(roots_val) = sess.invoke_method(m_roots, sv, &[]).await
+                    && let Some(arr_id) = roots_val.as_object_id()
+                {
+                    let root_len = sess
+                        .array_get_length(arr_id)
+                        .await
+                        .unwrap_or(0)
+                        .min(MAX_WALK_ENTITIES);
+                    let roots = sess
+                        .array_get_values(arr_id, 0, root_len)
+                        .await
+                        .unwrap_or_default();
+                    for root_v in roots {
+                        if entities.len() >= MAX_WALK_ENTITIES {
+                            break;
+                        }
+                        if let Some(go_obj_id) = root_v.as_object_id() {
+                            self.walk_game_object(
+                                sess,
+                                ids,
+                                go_obj_id,
+                                None,
+                                "",
+                                0,
+                                &mut entities,
+                                &mut ui_nodes,
+                                &mut object_ids,
+                                &mut component_ids,
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
         }
 
-        let camera = self.read_main_camera(sess).await;
+        let (camera, cam_val_opt) = self.read_main_camera(sess).await;
+
+        // Project world entities through Camera.main for accurate `in_frustum` & `distance_to_camera`.
+        if let (Some(cam), Some(cam_val), Some(m_w2s), Some(v3_ty)) = (
+            camera.as_ref(),
+            cam_val_opt.as_ref(),
+            self.api.cam_world_to_screen,
+            self.api.vector3_type_id,
+        ) {
+            let (vw, vh) = (cam.viewport.0 as f32, cam.viewport.1 as f32);
+            let cp = cam.transform.position;
+            for ent in entities.iter_mut().take(128) {
+                let p = ent.transform.position;
+                let dx = p.x - cp.x;
+                let dy = p.y - cp.y;
+                let dz = p.z - cp.z;
+                ent.distance_to_camera = Some((dx * dx + dy * dy + dz * dz).sqrt());
+                let pt = SdbWireValue::ValueType {
+                    is_enum: false,
+                    klass: v3_ty,
+                    fields: vec![
+                        SdbWireValue::F32(p.x),
+                        SdbWireValue::F32(p.y),
+                        SdbWireValue::F32(p.z),
+                    ],
+                };
+                if let Ok(sp) = sess.invoke_method(m_w2s, cam_val, &[pt]).await
+                    && let Some(sv) = extract_vec3(&sp)
+                {
+                    let sy = vh - sv.y;
+                    ent.in_frustum =
+                        sv.z > 0.0 && sv.x >= 0.0 && sv.x <= vw && sy >= 0.0 && sy <= vh;
+                    if ent.screen_rect.is_none() && ent.in_frustum {
+                        ent.screen_rect = Some(Rect {
+                            x: (sv.x - 16.0).max(0.0),
+                            y: (sy - 16.0).max(0.0),
+                            width: 32.0,
+                            height: 32.0,
+                        });
+                    }
+                }
+            }
+        }
 
         Ok(NativeUnitySnapshot {
             scene_name,
             time_scale,
+            frame_count,
+            sim_time_secs,
+            frame_time_ms,
+            memory_mb,
+            console_log_path: self.api.cached_console_log_path.clone(),
             entities,
             ui_nodes,
             camera,
@@ -469,15 +1133,19 @@ impl UnityNativeReflection {
 
         let mut comp_names = Vec::new();
         let mut comp_objs = Vec::new();
-        if let (Some(m_comps), Some(comp_ty_obj)) =
-            (self.api.go_get_components, self.api.component_system_type_obj)
-            && let Ok(arr_val) = sess
-                .invoke_method(m_comps, &go_val, &[SdbWireValue::ObjectId(comp_ty_obj)])
-                .await
+        if let (Some(m_comps), Some(comp_ty_obj)) = (
+            self.api.go_get_components,
+            self.api.component_system_type_obj,
+        ) && let Ok(arr_val) = sess
+            .invoke_method(m_comps, &go_val, &[SdbWireValue::ObjectId(comp_ty_obj)])
+            .await
             && let Some(arr_id) = arr_val.as_object_id()
         {
             let clen = sess.array_get_length(arr_id).await.unwrap_or(0).min(32);
-            let comps = sess.array_get_values(arr_id, 0, clen).await.unwrap_or_default();
+            let comps = sess
+                .array_get_values(arr_id, 0, clen)
+                .await
+                .unwrap_or_default();
             for cv in comps {
                 if let Some(coid) = cv.as_object_id() {
                     comp_objs.push(coid);
@@ -512,25 +1180,76 @@ impl UnityNativeReflection {
             format!("{parent_path}/{name}")
         };
 
-        out_obj_ids.insert(key.clone(), go_obj_id);
-        out_comp_ids.insert(key, comp_objs);
+        let mut ui_rect = None;
         if let Some((role, actions)) = classify_unity_ui_component(&comp_names) {
+            let mut label = Some(name.clone());
+            let mut value_str = None;
+            let mut interactable = active;
+            for (cname, &coid) in comp_names.iter().zip(comp_objs.iter()) {
+                if cname == "RectTransform" && ui_rect.is_none() {
+                    ui_rect = self.read_rect_transform_bounds(sess, coid).await;
+                }
+                if matches!(
+                    cname.as_str(),
+                    "Text" | "TextMeshProUGUI" | "TMP_Text" | "InputField" | "TMP_InputField"
+                ) && let Ok(tid) = sess.object_get_type(coid).await
+                    && let Ok(Some(m_txt)) = sess.find_method(tid, "get_text", 0).await
+                    && let Ok(SdbWireValue::StringId(sid)) = sess
+                        .invoke_method(m_txt, &SdbWireValue::ObjectId(coid), &[])
+                        .await
+                    && let Ok(txt) = sess.string_get_value(sid).await
+                    && !txt.is_empty()
+                {
+                    if role == "textbox" {
+                        value_str = Some(txt);
+                    } else {
+                        label = Some(txt);
+                    }
+                }
+                if matches!(
+                    cname.as_str(),
+                    "Button"
+                        | "Toggle"
+                        | "Slider"
+                        | "Scrollbar"
+                        | "InputField"
+                        | "TMP_InputField"
+                        | "Dropdown"
+                        | "TMP_Dropdown"
+                ) && let Ok(tid) = sess.object_get_type(coid).await
+                    && let Ok(Some(m_int)) = sess.find_method(tid, "get_interactable", 0).await
+                    && let Ok(v) = sess
+                        .invoke_method(m_int, &SdbWireValue::ObjectId(coid), &[])
+                        .await
+                    && let Some(b) = v.as_bool()
+                {
+                    interactable = b;
+                }
+                if cname == "UIDocument" {
+                    self.walk_ui_document(sess, ids, coid, entity_id, out_ui_nodes)
+                        .await;
+                }
+            }
             let mut states = Vec::new();
             if active {
                 states.push(UiState::Visible);
+            }
+            if active && interactable {
                 states.push(UiState::Enabled);
             }
             out_ui_nodes.push(UiNode {
                 id: entity_id,
                 parent_id,
                 role: role.to_string(),
-                name: Some(name.clone()),
-                value: None,
-                rect: None,
+                name: label,
+                value: value_str,
+                rect: ui_rect,
                 states,
                 actions,
             });
         }
+        out_obj_ids.insert(key.clone(), go_obj_id);
+        out_comp_ids.insert(key, comp_objs);
         out_entities.push(WorldEntity {
             id: entity_id,
             parent_id,
@@ -541,7 +1260,7 @@ impl UnityNativeReflection {
             components: comp_names,
             active,
             transform,
-            screen_rect: None,
+            screen_rect: ui_rect,
             in_frustum: true,
             distance_to_camera: None,
             properties: BTreeMap::new(),
@@ -564,10 +1283,176 @@ impl UnityNativeReflection {
         }
     }
 
-    async fn read_main_camera(&mut self, sess: &mut SdbSession<'_>) -> Option<CameraState> {
-        let m_main = self.api.cam_get_main?;
-        let cam_val = sess.invoke_method(m_main, &SdbWireValue::Null, &[]).await.ok()?;
-        cam_val.as_object_id()?;
+    async fn read_rect_transform_bounds(
+        &self,
+        sess: &mut SdbSession<'_>,
+        rect_tf_obj_id: u32,
+    ) -> Option<Rect> {
+        let (m_corners, m_create, v3_ty_obj) = (
+            self.api.rect_tf_get_world_corners?,
+            self.api.array_create_instance?,
+            self.api.vector3_system_type_obj?,
+        );
+        let arr_val = sess
+            .invoke_method(
+                m_create,
+                &SdbWireValue::Null,
+                &[SdbWireValue::ObjectId(v3_ty_obj), SdbWireValue::I32(4)],
+            )
+            .await
+            .ok()?;
+        let arr_id = arr_val.as_object_id()?;
+        let _ = sess
+            .invoke_method(
+                m_corners,
+                &SdbWireValue::ObjectId(rect_tf_obj_id),
+                &[SdbWireValue::ObjectId(arr_id)],
+            )
+            .await
+            .ok()?;
+        let vals = sess.array_get_values(arr_id, 0, 4).await.ok()?;
+        let corners: Vec<Vec3> = vals.iter().filter_map(extract_vec3).collect();
+        if corners.len() < 4 {
+            return None;
+        }
+        let min_x = corners.iter().map(|c| c.x).fold(f32::INFINITY, f32::min);
+        let max_x = corners
+            .iter()
+            .map(|c| c.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = corners.iter().map(|c| c.y).fold(f32::INFINITY, f32::min);
+        let max_y = corners
+            .iter()
+            .map(|c| c.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let width = (max_x - min_x).max(0.0);
+        let height = (max_y - min_y).max(0.0);
+        if width <= 0.0 && height <= 0.0 {
+            return None;
+        }
+        Some(Rect {
+            x: min_x,
+            y: min_y,
+            width,
+            height,
+        })
+    }
+
+    async fn walk_ui_document(
+        &self,
+        sess: &mut SdbSession<'_>,
+        ids: &mut EntityIdTable,
+        doc_obj_id: u32,
+        parent_entity_id: u64,
+        out_ui_nodes: &mut Vec<UiNode>,
+    ) {
+        let Some(m_root) = self.api.ui_doc_get_root else {
+            return;
+        };
+        let Ok(root_val) = sess
+            .invoke_method(m_root, &SdbWireValue::ObjectId(doc_obj_id), &[])
+            .await
+        else {
+            return;
+        };
+        let Some(root_oid) = root_val.as_object_id() else {
+            return;
+        };
+        let mut stack: Vec<(u32, u64, usize)> = vec![(root_oid, parent_entity_id, 0)];
+        let mut walked = 0usize;
+        while let Some((ve_oid, parent_id, depth)) = stack.pop() {
+            if depth > 8 || walked >= 64 {
+                continue;
+            }
+            walked += 1;
+            let ve_val = SdbWireValue::ObjectId(ve_oid);
+            let name = match self.api.ve_get_name {
+                Some(m) => match sess.invoke_method(m, &ve_val, &[]).await {
+                    Ok(SdbWireValue::StringId(sid)) => sess.string_get_value(sid).await.ok(),
+                    _ => None,
+                },
+                None => None,
+            };
+            let visible = match self.api.ve_get_visible {
+                Some(m) => sess
+                    .invoke_method(m, &ve_val, &[])
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                None => true,
+            };
+            let rect = match self.api.ve_get_world_bound {
+                Some(m) => sess
+                    .invoke_method(m, &ve_val, &[])
+                    .await
+                    .ok()
+                    .and_then(|v| extract_rect(&v)),
+                None => None,
+            };
+            let type_name = sess
+                .object_get_type(ve_oid)
+                .await
+                .ok()
+                .and_then(|tid| self.type_names.get(&tid).cloned())
+                .unwrap_or_else(|| "VisualElement".into());
+            let role = match type_name.as_str() {
+                "Button" => "button",
+                "Toggle" => "checkbox",
+                "TextField" => "textbox",
+                "Slider" | "SliderInt" => "slider",
+                "Label" => "label",
+                _ => "panel",
+            };
+            let key = format!("ve:{ve_oid}");
+            let ve_id = ids.intern(&key);
+            if name.as_deref().is_some_and(|n| !n.is_empty()) || role != "panel" {
+                let mut states = Vec::new();
+                if visible {
+                    states.push(UiState::Visible);
+                    states.push(UiState::Enabled);
+                }
+                out_ui_nodes.push(UiNode {
+                    id: ve_id,
+                    parent_id: Some(parent_id),
+                    role: role.into(),
+                    name,
+                    value: None,
+                    rect,
+                    states,
+                    actions: vec!["focus".into()],
+                });
+            }
+            if let (Some(m_cnt), Some(m_at)) = (self.api.ve_get_child_count, self.api.ve_element_at)
+                && let Ok(cnt_v) = sess.invoke_method(m_cnt, &ve_val, &[]).await
+            {
+                let count = cnt_v.as_i32().unwrap_or(0).clamp(0, 32);
+                for idx in (0..count).rev() {
+                    if let Ok(ch_v) = sess
+                        .invoke_method(m_at, &ve_val, &[SdbWireValue::I32(idx)])
+                        .await
+                        && let Some(ch_oid) = ch_v.as_object_id()
+                    {
+                        stack.push((ch_oid, ve_id, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    async fn read_main_camera(
+        &mut self,
+        sess: &mut SdbSession<'_>,
+    ) -> (Option<CameraState>, Option<SdbWireValue>) {
+        let Some(m_main) = self.api.cam_get_main else {
+            return (None, None);
+        };
+        let Ok(cam_val) = sess.invoke_method(m_main, &SdbWireValue::Null, &[]).await else {
+            return (None, None);
+        };
+        if cam_val.as_object_id().is_none() {
+            return (None, None);
+        }
         let fov = match self.api.cam_get_fov {
             Some(m) => sess
                 .invoke_method(m, &cam_val, &[])
@@ -622,16 +1507,20 @@ impl UnityNativeReflection {
                 transform.rotation = extract_quat(&v).unwrap_or_default();
             }
         }
-        Some(CameraState {
-            name: "Main Camera".into(),
-            transform,
-            fov_deg: fov,
-            orthographic,
-            viewport: (width, height),
-        })
+        (
+            Some(CameraState {
+                name: "Main Camera".into(),
+                transform,
+                fov_deg: fov,
+                orthographic,
+                viewport: (width, height),
+            }),
+            Some(cam_val),
+        )
     }
 
-    /// Read all instance fields on the `GameObject` and its attached `MonoBehaviour`/components.
+    /// Read instance fields (including inherited fields) and readable properties on the `GameObject`
+    /// and its attached `MonoBehaviour`/components.
     pub async fn get_entity_props(
         &mut self,
         sdb: &SdbClient,
@@ -656,22 +1545,47 @@ impl UnityNativeReflection {
                 let Ok(type_id) = sess.object_get_type(obj_id).await else {
                     continue;
                 };
-                let Ok(fields) = sess.type_get_fields(type_id).await else {
-                    continue;
-                };
-                // Filter out static fields (FieldAttributes::Static = 0x0010).
-                let inst_fields: Vec<_> = fields
-                    .into_iter()
-                    .filter(|f| (f.attrs & 0x0010) == 0 && !f.name.starts_with("m_CachedPtr"))
-                    .take(64)
-                    .collect();
-                let fids: Vec<u32> = inst_fields.iter().map(|f| f.id).collect();
-                let Ok(vals) = sess.object_get_values(obj_id, &fids).await else {
-                    continue;
-                };
-                for (f, val) in inst_fields.into_iter().zip(vals) {
-                    let jv = decode_wire_to_json(&mut sess, &val).await;
-                    props.entry(f.name).or_insert(jv);
+                if let Ok(fields) = sess.type_get_all_fields(type_id).await {
+                    // Filter out static fields (FieldAttributes::Static = 0x0010).
+                    let inst_fields: Vec<_> = fields
+                        .into_iter()
+                        .filter(|f| (f.attrs & 0x0010) == 0 && !f.name.starts_with("m_CachedPtr"))
+                        .take(64)
+                        .collect();
+                    let fids: Vec<u32> = inst_fields.iter().map(|f| f.id).collect();
+                    if let Ok(vals) = sess.object_get_values(obj_id, &fids).await {
+                        for (f, val) in inst_fields.into_iter().zip(vals) {
+                            let jv = decode_wire_to_json(&mut sess, &val).await;
+                            props.entry(f.name).or_insert(jv);
+                        }
+                    }
+                }
+                // Also evaluate zero-arg scalar/struct property getters on non-Transform user scripts/components.
+                if let Ok(type_props) = sess.type_get_all_properties(type_id).await {
+                    for prop in type_props.into_iter().take(24) {
+                        if prop.get_method == 0
+                            || props.contains_key(&prop.name)
+                            || matches!(
+                                prop.name.as_str(),
+                                "gameObject" | "transform" | "mesh" | "material" | "materials"
+                            )
+                        {
+                            continue;
+                        }
+                        if let Ok((pt, 0)) = sess.method_get_param_types(prop.get_method).await
+                            && pt.is_empty()
+                            && let Ok(val) = sess
+                                .invoke_method(
+                                    prop.get_method,
+                                    &SdbWireValue::ObjectId(obj_id),
+                                    &[],
+                                )
+                                .await
+                        {
+                            let jv = decode_wire_to_json(&mut sess, &val).await;
+                            props.entry(prop.name).or_insert(jv);
+                        }
+                    }
                 }
             }
             Ok(props)
@@ -681,7 +1595,8 @@ impl UnityNativeReflection {
         res
     }
 
-    /// Mutate a named field on the `GameObject` or one of its attached components via `CMD_OBJ_SET_VALUES`.
+    /// Mutate a named field (including inherited) or writable property setter on the `GameObject`
+    /// or one of its attached components.
     pub async fn set_entity_prop(
         &mut self,
         sdb: &SdbClient,
@@ -704,14 +1619,13 @@ impl UnityNativeReflection {
         let res = async {
             self.ensure_api(&mut sess).await?;
             sess.suspend().await?;
-            for obj_id in target_objs {
+            for &obj_id in &target_objs {
                 let Ok(type_id) = sess.object_get_type(obj_id).await else {
                     continue;
                 };
-                let Ok(fields) = sess.type_get_fields(type_id).await else {
-                    continue;
-                };
-                if let Some(field) = fields.into_iter().find(|f| f.name == field_name) {
+                if let Ok(fields) = sess.type_get_all_fields(type_id).await
+                    && let Some(field) = fields.into_iter().find(|f| f.name == field_name)
+                {
                     let wire_val = encode_json_for_type(
                         &mut sess,
                         self.api.root_domain,
@@ -719,18 +1633,46 @@ impl UnityNativeReflection {
                         value,
                     )
                     .await?;
-                    sess.object_set_values(obj_id, &[(field.id, wire_val)]).await?;
+                    sess.object_set_values(obj_id, &[(field.id, wire_val)])
+                        .await?;
                     return Ok(());
                 }
             }
-            Err(format!("field '{field_name}' not found on {entity_key} or its components"))
+            for &obj_id in &target_objs {
+                let Ok(type_id) = sess.object_get_type(obj_id).await else {
+                    continue;
+                };
+                if let Ok(props) = sess.type_get_all_properties(type_id).await
+                    && let Some(prop) = props
+                        .into_iter()
+                        .find(|p| p.name == field_name && p.set_method != 0)
+                    && let Ok((pt, 0)) = sess.method_get_param_types(prop.set_method).await
+                    && pt.len() == 1
+                {
+                    let wire_val =
+                        encode_json_for_type(&mut sess, self.api.root_domain, Some(pt[0]), value)
+                            .await?;
+                    let _ = sess
+                        .invoke_method(
+                            prop.set_method,
+                            &SdbWireValue::ObjectId(obj_id),
+                            &[wire_val],
+                        )
+                        .await?;
+                    return Ok(());
+                }
+            }
+            Err(format!(
+                "field or property '{field_name}' not found on {entity_key} or its components"
+            ))
         }
         .await;
         sess.resume().await;
         res
     }
 
-    /// Perform a UI action (`click`, `focus`, `set_value`) on a Unity UGUI component over stock Mono SDB.
+    /// Perform a UI action (`click`, `focus`, `set_value`) on Unity UGUI components (`Button`,
+    /// `Toggle`, `Slider`, `Scrollbar`, `InputField`, `TMP_InputField`, `Dropdown`) over stock Mono SDB.
     pub async fn invoke_ui_action(
         &mut self,
         sdb: &SdbClient,
@@ -750,14 +1692,34 @@ impl UnityNativeReflection {
                 match op {
                     UiActionOp::Click => {
                         if let Ok(Some(mid)) = sess.find_method(tid, "get_onClick", 0).await
-                            && let Ok(evt_val) =
-                                sess.invoke_method(mid, &SdbWireValue::ObjectId(obj_id), &[]).await
+                            && let Ok(evt_val) = sess
+                                .invoke_method(mid, &SdbWireValue::ObjectId(obj_id), &[])
+                                .await
                             && let Some(evt_oid) = evt_val.as_object_id()
                             && let Ok(evt_tid) = sess.object_get_type(evt_oid).await
                             && let Ok(Some(inv_mid)) = sess.find_method(evt_tid, "Invoke", 0).await
                         {
                             let _ = sess
                                 .invoke_method(inv_mid, &SdbWireValue::ObjectId(evt_oid), &[])
+                                .await?;
+                            return Ok(true);
+                        }
+                        if let (Ok(Some(m_get)), Ok(Some(m_set))) = (
+                            sess.find_method(tid, "get_isOn", 0).await,
+                            sess.find_method(tid, "set_isOn", 1).await,
+                        ) {
+                            let cur = sess
+                                .invoke_method(m_get, &SdbWireValue::ObjectId(obj_id), &[])
+                                .await
+                                .ok()
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let _ = sess
+                                .invoke_method(
+                                    m_set,
+                                    &SdbWireValue::ObjectId(obj_id),
+                                    &[SdbWireValue::Bool(!cur)],
+                                )
                                 .await?;
                             return Ok(true);
                         }
@@ -781,6 +1743,38 @@ impl UnityNativeReflection {
                                     &SdbWireValue::ObjectId(obj_id),
                                     &[SdbWireValue::StringId(sid)],
                                 )
+                                .await?;
+                            return Ok(true);
+                        }
+                        if let Ok(Some(mid)) = sess.find_method(tid, "set_isOn", 1).await {
+                            let b = matches!(
+                                value.trim().to_ascii_lowercase().as_str(),
+                                "true" | "1" | "yes" | "on"
+                            );
+                            let _ = sess
+                                .invoke_method(
+                                    mid,
+                                    &SdbWireValue::ObjectId(obj_id),
+                                    &[SdbWireValue::Bool(b)],
+                                )
+                                .await?;
+                            return Ok(true);
+                        }
+                        if let Ok(Some(mid)) = sess.find_method(tid, "set_value", 1).await
+                            && let Ok((pt, 0)) = sess.method_get_param_types(mid).await
+                            && pt.len() == 1
+                        {
+                            let pinfo = sess.type_get_info(pt[0]).await.ok();
+                            let wval = if pinfo
+                                .as_ref()
+                                .is_some_and(|i| i.full_name == "System.Int32")
+                            {
+                                SdbWireValue::I32(value.trim().parse::<i32>().unwrap_or(0))
+                            } else {
+                                SdbWireValue::F32(value.trim().parse::<f32>().unwrap_or(0.0))
+                            };
+                            let _ = sess
+                                .invoke_method(mid, &SdbWireValue::ObjectId(obj_id), &[wval])
                                 .await?;
                             return Ok(true);
                         }
@@ -867,18 +1861,27 @@ impl UnityNativeReflection {
                         .await?,
                     );
                 }
-                let ret = sess.invoke_method(mid, &SdbWireValue::Null, &wire_args).await?;
+                let ret = sess
+                    .invoke_method(mid, &SdbWireValue::Null, &wire_args)
+                    .await?;
                 return Ok(decode_wire_to_json(&mut sess, &ret).await);
             }
 
-            Err(format!("method '{target}.{method_name}' ({} args) not found", args.len()))
+            Err(format!(
+                "method '{target}.{method_name}' ({} args) not found",
+                args.len()
+            ))
         }
         .await;
         sess.resume().await;
         res
     }
 
-    pub async fn set_wireframe(&mut self, sdb: &SdbClient, mode: DebugDrawMode) -> Result<(), String> {
+    pub async fn set_wireframe(
+        &mut self,
+        sdb: &SdbClient,
+        mode: DebugDrawMode,
+    ) -> Result<(), String> {
         let mut sess = sdb.lock_session().await;
         let res = async {
             self.ensure_api(&mut sess).await?;
@@ -949,7 +1952,10 @@ impl UnityNativeReflection {
 
     /// Capture a frame PNG directly via `UnityEngine.ScreenCapture.CaptureScreenshot(path)`
     /// over stock Mono SDB (zero OS Screen Recording permissions).
-    pub async fn capture_screenshot_png(&mut self, sdb: &SdbClient) -> Result<Option<Vec<u8>>, String> {
+    pub async fn capture_screenshot_png(
+        &mut self,
+        sdb: &SdbClient,
+    ) -> Result<Option<Vec<u8>>, String> {
         self.api.shot_seq = self.api.shot_seq.wrapping_add(1);
         let out_path = std::env::temp_dir().join(format!(
             "farsite_unity_shot_{}_{}.png",
@@ -982,11 +1988,13 @@ impl UnityNativeReflection {
             return Ok(None);
         }
 
-        // `ScreenCapture.CaptureScreenshot` writes asynchronously at end of frame.
-        for _ in 0..50 {
+        // `ScreenCapture.CaptureScreenshot` writes asynchronously at end of frame;
+        // verify the PNG IEND chunk trailer so we never read a partially flushed file.
+        for _ in 0..60 {
             if let Ok(bytes) = std::fs::read(&out_path)
-                && bytes.len() > 24
+                && bytes.len() > 32
                 && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                && bytes.ends_with(b"IEND\xaeB`\x82")
             {
                 let _ = std::fs::remove_file(&out_path);
                 return Ok(Some(bytes));
@@ -1018,6 +2026,7 @@ impl UnityNativeReflection {
             };
 
             let mut active_sources = Vec::new();
+            let mut seen_audio_comps = HashSet::new();
             for (entity_id, name, key) in audio_targets {
                 let Some(comps) = self.component_ids.get(key) else {
                     continue;
@@ -1036,55 +2045,61 @@ impl UnityNativeReflection {
                     } else {
                         false
                     };
-                    if !is_audio_src {
+                    if !is_audio_src || !seen_audio_comps.insert(comp_id) {
                         continue;
                     }
-                    let obj = SdbWireValue::ObjectId(comp_id);
-                    let is_playing = match self.api.audio_source_is_playing {
-                        Some(m) => sess
-                            .invoke_method(m, &obj, &[])
-                            .await
-                            .ok()
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
-                        None => false,
-                    };
-                    let src_muted = match self.api.audio_source_get_mute {
-                        Some(m) => sess
-                            .invoke_method(m, &obj, &[])
-                            .await
-                            .ok()
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
-                        None => false,
-                    };
-                    let volume = match self.api.audio_source_get_volume {
-                        Some(m) => sess
-                            .invoke_method(m, &obj, &[])
-                            .await
-                            .ok()
-                            .and_then(|v| v.as_f32()),
-                        None => None,
-                    };
-                    let clip = if let Some(m_clip) = self.api.audio_source_get_clip
-                        && let Ok(clip_val) = sess.invoke_method(m_clip, &obj, &[]).await
-                        && clip_val.as_object_id().is_some()
-                        && let Some(m_name) = self.api.obj_get_name
-                        && let Ok(SdbWireValue::StringId(sid)) =
-                            sess.invoke_method(m_name, &clip_val, &[]).await
+                    active_sources.push(
+                        self.read_audio_source_state(
+                            &mut sess,
+                            comp_id,
+                            Some(*entity_id),
+                            name.clone(),
+                            muted,
+                        )
+                        .await,
+                    );
+                }
+            }
+            // Also discover DontDestroyOnLoad / off-scene AudioSources via Resources.FindObjectsOfTypeAll.
+            if let (Some(m_find), Some(as_ty_obj)) = (
+                self.api.resources_find_all,
+                self.api.audio_source_system_type_obj,
+            ) && let Ok(arr_val) = sess
+                .invoke_method(
+                    m_find,
+                    &SdbWireValue::Null,
+                    &[SdbWireValue::ObjectId(as_ty_obj)],
+                )
+                .await
+                && let Some(arr_id) = arr_val.as_object_id()
+            {
+                let len = sess.array_get_length(arr_id).await.unwrap_or(0).min(64);
+                let items = sess
+                    .array_get_values(arr_id, 0, len)
+                    .await
+                    .unwrap_or_default();
+                for item in items {
+                    if let Some(comp_id) = item.as_object_id()
+                        && seen_audio_comps.insert(comp_id)
                     {
-                        sess.string_get_value(sid).await.ok()
-                    } else {
-                        None
-                    };
-                    active_sources.push(AudioSourceState {
-                        name: name.clone(),
-                        entity_id: Some(*entity_id),
-                        clip,
-                        playing: is_playing && !src_muted && !muted,
-                        volume,
-                        bus: None,
-                    });
+                        let name = match self.api.obj_get_name {
+                            Some(m) => match sess
+                                .invoke_method(m, &SdbWireValue::ObjectId(comp_id), &[])
+                                .await
+                            {
+                                Ok(SdbWireValue::StringId(sid)) => sess
+                                    .string_get_value(sid)
+                                    .await
+                                    .unwrap_or_else(|_| "AudioSource".into()),
+                                _ => "AudioSource".into(),
+                            },
+                            None => "AudioSource".into(),
+                        };
+                        active_sources.push(
+                            self.read_audio_source_state(&mut sess, comp_id, None, name, muted)
+                                .await,
+                        );
+                    }
                 }
             }
 
@@ -1109,6 +2124,62 @@ impl UnityNativeReflection {
         .await;
         sess.resume().await;
         res
+    }
+
+    async fn read_audio_source_state(
+        &self,
+        sess: &mut SdbSession<'_>,
+        comp_id: u32,
+        entity_id: Option<u64>,
+        name: String,
+        global_muted: bool,
+    ) -> AudioSourceState {
+        let obj = SdbWireValue::ObjectId(comp_id);
+        let is_playing = match self.api.audio_source_is_playing {
+            Some(m) => sess
+                .invoke_method(m, &obj, &[])
+                .await
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            None => false,
+        };
+        let src_muted = match self.api.audio_source_get_mute {
+            Some(m) => sess
+                .invoke_method(m, &obj, &[])
+                .await
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            None => false,
+        };
+        let volume = match self.api.audio_source_get_volume {
+            Some(m) => sess
+                .invoke_method(m, &obj, &[])
+                .await
+                .ok()
+                .and_then(|v| v.as_f32()),
+            None => None,
+        };
+        let clip = if let Some(m_clip) = self.api.audio_source_get_clip
+            && let Ok(clip_val) = sess.invoke_method(m_clip, &obj, &[]).await
+            && clip_val.as_object_id().is_some()
+            && let Some(m_name) = self.api.obj_get_name
+            && let Ok(SdbWireValue::StringId(sid)) =
+                sess.invoke_method(m_name, &clip_val, &[]).await
+        {
+            sess.string_get_value(sid).await.ok()
+        } else {
+            None
+        };
+        AudioSourceState {
+            name,
+            entity_id,
+            clip,
+            playing: is_playing && !src_muted && !global_muted,
+            volume,
+            bus: None,
+        }
     }
 
     /// Sample `UnityEngine.AudioListener.GetOutputData` over `duration_ms` into a mono WAV clip.
@@ -1255,11 +2326,7 @@ impl UnityNativeReflection {
                 self.send_gamepad_input(sdb, event).await
             }
             InputEvent::MouseClick { x, y, button } => {
-                let mask = match button.trim().to_ascii_lowercase().as_str() {
-                    "right" | "r" | "secondary" => 2u16,
-                    "middle" | "m" | "wheel" => 4u16,
-                    _ => 1u16,
-                };
+                let mask = unity_mouse_button_mask(button);
                 let (lx, ly) = self.api.mouse_pos;
                 self.api.mouse_pos = (*x, *y);
                 self.api.mouse_buttons |= mask;
@@ -1275,32 +2342,223 @@ impl UnityNativeReflection {
                 let _ = self.flush_mouse_state(sdb, (0.0, 0.0), (0.0, 0.0), 0).await;
                 Ok(true)
             }
+            InputEvent::MouseMove { x, y } => {
+                let (lx, ly) = self.api.mouse_pos;
+                self.api.mouse_pos = (*x, *y);
+                self.flush_mouse_state(sdb, (*x - lx, *y - ly), (0.0, 0.0), 0)
+                    .await
+            }
+            InputEvent::MouseDrag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                button,
+                duration_ms,
+            } => {
+                let mask = unity_mouse_button_mask(button);
+                let (lx, ly) = self.api.mouse_pos;
+                self.api.mouse_pos = (*from_x, *from_y);
+                self.api.mouse_buttons |= mask;
+                let ok = self
+                    .flush_mouse_state(sdb, (*from_x - lx, *from_y - ly), (0.0, 0.0), 1)
+                    .await?;
+                if !ok {
+                    self.api.mouse_buttons &= !mask;
+                    return Ok(false);
+                }
+                let dur = duration_ms.unwrap_or(80).clamp(16, 5_000);
+                let n = ((dur / 16) as u32).clamp(2, 60);
+                let step_ms = dur / u64::from(n);
+                let mut px = *from_x;
+                let mut py = *from_y;
+                for i in 1..=n {
+                    let t = i as f32 / n as f32;
+                    let nx = *from_x + (*to_x - *from_x) * t;
+                    let ny = *from_y + (*to_y - *from_y) * t;
+                    self.api.mouse_pos = (nx, ny);
+                    let _ = self
+                        .flush_mouse_state(sdb, (nx - px, ny - py), (0.0, 0.0), 0)
+                        .await;
+                    px = nx;
+                    py = ny;
+                    if step_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(step_ms)).await;
+                    }
+                }
+                self.api.mouse_buttons &= !mask;
+                let _ = self.flush_mouse_state(sdb, (0.0, 0.0), (0.0, 0.0), 0).await;
+                Ok(true)
+            }
+            InputEvent::MouseScroll { dx, dy, x, y } => {
+                if let (Some(px), Some(py)) = (x, y) {
+                    self.api.mouse_pos = (*px, *py);
+                }
+                self.flush_mouse_state(sdb, (0.0, 0.0), (*dx, *dy), 0).await
+            }
             InputEvent::MouseDelta { dx, dy } => {
                 let (lx, ly) = self.api.mouse_pos;
                 self.api.mouse_pos = (lx + dx, ly + dy);
                 self.flush_mouse_state(sdb, (*dx, *dy), (0.0, 0.0), 0).await
             }
-            InputEvent::KeyPress { key, .. } => {
-                let trimmed = key.trim();
-                let ch = if trimmed.len() == 1 {
-                    trimmed.chars().next()
-                } else if trimmed.eq_ignore_ascii_case("space") {
-                    Some(' ')
-                } else if trimmed.eq_ignore_ascii_case("enter")
-                    || trimmed.eq_ignore_ascii_case("return")
-                {
-                    Some('\n')
-                } else {
-                    None
-                };
-                if let Some(c) = ch {
+            InputEvent::KeyPress { key, duration_ms } => {
+                if let Some(code) = unity_input_key_code(key) {
+                    if !self.api.held_keys.contains(&code) {
+                        self.api.held_keys.push(code);
+                    }
+                    if self.flush_keyboard_state(sdb).await? {
+                        let hold = duration_ms.unwrap_or(50).min(5_000);
+                        if hold > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(hold)).await;
+                        }
+                        self.api.held_keys.retain(|&k| k != code);
+                        let _ = self.flush_keyboard_state(sdb).await;
+                        return Ok(true);
+                    }
+                    self.api.held_keys.retain(|&k| k != code);
+                }
+                if let Some(c) = key_to_text_char(key) {
                     self.queue_keyboard_char(sdb, c).await
                 } else {
                     Ok(false)
                 }
             }
-            _ => Ok(false),
+            InputEvent::KeyDown { key } => {
+                let Some(code) = unity_input_key_code(key) else {
+                    return Ok(false);
+                };
+                if !self.api.held_keys.contains(&code) {
+                    self.api.held_keys.push(code);
+                }
+                self.flush_keyboard_state(sdb).await
+            }
+            InputEvent::KeyUp { key } => {
+                let Some(code) = unity_input_key_code(key) else {
+                    return Ok(false);
+                };
+                self.api.held_keys.retain(|&k| k != code);
+                self.flush_keyboard_state(sdb).await
+            }
+            InputEvent::KeyChord { keys, duration_ms } => {
+                let mut codes = Vec::with_capacity(keys.len());
+                for k in keys {
+                    let Some(c) = unity_input_key_code(k) else {
+                        return Ok(false);
+                    };
+                    codes.push(c);
+                    if !self.api.held_keys.contains(&c) {
+                        self.api.held_keys.push(c);
+                    }
+                }
+                if !self.flush_keyboard_state(sdb).await? {
+                    for c in &codes {
+                        self.api.held_keys.retain(|k| k != c);
+                    }
+                    return Ok(false);
+                }
+                let hold = duration_ms.unwrap_or(50).min(5_000);
+                if hold > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(hold)).await;
+                }
+                for c in &codes {
+                    self.api.held_keys.retain(|k| k != c);
+                }
+                let _ = self.flush_keyboard_state(sdb).await;
+                Ok(true)
+            }
+            InputEvent::TextType { text } => {
+                let mut sent = false;
+                for ch in text.chars() {
+                    if !self.queue_keyboard_char(sdb, ch).await? {
+                        return Ok(sent);
+                    }
+                    sent = true;
+                }
+                Ok(sent || text.is_empty())
+            }
         }
+    }
+
+    async fn flush_keyboard_state(&mut self, sdb: &SdbClient) -> Result<bool, String> {
+        let keys_snapshot = self.api.held_keys.clone();
+        let mut sess = sdb.lock_session().await;
+        let res = async {
+            self.ensure_api(&mut sess).await?;
+            let (Some(m_add), Some(m_queue), Some(m_ctor), Some(m_arr), Some(key_ty_obj)) = (
+                self.api.input_add_device,
+                self.api.input_queue_keyboard_state,
+                self.api.keyboard_state_ctor_keys,
+                self.api.array_create_instance,
+                self.api.key_system_type_obj,
+            ) else {
+                return Ok(false);
+            };
+            let kb_id = if let Some(id) = self.api.virtual_keyboard_obj_id {
+                id
+            } else {
+                let layout_str = sess
+                    .domain_create_string(self.api.root_domain, "Keyboard")
+                    .await?;
+                let dev = sess
+                    .invoke_method(
+                        m_add,
+                        &SdbWireValue::Null,
+                        &[
+                            SdbWireValue::StringId(layout_str),
+                            SdbWireValue::Null,
+                            SdbWireValue::Null,
+                        ],
+                    )
+                    .await?;
+                let Some(id) = dev.as_object_id() else {
+                    return Ok(false);
+                };
+                self.api.virtual_keyboard_obj_id = Some(id);
+                id
+            };
+            let arr_val = sess
+                .invoke_method(
+                    m_arr,
+                    &SdbWireValue::Null,
+                    &[
+                        SdbWireValue::ObjectId(key_ty_obj),
+                        SdbWireValue::I32(keys_snapshot.len() as i32),
+                    ],
+                )
+                .await?;
+            let Some(arr_id) = arr_val.as_object_id() else {
+                return Ok(false);
+            };
+            if !keys_snapshot.is_empty() {
+                let vals: Vec<SdbWireValue> = keys_snapshot
+                    .iter()
+                    .map(|&k| SdbWireValue::I32(k))
+                    .collect();
+                sess.array_set_values(arr_id, 0, &vals).await?;
+            }
+            let ks_val = sess
+                .invoke_method(
+                    m_ctor,
+                    &SdbWireValue::Null,
+                    &[SdbWireValue::ObjectId(arr_id)],
+                )
+                .await?;
+            let _ = sess
+                .invoke_method(
+                    m_queue,
+                    &SdbWireValue::Null,
+                    &[
+                        SdbWireValue::ObjectId(kb_id),
+                        ks_val,
+                        SdbWireValue::F64(-1.0),
+                    ],
+                )
+                .await?;
+            Ok(true)
+        }
+        .await;
+        sess.resume().await;
+        res
     }
 
     async fn flush_mouse_state(
@@ -1324,7 +2582,9 @@ impl UnityNativeReflection {
             let mouse_id = if let Some(id) = self.api.virtual_mouse_obj_id {
                 id
             } else {
-                let layout_str = sess.domain_create_string(self.api.root_domain, "Mouse").await?;
+                let layout_str = sess
+                    .domain_create_string(self.api.root_domain, "Mouse")
+                    .await?;
                 let dev = sess
                     .invoke_method(
                         m_add,
@@ -1364,9 +2624,9 @@ impl UnityNativeReflection {
                         klass: v2_ty,
                         fields: vec![SdbWireValue::F32(scroll.0), SdbWireValue::F32(scroll.1)],
                     },
-                    SdbWireValue::I32(i32::from(self.api.mouse_buttons)),
-                    SdbWireValue::I32(0),
-                    SdbWireValue::I32(i32::from(click_count)),
+                    SdbWireValue::U16(self.api.mouse_buttons),
+                    SdbWireValue::U16(0),
+                    SdbWireValue::U16(click_count),
                 ],
             };
             let _ = sess
@@ -1459,7 +2719,10 @@ impl UnityNativeReflection {
                     self.api.pad_lt = 1.0;
                     hold_release_ms = Some(ms);
                     release_kind = Some(("lt", 0));
-                } else if matches!(lower.as_str(), "rt" | "r2" | "righttrigger" | "right_trigger") {
+                } else if matches!(
+                    lower.as_str(),
+                    "rt" | "r2" | "righttrigger" | "right_trigger"
+                ) {
                     self.api.pad_rt = 1.0;
                     hold_release_ms = Some(ms);
                     release_kind = Some(("rt", 0));
@@ -1552,7 +2815,9 @@ impl UnityNativeReflection {
             let pad_id = if let Some(id) = self.api.virtual_gamepad_obj_id {
                 id
             } else {
-                let layout_str = sess.domain_create_string(self.api.root_domain, "Gamepad").await?;
+                let layout_str = sess
+                    .domain_create_string(self.api.root_domain, "Gamepad")
+                    .await?;
                 let dev = sess
                     .invoke_method(
                         m_add,
@@ -1642,6 +2907,143 @@ fn extract_quat(v: &SdbWireValue) -> Option<Quat> {
     None
 }
 
+fn extract_rect(v: &SdbWireValue) -> Option<Rect> {
+    if let SdbWireValue::ValueType { fields, .. } = v
+        && fields.len() >= 4
+    {
+        return Some(Rect {
+            x: fields[0].as_f32()?,
+            y: fields[1].as_f32()?,
+            width: fields[2].as_f32()?,
+            height: fields[3].as_f32()?,
+        });
+    }
+    None
+}
+
+fn unity_mouse_button_mask(button: &str) -> u16 {
+    match button.trim().to_ascii_lowercase().as_str() {
+        "right" | "r" | "secondary" => 2u16,
+        "middle" | "m" | "wheel" => 4u16,
+        _ => 1u16,
+    }
+}
+
+fn key_to_text_char(raw: &str) -> Option<char> {
+    let trimmed = if raw == " " { " " } else { raw.trim() };
+    if trimmed.chars().count() == 1 {
+        return trimmed.chars().next();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "space" => Some(' '),
+        "enter" | "return" => Some('\n'),
+        "tab" => Some('\t'),
+        _ => None,
+    }
+}
+
+/// Map a normalized key name to `UnityEngine.InputSystem.Key` enum value.
+pub fn unity_input_key_code(raw: &str) -> Option<i32> {
+    let trimmed = if raw == " " { " " } else { raw.trim() };
+    if trimmed.len() == 1 {
+        let ch = trimmed.chars().next()?;
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() {
+            return Some(15 + (lower as u8 - b'a') as i32); // Key.A = 15 .. Key.Z = 40
+        }
+        return match ch {
+            ' ' => Some(1),
+            '\'' => Some(4),
+            ',' => Some(7),
+            '-' => Some(13),
+            '.' => Some(8),
+            '/' => Some(9),
+            ';' => Some(6),
+            '=' => Some(14),
+            '[' => Some(11),
+            '\\' => Some(10),
+            ']' => Some(12),
+            '`' => Some(3),
+            '1' => Some(41),
+            '2' => Some(42),
+            '3' => Some(43),
+            '4' => Some(44),
+            '5' => Some(45),
+            '6' => Some(46),
+            '7' => Some(47),
+            '8' => Some(48),
+            '9' => Some(49),
+            '0' => Some(50),
+            _ => None,
+        };
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "space" => Some(1),
+        "enter" | "return" => Some(2),
+        "tab" => Some(3),
+        "backtick" | "grave" => Some(4),
+        "quote" | "apostrophe" => Some(5),
+        "semicolon" => Some(6),
+        "comma" => Some(7),
+        "period" | "dot" => Some(8),
+        "slash" => Some(9),
+        "backslash" => Some(10),
+        "lbracket" | "bracketleft" => Some(11),
+        "rbracket" | "bracketright" => Some(12),
+        "minus" => Some(13),
+        "equal" | "equals" => Some(14),
+        "shift" | "lshift" | "leftshift" => Some(51),
+        "rshift" | "rightshift" => Some(52),
+        "alt" | "lalt" | "leftalt" | "option" => Some(53),
+        "ralt" | "rightalt" => Some(54),
+        "ctrl" | "control" | "lctrl" | "leftctrl" => Some(55),
+        "rctrl" | "rightctrl" => Some(56),
+        "meta" | "cmd" | "command" | "super" | "lmeta" => Some(57),
+        "rmeta" => Some(58),
+        "escape" | "esc" => Some(60),
+        "left" | "arrowleft" => Some(61),
+        "right" | "arrowright" => Some(62),
+        "up" | "arrowup" => Some(63),
+        "down" | "arrowdown" => Some(64),
+        "backspace" | "bksp" => Some(65),
+        "pagedown" | "pgdn" => Some(66),
+        "pageup" | "pgup" => Some(67),
+        "home" => Some(68),
+        "end" => Some(69),
+        "insert" => Some(70),
+        "delete" | "del" => Some(71),
+        "kp_enter" | "numpad_enter" => Some(77),
+        "kp_divide" => Some(78),
+        "kp_multiply" => Some(79),
+        "kp_add" => Some(80),
+        "kp_subtract" => Some(81),
+        "kp_period" => Some(82),
+        "kp_0" | "numpad0" => Some(84),
+        "kp_1" | "numpad1" => Some(85),
+        "kp_2" | "numpad2" => Some(86),
+        "kp_3" | "numpad3" => Some(87),
+        "kp_4" | "numpad4" => Some(88),
+        "kp_5" | "numpad5" => Some(89),
+        "kp_6" | "numpad6" => Some(90),
+        "kp_7" | "numpad7" => Some(91),
+        "kp_8" | "numpad8" => Some(92),
+        "kp_9" | "numpad9" => Some(93),
+        "f1" => Some(94),
+        "f2" => Some(95),
+        "f3" => Some(96),
+        "f4" => Some(97),
+        "f5" => Some(98),
+        "f6" => Some(99),
+        "f7" => Some(100),
+        "f8" => Some(101),
+        "f9" => Some(102),
+        "f10" => Some(103),
+        "f11" => Some(104),
+        "f12" => Some(105),
+        _ => None,
+    }
+}
+
 async fn decode_wire_to_json(sess: &mut SdbSession<'_>, val: &SdbWireValue) -> Value {
     match val {
         SdbWireValue::StringId(sid) => sess
@@ -1702,6 +3104,51 @@ async fn encode_json_for_type(
             "System.Boolean" => {
                 if let Some(b) = v.as_bool() {
                     return Ok(SdbWireValue::Bool(b));
+                }
+            }
+            "UnityEngine.Vector2" => {
+                if let Some(arr) = v.as_array()
+                    && arr.len() >= 2
+                {
+                    return Ok(SdbWireValue::ValueType {
+                        is_enum: false,
+                        klass: tid,
+                        fields: vec![
+                            SdbWireValue::F32(arr[0].as_f64().unwrap_or(0.0) as f32),
+                            SdbWireValue::F32(arr[1].as_f64().unwrap_or(0.0) as f32),
+                        ],
+                    });
+                }
+            }
+            "UnityEngine.Vector3" => {
+                if let Some(arr) = v.as_array()
+                    && arr.len() >= 3
+                {
+                    return Ok(SdbWireValue::ValueType {
+                        is_enum: false,
+                        klass: tid,
+                        fields: vec![
+                            SdbWireValue::F32(arr[0].as_f64().unwrap_or(0.0) as f32),
+                            SdbWireValue::F32(arr[1].as_f64().unwrap_or(0.0) as f32),
+                            SdbWireValue::F32(arr[2].as_f64().unwrap_or(0.0) as f32),
+                        ],
+                    });
+                }
+            }
+            "UnityEngine.Quaternion" | "UnityEngine.Color" => {
+                if let Some(arr) = v.as_array()
+                    && arr.len() >= 4
+                {
+                    return Ok(SdbWireValue::ValueType {
+                        is_enum: false,
+                        klass: tid,
+                        fields: vec![
+                            SdbWireValue::F32(arr[0].as_f64().unwrap_or(0.0) as f32),
+                            SdbWireValue::F32(arr[1].as_f64().unwrap_or(0.0) as f32),
+                            SdbWireValue::F32(arr[2].as_f64().unwrap_or(0.0) as f32),
+                            SdbWireValue::F32(arr[3].as_f64().unwrap_or(1.0) as f32),
+                        ],
+                    });
                 }
             }
             _ => {}

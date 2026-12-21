@@ -543,6 +543,10 @@ fn decode_inner(c: &mut Cursor<'_>, depth: usize) -> Result<GodotVariant, Varian
             })
         }
         TYPE_DICTIONARY => {
+            // Godot 4.4+ typed Dictionary header encodes 2-bit key kind (bits 16..17)
+            // and 2-bit value kind (bits 18..19) before the entry count.
+            skip_container_type_meta(c, (header >> 16) & 0x3)?;
+            skip_container_type_meta(c, (header >> 18) & 0x3)?;
             let count = (c.read_u32()? & 0x7fff_ffff) as usize;
             let cap = count.min(c.remaining() / 8);
             let mut pairs = Vec::with_capacity(cap);
@@ -552,6 +556,9 @@ fn decode_inner(c: &mut Cursor<'_>, depth: usize) -> Result<GodotVariant, Varian
             Ok(GodotVariant::Dictionary(pairs))
         }
         TYPE_ARRAY => {
+            // Godot 4.4+ typed Array header encodes a 2-bit ContainerTypeKind in bits 16..17
+            // before the element count (0=untyped, 1=builtin u32, 2=class_name str, 3=script str).
+            skip_container_type_meta(c, (header >> 16) & 0x3)?;
             let count = (c.read_u32()? & 0x7fff_ffff) as usize;
             let cap = count.min(c.remaining() / 4);
             let mut items = Vec::with_capacity(cap);
@@ -628,6 +635,21 @@ fn decode_node_path(c: &mut Cursor<'_>) -> Result<GodotVariant, VariantError> {
     Ok(GodotVariant::String(joined))
 }
 
+fn skip_container_type_meta(c: &mut Cursor<'_>, kind: u32) -> Result<(), VariantError> {
+    match kind {
+        0 => Ok(()),
+        1 => {
+            let _ = c.read_u32()?;
+            Ok(())
+        }
+        2 | 3 => {
+            let _ = c.read_padded_bytes()?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn skip_packed(
     c: &mut Cursor<'_>,
     elem_bytes: usize,
@@ -689,5 +711,20 @@ mod tests {
             decode_variant(&packed).unwrap(),
             GodotVariant::Opaque { type_name: "PackedVector4Array", .. }
         ));
+
+        // Godot 4.4+ typed Array (CONTAINER_TYPE_KIND_BUILTIN = 1 -> NodePath = 22, count = 0)
+        let mut typed_arr = Vec::new();
+        typed_arr.extend_from_slice(&(TYPE_ARRAY | (1 << 16)).to_le_bytes());
+        typed_arr.extend_from_slice(&TYPE_NODE_PATH.to_le_bytes());
+        typed_arr.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode_variant(&typed_arr).unwrap(), GodotVariant::Array(Vec::new()));
+
+        // Godot 4.4+ typed Dictionary (key=String builtin 1, val=class_name 2 "Node", count = 0)
+        let mut typed_dict = Vec::new();
+        typed_dict.extend_from_slice(&(TYPE_DICTIONARY | (1 << 16) | (2 << 18)).to_le_bytes());
+        typed_dict.extend_from_slice(&TYPE_STRING.to_le_bytes());
+        encode_padded_bytes(b"Node", &mut typed_dict);
+        typed_dict.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode_variant(&typed_dict).unwrap(), GodotVariant::Dictionary(Vec::new()));
     }
 }

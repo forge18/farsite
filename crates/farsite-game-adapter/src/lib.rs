@@ -94,6 +94,97 @@ pub struct ExternalPluginManifest {
     #[serde(default)]
     pub args: Vec<String>,
     pub capabilities: CapabilitySet,
+    /// Optional separately supplied localhost game engine endpoint (e.g. `http://127.0.0.1:8001`)
+    /// used to resolve the game PID when the plugin's `handshake` omits `pid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_endpoint: Option<String>,
+}
+
+/// Resolve the PID of a local process listening on `127.0.0.1:<port>` (or `::1:<port>`).
+/// Used when `attach()` connects to a localhost engine debug port without an explicit PID.
+pub fn resolve_localhost_peer_pid(port: u16) -> Option<u32> {
+    if port == 0 {
+        return None;
+    }
+    let self_pid = std::process::id();
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("lsof")
+            .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+            .find(|&p| p > 0 && p != self_pid)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = std::process::Command::new("netstat")
+            .args(["-ano", "-p", "TCP"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let needle = format!(":{port}");
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 5
+                && cols[3].eq_ignore_ascii_case("LISTENING")
+                && cols[1].ends_with(&needle)
+                && let Ok(p) = cols[4].parse::<u32>()
+                && p > 0
+                && p != self_pid
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let hex_port = format!(":{port:04X}");
+        let mut target_inodes = Vec::new();
+        for tbl in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if let Ok(text) = std::fs::read_to_string(tbl) {
+                for line in text.lines().skip(1) {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    // state 0A = TCP_LISTEN
+                    if cols.len() >= 10 && cols[3] == "0A" && cols[1].ends_with(&hex_port) {
+                        target_inodes.push(format!("socket:[{}]", cols[9]));
+                    }
+                }
+            }
+        }
+        if target_inodes.is_empty() {
+            return None;
+        }
+        let entries = std::fs::read_dir("/proc").ok()?;
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                if let Ok(link) = std::fs::read_link(fd.path()) {
+                    let s = link.to_string_lossy();
+                    if target_inodes.iter().any(|inode| s == *inode) {
+                        return Some(pid);
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Bidirectional deterministic `u64 ↔ String` entity key registry for engines that address
@@ -390,6 +481,16 @@ pub trait EngineAdapter: Send {
     /// Mute/unmute engine audio output if supported natively.
     fn audio_set_muted(&mut self, _muted: bool) -> AdapterFuture<'_, AdapterResult<()>> {
         ready_unsupported("audio_set_muted")
+    }
+
+    /// Load/switch to a scene or level by engine path/name (e.g. `res://...`, `Level2`, `/Game/Maps/...`).
+    fn scene_load(&mut self, _path: &str) -> AdapterFuture<'_, AdapterResult<()>> {
+        ready_unsupported("scene_load")
+    }
+
+    /// Execute an engine-native developer console command (e.g. UE5 `ExecuteConsoleCommand`).
+    fn console_command(&mut self, _command: &str) -> AdapterFuture<'_, AdapterResult<Value>> {
+        ready_unsupported("console_command")
     }
 }
 

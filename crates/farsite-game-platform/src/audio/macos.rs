@@ -131,6 +131,11 @@ unsafe extern "C" {
     ) -> CFArrayRef;
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+}
+
 #[link(name = "objc", kind = "dylib")]
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> *mut c_void;
@@ -394,7 +399,13 @@ pub fn capture_process_audio(pid: u32, duration_ms: u64) -> Result<AudioCapture,
             48_000
         };
         let channels = (asbd.channels_per_frame as u16).clamp(1, 2);
-        let snapshot = AudioSnapshot::from_pcm_f32(&samples, "macos_coreaudio_tap");
+        let all_zero = samples.iter().all(|s| s.abs() < 1e-6);
+        let source = if all_zero && !CGPreflightScreenCaptureAccess() {
+            "macos_coreaudio_tap_tcc_denied"
+        } else {
+            "macos_coreaudio_tap"
+        };
+        let snapshot = AudioSnapshot::from_pcm_f32(&samples, source);
         let wav_bytes = Some(encode_wav_pcm16(&samples, sample_rate, channels));
         Ok(AudioCapture {
             sample_rate,

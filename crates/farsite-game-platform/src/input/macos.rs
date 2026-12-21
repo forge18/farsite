@@ -18,8 +18,12 @@ const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
 const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
 const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
 const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
 const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
@@ -49,6 +53,18 @@ unsafe extern "C" {
         mouse_cursor_position: CGPoint,
         mouse_button: u32,
     ) -> CGEventRef;
+    fn CGEventCreateScrollWheelEvent(
+        source: *const c_void,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+        wheel2: i32,
+    ) -> CGEventRef;
+    fn CGEventKeyboardSetUnicodeString(
+        event: CGEventRef,
+        string_length: usize,
+        unicode_string: *const u16,
+    );
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGEventPostToPid(pid: i32, event: CGEventRef);
@@ -151,6 +167,148 @@ pub fn send_input(pid: Option<u32>, event: &InputEvent) -> Result<(), GameDiagno
                 std::thread::sleep(Duration::from_millis(ms.min(MAX_HOLD_MS)));
             }
             post_key(pid, vk, false)
+        }
+        InputEvent::KeyDown { key } => {
+            let vk = key_to_macos_vk(key).ok_or_else(|| {
+                input_err(DiagnosticCode::InvalidQuery, format!("unknown key '{key}'"))
+            })?;
+            post_key(pid, vk, true)
+        }
+        InputEvent::KeyUp { key } => {
+            let vk = key_to_macos_vk(key).ok_or_else(|| {
+                input_err(DiagnosticCode::InvalidQuery, format!("unknown key '{key}'"))
+            })?;
+            post_key(pid, vk, false)
+        }
+        InputEvent::TextType { text } => {
+            for ch in text.chars() {
+                let mut u16buf = [0u16; 2];
+                let encoded = ch.encode_utf16(&mut u16buf);
+                let down = EventGuard::new(unsafe {
+                    CGEventCreateKeyboardEvent(std::ptr::null(), 0, true)
+                })?;
+                unsafe {
+                    CGEventKeyboardSetUnicodeString(down.0, encoded.len(), encoded.as_ptr());
+                }
+                down.post(pid);
+                let up = EventGuard::new(unsafe {
+                    CGEventCreateKeyboardEvent(std::ptr::null(), 0, false)
+                })?;
+                unsafe {
+                    CGEventKeyboardSetUnicodeString(up.0, encoded.len(), encoded.as_ptr());
+                }
+                up.post(pid);
+            }
+            Ok(())
+        }
+        InputEvent::MouseMove { x, y } => {
+            let pt = CGPoint {
+                x: f64::from(*x),
+                y: f64::from(*y),
+            };
+            let mv = EventGuard::new(unsafe {
+                CGEventCreateMouseEvent(
+                    std::ptr::null(),
+                    K_CG_EVENT_MOUSE_MOVED,
+                    pt,
+                    K_CG_MOUSE_BUTTON_LEFT,
+                )
+            })?;
+            mv.post_hid();
+            Ok(())
+        }
+        InputEvent::MouseDrag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            button,
+            duration_ms,
+        } => {
+            let btn = MouseButton::parse(button).ok_or_else(|| {
+                input_err(DiagnosticCode::InvalidQuery, format!("unknown mouse button '{button}'"))
+            })?;
+            let (down_ty, drag_ty, up_ty, cg_btn) = match btn {
+                MouseButton::Left => (
+                    K_CG_EVENT_LEFT_MOUSE_DOWN,
+                    K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                    K_CG_EVENT_LEFT_MOUSE_UP,
+                    K_CG_MOUSE_BUTTON_LEFT,
+                ),
+                MouseButton::Right => (
+                    K_CG_EVENT_RIGHT_MOUSE_DOWN,
+                    K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
+                    K_CG_EVENT_RIGHT_MOUSE_UP,
+                    K_CG_MOUSE_BUTTON_RIGHT,
+                ),
+                MouseButton::Middle => (
+                    K_CG_EVENT_OTHER_MOUSE_DOWN,
+                    K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+                    K_CG_EVENT_OTHER_MOUSE_UP,
+                    K_CG_MOUSE_BUTTON_CENTER,
+                ),
+            };
+            let p0 = CGPoint {
+                x: f64::from(*from_x),
+                y: f64::from(*from_y),
+            };
+            let down = EventGuard::new(unsafe {
+                CGEventCreateMouseEvent(std::ptr::null(), down_ty, p0, cg_btn)
+            })?;
+            down.post_hid();
+            let steps = 8usize;
+            let step_ms = duration_ms.unwrap_or(160).min(MAX_HOLD_MS) / (steps as u64);
+            for i in 1..=steps {
+                if step_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(step_ms));
+                }
+                let t = i as f64 / steps as f64;
+                let pt = CGPoint {
+                    x: f64::from(*from_x) + (f64::from(*to_x) - f64::from(*from_x)) * t,
+                    y: f64::from(*from_y) + (f64::from(*to_y) - f64::from(*from_y)) * t,
+                };
+                let dr = EventGuard::new(unsafe {
+                    CGEventCreateMouseEvent(std::ptr::null(), drag_ty, pt, cg_btn)
+                })?;
+                dr.post_hid();
+            }
+            let p1 = CGPoint {
+                x: f64::from(*to_x),
+                y: f64::from(*to_y),
+            };
+            let up = EventGuard::new(unsafe {
+                CGEventCreateMouseEvent(std::ptr::null(), up_ty, p1, cg_btn)
+            })?;
+            up.post_hid();
+            Ok(())
+        }
+        InputEvent::MouseScroll { dx, dy, x, y } => {
+            if let (Some(mx), Some(my)) = (*x, *y) {
+                let pt = CGPoint {
+                    x: f64::from(mx),
+                    y: f64::from(my),
+                };
+                let mv = EventGuard::new(unsafe {
+                    CGEventCreateMouseEvent(
+                        std::ptr::null(),
+                        K_CG_EVENT_MOUSE_MOVED,
+                        pt,
+                        K_CG_MOUSE_BUTTON_LEFT,
+                    )
+                })?;
+                mv.post_hid();
+            }
+            let ev = EventGuard::new(unsafe {
+                CGEventCreateScrollWheelEvent(
+                    std::ptr::null(),
+                    K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                    2,
+                    dy.round() as i32,
+                    dx.round() as i32,
+                )
+            })?;
+            ev.post_hid();
+            Ok(())
         }
         InputEvent::KeyChord { keys, duration_ms } => {
             if keys.is_empty() {

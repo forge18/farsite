@@ -15,9 +15,10 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
@@ -74,19 +75,42 @@ fn key_input(vk: u16, up: bool) -> INPUT {
 }
 
 fn mouse_input(dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    mouse_input_data(dx, dy, 0, flags)
+}
+
+fn mouse_input_data(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
                 dx,
                 dy,
-                mouseData: 0,
+                mouseData: mouse_data,
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
         },
     }
+}
+
+fn to_abs_virtual_coords(x: f32, y: f32) -> (i32, i32) {
+    // SAFETY: `GetSystemMetrics` reads virtual-desktop origin and extents across all monitors.
+    let virt_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f32;
+    let virt_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f32;
+    let virt_w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }
+        .max(unsafe { GetSystemMetrics(SM_CXSCREEN) })
+        .max(1) as f32;
+    let virt_h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+        .max(unsafe { GetSystemMetrics(SM_CYSCREEN) })
+        .max(1) as f32;
+    let abs_x = (((x - virt_x) / virt_w) * 65535.0)
+        .clamp(0.0, 65535.0)
+        .round() as i32;
+    let abs_y = (((y - virt_y) / virt_h) * 65535.0)
+        .clamp(0.0, 65535.0)
+        .round() as i32;
+    (abs_x, abs_y)
 }
 
 pub fn send_input(pid: Option<u32>, event: &InputEvent) -> Result<(), GameDiagnostic> {
@@ -101,6 +125,125 @@ pub fn send_input(pid: Option<u32>, event: &InputEvent) -> Result<(), GameDiagno
                 std::thread::sleep(Duration::from_millis(ms.min(MAX_HOLD_MS)));
             }
             emit_inputs(&[key_input(vk, true)])
+        }
+        InputEvent::KeyDown { key } => {
+            let vk = key_to_windows_vk(key).ok_or_else(|| {
+                input_err(DiagnosticCode::InvalidQuery, format!("unknown key '{key}'"))
+            })?;
+            emit_inputs(&[key_input(vk, false)])
+        }
+        InputEvent::KeyUp { key } => {
+            let vk = key_to_windows_vk(key).ok_or_else(|| {
+                input_err(DiagnosticCode::InvalidQuery, format!("unknown key '{key}'"))
+            })?;
+            emit_inputs(&[key_input(vk, true)])
+        }
+        InputEvent::TextType { text } => {
+            let mut batch = Vec::with_capacity(text.len() * 2);
+            for unit in text.encode_utf16() {
+                batch.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+                batch.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: unit,
+                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+            if batch.is_empty() {
+                Ok(())
+            } else {
+                emit_inputs(&batch)
+            }
+        }
+        InputEvent::MouseMove { x, y } => {
+            let (abs_x, abs_y) = to_abs_virtual_coords(*x, *y);
+            emit_inputs(&[mouse_input(
+                abs_x,
+                abs_y,
+                MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
+            )])
+        }
+        InputEvent::MouseDrag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            button,
+            duration_ms,
+        } => {
+            let btn = MouseButton::parse(button).ok_or_else(|| {
+                input_err(
+                    DiagnosticCode::InvalidQuery,
+                    format!("unknown mouse button '{button}'"),
+                )
+            })?;
+            let (down_flag, up_flag) = match btn {
+                MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+                MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            };
+            let base = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+            let (x0, y0) = to_abs_virtual_coords(*from_x, *from_y);
+            emit_inputs(&[
+                mouse_input(x0, y0, base | MOUSEEVENTF_MOVE),
+                mouse_input(x0, y0, base | down_flag),
+            ])?;
+            let steps = 8usize;
+            let step_ms = duration_ms.unwrap_or(160).min(MAX_HOLD_MS) / (steps as u64);
+            for i in 1..=steps {
+                if step_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(step_ms));
+                }
+                let t = i as f32 / steps as f32;
+                let (ax, ay) = to_abs_virtual_coords(
+                    *from_x + (*to_x - *from_x) * t,
+                    *from_y + (*to_y - *from_y) * t,
+                );
+                emit_inputs(&[mouse_input(ax, ay, base | MOUSEEVENTF_MOVE)])?;
+            }
+            let (x1, y1) = to_abs_virtual_coords(*to_x, *to_y);
+            emit_inputs(&[mouse_input(x1, y1, base | up_flag)])
+        }
+        InputEvent::MouseScroll { dx, dy, x, y } => {
+            if let (Some(mx), Some(my)) = (*x, *y) {
+                let (ax, ay) = to_abs_virtual_coords(mx, my);
+                emit_inputs(&[mouse_input(
+                    ax,
+                    ay,
+                    MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
+                )])?;
+            }
+            let mut batch = Vec::new();
+            if dy.abs() > f32::EPSILON {
+                let delta = (*dy * 120.0).round() as i32 as u32;
+                batch.push(mouse_input_data(0, 0, delta, MOUSEEVENTF_WHEEL));
+            }
+            if dx.abs() > f32::EPSILON {
+                let delta = (*dx * 120.0).round() as i32 as u32;
+                batch.push(mouse_input_data(0, 0, delta, MOUSEEVENTF_HWHEEL));
+            }
+            if batch.is_empty() {
+                Ok(())
+            } else {
+                emit_inputs(&batch)
+            }
         }
         InputEvent::KeyChord { keys, duration_ms } => {
             if keys.is_empty() {

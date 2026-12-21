@@ -399,6 +399,12 @@ fn probe_for_current_os(env: &OsEnvironment) -> Vec<PermissionCheck> {
         _ => false,
     };
 
+    let has_bin = |name: &str| {
+        std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
+    };
+    let audio_loopback_ok = has_bin("pw-record") || (has_bin("pactl") && has_bin("parec"));
+
     vec![
         PermissionCheck {
             id: "at_spi".into(),
@@ -465,6 +471,26 @@ fn probe_for_current_os(env: &OsEnvironment) -> Vec<PermissionCheck> {
             settings_url: None,
             steps: vec![
                 "On X11, ensure DISPLAY is set; on Wayland, approve the xdg-desktop-portal ScreenCast prompt when requested.".into(),
+            ],
+            fix_command: None,
+        },
+        PermissionCheck {
+            id: "audio_loopback".into(),
+            label: "Linux Per-Process Audio Loopback (PipeWire / PulseAudio)".into(),
+            status: if audio_loopback_ok {
+                PermissionStatus::Granted
+            } else {
+                PermissionStatus::Optional
+            },
+            required_for: "OS per-process audio metering & WAV capture fallback".into(),
+            detail: if audio_loopback_ok {
+                "pw-record or pactl+parec found on PATH".into()
+            } else {
+                "neither pw-record nor pactl+parec detected (install pipewire-audio-client-libraries or pulseaudio-utils)".into()
+            },
+            settings_url: None,
+            steps: vec![
+                "Install PipeWire (`pw-record`) or PulseAudio (`pactl` + `parec`) CLI tools for per-process audio capture.".into(),
             ],
             fix_command: None,
         },

@@ -25,29 +25,39 @@ description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot
    farsite-game find "Play" --ui --strict
    farsite-game find "Goblin" --world --near @s1:t10:e10 --within 15
    ```
-3. **Inspect, mutate state, or drive input & read causal diff**:
+3. **Inspect, mutate state, load scenes, run console commands, or drive input & read causal diff**:
    ```bash
    farsite-game inspect @s1:t10:e10
    farsite-game set @s1:t10:e10 hp=1
+   farsite-game scene load Level2
+   farsite-game console "stat fps"
    farsite-game ui click @s1:t10:e1
    farsite-game input --filmstrip --watch @s1:t10:e10:pos key W --for-ms 300
    farsite-game input hold W --for-ms 500
+   farsite-game input down Shift
+   farsite-game input up Shift
+   farsite-game input type "HeroName"
+   farsite-game input move 320 180
+   farsite-game input drag 100 100 300 200 --for-ms 150
+   farsite-game input scroll 0 -3 --x 320 --y 180
    farsite-game input record start
    farsite-game input record stop run-inputs.json
    farsite-game input replay run-inputs.json
    farsite-game clock pause
    farsite-game clock step 5
    ```
-4. **Verify deterministically (zero-VLM audits + racing waits + assertions + audio)**:
+4. **Verify deterministically (zero-VLM audits + racing waits + assertions + perf + audio)**:
    ```bash
    farsite-game audit ui
    farsite-game audit wiring
    farsite-game wait --scene GameOver --ui-text "Retry" --prop @s1:t10:e10.hp<=0 --audio --error --any --timeout 5000
    farsite-game assert prop @s1:t15:e10 hp lt 100
-   farsite-game assert diff-shot baseline.png --threshold 0.02
+   farsite-game assert diff-shot baseline.png --mask 0,0,120,40 --threshold 0.02
    farsite-game assert ui
    farsite-game assert wiring
    farsite-game assert fps 30
+   farsite-game assert frame-time-p95 20.0
+   farsite-game assert hitch-rate 5.0 --threshold-ms 33.3
    farsite-game audio
    farsite-game audio mute
    farsite-game audio unmute
@@ -60,13 +70,14 @@ description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot
    farsite-game trace stop run-trace.json
    farsite-game trace inspect run-trace.json --failures
    ```
-5. **Visual verification (engine buffers + `wgpu` filmstrip diffs + annotated shots + probes)**:
+5. **Visual verification (engine buffers + `wgpu` filmstrip diffs + annotated shots + pixel/entity probes)**:
    ```bash
    farsite-game filmstrip --duration-ms 500 --frames 8 --roi 0,0,640,360 --strip-out strip.png
-   farsite-game diff-shot baseline.png --out diff.png
+   farsite-game diff-shot baseline.png --mask 0,0,120,40 --out diff.png
    farsite-game diff-shot ui-baseline.png --crisp-ui --out ui-diff.png
    farsite-game shot --annotate --ref @s1:t15:e1 --out frame.png
    farsite-game probe --at 320,180
+   farsite-game probe --pixel 320,180
    farsite-game probe @s1:t15:e1 @s1:t15:e2 --out strip.png
    farsite-game buffers list
    farsite-game buffers depth normals

@@ -10,7 +10,10 @@ pub mod gpu;
 #[cfg(test)]
 mod tests;
 
-pub use cpu::{BaselineDiffReport, CpuTileDiffEngine, VisualDiffMode, diff_baseline, downscale_rgba};
+pub use cpu::{
+    BaselineDiffReport, CpuTileDiffEngine, VisualDiffMode, diff_baseline, diff_baseline_masked,
+    downscale_rgba, sample_pixel_rgba,
+};
 pub use farsite_core::image_ops::{
     LabelTarget, OptimizedImage, PaintError, RasterTransform, RenderedFrame,
     annotate_frame_labels, annotate_frame_labels_scaled, compose_filmstrip, compose_probe_strip,

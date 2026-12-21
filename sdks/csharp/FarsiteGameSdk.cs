@@ -32,6 +32,7 @@ namespace FarsiteGame
         private uint _pendingSteps;
         private float _fps = 60.0f;
         private float _frameTimeMs = 16.6f;
+        private Dictionary<string, object?>? _camera;
         private Dictionary<string, object?>? _audio;
 
         private readonly List<Dictionary<string, object?>> _entities = new();
@@ -44,6 +45,7 @@ namespace FarsiteGame
         public Func<string, string, JsonElement, object?>? OnInvoke;
         public Func<float, float, List<Dictionary<string, object?>>>? OnRaycast;
         public Func<Dictionary<string, object?>?>? OnCaptureFrame;
+        public Action<JsonElement>? OnSendInput;
 
         public int Port { get; }
         public string Endpoint => $"sdk://127.0.0.1:{Port}";
@@ -150,6 +152,11 @@ namespace FarsiteGame
         public void SetPerf(float fps, float frameTimeMs)
         {
             lock (_gate) { _fps = fps; _frameTimeMs = frameTimeMs; }
+        }
+
+        public void SetCamera(Dictionary<string, object?>? camera)
+        {
+            lock (_gate) { _camera = camera != null ? new Dictionary<string, object?>(camera) : null; }
         }
 
         public void SetAudio(Dictionary<string, object?>? audio)
@@ -324,6 +331,16 @@ namespace FarsiteGame
                     ["error"] = new Dictionary<string, object?> { ["code"] = -32000, ["message"] = "capture_frame unsupported" }
                 }), 0);
             }
+            if (method == "send_input")
+            {
+                JsonElement evEl = prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("event", out var ev) ? ev.Clone() : default;
+                Action<JsonElement>? cb;
+                lock (_gate) { cb = OnSendInput; }
+                if (cb == null)
+                    return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["error"] = new Dictionary<string, object?> { ["code"] = -32601, ["message"] = "method not found" } }), 0);
+                cb(evEl);
+                return (JsonSerializer.Serialize(new Dictionary<string, object?> { ["id"] = id, ["result"] = new Dictionary<string, object?> { ["ok"] = true } }), 0);
+            }
 
             lock (_gate)
             {
@@ -340,7 +357,7 @@ namespace FarsiteGame
                                 ["capabilities"] = new Dictionary<string, object?>
                                 {
                                     ["lifecycle"] = "sdk", ["scene"] = "sdk", ["ui"] = "sdk",
-                                    ["input"] = "core_default",
+                                    ["input"] = OnSendInput != null ? "sdk" : "core_default",
                                     ["renderer"] = OnCaptureFrame != null ? "sdk" : "core_default",
                                     ["clock"] = "sdk", ["telemetry"] = "sdk",
                                     ["invoke"] = true, ["single_step"] = true
@@ -362,6 +379,7 @@ namespace FarsiteGame
                             ["perf"] = new Dictionary<string, object?> { ["fps"] = _fps, ["frame_time_ms"] = _frameTimeMs },
                             ["logs"] = _logs
                         };
+                        if (_camera != null) snapResult["camera"] = _camera;
                         if (_audio != null) snapResult["audio"] = _audio;
                         var snapJson = JsonSerializer.Serialize(new Dictionary<string, object?>
                         {

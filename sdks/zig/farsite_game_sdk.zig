@@ -43,6 +43,7 @@ pub const SetPropCallback = *const fn (entity_id: u64, key: []const u8, value_js
 pub const InvokeCallback = *const fn (target: []const u8, method: []const u8, args_json: []const u8, ctx: ?*anyopaque) []const u8;
 pub const RaycastCallback = *const fn (x: f32, y: f32, ctx: ?*anyopaque) []const u8;
 pub const CaptureFrameCallback = *const fn (ctx: ?*anyopaque) ?[]const u8;
+pub const SendInputCallback = *const fn (event_json: []const u8, ctx: ?*anyopaque) void;
 
 pub const Sdk = struct {
     allocator: std.mem.Allocator,
@@ -56,7 +57,9 @@ pub const Sdk = struct {
     pending_steps: u32 = 0,
     fps: f32 = 60.0,
     frame_time_ms: f32 = 16.6,
+    camera_json: ?[]const u8 = null,
     audio_json: ?[]const u8 = null,
+    audio_muted: bool = false,
     server: ?std.Io.net.Server = null,
     client_fd: ?std.Io.net.Socket.Handle = null,
     rx_buf: std.ArrayListUnmanaged(u8) = .empty,
@@ -68,6 +71,7 @@ pub const Sdk = struct {
     invoke_cb: ?InvokeCallback = null,
     raycast_cb: ?RaycastCallback = null,
     capture_cb: ?CaptureFrameCallback = null,
+    input_cb: ?SendInputCallback = null,
     cb_ctx: ?*anyopaque = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, title: []const u8, port: u16) !Sdk {
@@ -118,6 +122,10 @@ pub const Sdk = struct {
     pub fn setPerf(self: *Sdk, fps: f32, frame_time_ms: f32) void {
         self.fps = fps;
         self.frame_time_ms = frame_time_ms;
+    }
+
+    pub fn setCamera(self: *Sdk, camera_json: ?[]const u8) void {
+        self.camera_json = camera_json;
     }
 
     pub fn setAudio(self: *Sdk, audio_json: ?[]const u8) void {
@@ -229,10 +237,11 @@ pub const Sdk = struct {
         if (std.mem.eql(u8, method, "handshake")) {
             try writer.print("{{\"id\":{d},\"result\":{{\"title\":", .{req_id});
             try writeJsonString(writer, self.title);
+            const inp: []const u8 = if (self.input_cb != null) "sdk" else "core_default";
             const ren: []const u8 = if (self.capture_cb != null) "sdk" else "core_default";
             try writer.print(
-                ",\"capabilities\":{{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"core_default\",\"renderer\":\"{s}\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"invoke\":true,\"single_step\":true}}}}}}\n",
-                .{ren},
+                ",\"pid\":{d},\"capabilities\":{{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"{s}\",\"renderer\":\"{s}\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"invoke\":true,\"single_step\":true}}}}}}\n",
+                .{ currentPid(), inp, ren },
             );
             return false;
         }
@@ -296,16 +305,59 @@ pub const Sdk = struct {
                 try writeJsonString(writer, l.message);
                 try writer.writeByte('}');
             }
-            if (self.audio_json) |aj| {
-                if (aj.len > 0) {
-                    try writer.writeAll("],\"audio\":");
-                    try writer.writeAll(aj);
-                    try writer.writeAll("}}\n");
-                    return true;
+            try writer.writeByte(']');
+            if (self.camera_json) |cj| {
+                if (cj.len > 0) {
+                    try writer.writeAll(",\"camera\":");
+                    try writer.writeAll(cj);
                 }
             }
-            try writer.writeAll("]}}\n");
+            if (self.audio_json) |aj| {
+                if (aj.len > 0) {
+                    try writer.writeAll(",\"audio\":");
+                    try writer.writeAll(aj);
+                }
+            }
+            try writer.writeAll("}}\n");
             return true;
+        }
+        if (std.mem.eql(u8, method, "audio_set_muted")) {
+            var muted = false;
+            if (params_opt) |p| {
+                if (p.get("muted")) |mv| {
+                    muted = switch (mv) {
+                        .bool => |b| b,
+                        else => false,
+                    };
+                }
+            }
+            self.audio_muted = muted;
+            self.audio_json = if (muted)
+                "{\"active_sources\":[],\"silent\":true,\"clipping\":false,\"muted\":true,\"source\":\"sdk\"}"
+            else
+                "{\"active_sources\":[],\"silent\":false,\"clipping\":false,\"muted\":false,\"source\":\"sdk\"}";
+            try writer.print("{{\"id\":{d},\"result\":{{\"muted\":{}}}}}\n", .{ req_id, muted });
+            return false;
+        }
+        if (std.mem.eql(u8, method, "send_input")) {
+            const cb = self.input_cb orelse {
+                try writer.print("{{\"id\":{d},\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}\n", .{req_id});
+                return false;
+            };
+            var ev_alloc: std.Io.Writer.Allocating = .init(self.allocator);
+            defer ev_alloc.deinit();
+            if (params_opt) |p| {
+                if (p.get("event")) |ev| {
+                    try ev_alloc.writer.print("{f}", .{std.json.fmt(ev, .{})});
+                } else {
+                    try ev_alloc.writer.writeAll("{}");
+                }
+            } else {
+                try ev_alloc.writer.writeAll("{}");
+            }
+            cb(ev_alloc.written(), self.cb_ctx);
+            try writer.print("{{\"id\":{d},\"result\":{{\"ok\":true}}}}\n", .{req_id});
+            return false;
         }
         if (std.mem.eql(u8, method, "get_props")) {
             const target_id: u64 = if (params_opt) |p| jsonU64(p.get("id"), 0) else 0;
@@ -434,6 +486,13 @@ pub const Sdk = struct {
         return false;
     }
 };
+
+fn currentPid() u32 {
+    if (builtin.os.tag == .windows) {
+        return std.os.windows.GetCurrentProcessId();
+    }
+    return @intCast(std.posix.system.getpid());
+}
 
 fn closeHandle(handle: std.Io.net.Socket.Handle) void {
     if (builtin.os.tag == .windows) {

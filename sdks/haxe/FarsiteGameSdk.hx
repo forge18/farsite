@@ -31,16 +31,19 @@ class FarsiteGameSdk {
     public var timeScale:Float = 1.0;
     public var fps:Float = 60.0;
     public var frameTimeMs:Float = 16.6;
+    public var pid:Null<Int> = null;
     public var onUiAction:(Float, Dynamic) -> Void;
     public var onSetProp:(Float, String, Dynamic) -> Void;
     public var onInvoke:(String, String, Array<Dynamic>) -> Dynamic;
     public var onRaycast:(Float, Float) -> Array<Dynamic>;
     public var onCaptureFrame:() -> Dynamic;
+    public var onSendInput:(Dynamic) -> Void;
 
     var pendingSteps:Int = 0;
     var entities:Array<Dynamic> = [];
     var uiNodes:Array<Dynamic> = [];
     var logs:Array<Dynamic> = [];
+    var camera:Dynamic = null;
     var audio:Dynamic = null;
     var rxBytes:Bytes = Bytes.alloc(0);
 
@@ -110,6 +113,12 @@ class FarsiteGameSdk {
         #if (sys && debug)
         if (Math.isFinite(fps)) this.fps = fps;
         if (Math.isFinite(frameTimeMs)) this.frameTimeMs = frameTimeMs;
+        #end
+    }
+
+    public function setCamera(camera:Dynamic):Void {
+        #if (sys && debug)
+        this.camera = camera;
         #end
     }
 
@@ -250,20 +259,17 @@ class FarsiteGameSdk {
         var params:Dynamic = req.params != null ? req.params : {};
 
         if (method == "handshake") {
-            return {
-                drainLogs: 0,
-                resp: {
-                    id: id,
-                    result: {
-                        title: title,
-                        capabilities: {
-                            lifecycle: "sdk", scene: "sdk", ui: "sdk",
-                            input: "core_default", renderer: onCaptureFrame != null ? "sdk" : "core_default",
-                            clock: "sdk", telemetry: "sdk", invoke: true, single_step: true
-                        }
-                    }
+            var res:Dynamic = {
+                title: title,
+                capabilities: {
+                    lifecycle: "sdk", scene: "sdk", ui: "sdk",
+                    input: onSendInput != null ? "sdk" : "core_default",
+                    renderer: onCaptureFrame != null ? "sdk" : "core_default",
+                    clock: "sdk", telemetry: "sdk", invoke: true, single_step: true
                 }
             };
+            if (pid != null) Reflect.setField(res, "pid", pid);
+            return { drainLogs: 0, resp: { id: id, result: res } };
         }
         if (method == "snapshot") {
             var snapLogs = logs.copy();
@@ -275,6 +281,7 @@ class FarsiteGameSdk {
                 ui: uiNodes,
                 logs: snapLogs
             };
+            if (camera != null) Reflect.setField(res, "camera", camera);
             if (audio != null) Reflect.setField(res, "audio", audio);
             return { drainLogs: snapLogs.length, resp: { id: id, result: res } };
         }
@@ -357,6 +364,13 @@ class FarsiteGameSdk {
                 if (payload != null) return { drainLogs: 0, resp: { id: id, result: payload } };
             }
             return { drainLogs: 0, resp: { id: id, error: { code: -32000, message: "capture_frame unsupported" } } };
+        }
+        if (method == "send_input") {
+            if (onSendInput == null) {
+                return { drainLogs: 0, resp: { id: id, error: { code: -32601, message: "method not found" } } };
+            }
+            onSendInput(params.event != null ? params.event : {});
+            return { drainLogs: 0, resp: { id: id, result: { ok: true } } };
         }
         return { drainLogs: 0, resp: { id: id, error: { code: -32601, message: "method not found" } } };
     }

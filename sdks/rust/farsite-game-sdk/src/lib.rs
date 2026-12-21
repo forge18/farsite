@@ -5,9 +5,9 @@
 //! pay zero cost.
 
 use farsite_game_proto::{
-    AudioSnapshot, CapabilitySet, CapabilitySource, ClockOp, ClockState, LogEntry, LogLevel,
-    PerfMetrics, PluginFramePayload, PluginRpcError, PluginRpcRequest, PluginRpcResponse,
-    UiActionOp, UiNode, WorldEntity,
+    AudioSnapshot, CameraState, CapabilitySet, CapabilitySource, ClockOp, ClockState, InputEvent,
+    LogEntry, LogLevel, PerfMetrics, PluginFramePayload, PluginRpcError, PluginRpcRequest,
+    PluginRpcResponse, UiActionOp, UiNode, WorldEntity,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,6 +21,7 @@ const MAX_LINE_BYTES: u64 = 4 * 1024 * 1024;
 pub type InvokeCallback = Arc<dyn Fn(&str, &str, &[Value]) -> Value + Send + Sync>;
 pub type RaycastCallback = Arc<dyn Fn(f32, f32) -> Value + Send + Sync>;
 pub type CaptureFrameCallback = Arc<dyn Fn() -> Option<PluginFramePayload> + Send + Sync>;
+pub type SendInputCallback = Arc<dyn Fn(&InputEvent) + Send + Sync>;
 
 /// Shared dev-only state exposed by a custom Rust game to `farsite-game`.
 #[derive(Clone)]
@@ -28,6 +29,7 @@ pub struct SdkWorldState {
     pub title: String,
     pub scene: String,
     pub clock: ClockState,
+    pub camera: Option<CameraState>,
     pub entities: Vec<WorldEntity>,
     pub ui: Vec<UiNode>,
     pub perf: PerfMetrics,
@@ -37,6 +39,7 @@ pub struct SdkWorldState {
     pub on_invoke: Option<InvokeCallback>,
     pub on_raycast: Option<RaycastCallback>,
     pub on_capture_frame: Option<CaptureFrameCallback>,
+    pub on_send_input: Option<SendInputCallback>,
 }
 
 impl std::fmt::Debug for SdkWorldState {
@@ -60,6 +63,7 @@ impl SdkWorldState {
                 tick: 1,
                 ..ClockState::default()
             },
+            camera: None,
             entities: Vec::new(),
             ui: Vec::new(),
             perf: PerfMetrics::default(),
@@ -69,6 +73,7 @@ impl SdkWorldState {
             on_invoke: None,
             on_raycast: None,
             on_capture_frame: None,
+            on_send_input: None,
         }
     }
 
@@ -275,6 +280,23 @@ fn dispatch_rpc(
                 Err("no capture_frame callback registered".into())
             }
         }
+        "send_input" => {
+            let cb = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.on_send_input.clone()
+            };
+            if let Some(cb) = cb {
+                match serde_json::from_value::<InputEvent>(req.params["event"].clone()) {
+                    Ok(ev) => {
+                        cb(&ev);
+                        Ok(json!({ "ok": true }))
+                    }
+                    Err(e) => Err(format!("invalid send_input event: {e}")),
+                }
+            } else {
+                Err("no send_input callback registered".into())
+            }
+        }
         _ => {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             match req.method.as_str() {
@@ -285,7 +307,11 @@ fn dispatch_rpc(
                         lifecycle: CapabilitySource::Sdk,
                         scene: CapabilitySource::Sdk,
                         ui: CapabilitySource::Sdk,
-                        input: CapabilitySource::CoreDefault,
+                        input: if st.on_send_input.is_some() {
+                            CapabilitySource::Sdk
+                        } else {
+                            CapabilitySource::CoreDefault
+                        },
                         renderer: if st.on_capture_frame.is_some() {
                             CapabilitySource::Sdk
                         } else {
@@ -308,6 +334,9 @@ fn dispatch_rpc(
                         "perf": st.perf,
                         "logs": st.logs,
                     });
+                    if let Some(ref cam) = st.camera {
+                        obj["camera"] = serde_json::to_value(cam).unwrap_or(Value::Null);
+                    }
                     if let Some(ref audio) = st.audio {
                         obj["audio"] = serde_json::to_value(audio).unwrap_or(Value::Null);
                     }
@@ -401,6 +430,7 @@ fn dispatch_rpc(
                 | "invoke"
                 | "raycast"
                 | "capture_frame"
+                | "send_input"
         )
     {
         -32601

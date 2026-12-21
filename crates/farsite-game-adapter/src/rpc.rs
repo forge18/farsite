@@ -16,6 +16,7 @@ enum RpcTransport {
     Tcp {
         reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
         writer: tokio::net::tcp::OwnedWriteHalf,
+        peer_port: Option<u16>,
     },
     Stdio {
         child: Box<Child>,
@@ -41,14 +42,34 @@ impl JsonRpcClient {
             .await
             .map_err(|_| rpc_err(DiagnosticCode::Timeout, format!("timeout connecting to {host_port}")))?
             .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("connect {host_port}: {e}")))?;
+        let peer_port = stream.peer_addr().ok().map(|a| a.port());
         let (r, w) = stream.into_split();
         Ok(Self {
             transport: RpcTransport::Tcp {
                 reader: BufReader::new(r),
                 writer: w,
+                peer_port,
             },
             next_id: 1,
         })
+    }
+
+    /// Return the plugin child process PID (for stdio transports), so callers never confuse it
+    /// with the target game process PID.
+    pub fn child_pid(&self) -> Option<u32> {
+        match &self.transport {
+            RpcTransport::Stdio { child, .. } => child.id(),
+            RpcTransport::Tcp { .. } => None,
+        }
+    }
+
+    /// Return the JSON-RPC peer port (for TCP transports), so callers never confuse it with a
+    /// separately supplied game engine endpoint port.
+    pub fn rpc_port(&self) -> Option<u16> {
+        match &self.transport {
+            RpcTransport::Tcp { peer_port, .. } => *peer_port,
+            RpcTransport::Stdio { .. } => None,
+        }
     }
 
     pub fn spawn_stdio(command: &str, args: &[String]) -> Result<Self, GameDiagnostic> {
@@ -56,7 +77,7 @@ impl JsonRpcClient {
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
             .spawn()
             .map_err(|e| rpc_err(DiagnosticCode::EngineError, format!("spawn plugin '{command}': {e}")))?;
         let stdin = child

@@ -248,6 +248,8 @@ pub enum GameCommand {
         refs: Vec<String>,
         #[arg(long)]
         at: Option<String>,
+        #[arg(long)]
+        pixel: Option<String>,
         #[arg(long, default_value_t = 8)]
         padding: u32,
         #[arg(long)]
@@ -297,10 +299,20 @@ pub enum GameCommand {
         mode: Option<CliDiffMode>,
         #[arg(long, default_value_t = 0.02)]
         threshold: f64,
+        #[arg(long = "mask")]
+        masks: Vec<String>,
         #[arg(long)]
         out: Option<String>,
         #[arg(long)]
         base64: bool,
+    },
+    Scene {
+        #[command(subcommand)]
+        op: SceneSubcommand,
+    },
+    Console {
+        #[arg(required = true)]
+        command: Vec<String>,
     },
     Audit {
         #[command(subcommand)]
@@ -366,6 +378,15 @@ pub enum InputSubcommand {
         #[arg(long, default_value_t = 500)]
         for_ms: u64,
     },
+    Down {
+        key: String,
+    },
+    Up {
+        key: String,
+    },
+    Type {
+        text: String,
+    },
     Chord {
         keys: Vec<String>,
         #[arg(long)]
@@ -377,12 +398,39 @@ pub enum InputSubcommand {
         #[arg(long, default_value = "left")]
         button: String,
     },
-    Delta {
+    Move {
+        x: f32,
+        y: f32,
+    },
+    Drag {
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+        #[arg(long, default_value = "left")]
+        button: String,
+        #[arg(long)]
+        for_ms: Option<u64>,
+    },
+    Scroll {
+        #[arg(allow_hyphen_values = true)]
         dx: f32,
+        #[arg(allow_hyphen_values = true)]
+        dy: f32,
+        #[arg(long)]
+        x: Option<f32>,
+        #[arg(long)]
+        y: Option<f32>,
+    },
+    Delta {
+        #[arg(allow_hyphen_values = true)]
+        dx: f32,
+        #[arg(allow_hyphen_values = true)]
         dy: f32,
     },
     GamepadAxis {
         axis: String,
+        #[arg(allow_hyphen_values = true)]
         value: f32,
         #[arg(long)]
         for_ms: Option<u64>,
@@ -461,6 +509,14 @@ pub enum AssertSubcommand {
     Vram {
         max_mb: f32,
     },
+    FrameTimeP95 {
+        max_ms: f32,
+    },
+    HitchRate {
+        max_pct: f32,
+        #[arg(long, default_value_t = 33.3)]
+        threshold_ms: f32,
+    },
     DiffShot {
         baseline: String,
         #[arg(long)]
@@ -469,6 +525,8 @@ pub enum AssertSubcommand {
         mode: Option<CliDiffMode>,
         #[arg(long, default_value_t = 0.02)]
         threshold: f64,
+        #[arg(long = "mask")]
+        masks: Vec<String>,
     },
     Audio {
         #[command(subcommand)]
@@ -482,6 +540,12 @@ pub enum AssertAudioSubcommand {
     Silent,
     NoClipping,
     Source { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SceneSubcommand {
+    /// Load a scene/level natively in the attached game engine.
+    Load { path: String },
 }
 
 #[derive(Debug, Subcommand)]

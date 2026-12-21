@@ -44,6 +44,11 @@ public final class FarsiteGameSdk implements Closeable {
         String onCaptureFrame();
     }
 
+    @FunctionalInterface
+    public interface SendInputListener {
+        void onSendInput(String eventJson);
+    }
+
     private final Object lock = new Object();
     private final String title;
     private final ServerSocket server;
@@ -62,6 +67,7 @@ public final class FarsiteGameSdk implements Closeable {
     private long pendingSteps = 0;
     private float fps = 60.0f;
     private float frameTimeMs = 16.6f;
+    private String cameraJson = null;
     private String audioJson = null;
 
     private final List<String> entities = new ArrayList<>();
@@ -73,6 +79,7 @@ public final class FarsiteGameSdk implements Closeable {
     private InvokeListener invokeListener;
     private RaycastListener raycastListener;
     private CaptureFrameListener captureFrameListener;
+    private SendInputListener sendInputListener;
 
     public FarsiteGameSdk(String title, int port) throws IOException {
         this.title = title != null ? title : "JavaGame";
@@ -89,6 +96,7 @@ public final class FarsiteGameSdk implements Closeable {
     public void setInvokeListener(InvokeListener listener) { synchronized (lock) { this.invokeListener = listener; } }
     public void setRaycastListener(RaycastListener listener) { synchronized (lock) { this.raycastListener = listener; } }
     public void setCaptureFrameListener(CaptureFrameListener listener) { synchronized (lock) { this.captureFrameListener = listener; } }
+    public void setSendInputListener(SendInputListener listener) { synchronized (lock) { this.sendInputListener = listener; } }
     public boolean isPaused() { synchronized (lock) { return paused; } }
     public float getTimeScale() { synchronized (lock) { return timeScale; } }
 
@@ -143,6 +151,10 @@ public final class FarsiteGameSdk implements Closeable {
 
     public void setPerf(float fps, float frameTimeMs) {
         synchronized (lock) { this.fps = fps; this.frameTimeMs = frameTimeMs; }
+    }
+
+    public void setCamera(String cameraJson) {
+        synchronized (lock) { this.cameraJson = (cameraJson == null || cameraJson.isBlank()) ? null : cameraJson; }
     }
 
     public void setAudio(String audioJson) {
@@ -266,28 +278,50 @@ public final class FarsiteGameSdk implements Closeable {
             }
             return new DispatchResult("{\"id\":" + reqIdStr + ",\"error\":{\"code\":-32000,\"message\":\"capture_frame unsupported\"}}", 0);
         }
+        if ("send_input".equals(method)) {
+            String evRaw = extractTopFieldRaw(params, "event");
+            if (evRaw == null) evRaw = "{}";
+            SendInputListener listener;
+            synchronized (lock) { listener = this.sendInputListener; }
+            if (listener == null) {
+                return new DispatchResult("{\"id\":" + reqIdStr + ",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}", 0);
+            }
+            listener.onSendInput(evRaw);
+            return new DispatchResult("{\"id\":" + reqIdStr + ",\"result\":{\"ok\":true}}", 0);
+        }
 
         synchronized (lock) {
             if ("handshake".equals(method)) {
+                String inp = sendInputListener != null ? "sdk" : "core_default";
                 String ren = captureFrameListener != null ? "sdk" : "core_default";
                 return new DispatchResult(String.format(
                     Locale.ROOT,
-                    "{\"id\":%s,\"result\":{\"title\":%s,\"pid\":%d,\"capabilities\":{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"core_default\",\"renderer\":%s,\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"invoke\":true,\"single_step\":true}}}",
-                    reqIdStr, q(title), ProcessHandle.current().pid(), q(ren)
+                    "{\"id\":%s,\"result\":{\"title\":%s,\"pid\":%d,\"capabilities\":{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":%s,\"renderer\":%s,\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"invoke\":true,\"single_step\":true}}}",
+                    reqIdStr, q(title), ProcessHandle.current().pid(), q(inp), q(ren)
                 ), 0);
             }
             if ("snapshot".equals(method)) {
                 int logCount = logs.size();
                 String logArr = String.join(",", logs);
+                String camField = cameraJson != null ? ",\"camera\":" + cameraJson : "";
                 String audioField = audioJson != null ? ",\"audio\":" + audioJson : "";
                 String json = String.format(
                     Locale.ROOT,
-                    "{\"id\":%s,\"result\":{\"scene\":%s,\"clock\":{\"tick\":%s,\"sim_time_secs\":%.3f,\"paused\":%b,\"time_scale\":%.3f},\"perf\":{\"fps\":%.2f,\"frame_time_ms\":%.2f},\"entities\":[%s],\"ui\":[%s],\"logs\":[%s]%s}}",
+                    "{\"id\":%s,\"result\":{\"scene\":%s,\"clock\":{\"tick\":%s,\"sim_time_secs\":%.3f,\"paused\":%b,\"time_scale\":%.3f},\"perf\":{\"fps\":%.2f,\"frame_time_ms\":%.2f},\"entities\":[%s],\"ui\":[%s],\"logs\":[%s]%s%s}}",
                     reqIdStr, q(scene), Long.toUnsignedString(tick), finiteD(simTimeSecs, 0.0), paused, finiteF(timeScale, 1.0f),
                     finiteF(fps, 60.0f), finiteF(frameTimeMs, 16.6f),
-                    String.join(",", entities), String.join(",", uiNodes), logArr, audioField
+                    String.join(",", entities), String.join(",", uiNodes), logArr, camField, audioField
                 );
                 return new DispatchResult(json, logCount);
+            }
+            if ("audio_set_muted".equals(method)) {
+                boolean muted = "true".equals(extractTopFieldRaw(params, "muted"));
+                this.audioJson = String.format(
+                    Locale.ROOT,
+                    "{\"active_sources\":[],\"silent\":%b,\"clipping\":false,\"muted\":%b,\"source\":\"sdk\"}",
+                    muted, muted
+                );
+                return new DispatchResult("{\"id\":" + reqIdStr + ",\"result\":{\"muted\":" + muted + "}}", 0);
             }
             if ("get_props".equals(method)) {
                 long eid = parseUnsignedLong(extractTopFieldRaw(params, "id"), 0L);

@@ -37,6 +37,7 @@ public:
     using InvokeHandler = std::function<std::string(std::string_view target, std::string_view method, std::string_view args_json)>;
     using RaycastHandler = std::function<std::string(float x, float y)>;
     using CaptureFrameHandler = std::function<std::string()>;
+    using SendInputHandler = std::function<void(std::string_view event_json)>;
 
     explicit Sdk(uint16_t port = 9911, std::string_view title = "CustomGame") {
 #ifdef FARSITE_GAME_DEV
@@ -56,6 +57,7 @@ public:
         if (active_) {
             fg_set_callbacks(nullptr, nullptr, nullptr);
             fg_set_ext_callbacks(nullptr, nullptr, nullptr, nullptr);
+            fg_set_input_callback(nullptr, nullptr);
             fg_shutdown();
         }
     }
@@ -126,6 +128,15 @@ public:
 
     void set_perf(float fps, float frame_time_ms) { fg_set_perf(fps, frame_time_ms); }
 
+    void set_camera(std::string_view camera_json) {
+#ifdef FARSITE_GAME_DEV
+        std::string c(camera_json);
+        fg_set_camera(c.c_str());
+#else
+        (void)camera_json;
+#endif
+    }
+
     void set_audio(std::string_view audio_json) {
 #ifdef FARSITE_GAME_DEV
         std::string a(audio_json);
@@ -151,6 +162,13 @@ public:
     void on_capture_frame(CaptureFrameHandler handler) {
         capture_handler_ = std::move(handler);
         sync_ext_callbacks();
+    }
+
+    void on_send_input(SendInputHandler handler) {
+        input_handler_ = std::move(handler);
+        if (active_) {
+            fg_set_input_callback(input_handler_ ? &Sdk::input_trampoline : nullptr, this);
+        }
     }
 
     void poll() { fg_poll(); }
@@ -238,12 +256,23 @@ private:
         return false;
     }
 
+    static void input_trampoline(const char* event_json, void* ud) noexcept {
+        try {
+            auto* self = static_cast<Sdk*>(ud);
+            if (self && self->input_handler_) {
+                self->input_handler_(event_json ? event_json : "{}");
+            }
+        } catch (...) {
+        }
+    }
+
     bool active_ = false;
     UiActionHandler ui_handler_;
     SetPropHandler prop_handler_;
     InvokeHandler invoke_handler_;
     RaycastHandler raycast_handler_;
     CaptureFrameHandler capture_handler_;
+    SendInputHandler input_handler_;
 };
 
 } // namespace farsite::game

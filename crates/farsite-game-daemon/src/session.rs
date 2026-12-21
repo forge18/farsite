@@ -6,6 +6,10 @@ use farsite_game_proto::{
     ClockState, FilmstripReport, GameDiagnostic, InputEvent, LogEntry, LogLevel, TargetInfo,
     TraceBundle, TraceStep, WorldDiff, WorldSnapshot,
 };
+use std::collections::VecDeque;
+
+const MAX_PERF_SAMPLES: usize = 256;
+const DEFAULT_HITCH_THRESHOLD_MS: f32 = 33.3;
 
 pub struct GameSession {
     pub adapter: Box<dyn EngineAdapter>,
@@ -17,6 +21,7 @@ pub struct GameSession {
     pub had_input: bool,
     pub active_trace: Option<TraceBundle>,
     pub recorded_inputs: Option<Vec<(u64, InputEvent)>>,
+    pub frame_times_ms: VecDeque<f32>,
     pub last_activity: tokio::time::Instant,
     created_at: tokio::time::Instant,
     wall_tick: u64,
@@ -36,6 +41,7 @@ impl GameSession {
             had_input: false,
             active_trace: None,
             recorded_inputs: None,
+            frame_times_ms: VecDeque::with_capacity(MAX_PERF_SAMPLES),
             last_activity: now,
             created_at: now,
             wall_tick: 0,
@@ -174,10 +180,57 @@ impl GameSession {
                     && let Ok(perf) = telemetry.sample_process_metrics(pid)
                 {
                     self.snapshot.telemetry.perf = perf;
+                } else {
+                    self.snapshot.telemetry.perf = farsite_game_proto::PerfMetrics::default();
                 }
             }
-            AdapterDispatch::Unsupported(_) => {}
+            AdapterDispatch::Unsupported(_) => {
+                self.snapshot.telemetry.perf = farsite_game_proto::PerfMetrics::default();
+            }
         }
+        self.record_perf_sample();
         Ok(())
+    }
+
+    /// Record the latest frame time (derived from `frame_time_ms` or `1000 / fps`) and
+    /// populate windowed p50/p95/p99 and hitch counts on `snapshot.telemetry.perf`.
+    pub fn record_perf_sample(&mut self) {
+        let sample = self
+            .snapshot
+            .telemetry
+            .perf
+            .frame_time_ms
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                self.snapshot
+                    .telemetry
+                    .perf
+                    .fps
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|fps| 1000.0 / fps)
+            });
+        if let Some(ft) = sample {
+            if self.frame_times_ms.len() >= MAX_PERF_SAMPLES {
+                self.frame_times_ms.pop_front();
+            }
+            self.frame_times_ms.push_back(ft);
+        }
+        if !self.frame_times_ms.is_empty() {
+            let mut sorted: Vec<f32> = self.frame_times_ms.iter().copied().collect();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let pct = |p: f32| -> f32 {
+                let idx = ((p * (sorted.len().saturating_sub(1)) as f32).round() as usize)
+                    .min(sorted.len() - 1);
+                sorted[idx]
+            };
+            let hitches = sorted
+                .iter()
+                .filter(|&&v| v > DEFAULT_HITCH_THRESHOLD_MS)
+                .count() as u32;
+            self.snapshot.telemetry.perf.frame_time_p50_ms = Some(pct(0.50));
+            self.snapshot.telemetry.perf.frame_time_p95_ms = Some(pct(0.95));
+            self.snapshot.telemetry.perf.frame_time_p99_ms = Some(pct(0.99));
+            self.snapshot.telemetry.perf.hitch_count = Some(hitches);
+        }
     }
 }

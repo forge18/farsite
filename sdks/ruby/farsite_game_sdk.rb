@@ -10,7 +10,7 @@ module FarsiteGame
     MAX_LINE_BYTES = 4 * 1024 * 1024
 
     attr_reader :port
-    attr_accessor :on_ui_action, :on_set_prop, :on_invoke, :on_raycast, :on_capture_frame
+    attr_accessor :on_ui_action, :on_set_prop, :on_invoke, :on_raycast, :on_capture_frame, :on_send_input
 
     def initialize(title: "RubyGame", port: 9911)
       @mutex = Mutex.new
@@ -23,6 +23,7 @@ module FarsiteGame
       @pending_steps = 0
       @fps = 60.0
       @frame_time_ms = 16.6
+      @camera = nil
       @audio = nil
       @entities = []
       @ui = []
@@ -101,6 +102,10 @@ module FarsiteGame
         @fps = fps
         @frame_time_ms = frame_time_ms
       end
+    end
+
+    def set_camera(camera)
+      @mutex.synchronize { @camera = camera.is_a?(Hash) ? camera.dup : nil }
     end
 
     def set_audio(audio)
@@ -202,6 +207,14 @@ module FarsiteGame
         return [JSON.generate(
           payload ? { id: req_id, result: payload } : { id: req_id, error: { code: -32000, message: "capture_frame unsupported" } }
         ), 0]
+      when "send_input"
+        ev = params["event"].is_a?(Hash) ? params["event"] : {}
+        cb = @mutex.synchronize { @on_send_input }
+        if cb
+          cb.call(ev)
+          return [JSON.generate({ id: req_id, result: { ok: true } }), 0]
+        end
+        return [JSON.generate({ id: req_id, error: { code: -32601, message: "method not found" } }), 0]
       end
 
       @mutex.synchronize do
@@ -215,7 +228,8 @@ module FarsiteGame
               pid: Process.pid,
               capabilities: {
                 lifecycle: "sdk", scene: "sdk", ui: "sdk",
-                input: "core_default", renderer: @on_capture_frame ? "sdk" : "core_default",
+                input: @on_send_input ? "sdk" : "core_default",
+                renderer: @on_capture_frame ? "sdk" : "core_default",
                 clock: "sdk", telemetry: "sdk", invoke: true, single_step: true
               }
             }
@@ -230,6 +244,7 @@ module FarsiteGame
             ui: @ui,
             logs: @logs.dup
           }
+          res[:camera] = @camera if @camera
           res[:audio] = @audio if @audio
           { id: req_id, result: res }
         when "audio_set_muted"

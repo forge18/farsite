@@ -206,6 +206,14 @@ pub struct PerfMetrics {
     pub vram_mb: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draw_calls: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_time_p50_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_time_p95_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_time_p99_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hitch_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

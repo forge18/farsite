@@ -5,7 +5,7 @@
 use crate::rpc::JsonRpcClient;
 use crate::{
     AdapterDispatch, AdapterFuture, AdapterResult, BufferCapture, EngineAdapter, EntityIdTable,
-    ExternalPluginManifest, FrameCapture, LogRingBuffer, RaycastHit,
+    ExternalPluginManifest, FrameCapture, LogRingBuffer, RaycastHit, resolve_localhost_peer_pid,
 };
 use farsite_core::image_ops::decode_image_to_frame;
 use farsite_game_proto::{
@@ -17,6 +17,9 @@ use farsite_game_proto::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+
+type PidResolverFn = Arc<dyn Fn(u16) -> Option<u32> + Send + Sync>;
 
 /// Generic JSON-RPC adapter instantiated as either [`GameEngineKind::Sdk`] (`SdkAdapter`)
 /// or [`GameEngineKind::External`] (`ExternalPluginAdapter`).
@@ -29,12 +32,13 @@ pub struct JsonRpcEngineAdapter {
     target: Option<TargetInfo>,
     scene_name: String,
     scene_epoch: u64,
-    clock: ClockState,
+    clock: Option<ClockState>,
     entities: Vec<WorldEntity>,
     ui_nodes: Vec<UiNode>,
     camera: Option<CameraState>,
-    perf: PerfMetrics,
+    perf: Option<PerfMetrics>,
     audio: Option<AudioSnapshot>,
+    pid_resolver: PidResolverFn,
 }
 
 /// Built-in adapter for custom-engine dev SDKs (`sdk://127.0.0.1:<port>`).
@@ -78,16 +82,23 @@ impl JsonRpcEngineAdapter {
             target: None,
             scene_name: "CustomScene".into(),
             scene_epoch: 1,
-            clock: ClockState {
-                tick: 1,
-                ..ClockState::default()
-            },
+            clock: None,
             entities: Vec::new(),
             ui_nodes: Vec::new(),
             camera: None,
-            perf: PerfMetrics::default(),
+            perf: None,
             audio: None,
+            pid_resolver: Arc::new(resolve_localhost_peer_pid),
         }
+    }
+
+    /// Override the localhost port -> PID resolver (used by deterministic bridge tests).
+    pub fn with_pid_resolver<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(u16) -> Option<u32> + Send + Sync + 'static,
+    {
+        self.pid_resolver = Arc::new(resolver);
+        self
     }
 
     fn require_client(&mut self) -> Result<&mut JsonRpcClient, GameDiagnostic> {
@@ -98,7 +109,11 @@ impl JsonRpcEngineAdapter {
         })
     }
 
-    async fn handshake(&mut self, endpoint: String) -> Result<TargetInfo, GameDiagnostic> {
+    async fn handshake(
+        &mut self,
+        endpoint: String,
+        supplied_game_endpoint: Option<String>,
+    ) -> Result<TargetInfo, GameDiagnostic> {
         let res = self.require_client()?.call("handshake", json!({})).await?;
         if let Some(c) = res.get("capabilities")
             && let Ok(parsed) = serde_json::from_value::<CapabilitySet>(c.clone())
@@ -111,7 +126,35 @@ impl JsonRpcEngineAdapter {
             .and_then(Value::as_str)
             .unwrap_or("Custom Engine")
             .to_string();
-        let pid = res.get("pid").and_then(Value::as_u64).map(|p| p as u32);
+
+        // Explicit handshake `pid` is always authoritative.
+        let explicit_pid = res
+            .get("pid")
+            .and_then(Value::as_u64)
+            .filter(|&p| p > 0)
+            .map(|p| p as u32);
+
+        let pid = if explicit_pid.is_some() {
+            explicit_pid
+        } else {
+            // Only resolve from a separately supplied localhost game engine endpoint;
+            // never use the plugin process PID or the plugin's own JSON-RPC port.
+            let game_ep = res
+                .get("game_endpoint")
+                .or_else(|| res.get("engine_endpoint"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(supplied_game_endpoint);
+            let plugin_pid = self.client.as_ref().and_then(JsonRpcClient::child_pid);
+            let plugin_rpc_port = self.client.as_ref().and_then(JsonRpcClient::rpc_port);
+            game_ep
+                .as_deref()
+                .and_then(parse_localhost_endpoint_port)
+                .filter(|&port| Some(port) != plugin_rpc_port)
+                .and_then(|port| (self.pid_resolver)(port))
+                .filter(|&p| p > 0 && Some(p) != plugin_pid)
+        };
+
         let info = TargetInfo {
             id: endpoint.clone(),
             engine: self.kind,
@@ -130,11 +173,11 @@ impl JsonRpcEngineAdapter {
             }
             self.scene_name = scene.to_string();
         }
-        if let Some(clk) = val.get("clock")
-            && let Ok(parsed) = serde_json::from_value::<ClockState>(clk.clone())
-        {
-            self.clock = parsed;
-        }
+        // Preserve distinction between an omitted/null sample and a valid zero-valued sample.
+        self.clock = match val.get("clock") {
+            Some(clk) if !clk.is_null() => serde_json::from_value::<ClockState>(clk.clone()).ok(),
+            _ => None,
+        };
         if let Some(cam) = val.get("camera") {
             self.camera = serde_json::from_value::<CameraState>(cam.clone()).ok();
         }
@@ -155,11 +198,13 @@ impl JsonRpcEngineAdapter {
         {
             self.ui_nodes = parsed;
         }
-        if let Some(perf) = val.get("perf")
-            && let Ok(parsed) = serde_json::from_value::<PerfMetrics>(perf.clone())
-        {
-            self.perf = parsed;
-        }
+        // Preserve distinction between an omitted/null perf sample and a valid zero-valued sample.
+        self.perf = match val.get("perf") {
+            Some(perf) if !perf.is_null() => {
+                serde_json::from_value::<PerfMetrics>(perf.clone()).ok()
+            }
+            _ => None,
+        };
         if let Some(audio) = val.get("audio")
             && let Ok(parsed) = serde_json::from_value::<AudioSnapshot>(audio.clone())
         {
@@ -225,6 +270,7 @@ impl EngineAdapter for JsonRpcEngineAdapter {
     ) -> AdapterFuture<'_, Result<TargetInfo, GameDiagnostic>> {
         Box::pin(async move {
             let path = Path::new(&config.target_path);
+            let mut supplied_game_endpoint = None;
             let client = if path.extension().and_then(|e| e.to_str()) == Some("json") && path.is_file() {
                 let raw = std::fs::read_to_string(path).map_err(|e| GameDiagnostic {
                     code: DiagnosticCode::InvalidQuery,
@@ -239,19 +285,26 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                     }
                 })?;
                 self.caps = manifest.capabilities;
+                supplied_game_endpoint = manifest.game_endpoint;
                 JsonRpcClient::spawn_stdio(&manifest.command, &manifest.args)?
             } else {
                 JsonRpcClient::spawn_stdio(&config.target_path, &config.args)?
             };
             self.client = Some(client);
-            self.handshake(format!("plugin://{}", config.target_path)).await
+            self.handshake(
+                format!("plugin://{}", config.target_path),
+                supplied_game_endpoint,
+            )
+            .await
         })
     }
 
     fn attach(&mut self, target: &str) -> AdapterFuture<'_, Result<TargetInfo, GameDiagnostic>> {
         let raw = target.trim().to_string();
         Box::pin(async move {
-            let stripped = raw.strip_prefix("plugin://").unwrap_or(&raw);
+            let (base_raw, query_game_endpoint) = split_game_endpoint_query(&raw);
+            let stripped = base_raw.strip_prefix("plugin://").unwrap_or(base_raw);
+            let mut supplied_game_endpoint = query_game_endpoint;
             let client = if let Some(cmd_line) = stripped.strip_prefix("stdio://") {
                 let parts = split_quoted_args(cmd_line)?;
                 let Some((cmd, args)) = parts.split_first() else {
@@ -278,12 +331,15 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                     }
                 })?;
                 self.caps = m.capabilities;
+                if supplied_game_endpoint.is_none() {
+                    supplied_game_endpoint = m.game_endpoint;
+                }
                 JsonRpcClient::spawn_stdio(&m.command, &m.args)?
             } else {
                 JsonRpcClient::connect_tcp(stripped).await?
             };
             self.client = Some(client);
-            self.handshake(raw).await
+            self.handshake(raw, supplied_game_endpoint).await
         })
     }
 
@@ -293,6 +349,12 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                 c.shutdown().await;
             }
             self.target = None;
+            self.clock = None;
+            self.perf = None;
+            self.audio = None;
+            self.camera = None;
+            self.entities.clear();
+            self.ui_nodes.clear();
             Ok(())
         })
     }
@@ -324,10 +386,19 @@ impl EngineAdapter for JsonRpcEngineAdapter {
 
     fn raycast(&mut self, x: f32, y: f32) -> AdapterFuture<'_, AdapterResult<Vec<RaycastHit>>> {
         Box::pin(async move {
-            let val = self
+            let val = match self
                 .require_client()?
                 .call("raycast", json!({ "x": x, "y": y }))
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(e) if is_rpc_method_not_found(&e) => {
+                    return Ok(AdapterDispatch::Unsupported(
+                        "SDK/plugin peer does not implement raycast".into(),
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
             let hits = serde_json::from_value::<Vec<RaycastHit>>(val).unwrap_or_default();
             Ok(AdapterDispatch::Handled(hits))
         })
@@ -606,41 +677,96 @@ impl EngineAdapter for JsonRpcEngineAdapter {
         mode: DebugDrawMode,
     ) -> AdapterFuture<'_, AdapterResult<()>> {
         Box::pin(async move {
-            let _ = self
+            match self
                 .require_client()?
                 .call("set_debug_draw", json!({ "mode": mode }))
-                .await?;
-            Ok(AdapterDispatch::Handled(()))
+                .await
+            {
+                Ok(_) => Ok(AdapterDispatch::Handled(())),
+                Err(e) if is_rpc_method_not_found(&e) => Ok(AdapterDispatch::Unsupported(
+                    "SDK/plugin peer does not implement set_debug_draw".into(),
+                )),
+                Err(e) => Err(e),
+            }
         })
     }
 
     fn clock_state(&mut self) -> AdapterFuture<'_, AdapterResult<ClockState>> {
-        let c = self.clock.clone();
-        Box::pin(async move { Ok(AdapterDispatch::Handled(c)) })
+        let src = self.caps.clock;
+        let clk = self.clock.clone();
+        Box::pin(async move {
+            if src == CapabilitySource::CoreDefault {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            }
+            match clk {
+                Some(c) => Ok(AdapterDispatch::Handled(c)),
+                None => Ok(AdapterDispatch::Unsupported(
+                    "clock sample unavailable: snapshot omitted clock data".into(),
+                )),
+            }
+        })
     }
 
     fn clock_op(&mut self, op: &ClockOp) -> AdapterFuture<'_, AdapterResult<ClockState>> {
+        let src = self.caps.clock;
         let op = op.clone();
         Box::pin(async move {
-            let val = self
+            if src == CapabilitySource::CoreDefault {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            }
+            let val = match self
                 .require_client()?
                 .call("clock_op", json!({ "op": op }))
-                .await?;
-            if let Ok(clk) = serde_json::from_value::<ClockState>(val) {
-                self.clock = clk;
+                .await
+            {
+                Ok(v) => v,
+                Err(e) if is_rpc_method_not_found(&e) => {
+                    return Ok(AdapterDispatch::Unsupported(
+                        "SDK/plugin peer does not implement clock_op".into(),
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            if !val.is_null()
+                && let Ok(clk) = serde_json::from_value::<ClockState>(val)
+            {
+                self.clock = Some(clk.clone());
+                return Ok(AdapterDispatch::Handled(clk));
             }
-            Ok(AdapterDispatch::Handled(self.clock.clone()))
+            match self.clock.clone() {
+                Some(clk) => Ok(AdapterDispatch::Handled(clk)),
+                None => Ok(AdapterDispatch::Unsupported(
+                    "clock sample unavailable: clock_op returned no clock state".into(),
+                )),
+            }
         })
     }
 
     fn drain_logs(&mut self, since_seq: u64) -> AdapterFuture<'_, AdapterResult<Vec<LogEntry>>> {
+        let src = self.caps.telemetry;
         let logs = self.logs.drain_since(since_seq);
-        Box::pin(async move { Ok(AdapterDispatch::Handled(logs)) })
+        Box::pin(async move {
+            if src == CapabilitySource::CoreDefault {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            }
+            Ok(AdapterDispatch::Handled(logs))
+        })
     }
 
     fn perf_metrics(&mut self) -> AdapterFuture<'_, AdapterResult<PerfMetrics>> {
+        let src = self.caps.telemetry;
         let p = self.perf.clone();
-        Box::pin(async move { Ok(AdapterDispatch::Handled(p)) })
+        Box::pin(async move {
+            if src == CapabilitySource::CoreDefault {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            }
+            match p {
+                Some(perf) => Ok(AdapterDispatch::Handled(perf)),
+                None => Ok(AdapterDispatch::Unsupported(
+                    "perf sample unavailable: snapshot omitted perf data".into(),
+                )),
+            }
+        })
     }
 
     fn audio_snapshot(&mut self) -> AdapterFuture<'_, AdapterResult<AudioSnapshot>> {
@@ -667,15 +793,125 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                     }
                     Ok(AdapterDispatch::Handled(()))
                 }
-                Err(e) if e.message.contains("-32601") || e.message.contains("not found") || e.message.contains("unknown SDK method") => {
-                    Ok(AdapterDispatch::Unsupported(
-                        "SDK peer does not implement audio_set_muted".into(),
-                    ))
-                }
+                Err(e) if is_rpc_method_not_found(&e) => Ok(AdapterDispatch::Unsupported(
+                    "SDK peer does not implement audio_set_muted".into(),
+                )),
                 Err(e) => Err(e),
             }
         })
     }
+
+    fn audio_capture(
+        &mut self,
+        duration_ms: u64,
+    ) -> AdapterFuture<'_, AdapterResult<crate::AudioCapture>> {
+        Box::pin(async move {
+            match self
+                .require_client()?
+                .call("audio_capture", json!({ "duration_ms": duration_ms }))
+                .await
+            {
+                Ok(val) => {
+                    if let Ok(cap) = serde_json::from_value::<crate::AudioCapture>(val) {
+                        Ok(AdapterDispatch::Handled(cap))
+                    } else {
+                        Ok(AdapterDispatch::UseCoreDefault)
+                    }
+                }
+                Err(e) if is_rpc_method_not_found(&e) => Ok(AdapterDispatch::UseCoreDefault),
+                Err(e) => Err(e),
+            }
+        })
+    }
+
+    fn scene_load(&mut self, path: &str) -> AdapterFuture<'_, AdapterResult<()>> {
+        let path = path.to_string();
+        Box::pin(async move {
+            match self
+                .require_client()?
+                .call("scene_load", json!({ "path": path }))
+                .await
+            {
+                Ok(_) => Ok(AdapterDispatch::Handled(())),
+                Err(e) if is_rpc_method_not_found(&e) => Ok(AdapterDispatch::Unsupported(
+                    "SDK peer does not implement scene_load".into(),
+                )),
+                Err(e) => Err(e),
+            }
+        })
+    }
+
+    fn console_command(&mut self, command: &str) -> AdapterFuture<'_, AdapterResult<Value>> {
+        let command = command.to_string();
+        Box::pin(async move {
+            match self
+                .require_client()?
+                .call("console", json!({ "command": command }))
+                .await
+            {
+                Ok(val) => Ok(AdapterDispatch::Handled(val)),
+                Err(e) if is_rpc_method_not_found(&e) => Ok(AdapterDispatch::Unsupported(
+                    "SDK peer does not implement console".into(),
+                )),
+                Err(e) => Err(e),
+            }
+        })
+    }
+}
+
+fn is_rpc_method_not_found(e: &GameDiagnostic) -> bool {
+    e.message.contains("-32601")
+        || e.message.contains("method not found")
+        || e.message.contains("unknown SDK method")
+}
+
+/// Split optional `?game_endpoint=...` or `?engine_endpoint=...` query parameter from an attach target.
+fn split_game_endpoint_query(raw: &str) -> (&str, Option<String>) {
+    let Some((base, query)) = raw.rsplit_once('?') else {
+        return (raw, None);
+    };
+    let mut found = None;
+    for pair in query.split('&') {
+        if let Some(v) = pair
+            .strip_prefix("game_endpoint=")
+            .or_else(|| pair.strip_prefix("engine_endpoint="))
+            && !v.trim().is_empty()
+        {
+            found = Some(v.trim().to_string());
+            break;
+        }
+    }
+    if found.is_some() {
+        (base, found)
+    } else {
+        (raw, None)
+    }
+}
+
+/// Extract a port number strictly from a localhost endpoint (`127.0.0.1`, `localhost`, or `[::1]`).
+/// Returns `None` for non-localhost hosts or malformed/missing ports.
+fn parse_localhost_endpoint_port(endpoint: &str) -> Option<u16> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?', '#']).next()?;
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port_part) = rest.split_once("]:")?;
+        if host != "::1" {
+            return None;
+        }
+        return port_part.parse::<u16>().ok().filter(|&p| p > 0);
+    }
+    let (host, port_part) = authority.rsplit_once(':')?;
+    if !matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost") {
+        return None;
+    }
+    port_part.parse::<u16>().ok().filter(|&p| p > 0)
 }
 
 /// Shell-style argument splitter supporting `'...'`, `"..."`, and `\` escapes for `stdio://` targets.
@@ -881,4 +1117,294 @@ fn read_posix_shm(name: &str, needed: usize) -> Result<Vec<u8>, String> {
         munmap(ptr, needed);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_rpc_peer(handshake: Value, snapshots: Vec<Value>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (r, mut w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let mut snap_idx = 0usize;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap_or_default();
+                let id = req.get("id").and_then(Value::as_u64).unwrap_or(1);
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let resp = match method {
+                    "handshake" => json!({ "id": id, "result": handshake }),
+                    "snapshot" => {
+                        let s = snapshots
+                            .get(snap_idx)
+                            .or_else(|| snapshots.last())
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "scene": "Main", "entities": [] }));
+                        snap_idx += 1;
+                        json!({ "id": id, "result": s })
+                    }
+                    _ => json!({
+                        "id": id,
+                        "error": { "code": -32601, "message": "method not found" }
+                    }),
+                };
+                let mut out = serde_json::to_string(&resp).unwrap();
+                out.push('\n');
+                if w.write_all(out.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn explicit_handshake_pid_takes_precedence_over_game_endpoint_lookup() {
+        let probed_port = Arc::new(AtomicU16::new(0));
+        let probed_bg = Arc::clone(&probed_port);
+        let addr = spawn_mock_rpc_peer(
+            json!({
+                "title": "ExplicitPidGame",
+                "pid": 4242,
+                "game_endpoint": "http://127.0.0.1:8001",
+            }),
+            vec![json!({ "scene": "Main", "entities": [] })],
+        )
+        .await;
+
+        let mut adapter = ExternalPluginAdapter::new_external().with_pid_resolver(move |port| {
+            probed_bg.store(port, Ordering::SeqCst);
+            Some(9999)
+        });
+        let info = adapter.attach(&format!("plugin://{addr}")).await.unwrap();
+        assert_eq!(info.pid, Some(4242));
+        assert_eq!(probed_port.load(Ordering::SeqCst), 0);
+        adapter.detach().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn omits_pid_resolves_only_from_separate_localhost_game_endpoint() {
+        let probed_port = Arc::new(AtomicU16::new(0));
+        let probed_bg = Arc::clone(&probed_port);
+        let addr = spawn_mock_rpc_peer(
+            json!({
+                "title": "ResolvedPidGame",
+                "game_endpoint": "http://127.0.0.1:8001",
+            }),
+            vec![json!({ "scene": "Main", "entities": [] })],
+        )
+        .await;
+
+        let mut adapter = ExternalPluginAdapter::new_external().with_pid_resolver(move |port| {
+            probed_bg.store(port, Ordering::SeqCst);
+            (port == 8001).then_some(5150)
+        });
+        let info = adapter.attach(&format!("plugin://{addr}")).await.unwrap();
+        assert_eq!(info.pid, Some(5150));
+        assert_eq!(probed_port.load(Ordering::SeqCst), 8001);
+        adapter.detach().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn never_resolves_plugin_rpc_port_or_remote_host_and_keeps_session_attached_on_failure() {
+        let probed_port = Arc::new(AtomicU16::new(0));
+        let probed_bg = Arc::clone(&probed_port);
+        let addr = spawn_mock_rpc_peer(
+            json!({
+                "title": "NoPidGame",
+                "game_endpoint": "http://192.168.1.50:8001",
+            }),
+            vec![json!({ "scene": "Main", "entities": [] })],
+        )
+        .await;
+
+        let mut adapter = ExternalPluginAdapter::new_external().with_pid_resolver(move |port| {
+            probed_bg.store(port, Ordering::SeqCst);
+            Some(7777)
+        });
+        // Remote host must be ignored, and plugin's own RPC port must never be queried.
+        let info = adapter.attach(&format!("plugin://{addr}")).await.unwrap();
+        assert_eq!(info.pid, None);
+        assert_eq!(probed_port.load(Ordering::SeqCst), 0);
+        // Session stays attached and snapshot still succeeds.
+        assert!(matches!(
+            adapter.sync_snapshot().await.unwrap(),
+            AdapterDispatch::Handled(())
+        ));
+        adapter.detach().await.unwrap();
+
+        // Failed lookup on a valid localhost game_endpoint also keeps session attached with pid=None.
+        let addr2 = spawn_mock_rpc_peer(
+            json!({ "title": "FailedLookupGame" }),
+            vec![json!({ "scene": "Main", "entities": [] })],
+        )
+        .await;
+        let mut adapter2 = ExternalPluginAdapter::new_external().with_pid_resolver(|_| None);
+        let info2 = adapter2
+            .attach(&format!("plugin://{addr2}?game_endpoint=http://127.0.0.1:8002"))
+            .await
+            .unwrap();
+        assert_eq!(info2.pid, None);
+        assert!(matches!(
+            adapter2.sync_snapshot().await.unwrap(),
+            AdapterDispatch::Handled(())
+        ));
+        adapter2.detach().await.unwrap();
+
+        // Explicitly supplying the plugin's own JSON-RPC port as game_endpoint must be rejected.
+        let addr3 = spawn_mock_rpc_peer(
+            json!({ "title": "SamePortRejected" }),
+            vec![],
+        )
+        .await;
+        let rpc_port3: u16 = addr3.rsplit_once(':').unwrap().1.parse().unwrap();
+        let probed3 = Arc::new(AtomicU16::new(0));
+        let probed3_bg = Arc::clone(&probed3);
+        let mut adapter3 = ExternalPluginAdapter::new_external().with_pid_resolver(move |p| {
+            probed3_bg.store(p, Ordering::SeqCst);
+            Some(8888)
+        });
+        let info3 = adapter3
+            .attach(&format!("plugin://{addr3}?game_endpoint=127.0.0.1:{rpc_port3}"))
+            .await
+            .unwrap();
+        assert_eq!(info3.pid, None);
+        assert_eq!(probed3.load(Ordering::SeqCst), 0);
+        adapter3.detach().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clock_and_perf_distinguish_core_default_missing_and_valid_zero_samples() {
+        // 1) core_default capabilities -> UseCoreDefault even before/after snapshots.
+        let addr_core = spawn_mock_rpc_peer(
+            json!({
+                "title": "CoreDefaultPlugin",
+                "capabilities": {
+                    "lifecycle": "engine_native",
+                    "scene": "engine_native",
+                    "ui": "core_default",
+                    "input": "core_default",
+                    "renderer": "core_default",
+                    "clock": "core_default",
+                    "telemetry": "core_default",
+                    "deep_buffers": false,
+                    "invoke": false,
+                    "single_step": false
+                }
+            }),
+            vec![json!({ "scene": "Main", "entities": [] })],
+        )
+        .await;
+        let mut core_adapter = ExternalPluginAdapter::new_external();
+        core_adapter.attach(&format!("plugin://{addr_core}")).await.unwrap();
+        core_adapter.sync_snapshot().await.unwrap();
+        assert!(matches!(
+            core_adapter.clock_state().await.unwrap(),
+            AdapterDispatch::UseCoreDefault
+        ));
+        assert!(matches!(
+            core_adapter.clock_op(&ClockOp::Status).await.unwrap(),
+            AdapterDispatch::UseCoreDefault
+        ));
+        assert!(matches!(
+            core_adapter.perf_metrics().await.unwrap(),
+            AdapterDispatch::UseCoreDefault
+        ));
+        assert!(matches!(
+            core_adapter.drain_logs(0).await.unwrap(),
+            AdapterDispatch::UseCoreDefault
+        ));
+        core_adapter.detach().await.unwrap();
+
+        // 2) engine_native capabilities: omitted sample -> Unsupported, valid zero sample -> Handled!
+        let addr_native = spawn_mock_rpc_peer(
+            json!({
+                "title": "NativeTelemetryPlugin",
+                "capabilities": {
+                    "lifecycle": "engine_native",
+                    "scene": "engine_native",
+                    "ui": "core_default",
+                    "input": "core_default",
+                    "renderer": "core_default",
+                    "clock": "engine_native",
+                    "telemetry": "engine_native",
+                    "deep_buffers": false,
+                    "invoke": false,
+                    "single_step": false
+                }
+            }),
+            vec![
+                // Snapshot 1: omits clock and perf completely.
+                json!({ "scene": "Main", "entities": [] }),
+                // Snapshot 2: provides valid zero-valued clock and perf samples.
+                json!({
+                    "scene": "Main",
+                    "entities": [],
+                    "clock": { "tick": 0, "sim_time_secs": 0.0, "paused": false, "time_scale": 0.0 },
+                    "perf": { "fps": 0.0, "frame_time_ms": 0.0, "draw_calls": 0, "memory_mb": 0.0, "vram_mb": 0.0 }
+                }),
+                // Snapshot 3: omits them again -> must clear stale cache and report Unsupported.
+                json!({ "scene": "Main", "entities": [] }),
+            ],
+        )
+        .await;
+        let mut native_adapter = ExternalPluginAdapter::new_external();
+        native_adapter
+            .attach(&format!("plugin://{addr_native}"))
+            .await
+            .unwrap();
+
+        // Before/after snapshot 1 (omitted): Unsupported (never fabricated defaults).
+        native_adapter.sync_snapshot().await.unwrap();
+        assert!(matches!(
+            native_adapter.clock_state().await.unwrap(),
+            AdapterDispatch::Unsupported(_)
+        ));
+        assert!(matches!(
+            native_adapter.perf_metrics().await.unwrap(),
+            AdapterDispatch::Unsupported(_)
+        ));
+
+        // After snapshot 2 (valid zero-valued): Handled with exact zero values preserved!
+        native_adapter.sync_snapshot().await.unwrap();
+        match native_adapter.clock_state().await.unwrap() {
+            AdapterDispatch::Handled(clk) => {
+                assert_eq!(clk.tick, 0);
+                assert_eq!(clk.sim_time_secs, 0.0);
+                assert_eq!(clk.time_scale, 0.0);
+                assert!(!clk.paused);
+            }
+            other => panic!("expected Handled zero clock, got {other:?}"),
+        }
+        match native_adapter.perf_metrics().await.unwrap() {
+            AdapterDispatch::Handled(perf) => {
+                assert_eq!(perf.fps, Some(0.0));
+                assert_eq!(perf.frame_time_ms, Some(0.0));
+                assert_eq!(perf.draw_calls, Some(0));
+                assert_eq!(perf.memory_mb, Some(0.0));
+                assert_eq!(perf.vram_mb, Some(0.0));
+            }
+            other => panic!("expected Handled zero perf, got {other:?}"),
+        }
+
+        // After snapshot 3 (omitted again): back to Unsupported (no stale carry-over).
+        native_adapter.sync_snapshot().await.unwrap();
+        assert!(matches!(
+            native_adapter.clock_state().await.unwrap(),
+            AdapterDispatch::Unsupported(_)
+        ));
+        assert!(matches!(
+            native_adapter.perf_metrics().await.unwrap(),
+            AdapterDispatch::Unsupported(_)
+        ));
+        native_adapter.detach().await.unwrap();
+    }
 }

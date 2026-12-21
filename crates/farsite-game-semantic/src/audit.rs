@@ -181,6 +181,10 @@ fn overlap_area(a: Rect, b: Rect) -> f32 {
 
 fn looks_like_ref_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
+    // Stock engine nodes legitimately leave built-in `script` / `material` overrides unset (`null`).
+    if matches!(k.as_str(), "script" | "material") {
+        return false;
+    }
     ["ref", "target", "script", "material", "mesh", "camera", "prefab", "scene", "controller"]
         .iter()
         .any(|needle| k.contains(needle))

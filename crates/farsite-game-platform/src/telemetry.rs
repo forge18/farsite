@@ -4,6 +4,7 @@
 //! - Per-PID stdout/stderr ring buffer for adapters delegating `drain_logs` via `UseCoreDefault`.
 
 use farsite_game_adapter::LogRingBuffer;
+pub use farsite_game_adapter::resolve_localhost_peer_pid;
 use farsite_game_proto::{DiagnosticCode, GameDiagnostic, LogEntry, LogLevel, PerfMetrics};
 use std::collections::HashMap;
 use std::sync::Mutex;

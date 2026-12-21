@@ -17,12 +17,13 @@ use farsite_game_adapter::{
 use farsite_game_proto::{
     AudioSnapshot, AudioSourceState, BufferKind, CameraState, CapabilitySet, CapabilitySource,
     ClockOp, ClockState, DebugDrawMode, DiagnosticCode, EntityRef, GameDiagnostic, GameEngineKind,
-    InputEvent, LaunchConfig, LogEntry, PerfMetrics, TargetInfo, Transform3D, UiActionOp, UiNode,
-    UiState, Vec3, WorldEntity, decode_wav_to_f32,
+    InputEvent, LaunchConfig, LogEntry, LogLevel, PerfMetrics, Quat, TargetInfo, Transform3D,
+    UiActionOp, UiNode, UiState, Vec3, WorldEntity, decode_wav_to_f32,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use tokio::process::{Child, Command};
 
 /// Engine adapter for Unreal Engine 5.0–current (PIE / Dev builds).
@@ -36,6 +37,9 @@ pub struct UnrealAdapter {
     logs: LogRingBuffer,
     screenshot_dir: Option<PathBuf>,
     saved_dir: Option<PathBuf>,
+    log_file_path: Option<PathBuf>,
+    log_file_offset: u64,
+    current_viewmode: String,
     audio_analyzing: bool,
     audio_muted: bool,
     audio_seq: u64,
@@ -68,6 +72,9 @@ impl UnrealAdapter {
             logs: LogRingBuffer::default(),
             screenshot_dir: None,
             saved_dir: None,
+            log_file_path: None,
+            log_file_offset: 0,
+            current_viewmode: "lit".into(),
             audio_analyzing: false,
             audio_muted: false,
             audio_seq: 0,
@@ -238,16 +245,17 @@ impl UnrealAdapter {
         if let Some(path) = actor.as_str() {
             let id = self.ids.intern(path);
             let name = path.rsplit('.').next().unwrap_or(path).to_string();
+            let kind = infer_ue_actor_class(&name);
             let mut properties = BTreeMap::new();
             properties.insert("object_path".into(), Value::String(path.to_string()));
             return Some(WorldEntity {
                 id,
                 parent_id: None,
                 name,
-                kind: "AActor".into(),
+                kind: kind.clone(),
                 path: path.to_string(),
                 tags: Vec::new(),
-                components: vec!["AActor".into()],
+                components: vec![kind],
                 active: true,
                 transform: Transform3D::default(),
                 screen_rect: None,
@@ -369,28 +377,6 @@ impl UnrealAdapter {
         pngs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         pngs
     }
-
-    fn read_latest_png(&self, prefix: Option<&str>) -> Option<Result<FrameCapture, GameDiagnostic>> {
-        let mut pngs = self.collect_pngs(prefix);
-        let (_, latest) = pngs.pop()?;
-        let bytes = match std::fs::read(&latest) {
-            Ok(b) => b,
-            Err(e) => {
-                return Some(Err(diag(
-                    DiagnosticCode::EngineError,
-                    format!("read UE screenshot {}: {e}", latest.display()),
-                )));
-            }
-        };
-        match decode_image_to_frame(&bytes) {
-            Ok(frame) => Some(Ok(FrameCapture::Rgba {
-                width: frame.width,
-                height: frame.height,
-                bytes: frame.rgba,
-            })),
-            Err(e) => Some(Err(diag(DiagnosticCode::EngineError, e.to_string()))),
-        }
-    }
 }
 
 impl EngineAdapter for UnrealAdapter {
@@ -402,13 +388,21 @@ impl EngineAdapter for UnrealAdapter {
         CapabilitySet {
             lifecycle: CapabilitySource::EngineNative,
             scene: CapabilitySource::EngineNative,
-            ui: CapabilitySource::CoreDefault,
+            ui: if self.ui_nodes.is_empty() {
+                CapabilitySource::CoreDefault
+            } else {
+                CapabilitySource::EngineNative
+            },
             input: if self.dialect.enhanced_input_console {
                 CapabilitySource::EngineNative
             } else {
                 CapabilitySource::CoreDefault
             },
-            renderer: CapabilitySource::CoreDefault,
+            renderer: if self.ws.is_some() || self.screenshot_dir.is_some() {
+                CapabilitySource::EngineNative
+            } else {
+                CapabilitySource::CoreDefault
+            },
             clock: CapabilitySource::EngineNative,
             telemetry: CapabilitySource::EngineNative,
             deep_buffers: self.dialect.supports_buffer_vis,
@@ -455,40 +449,77 @@ impl EngineAdapter for UnrealAdapter {
         config: LaunchConfig,
     ) -> AdapterFuture<'_, Result<TargetInfo, GameDiagnostic>> {
         Box::pin(async move {
-            let bin = discover_unreal_binary().ok_or_else(|| {
-                diag(
-                    DiagnosticCode::Detached,
-                    "UnrealEditor binary not found; set UE_EDITOR_BIN or attach to a running -RCWebControlEnable target",
-                )
-            })?;
-            let mut cmd = Command::new(&bin);
-            if !config.target_path.is_empty() {
-                cmd.arg(&config.target_path);
-            }
+            let target_p = Path::new(&config.target_path);
+            let is_uproject = target_p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("uproject"));
+            let mut cmd = if target_p.is_file() && !is_uproject {
+                Command::new(target_p)
+            } else {
+                let bin = discover_unreal_binary().ok_or_else(|| {
+                    diag(
+                        DiagnosticCode::Detached,
+                        "UnrealEditor binary not found; set UE_EDITOR_BIN or attach to a running -RCWebControlEnable target",
+                    )
+                })?;
+                let mut c = Command::new(&bin);
+                if !config.target_path.is_empty() {
+                    c.arg(&config.target_path);
+                }
+                c.arg("-game");
+                c
+            };
             cmd.args([
-                "-game",
                 "-RCWebControlEnable",
                 "-RCWebInterfaceEnable",
                 "-Messaging",
+                "-NoCrashDialog",
             ]);
             if config.enable_accessibility {
                 cmd.arg(format!("-ExecCmds={}", self.dialect.slate_a11y_cmd));
             }
             cmd.args(&config.args);
-            let child = cmd
+            let mut child = cmd
                 .spawn()
                 .map_err(|e| diag(DiagnosticCode::EngineError, format!("spawn Unreal: {e}")))?;
             let pid = child.id();
-            self.child = Some(child);
             let endpoint = format!("http://127.0.0.1:{}", self.dialect.default_rc_port);
-            self.rc = Some(RemoteControlClient::new(&endpoint));
-            let info = TargetInfo {
-                id: format!("unreal-{}", pid.unwrap_or(0)),
-                engine: GameEngineKind::Unreal,
-                title: config.target_path,
-                pid,
-                endpoint: Some(endpoint),
-            };
+            let probe = RemoteControlClient::new(&endpoint);
+
+            // Wait up to 90s for RemoteControl HTTP to come online while monitoring child exit.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+            let mut ready = false;
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(diag(
+                        DiagnosticCode::EngineError,
+                        format!("Unreal process exited before RemoteControl started (status={status})"),
+                    ));
+                }
+                if probe.info(self.dialect.info_path).await.is_ok() {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            if !ready {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(diag(
+                    DiagnosticCode::Timeout,
+                    format!("Unreal RemoteControl did not respond at {endpoint} within 90s"),
+                ));
+            }
+
+            self.child = Some(child);
+            let mut info = self.attach_http_endpoint(&endpoint).await?;
+            if info.pid.is_none() {
+                info.pid = pid;
+            }
+            if !config.target_path.is_empty() && info.title == "Unreal PIE" {
+                info.title = config.target_path;
+            }
             self.target = Some(info.clone());
             Ok(info)
         })
@@ -496,109 +527,7 @@ impl EngineAdapter for UnrealAdapter {
 
     fn attach(&mut self, target: &str) -> AdapterFuture<'_, Result<TargetInfo, GameDiagnostic>> {
         let raw = target.trim().to_string();
-        Box::pin(async move {
-            let (http_target, explicit_ws) = split_ws_query(&raw);
-            let rc = RemoteControlClient::new(http_target);
-            let info_json = rc
-                .info(self.dialect.info_path)
-                .await
-                .map_err(|e| diag(DiagnosticCode::TransportError, e))?;
-            if let Some(ver_str) = info_json
-                .get("EngineVersion")
-                .or_else(|| info_json.get("version"))
-                .and_then(Value::as_str)
-                && let Some(ver) = UnrealVersion::parse(ver_str)
-            {
-                self.dialect = UnrealDialect::for_version(ver);
-            } else if let Ok(ver_resp) = rc
-                .call_function(
-                    self.dialect.call_path,
-                    "/Script/Engine.Default__KismetSystemLibrary",
-                    "GetEngineVersion",
-                    json!({}),
-                )
-                .await
-                && let Some(ver_str) = ver_resp.get("ReturnValue").and_then(Value::as_str)
-                && let Some(ver) = UnrealVersion::parse(ver_str)
-            {
-                self.dialect = UnrealDialect::for_version(ver);
-            }
-            if let Some(dir) = info_json.get("ScreenshotDir").and_then(Value::as_str) {
-                self.screenshot_dir = Some(PathBuf::from(dir));
-            } else if let Ok(saved_resp) = rc
-                .call_function(
-                    self.dialect.call_path,
-                    "/Script/Engine.Default__KismetSystemLibrary",
-                    "GetProjectSavedDirectory",
-                    json!({}),
-                )
-                .await
-                && let Some(saved_dir) = saved_resp.get("ReturnValue").and_then(Value::as_str)
-                && !saved_dir.is_empty()
-            {
-                let pb = PathBuf::from(saved_dir);
-                self.saved_dir = Some(pb.clone());
-                self.screenshot_dir = Some(pb.join("Screenshots"));
-            }
-            if let Some(wc) = info_json
-                .get("WorldContextObject")
-                .or_else(|| info_json.get("WorldPath"))
-                .and_then(Value::as_str)
-            {
-                self.world_context = Some(wc.to_string());
-            } else {
-                // `UGameViewportClient` exposes `GetWorld()` directly, making it a universal
-                // non-protected `WorldContextObject` across `-game`, packaged dev, and PIE.
-                for engine_obj in [
-                    "/Engine/Transient.GameEngine_0",
-                    "/Engine/Transient.UnrealEdEngine_0",
-                ] {
-                    if let Ok(gv_resp) = rc
-                        .get_property(self.dialect.property_path, engine_obj, Some("GameViewport"))
-                        .await
-                        && let Some(gv_path) = gv_resp.get("GameViewport").and_then(Value::as_str)
-                        && !gv_path.is_empty()
-                    {
-                        self.world_context = Some(gv_path.to_string());
-                        break;
-                    }
-                }
-            }
-            let ws_url = explicit_ws.map(str::to_string).or_else(|| {
-                info_json
-                    .get("WebSocketUrl")
-                    .or_else(|| info_json.get("PixelStreamingUrl"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
-            if let Some(url) = ws_url
-                && let Ok(ws) = RemoteControlWsClient::connect(&url).await
-            {
-                self.ws = Some(ws);
-            }
-            let pid = info_json
-                .get("PID")
-                .or_else(|| info_json.get("pid"))
-                .and_then(Value::as_u64)
-                .map(|p| p as u32);
-            let title = info_json
-                .get("ProjectName")
-                .or_else(|| info_json.get("title"))
-                .and_then(Value::as_str)
-                .unwrap_or("Unreal PIE")
-                .to_string();
-            let endpoint = format!("http://{}", rc.host_port());
-            self.rc = Some(rc);
-            let info = TargetInfo {
-                id: endpoint.clone(),
-                engine: GameEngineKind::Unreal,
-                title,
-                pid,
-                endpoint: Some(endpoint),
-            };
-            self.target = Some(info.clone());
-            Ok(info)
-        })
+        Box::pin(async move { self.attach_http_endpoint(&raw).await })
     }
 
     fn detach(&mut self) -> AdapterFuture<'_, Result<(), GameDiagnostic>> {
@@ -608,8 +537,25 @@ impl EngineAdapter for UnrealAdapter {
             self.udp = None;
             if let Some(mut child) = self.child.take() {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
             }
             self.target = None;
+            self.world_context = None;
+            self.saved_dir = None;
+            self.screenshot_dir = None;
+            self.log_file_path = None;
+            self.log_file_offset = 0;
+            self.current_viewmode = "lit".into();
+            self.audio_analyzing = false;
+            self.audio_muted = false;
+            self.entities.clear();
+            self.ui_nodes.clear();
+            self.camera = None;
+            self.perf = PerfMetrics::default();
+            self.clock = ClockState {
+                tick: 1,
+                ..ClockState::default()
+            };
             Ok(())
         })
     }
@@ -630,6 +576,7 @@ impl EngineAdapter for UnrealAdapter {
                 "WorldContextObject": world_ctx,
                 "ActorClass": "/Script/Engine.Actor",
             });
+            let mut cam_mgr_path: Option<String> = None;
             let world_payload = if let Some(batch_path) = self.dialect.batch_path {
                 let batch = rc
                     .batch(
@@ -672,21 +619,78 @@ impl EngineAdapter for UnrealAdapter {
                                     }
                                 }
                             }),
+                            json!({
+                                "RequestId": 4,
+                                "URL": self.dialect.call_path,
+                                "Verb": "PUT",
+                                "Body": {
+                                    "objectPath": "/Script/Engine.Default__GameplayStatics",
+                                    "functionName": "IsGamePaused",
+                                    "parameters": { "WorldContextObject": world_ctx }
+                                }
+                            }),
+                            json!({
+                                "RequestId": 5,
+                                "URL": self.dialect.call_path,
+                                "Verb": "PUT",
+                                "Body": {
+                                    "objectPath": "/Script/Engine.Default__GameplayStatics",
+                                    "functionName": "GetGlobalTimeDilation",
+                                    "parameters": { "WorldContextObject": world_ctx }
+                                }
+                            }),
+                            json!({
+                                "RequestId": 6,
+                                "URL": self.dialect.call_path,
+                                "Verb": "PUT",
+                                "Body": {
+                                    "objectPath": "/Script/Engine.Default__GameplayStatics",
+                                    "functionName": "GetTimeSeconds",
+                                    "parameters": { "WorldContextObject": world_ctx }
+                                }
+                            }),
+                            json!({
+                                "RequestId": 7,
+                                "URL": self.dialect.call_path,
+                                "Verb": "PUT",
+                                "Body": {
+                                    "objectPath": "/Script/Engine.Default__GameplayStatics",
+                                    "functionName": "GetWorldDeltaSeconds",
+                                    "parameters": { "WorldContextObject": world_ctx }
+                                }
+                            }),
+                            json!({
+                                "RequestId": 8,
+                                "URL": self.dialect.call_path,
+                                "Verb": "PUT",
+                                "Body": {
+                                    "objectPath": "/Script/Engine.Default__GameplayStatics",
+                                    "functionName": "GetPlayerCameraManager",
+                                    "parameters": {
+                                        "WorldContextObject": world_ctx,
+                                        "PlayerIndex": 0
+                                    }
+                                }
+                            }),
                         ],
                     )
                     .await
                     .map_err(|e| diag(DiagnosticCode::TransportError, e))?;
                 if let Some(responses) = batch.get("Responses").and_then(Value::as_array) {
-                    if let Some(lvl_resp) = responses
-                        .iter()
-                        .find(|r| r.get("RequestId").and_then(Value::as_i64) == Some(2))
-                        && lvl_resp
-                            .get("ResponseCode")
-                            .and_then(Value::as_u64)
-                            .is_some_and(|c| (200..300).contains(&c))
-                        && let Some(lvl) = lvl_resp
-                            .pointer("/ResponseBody/ReturnValue")
-                            .and_then(Value::as_str)
+                    let ok_body = |req_id: i64| -> Option<&Value> {
+                        let r = responses
+                            .iter()
+                            .find(|r| r.get("RequestId").and_then(Value::as_i64) == Some(req_id))?;
+                        let code = r.get("ResponseCode").and_then(Value::as_u64).unwrap_or(0);
+                        if (200..300).contains(&code) {
+                            r.get("ResponseBody")
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(lvl) = ok_body(2)
+                        .and_then(|b| b.get("ReturnValue"))
+                        .and_then(Value::as_str)
                         && !lvl.is_empty()
                     {
                         if lvl != self.scene_name && !self.entities.is_empty() {
@@ -694,16 +698,9 @@ impl EngineAdapter for UnrealAdapter {
                         }
                         self.scene_name = lvl.to_string();
                     }
-                    if let Some(ui_resp) = responses
-                        .iter()
-                        .find(|r| r.get("RequestId").and_then(Value::as_i64) == Some(3))
-                        && ui_resp
-                            .get("ResponseCode")
-                            .and_then(Value::as_u64)
-                            .is_some_and(|c| (200..300).contains(&c))
-                        && let Some(widgets) = ui_resp
-                            .pointer("/ResponseBody/FoundWidgets")
-                            .and_then(Value::as_array)
+                    if let Some(widgets) = ok_body(3)
+                        .and_then(|b| b.get("FoundWidgets"))
+                        .and_then(Value::as_array)
                     {
                         self.ui_nodes = widgets
                             .iter()
@@ -730,6 +727,42 @@ impl EngineAdapter for UnrealAdapter {
                             })
                             .collect();
                     }
+                    if let Some(paused) = ok_body(4)
+                        .and_then(|b| b.get("ReturnValue"))
+                        .and_then(Value::as_bool)
+                    {
+                        self.clock.paused = paused;
+                    }
+                    if let Some(ts) = ok_body(5)
+                        .and_then(|b| b.get("ReturnValue"))
+                        .and_then(Value::as_f64)
+                    {
+                        self.clock.time_scale = ts as f32;
+                    }
+                    if let Some(sim_s) = ok_body(6)
+                        .and_then(|b| b.get("ReturnValue"))
+                        .and_then(Value::as_f64)
+                    {
+                        self.clock.sim_time_secs = sim_s;
+                        self.clock.tick = self.clock.tick.saturating_add(1);
+                    }
+                    if let Some(dt_s) = ok_body(7)
+                        .and_then(|b| b.get("ReturnValue"))
+                        .and_then(Value::as_f64)
+                        && dt_s > 0.0
+                        && dt_s.is_finite()
+                    {
+                        let ms = (dt_s * 1000.0) as f32;
+                        self.perf.frame_time_ms = Some(ms);
+                        self.perf.fps = Some(1000.0 / ms);
+                    }
+                    if let Some(cm) = ok_body(8)
+                        .and_then(|b| b.get("ReturnValue"))
+                        .and_then(Value::as_str)
+                        && (cm.contains('/') || cm.contains('.'))
+                    {
+                        cam_mgr_path = Some(cm.to_string());
+                    }
                     if let Some(first) = responses.first() {
                         let code = first
                             .get("ResponseCode")
@@ -752,16 +785,57 @@ impl EngineAdapter for UnrealAdapter {
                     batch
                 }
             } else {
-                rc.call_function(
-                    self.dialect.call_path,
-                    "/Script/Engine.Default__GameplayStatics",
-                    "GetAllActorsOfClass",
-                    get_actors_params,
-                )
-                .await
-                .map_err(|e| diag(DiagnosticCode::TransportError, e))?
+                // UE 5.0 sequential fallback (no `/remote/batch`).
+                let actors = rc
+                    .call_function(
+                        self.dialect.call_path,
+                        "/Script/Engine.Default__GameplayStatics",
+                        "GetAllActorsOfClass",
+                        get_actors_params,
+                    )
+                    .await
+                    .map_err(|e| diag(DiagnosticCode::TransportError, e))?;
+                if let Ok(lvl_v) = rc
+                    .call_function(
+                        self.dialect.call_path,
+                        "/Script/Engine.Default__GameplayStatics",
+                        "GetCurrentLevelName",
+                        json!({ "WorldContextObject": world_ctx, "bRemovePrefixString": true }),
+                    )
+                    .await
+                    && let Some(lvl) = lvl_v.get("ReturnValue").and_then(Value::as_str)
+                    && !lvl.is_empty()
+                {
+                    if lvl != self.scene_name && !self.entities.is_empty() {
+                        self.scene_epoch += 1;
+                    }
+                    self.scene_name = lvl.to_string();
+                }
+                if let Ok(cm_v) = rc
+                    .call_function(
+                        self.dialect.call_path,
+                        "/Script/Engine.Default__GameplayStatics",
+                        "GetPlayerCameraManager",
+                        json!({ "WorldContextObject": world_ctx, "PlayerIndex": 0 }),
+                    )
+                    .await
+                    && let Some(cm) = cm_v.get("ReturnValue").and_then(Value::as_str)
+                    && (cm.contains('/') || cm.contains('.'))
+                {
+                    cam_mgr_path = Some(cm.to_string());
+                }
+                actors
             };
             self.parse_world_payload(&world_payload);
+
+            // Hydrate live camera transform & FOV from APlayerCameraManager.
+            if let Some(cm_path) = cam_mgr_path {
+                self.hydrate_camera(&rc, &cm_path).await;
+            }
+            // Hydrate actor world locations in a single batch (capped at 48 actors).
+            if let Some(batch_path) = self.dialect.batch_path {
+                self.hydrate_actor_locations(&rc, batch_path).await;
+            }
             Ok(AdapterDispatch::Handled(()))
         })
     }
@@ -809,7 +883,7 @@ impl EngineAdapter for UnrealAdapter {
                         .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
                 }
                 UiActionOp::SetValue { value } => {
-                    let _ = rc
+                    if rc
                         .call_function(
                             self.dialect.call_path,
                             &path,
@@ -817,16 +891,47 @@ impl EngineAdapter for UnrealAdapter {
                             json!({ "InText": value }),
                         )
                         .await
-                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
-                }
-                UiActionOp::Click => {
-                    if rc
-                        .call_function(self.dialect.call_path, &path, "SetKeyboardFocus", json!({}))
-                        .await
                         .is_err()
                     {
-                        return Ok(AdapterDispatch::UseCoreDefault);
+                        if let Ok(num) = value.trim().parse::<f32>() {
+                            let _ = rc
+                                .call_function(
+                                    self.dialect.call_path,
+                                    &path,
+                                    "SetValue",
+                                    json!({ "InValue": num }),
+                                )
+                                .await
+                                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                        } else if matches!(
+                            value.trim().to_ascii_lowercase().as_str(),
+                            "true" | "false" | "1" | "0"
+                        ) {
+                            let checked = matches!(
+                                value.trim().to_ascii_lowercase().as_str(),
+                                "true" | "1"
+                            );
+                            let _ = rc
+                                .call_function(
+                                    self.dialect.call_path,
+                                    &path,
+                                    "SetIsChecked",
+                                    json!({ "InIsChecked": checked }),
+                                )
+                                .await
+                                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                        } else {
+                            return Err(diag(
+                                DiagnosticCode::EngineError,
+                                format!("UMG widget '{path}' rejected SetText/SetValue/SetIsChecked"),
+                            ));
+                        }
                     }
+                }
+                UiActionOp::Click => {
+                    // Stock UE5 UMG `UButton` does not expose a generic BlueprintCallable Click
+                    // trigger without Slate events; delegate to Core OS Accessibility/pointer click.
+                    return Ok(AdapterDispatch::UseCoreDefault);
                 }
             }
             Ok(AdapterDispatch::Handled(()))
@@ -841,42 +946,73 @@ impl EngineAdapter for UnrealAdapter {
     fn raycast(&mut self, x: f32, y: f32) -> AdapterFuture<'_, AdapterResult<Vec<RaycastHit>>> {
         Box::pin(async move {
             let rc = self.require_rc()?;
-            // Stock UE5 screen-point raycast lives on `APlayerController::GetHitResultAtScreenPosition`.
-            let Some(pc_path) = self
-                .entities
-                .iter()
-                .find(|e| {
-                    e.kind.contains("PlayerController")
-                        || e.path.contains("PlayerController")
-                        || e.name.contains("PlayerController")
-                })
-                .map(|e| e.path.clone())
-            else {
+            let wc = self.world_context_or_default().to_string();
+            let mut pc_path = self.find_player_controller_path();
+            if pc_path.is_none()
+                && let Ok(pc_resp) = rc
+                    .call_function(
+                        self.dialect.call_path,
+                        "/Script/Engine.Default__GameplayStatics",
+                        "GetPlayerController",
+                        json!({ "WorldContextObject": wc, "PlayerIndex": 0 }),
+                    )
+                    .await
+                && let Some(p) = pc_resp.get("ReturnValue").and_then(Value::as_str)
+                && (p.contains('/') || p.contains('.'))
+            {
+                pc_path = Some(p.to_string());
+            }
+            let Some(pc_path) = pc_path else {
                 return Ok(AdapterDispatch::Unsupported(
-                    "Unreal raycast requires an active APlayerController in the scene snapshot".into(),
+                    "Unreal raycast requires an active APlayerController in the scene".into(),
                 ));
+            };
+
+            // Verified UE5 BlueprintCallable chain: DeprojectScreenPositionToWorld -> LineTraceSingle.
+            let deproj = rc
+                .call_function(
+                    self.dialect.call_path,
+                    &pc_path,
+                    "DeprojectScreenPositionToWorld",
+                    json!({ "ScreenX": x, "ScreenY": y }),
+                )
+                .await
+                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            let start = parse_vec3(deproj.get("WorldLocation"));
+            let dir = parse_vec3(deproj.get("WorldDirection"));
+            let end = Vec3 {
+                x: start.x + dir.x * 100_000.0,
+                y: start.y + dir.y * 100_000.0,
+                z: start.z + dir.z * 100_000.0,
             };
             let res = rc
                 .call_function(
                     self.dialect.call_path,
-                    &pc_path,
-                    "GetHitResultAtScreenPosition",
+                    "/Script/Engine.Default__KismetSystemLibrary",
+                    "LineTraceSingle",
                     json!({
-                        "ScreenPosition": { "X": x, "Y": y },
-                        "TraceChannel": "ECC_Visibility",
+                        "WorldContextObject": wc,
+                        "Start": { "X": start.x, "Y": start.y, "Z": start.z },
+                        "End": { "X": end.x, "Y": end.y, "Z": end.z },
+                        "TraceChannel": "TraceTypeQuery1",
                         "bTraceComplex": false,
+                        "ActorsToIgnore": [],
+                        "DrawDebugType": "None",
+                        "bIgnoreSelf": true,
                     }),
                 )
                 .await
                 .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+
             let mut hits = Vec::new();
-            if let Some(hit) = res.get("HitResult")
+            if let Some(hit) = res.get("OutHit").or_else(|| res.get("HitResult"))
                 && let Some(actor_path) = hit
                     .get("HitObjectHandle")
                     .and_then(|h| h.get("Actor"))
                     .or_else(|| hit.get("Actor"))
                     .and_then(Value::as_str)
                 && !actor_path.is_empty()
+                && actor_path != "None"
             {
                 let id = self.ids.intern(actor_path);
                 let name = actor_path
@@ -1030,13 +1166,14 @@ impl EngineAdapter for UnrealAdapter {
             }
             match event {
                 InputEvent::KeyPress { key, duration_ms } => {
+                    let fkey = ue_fkey_name(&key);
                     let rc = self.require_rc()?;
                     let wc = self.world_context.clone();
                     let _ = rc
                         .exec_console_with_world(
                             self.dialect.call_path,
                             wc.as_deref(),
-                            &format!("Input.+key {key}"),
+                            &format!("Input.+key {fkey}"),
                         )
                         .await
                         .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
@@ -1047,16 +1184,69 @@ impl EngineAdapter for UnrealAdapter {
                         .exec_console_with_world(
                             self.dialect.call_path,
                             wc.as_deref(),
-                            &format!("Input.-key {key}"),
+                            &format!("Input.-key {fkey}"),
                         )
                         .await
                         .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
                     Ok(AdapterDispatch::Handled(()))
                 }
+                InputEvent::KeyDown { key } => {
+                    let fkey = ue_fkey_name(&key);
+                    let rc = self.require_rc()?;
+                    let wc = self.world_context.clone();
+                    let _ = rc
+                        .exec_console_with_world(
+                            self.dialect.call_path,
+                            wc.as_deref(),
+                            &format!("Input.+key {fkey}"),
+                        )
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    Ok(AdapterDispatch::Handled(()))
+                }
+                InputEvent::KeyUp { key } => {
+                    let fkey = ue_fkey_name(&key);
+                    let rc = self.require_rc()?;
+                    let wc = self.world_context.clone();
+                    let _ = rc
+                        .exec_console_with_world(
+                            self.dialect.call_path,
+                            wc.as_deref(),
+                            &format!("Input.-key {fkey}"),
+                        )
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    Ok(AdapterDispatch::Handled(()))
+                }
+                InputEvent::TextType { text } => {
+                    let rc = self.require_rc()?;
+                    let wc = self.world_context.clone();
+                    for ch in text.chars() {
+                        let fkey = ue_fkey_name(&ch.to_string());
+                        let _ = rc
+                            .exec_console_with_world(
+                                self.dialect.call_path,
+                                wc.as_deref(),
+                                &format!("Input.+key {fkey}"),
+                            )
+                            .await
+                            .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                        let _ = rc
+                            .exec_console_with_world(
+                                self.dialect.call_path,
+                                wc.as_deref(),
+                                &format!("Input.-key {fkey}"),
+                            )
+                            .await
+                            .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    }
+                    Ok(AdapterDispatch::Handled(()))
+                }
                 InputEvent::KeyChord { keys, duration_ms } => {
                     let rc = self.require_rc()?;
                     let wc = self.world_context.clone();
-                    for k in &keys {
+                    let mapped: Vec<String> = keys.iter().map(|k| ue_fkey_name(k)).collect();
+                    for k in &mapped {
                         let _ = rc
                             .exec_console_with_world(
                                 self.dialect.call_path,
@@ -1069,7 +1259,7 @@ impl EngineAdapter for UnrealAdapter {
                     if let Some(ms) = duration_ms.filter(|&d| d > 0) {
                         tokio::time::sleep(std::time::Duration::from_millis(ms.min(5_000))).await;
                     }
-                    for k in keys.iter().rev() {
+                    for k in mapped.iter().rev() {
                         let _ = rc
                             .exec_console_with_world(
                                 self.dialect.call_path,
@@ -1094,11 +1284,7 @@ impl EngineAdapter for UnrealAdapter {
                             )
                             .await;
                     }
-                    let ue_btn = match button.trim().to_ascii_lowercase().as_str() {
-                        "right" | "r" | "secondary" => "RightMouseButton",
-                        "middle" | "m" | "wheel" => "MiddleMouseButton",
-                        _ => "LeftMouseButton",
-                    };
+                    let ue_btn = ue_mouse_button_fkey(&button);
                     let _ = rc
                         .exec_console_with_world(
                             self.dialect.call_path,
@@ -1115,6 +1301,124 @@ impl EngineAdapter for UnrealAdapter {
                         )
                         .await
                         .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    Ok(AdapterDispatch::Handled(()))
+                }
+                InputEvent::MouseMove { x, y } => {
+                    let rc = self.require_rc()?;
+                    let Some(pc) = self.find_player_controller_path() else {
+                        return Ok(AdapterDispatch::UseCoreDefault);
+                    };
+                    let _ = rc
+                        .call_function(
+                            self.dialect.call_path,
+                            &pc,
+                            "SetMouseLocation",
+                            json!({ "X": x.round() as i32, "Y": y.round() as i32 }),
+                        )
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    Ok(AdapterDispatch::Handled(()))
+                }
+                InputEvent::MouseDrag {
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    button,
+                    duration_ms,
+                } => {
+                    let rc = self.require_rc()?;
+                    let wc = self.world_context.clone();
+                    let Some(pc) = self.find_player_controller_path() else {
+                        return Ok(AdapterDispatch::UseCoreDefault);
+                    };
+                    let ue_btn = ue_mouse_button_fkey(&button);
+                    let _ = rc
+                        .call_function(
+                            self.dialect.call_path,
+                            &pc,
+                            "SetMouseLocation",
+                            json!({ "X": from_x.round() as i32, "Y": from_y.round() as i32 }),
+                        )
+                        .await;
+                    let _ = rc
+                        .exec_console_with_world(
+                            self.dialect.call_path,
+                            wc.as_deref(),
+                            &format!("Input.+key {ue_btn}"),
+                        )
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    let dur = duration_ms.unwrap_or(80).clamp(16, 5_000);
+                    let n = ((dur / 16) as u32).clamp(2, 60);
+                    let step_ms = dur / u64::from(n);
+                    for i in 1..=n {
+                        let t = i as f32 / n as f32;
+                        let nx = from_x + (to_x - from_x) * t;
+                        let ny = from_y + (to_y - from_y) * t;
+                        let _ = rc
+                            .call_function(
+                                self.dialect.call_path,
+                                &pc,
+                                "SetMouseLocation",
+                                json!({ "X": nx.round() as i32, "Y": ny.round() as i32 }),
+                            )
+                            .await;
+                        if step_ms > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(step_ms)).await;
+                        }
+                    }
+                    let _ = rc
+                        .exec_console_with_world(
+                            self.dialect.call_path,
+                            wc.as_deref(),
+                            &format!("Input.-key {ue_btn}"),
+                        )
+                        .await
+                        .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                    Ok(AdapterDispatch::Handled(()))
+                }
+                InputEvent::MouseScroll { dx: _, dy, x, y } => {
+                    let rc = self.require_rc()?;
+                    let wc = self.world_context.clone();
+                    if let (Some(px), Some(py), Some(pc)) =
+                        (x, y, self.find_player_controller_path())
+                    {
+                        let _ = rc
+                            .call_function(
+                                self.dialect.call_path,
+                                &pc,
+                                "SetMouseLocation",
+                                json!({ "X": px.round() as i32, "Y": py.round() as i32 }),
+                            )
+                            .await;
+                    }
+                    if dy.abs() > f32::EPSILON {
+                        let ue_key = if dy > 0.0 {
+                            "MouseScrollUp"
+                        } else {
+                            "MouseScrollDown"
+                        };
+                        let count = dy.abs().round().clamp(1.0, 20.0) as u32;
+                        for _ in 0..count {
+                            let _ = rc
+                                .exec_console_with_world(
+                                    self.dialect.call_path,
+                                    wc.as_deref(),
+                                    &format!("Input.+key {ue_key}"),
+                                )
+                                .await
+                                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                            let _ = rc
+                                .exec_console_with_world(
+                                    self.dialect.call_path,
+                                    wc.as_deref(),
+                                    &format!("Input.-key {ue_key}"),
+                                )
+                                .await
+                                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                        }
+                    }
                     Ok(AdapterDispatch::Handled(()))
                 }
                 InputEvent::MouseDelta { dx, dy } => {
@@ -1179,7 +1483,47 @@ impl EngineAdapter for UnrealAdapter {
                         .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
                     Ok(AdapterDispatch::Handled(()))
                 }
-                _ => Ok(AdapterDispatch::UseCoreDefault),
+                InputEvent::GamepadAxis {
+                    axis,
+                    value,
+                    duration_ms,
+                } => {
+                    let Some(ue_key) = gamepad_axis_to_ue_fkey(&axis, value) else {
+                        return Ok(AdapterDispatch::UseCoreDefault);
+                    };
+                    let rc = self.require_rc()?;
+                    let wc = self.world_context.clone();
+                    if value.abs() > 0.1 {
+                        let _ = rc
+                            .exec_console_with_world(
+                                self.dialect.call_path,
+                                wc.as_deref(),
+                                &format!("Input.+key {ue_key}"),
+                            )
+                            .await
+                            .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+                        if let Some(ms) = duration_ms.filter(|&d| d > 0) {
+                            tokio::time::sleep(std::time::Duration::from_millis(ms.min(5_000)))
+                                .await;
+                            let _ = rc
+                                .exec_console_with_world(
+                                    self.dialect.call_path,
+                                    wc.as_deref(),
+                                    &format!("Input.-key {ue_key}"),
+                                )
+                                .await;
+                        }
+                    } else {
+                        let _ = rc
+                            .exec_console_with_world(
+                                self.dialect.call_path,
+                                wc.as_deref(),
+                                &format!("Input.-key {ue_key}"),
+                            )
+                            .await;
+                    }
+                    Ok(AdapterDispatch::Handled(()))
+                }
             }
         })
     }
@@ -1220,8 +1564,10 @@ impl EngineAdapter for UnrealAdapter {
                             let is_fresh = before_max.is_none_or(|old| *mtime > old);
                             if is_fresh
                                 && let Ok(bytes) = std::fs::read(path)
+                                && bytes.ends_with(b"IEND\xaeB`\x82")
                                 && let Ok(frame) = decode_image_to_frame(&bytes)
                             {
+                                let _ = std::fs::remove_file(path);
                                 return Ok(AdapterDispatch::Handled(FrameCapture::Rgba {
                                     width: frame.width,
                                     height: frame.height,
@@ -1233,11 +1579,7 @@ impl EngineAdapter for UnrealAdapter {
                     }
                 }
             }
-            match self.read_latest_png(None) {
-                Some(Ok(frame)) => Ok(AdapterDispatch::Handled(frame)),
-                Some(Err(e)) => Err(e),
-                None => Ok(AdapterDispatch::UseCoreDefault),
-            }
+            Ok(AdapterDispatch::UseCoreDefault)
         })
     }
 
@@ -1253,6 +1595,7 @@ impl EngineAdapter for UnrealAdapter {
         Box::pin(async move {
             let rc = self.require_rc()?;
             let wc = self.world_context.clone();
+            let restore_vm = self.current_viewmode.clone();
             let mut captures = Vec::new();
             for kind in kinds {
                 let target_name = buffer_kind_to_ue_target(kind);
@@ -1285,7 +1628,6 @@ impl EngineAdapter for UnrealAdapter {
                     )
                     .await
                     .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
-                // HighResShot writes asynchronously at end-of-frame; wait for a newly written PNG.
                 let mut found = None;
                 for _ in 0..80 {
                     let pngs = self.collect_pngs(Some(target_name));
@@ -1293,8 +1635,10 @@ impl EngineAdapter for UnrealAdapter {
                         let is_fresh = before_max.is_none_or(|old| *mtime > old);
                         if is_fresh
                             && let Ok(bytes) = std::fs::read(path)
+                            && bytes.ends_with(b"IEND\xaeB`\x82")
                             && let Ok(frame) = decode_image_to_frame(&bytes)
                         {
+                            let _ = std::fs::remove_file(path);
                             found = Some(FrameCapture::Rgba {
                                 width: frame.width,
                                 height: frame.height,
@@ -1310,7 +1654,11 @@ impl EngineAdapter for UnrealAdapter {
                 }
             }
             let _ = rc
-                .exec_console_with_world(self.dialect.call_path, wc.as_deref(), "viewmode lit")
+                .exec_console_with_world(
+                    self.dialect.call_path,
+                    wc.as_deref(),
+                    &format!("viewmode {restore_vm}"),
+                )
                 .await;
             Ok(AdapterDispatch::Handled(captures))
         })
@@ -1332,6 +1680,7 @@ impl EngineAdapter for UnrealAdapter {
                 )
                 .await
                 .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            self.current_viewmode = vm.to_string();
             Ok(AdapterDispatch::Handled(()))
         })
     }
@@ -1394,13 +1743,60 @@ impl EngineAdapter for UnrealAdapter {
     }
 
     fn drain_logs(&mut self, since_seq: u64) -> AdapterFuture<'_, AdapterResult<Vec<LogEntry>>> {
-        let logs = self.logs.drain_since(since_seq);
-        Box::pin(async move { Ok(AdapterDispatch::Handled(logs)) })
+        Box::pin(async move {
+            if let Some(ref saved) = self.saved_dir {
+                tail_unreal_logs(
+                    saved,
+                    &mut self.log_file_path,
+                    &mut self.log_file_offset,
+                    &mut self.logs,
+                );
+            }
+            if self.udp.is_none() && self.ws.is_none() && self.log_file_path.is_none() {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            }
+            Ok(AdapterDispatch::Handled(self.logs.drain_since(since_seq)))
+        })
     }
 
     fn perf_metrics(&mut self) -> AdapterFuture<'_, AdapterResult<PerfMetrics>> {
         let p = self.perf.clone();
         Box::pin(async move { Ok(AdapterDispatch::Handled(p)) })
+    }
+
+    fn scene_load(&mut self, path: &str) -> AdapterFuture<'_, AdapterResult<()>> {
+        let level = path.to_string();
+        Box::pin(async move {
+            let rc = self.require_rc()?;
+            let wc = self.world_context_or_default().to_string();
+            let _ = rc
+                .call_function(
+                    self.dialect.call_path,
+                    "/Script/Engine.Default__GameplayStatics",
+                    "OpenLevel",
+                    json!({
+                        "WorldContextObject": wc,
+                        "LevelName": level,
+                        "bAbsolute": true,
+                    }),
+                )
+                .await
+                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            Ok(AdapterDispatch::Handled(()))
+        })
+    }
+
+    fn console_command(&mut self, command: &str) -> AdapterFuture<'_, AdapterResult<Value>> {
+        let cmd = command.to_string();
+        Box::pin(async move {
+            let rc = self.require_rc()?;
+            let wc = self.world_context.clone();
+            let res = rc
+                .exec_console_with_world(self.dialect.call_path, wc.as_deref(), &cmd)
+                .await
+                .map_err(|e| diag(DiagnosticCode::EngineError, e))?;
+            Ok(AdapterDispatch::Handled(res))
+        })
     }
 
     fn audio_snapshot(&mut self) -> AdapterFuture<'_, AdapterResult<AudioSnapshot>> {
@@ -1409,15 +1805,17 @@ impl EngineAdapter for UnrealAdapter {
             let wc = self.world_context_or_default().to_string();
 
             // Enable master-submix FFT analysis once per session (zero OS permissions).
-            if !self.audio_analyzing {
-                let _ = rc
+            if !self.audio_analyzing
+                && rc
                     .call_function(
                         self.dialect.call_path,
                         "/Script/AudioMixer.Default__AudioMixerBlueprintLibrary",
                         "StartAnalyzingOutput",
                         json!({ "WorldContextObject": wc }),
                     )
-                    .await;
+                    .await
+                    .is_ok()
+            {
                 self.audio_analyzing = true;
                 tokio::time::sleep(std::time::Duration::from_millis(40)).await;
             }
@@ -1441,18 +1839,21 @@ impl EngineAdapter for UnrealAdapter {
             {
                 let vals: Vec<f32> = mags
                     .iter()
-                    .filter_map(|v| v.as_f64().map(|f| f as f32))
+                    .filter_map(|v| v.as_f64().map(|f| (f as f32).abs()))
+                    .filter(|v| v.is_finite())
                     .collect();
                 if !vals.is_empty() {
-                    let s = AudioSnapshot::from_pcm_f32(&vals, "unreal_audio_mixer");
-                    rms_db = s.rms_db;
-                    peak_db = s.peak_db;
-                    silent = s.silent;
-                    clipping = s.clipping;
+                    let peak = vals.iter().copied().fold(0.0f32, f32::max);
+                    let mean_sq = vals.iter().map(|v| v * v).sum::<f32>() / vals.len() as f32;
+                    let rms = mean_sq.sqrt();
+                    rms_db = Some(if rms > 1e-6 { 20.0 * rms.log10() } else { -120.0 });
+                    peak_db = Some(if peak > 1e-6 { 20.0 * peak.log10() } else { -120.0 });
+                    silent = peak < 1e-4;
+                    clipping = peak >= 0.99;
                 }
             }
 
-            // Collect any audio/sound actors visible in the active world.
+            // Collect sound/audio actors and query attached UAudioComponent state.
             let mut active_sources = Vec::new();
             for ent in self.entities.iter().filter(|e| {
                 let n = e.name.to_ascii_lowercase();
@@ -1462,7 +1863,38 @@ impl EngineAdapter for UnrealAdapter {
                 let mut playing = false;
                 let mut volume = None;
                 let mut clip = None;
-                if let Ok(props) = rc
+                if let Ok(comp_resp) = rc
+                    .call_function(
+                        self.dialect.call_path,
+                        &ent.path,
+                        "K2_GetComponentsByClass",
+                        json!({ "ComponentClass": "/Script/Engine.AudioComponent" }),
+                    )
+                    .await
+                    && let Some(comps) = comp_resp.get("ReturnValue").and_then(Value::as_array)
+                    && let Some(comp_path) = comps.first().and_then(Value::as_str)
+                {
+                    if let Ok(ip) = rc
+                        .call_function(self.dialect.call_path, comp_path, "IsPlaying", json!({}))
+                        .await
+                        && let Some(b) = ip.get("ReturnValue").and_then(Value::as_bool)
+                    {
+                        playing = b;
+                    }
+                    if let Ok(props) = rc
+                        .get_property(self.dialect.property_path, comp_path, None)
+                        .await
+                    {
+                        if let Some(v) = props.get("VolumeMultiplier").and_then(Value::as_f64) {
+                            volume = Some(v as f32);
+                        }
+                        if let Some(c) = props.get("Sound").and_then(Value::as_str)
+                            && !c.is_empty()
+                        {
+                            clip = Some(c.to_string());
+                        }
+                    }
+                } else if let Ok(props) = rc
                     .get_property(self.dialect.property_path, &ent.path, None)
                     .await
                 {
@@ -1581,6 +2013,241 @@ impl EngineAdapter for UnrealAdapter {
             self.audio_muted = muted;
             Ok(AdapterDispatch::Handled(()))
         })
+    }
+}
+
+impl UnrealAdapter {
+    async fn attach_http_endpoint(&mut self, raw: &str) -> Result<TargetInfo, GameDiagnostic> {
+        let (http_target, explicit_ws) = split_ws_query(raw);
+        let rc = RemoteControlClient::new(http_target);
+        let info_json = rc
+            .info(self.dialect.info_path)
+            .await
+            .map_err(|e| diag(DiagnosticCode::TransportError, e))?;
+        if let Some(ver_str) = info_json
+            .get("EngineVersion")
+            .or_else(|| info_json.get("version"))
+            .and_then(Value::as_str)
+            && let Some(ver) = UnrealVersion::parse(ver_str)
+        {
+            self.dialect = UnrealDialect::for_version(ver);
+        } else if let Ok(ver_resp) = rc
+            .call_function(
+                self.dialect.call_path,
+                "/Script/Engine.Default__KismetSystemLibrary",
+                "GetEngineVersion",
+                json!({}),
+            )
+            .await
+            && let Some(ver_str) = ver_resp.get("ReturnValue").and_then(Value::as_str)
+            && let Some(ver) = UnrealVersion::parse(ver_str)
+        {
+            self.dialect = UnrealDialect::for_version(ver);
+        }
+        if let Some(dir) = info_json.get("ScreenshotDir").and_then(Value::as_str) {
+            self.screenshot_dir = Some(PathBuf::from(dir));
+        }
+        // Always resolve Saved directory for audio bounce + log tailing even when ScreenshotDir is set.
+        if let Ok(saved_resp) = rc
+            .call_function(
+                self.dialect.call_path,
+                "/Script/Engine.Default__KismetSystemLibrary",
+                "GetProjectSavedDirectory",
+                json!({}),
+            )
+            .await
+            && let Some(saved_dir) = saved_resp.get("ReturnValue").and_then(Value::as_str)
+            && !saved_dir.is_empty()
+            && Path::new(saved_dir).is_dir()
+        {
+            let pb = PathBuf::from(saved_dir);
+            self.saved_dir = Some(pb.clone());
+            if self.screenshot_dir.is_none() {
+                self.screenshot_dir = Some(pb.join("Screenshots"));
+            }
+        }
+        if let Some(wc) = info_json
+            .get("WorldContextObject")
+            .or_else(|| info_json.get("WorldPath"))
+            .and_then(Value::as_str)
+        {
+            self.world_context = Some(wc.to_string());
+        } else {
+            for engine_obj in [
+                "/Engine/Transient.GameEngine_0",
+                "/Engine/Transient.UnrealEdEngine_0",
+            ] {
+                if let Ok(gv_resp) = rc
+                    .get_property(self.dialect.property_path, engine_obj, Some("GameViewport"))
+                    .await
+                    && let Some(gv_path) = gv_resp.get("GameViewport").and_then(Value::as_str)
+                    && !gv_path.is_empty()
+                {
+                    self.world_context = Some(gv_path.to_string());
+                    break;
+                }
+            }
+        }
+        let ws_url = explicit_ws.map(str::to_string).or_else(|| {
+            info_json
+                .get("WebSocketUrl")
+                .or_else(|| info_json.get("PixelStreamingUrl"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        if let Some(url) = ws_url
+            && let Ok(ws) = RemoteControlWsClient::connect(&url).await
+        {
+            self.ws = Some(ws);
+        }
+        let mut pid = info_json
+            .get("PID")
+            .or_else(|| info_json.get("pid"))
+            .and_then(Value::as_u64)
+            .map(|p| p as u32);
+        if pid.is_none()
+            && let Some(port) = rc
+                .host_port()
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+        {
+            pid = farsite_game_platform::resolve_localhost_peer_pid(port);
+        }
+        let title = info_json
+            .get("ProjectName")
+            .or_else(|| info_json.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("Unreal PIE")
+            .to_string();
+        let endpoint = format!("http://{}", rc.host_port());
+        self.rc = Some(rc);
+        let info = TargetInfo {
+            id: endpoint.clone(),
+            engine: GameEngineKind::Unreal,
+            title,
+            pid,
+            endpoint: Some(endpoint),
+        };
+        self.target = Some(info.clone());
+        Ok(info)
+    }
+
+    async fn hydrate_camera(&mut self, rc: &RemoteControlClient, cm_path: &str) {
+        if let Some(batch_path) = self.dialect.batch_path
+            && let Ok(batch) = rc
+                .batch(
+                    batch_path,
+                    vec![
+                        json!({
+                            "RequestId": 1,
+                            "URL": self.dialect.call_path,
+                            "Verb": "PUT",
+                            "Body": { "objectPath": cm_path, "functionName": "GetCameraLocation", "parameters": {} }
+                        }),
+                        json!({
+                            "RequestId": 2,
+                            "URL": self.dialect.call_path,
+                            "Verb": "PUT",
+                            "Body": { "objectPath": cm_path, "functionName": "GetCameraRotation", "parameters": {} }
+                        }),
+                        json!({
+                            "RequestId": 3,
+                            "URL": self.dialect.call_path,
+                            "Verb": "PUT",
+                            "Body": { "objectPath": cm_path, "functionName": "GetFOVAngle", "parameters": {} }
+                        }),
+                    ],
+                )
+                .await
+                && let Some(resps) = batch.get("Responses").and_then(Value::as_array)
+            {
+                let get_body = |id: i64| {
+                    resps
+                        .iter()
+                        .find(|r| {
+                            r.get("RequestId").and_then(Value::as_i64) == Some(id)
+                                && r.get("ResponseCode")
+                                    .and_then(Value::as_u64)
+                                    .is_some_and(|c| (200..300).contains(&c))
+                        })
+                        .and_then(|r| r.get("ResponseBody"))
+                };
+                if let Some(loc_val) = get_body(1).and_then(|b| b.get("ReturnValue")) {
+                    let pos = parse_vec3(Some(loc_val));
+                    let rot = get_body(2)
+                        .and_then(|b| b.get("ReturnValue"))
+                        .map(parse_rotator_quat)
+                        .unwrap_or_default();
+                    let fov = get_body(3)
+                        .and_then(|b| b.get("ReturnValue"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(90.0) as f32;
+                    let viewport = self.camera.as_ref().map(|c| c.viewport).unwrap_or((1280, 720));
+                    self.camera = Some(CameraState {
+                        name: cm_path.rsplit('.').next().unwrap_or("PlayerCameraManager").to_string(),
+                        transform: Transform3D {
+                            position: pos,
+                            rotation: rot,
+                            scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+                        },
+                        fov_deg: fov,
+                        orthographic: false,
+                        viewport,
+                    });
+                }
+        }
+    }
+
+    async fn hydrate_actor_locations(&mut self, rc: &RemoteControlClient, batch_path: &str) {
+        let targets: Vec<(usize, String)> = self
+            .entities
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.transform.position == Vec3::ZERO && (e.path.contains('/') || e.path.contains(':'))
+            })
+            .take(48)
+            .map(|(i, e)| (i, e.path.clone()))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let reqs: Vec<Value> = targets
+            .iter()
+            .enumerate()
+            .map(|(req_idx, (_, path))| {
+                json!({
+                    "RequestId": (req_idx + 1) as i64,
+                    "URL": self.dialect.call_path,
+                    "Verb": "PUT",
+                    "Body": {
+                        "objectPath": path,
+                        "functionName": "K2_GetActorLocation",
+                        "parameters": {}
+                    }
+                })
+            })
+            .collect();
+        if let Ok(batch) = rc.batch(batch_path, reqs).await
+            && let Some(resps) = batch.get("Responses").and_then(Value::as_array)
+        {
+            for r in resps {
+                let code = r.get("ResponseCode").and_then(Value::as_u64).unwrap_or(0);
+                if !(200..300).contains(&code) {
+                    continue;
+                }
+                if let Some(req_id) = r.get("RequestId").and_then(Value::as_u64)
+                    && let Some(&(ent_idx, _)) = targets.get(req_id.saturating_sub(1) as usize)
+                    && let Some(ret) = r.pointer("/ResponseBody/ReturnValue")
+                    && ret.is_object()
+                {
+                    let pos = parse_vec3(Some(ret));
+                    if let Some(ent) = self.entities.get_mut(ent_idx) {
+                        ent.transform.position = pos;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1737,5 +2404,231 @@ fn infer_umg_role(name: &str) -> &'static str {
         "label"
     } else {
         "panel"
+    }
+}
+
+fn infer_ue_actor_class(name: &str) -> String {
+    let stripped = name
+        .rsplit_once('_')
+        .and_then(|(prefix, suffix)| {
+            if suffix.chars().all(|c| c.is_ascii_digit()) && !prefix.is_empty() {
+                Some(prefix)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(name);
+    if stripped.is_empty() {
+        "AActor".into()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn parse_rotator_quat(v: &Value) -> Quat {
+    let pitch = v.get("Pitch").and_then(Value::as_f64).unwrap_or(0.0).to_radians() * 0.5;
+    let yaw = v.get("Yaw").and_then(Value::as_f64).unwrap_or(0.0).to_radians() * 0.5;
+    let roll = v.get("Roll").and_then(Value::as_f64).unwrap_or(0.0).to_radians() * 0.5;
+    let (sp, cp) = pitch.sin_cos();
+    let (sy, cy) = yaw.sin_cos();
+    let (sr, cr) = roll.sin_cos();
+    Quat {
+        x: (cr * sp * sy - sr * cp * cy) as f32,
+        y: (-cr * sp * cy - sr * cp * sy) as f32,
+        z: (cr * cp * sy - sr * sp * cy) as f32,
+        w: (cr * cp * cy + sr * sp * sy) as f32,
+    }
+}
+
+/// Map normalized key names to Unreal Engine `FKey` names (`EKeys::*`).
+pub fn ue_fkey_name(raw: &str) -> String {
+    let trimmed = if raw == " " { " " } else { raw.trim() };
+    if trimmed.len() == 1 {
+        let ch = trimmed.chars().next().unwrap();
+        if ch.is_ascii_alphabetic() {
+            return ch.to_ascii_uppercase().to_string();
+        }
+        return match ch {
+            ' ' => "SpaceBar".into(),
+            '0' => "Zero".into(),
+            '1' => "One".into(),
+            '2' => "Two".into(),
+            '3' => "Three".into(),
+            '4' => "Four".into(),
+            '5' => "Five".into(),
+            '6' => "Six".into(),
+            '7' => "Seven".into(),
+            '8' => "Eight".into(),
+            '9' => "Nine".into(),
+            '-' => "Hyphen".into(),
+            '=' => "Equals".into(),
+            ',' => "Comma".into(),
+            '.' => "Period".into(),
+            '/' => "Slash".into(),
+            '\\' => "Backslash".into(),
+            ';' => "Semicolon".into(),
+            '\'' => "Apostrophe".into(),
+            '`' => "Tilde".into(),
+            '[' => "LeftBracket".into(),
+            ']' => "RightBracket".into(),
+            _ => trimmed.to_string(),
+        };
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "space" => "SpaceBar".into(),
+        "esc" | "escape" => "Escape".into(),
+        "enter" | "return" => "Enter".into(),
+        "tab" => "Tab".into(),
+        "backspace" | "bksp" => "BackSpace".into(),
+        "delete" | "del" => "Delete".into(),
+        "insert" => "Insert".into(),
+        "home" => "Home".into(),
+        "end" => "End".into(),
+        "pageup" | "pgup" => "PageUp".into(),
+        "pagedown" | "pgdn" => "PageDown".into(),
+        "left" | "arrowleft" => "Left".into(),
+        "right" | "arrowright" => "Right".into(),
+        "up" | "arrowup" => "Up".into(),
+        "down" | "arrowdown" => "Down".into(),
+        "shift" | "lshift" | "leftshift" => "LeftShift".into(),
+        "rshift" | "rightshift" => "RightShift".into(),
+        "ctrl" | "control" | "lctrl" | "leftctrl" => "LeftControl".into(),
+        "rctrl" | "rightctrl" => "RightControl".into(),
+        "alt" | "lalt" | "leftalt" | "option" => "LeftAlt".into(),
+        "ralt" | "rightalt" => "RightAlt".into(),
+        "meta" | "cmd" | "command" | "super" => "LeftCommand".into(),
+        "f1" => "F1".into(),
+        "f2" => "F2".into(),
+        "f3" => "F3".into(),
+        "f4" => "F4".into(),
+        "f5" => "F5".into(),
+        "f6" => "F6".into(),
+        "f7" => "F7".into(),
+        "f8" => "F8".into(),
+        "f9" => "F9".into(),
+        "f10" => "F10".into(),
+        "f11" => "F11".into(),
+        "f12" => "F12".into(),
+        _ => trimmed.to_string(),
+    }
+}
+
+fn ue_mouse_button_fkey(button: &str) -> &'static str {
+    match button.trim().to_ascii_lowercase().as_str() {
+        "right" | "r" | "secondary" => "RightMouseButton",
+        "middle" | "m" | "wheel" => "MiddleMouseButton",
+        _ => "LeftMouseButton",
+    }
+}
+
+fn gamepad_axis_to_ue_fkey(axis: &str, value: f32) -> Option<&'static str> {
+    match axis.trim().to_ascii_lowercase().as_str() {
+        "lx" | "left_x" | "leftx" | "left_stick_x" => {
+            Some(if value >= 0.0 { "Gamepad_LeftStick_Right" } else { "Gamepad_LeftStick_Left" })
+        }
+        "ly" | "left_y" | "lefty" | "left_stick_y" => {
+            Some(if value >= 0.0 { "Gamepad_LeftStick_Up" } else { "Gamepad_LeftStick_Down" })
+        }
+        "rx" | "right_x" | "rightx" | "right_stick_x" => {
+            Some(if value >= 0.0 { "Gamepad_RightStick_Right" } else { "Gamepad_RightStick_Left" })
+        }
+        "ry" | "right_y" | "righty" | "right_stick_y" => {
+            Some(if value >= 0.0 { "Gamepad_RightStick_Up" } else { "Gamepad_RightStick_Down" })
+        }
+        "lt" | "l2" | "left_trigger" | "lefttrigger" => Some("Gamepad_LeftTrigger"),
+        "rt" | "r2" | "right_trigger" | "righttrigger" => Some("Gamepad_RightTrigger"),
+        _ => None,
+    }
+}
+
+fn tail_unreal_logs(
+    saved_dir: &Path,
+    tracked_path: &mut Option<PathBuf>,
+    offset: &mut u64,
+    logs: &mut LogRingBuffer,
+) {
+    let logs_dir = saved_dir.join("Logs");
+    let newest = std::fs::read_dir(&logs_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("log"))
+        })
+        .max_by_key(|p| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH)
+        });
+    let Some(path) = newest else {
+        return;
+    };
+    if tracked_path.as_ref() != Some(&path) {
+        *tracked_path = Some(path.clone());
+        *offset = 0;
+    }
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    let len = meta.len();
+    if len < *offset {
+        *offset = 0;
+    }
+    if len == *offset {
+        return;
+    }
+    if *offset == 0 && len > 32 * 1024 {
+        *offset = len - 32 * 1024;
+    }
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return;
+    }
+    let mut chunk = String::new();
+    if file.read_to_string(&mut chunk).is_ok() {
+        *offset = len;
+        for line in chunk.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let level = if t.contains("Error:") || t.contains("Fatal:") {
+                LogLevel::Error
+            } else if t.contains("Warning:") {
+                LogLevel::Warn
+            } else {
+                LogLevel::Info
+            };
+            logs.push(level, "unreal.log", t, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ue_fkey_name_and_actor_class_inference_handle_standard_inputs() {
+        assert_eq!(ue_fkey_name("space"), "SpaceBar");
+        assert_eq!(ue_fkey_name("esc"), "Escape");
+        assert_eq!(ue_fkey_name("enter"), "Enter");
+        assert_eq!(ue_fkey_name("shift"), "LeftShift");
+        assert_eq!(ue_fkey_name("0"), "Zero");
+        assert_eq!(ue_fkey_name("5"), "Five");
+        assert_eq!(ue_fkey_name("w"), "W");
+        assert_eq!(ue_fkey_name("f12"), "F12");
+
+        assert_eq!(infer_ue_actor_class("PlayerStart_0"), "PlayerStart");
+        assert_eq!(infer_ue_actor_class("DirectionalLight_1"), "DirectionalLight");
+        assert_eq!(infer_ue_actor_class("CameraActor_2"), "CameraActor");
+        assert_eq!(infer_ue_actor_class("StaticMeshActor_4"), "StaticMeshActor");
+        assert_eq!(infer_ue_actor_class("CustomThing"), "CustomThing");
     }
 }

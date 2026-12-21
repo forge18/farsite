@@ -9,9 +9,9 @@ use farsite_core::normalize_os_path;
 use farsite_game_adapter::{AdapterDispatch, FrameCapture};
 use farsite_game_proto::{
     AudioAssertKind, AudioOp, AudioSnapshot, BufferKind, ClockOp, DiagnosticCode, EntityRef,
-    GameAssertOp, GameAssertReport, GameDiagnostic, GameEngineKind, GameIpcCommand, GameIpcRequest,
-    GameIpcResponse, GameProbeOp, GAME_IPC_PROTOCOL_VERSION, InputEvent, LogLevel, TraceBundle,
-    TraceDigest, WaitCondition, WaitGameSpec, encode_wav_pcm16,
+    GAME_IPC_PROTOCOL_VERSION, GameAssertOp, GameAssertReport, GameDiagnostic, GameEngineKind,
+    GameIpcCommand, GameIpcRequest, GameIpcResponse, GameProbeOp, InputEvent, LogLevel, Rect,
+    TraceBundle, TraceDigest, WaitCondition, WaitGameSpec, encode_wav_pcm16,
 };
 use farsite_game_semantic::{
     audit_ui, audit_wiring, build_world_map, compare_value, diff_snapshots, find_targets,
@@ -19,8 +19,8 @@ use farsite_game_semantic::{
 };
 use farsite_game_visual::{
     FilmstripConfig, FilmstripSession, LabelTarget, RenderedFrame, VisualDiffMode,
-    annotate_frame_labels, compose_probe_strip, crop_frame,
-    decode_image_to_frame, diff_baseline, optimize_frame, render_keyframe_strip,
+    annotate_frame_labels, compose_probe_strip, crop_frame, decode_image_to_frame,
+    diff_baseline_masked, optimize_frame, render_keyframe_strip, sample_pixel_rgba,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -69,7 +69,9 @@ impl GameDaemonState {
     pub async fn reap_stale_sessions(&self, idle_timeout: std::time::Duration) -> usize {
         let snapshot: Vec<(String, Arc<Mutex<GameSession>>)> = {
             let map = self.sessions.lock().await;
-            map.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+            map.iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
         };
         let mut stale_keys = Vec::new();
         for (name, sess_arc) in snapshot {
@@ -133,7 +135,9 @@ impl GameDaemonState {
             GameIpcCommand::SessionList => {
                 let entries: Vec<(String, Arc<Mutex<GameSession>>)> = {
                     let map = self.sessions.lock().await;
-                    map.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+                    map.iter()
+                        .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                        .collect()
                 };
                 let mut items = Vec::with_capacity(entries.len());
                 for (name, sess_arc) in entries {
@@ -194,7 +198,10 @@ impl GameDaemonState {
                 failures_only,
             } => handle_trace_inspect(&file, caller_cwd, failures_only),
             GameIpcCommand::Targets => self.handle_targets(engine).await,
-            cmd => self.dispatch_session(&session_name, engine, cmd, caller_cwd).await,
+            cmd => {
+                self.dispatch_session(&session_name, engine, cmd, caller_cwd)
+                    .await
+            }
         }
     }
 
@@ -232,8 +239,10 @@ impl GameDaemonState {
         caller_cwd: Option<&str>,
     ) -> GameIpcResponse {
         let mut created_fresh = false;
-        let session_arc = if matches!(cmd, GameIpcCommand::Launch(_) | GameIpcCommand::Attach { .. })
-        {
+        let session_arc = if matches!(
+            cmd,
+            GameIpcCommand::Launch(_) | GameIpcCommand::Attach { .. }
+        ) {
             let resolved_engine = if engine != GameEngineKind::Auto {
                 engine
             } else {
@@ -332,169 +341,479 @@ async fn execute_session_cmd(
     caller_cwd: Option<&str>,
 ) -> GameIpcResponse {
     match cmd {
-            GameIpcCommand::Targets => match session.adapter.targets().await {
-                Ok(targets) => GameIpcResponse::Json {
-                    value: json!({ "targets": targets, "count": targets.len() }),
-                },
-                Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+        GameIpcCommand::Targets => match session.adapter.targets().await {
+            Ok(targets) => GameIpcResponse::Json {
+                value: json!({ "targets": targets, "count": targets.len() }),
             },
-            GameIpcCommand::Launch(mut cfg) => {
-                if !cfg.target_path.is_empty() {
-                    let resolved = resolve_path(caller_cwd, &cfg.target_path);
-                    cfg.target_path = resolved.to_string_lossy().to_string();
-                }
-                match session.adapter.launch(cfg).await {
-                    Ok(target) => {
-                        session.target = Some(target);
-                        if let Err(diagnostic) = session.refresh_snapshot(providers).await {
-                            return GameIpcResponse::Error { diagnostic };
-                        }
-                        GameIpcResponse::Map(Box::new(build_world_map(&session.snapshot)))
-                    }
-                    Err(diagnostic) => GameIpcResponse::Error { diagnostic },
-                }
+            Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+        },
+        GameIpcCommand::Launch(mut cfg) => {
+            if !cfg.target_path.is_empty() {
+                let resolved = resolve_path(caller_cwd, &cfg.target_path);
+                cfg.target_path = resolved.to_string_lossy().to_string();
             }
-            GameIpcCommand::Attach { target } => match session.adapter.attach(&target).await {
-                Ok(info) => {
-                    session.target = Some(info);
+            match session.adapter.launch(cfg).await {
+                Ok(target) => {
+                    session.target = Some(target);
                     if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                        let _ = session.adapter.detach().await;
+                        session.target = None;
                         return GameIpcResponse::Error { diagnostic };
                     }
                     GameIpcResponse::Map(Box::new(build_world_map(&session.snapshot)))
                 }
                 Err(diagnostic) => GameIpcResponse::Error { diagnostic },
-            },
-            GameIpcCommand::Detach => match session.adapter.detach().await {
-                Ok(()) => {
-                    session.target = None;
-                    GameIpcResponse::Json {
-                        value: json!({ "detached": true }),
-                    }
-                }
-                Err(diagnostic) => GameIpcResponse::Error { diagnostic },
-            },
-            GameIpcCommand::Map => {
+            }
+        }
+        GameIpcCommand::Attach { target } => match session.adapter.attach(&target).await {
+            Ok(info) => {
+                session.target = Some(info);
                 if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                    let _ = session.adapter.detach().await;
+                    session.target = None;
                     return GameIpcResponse::Error { diagnostic };
                 }
                 GameIpcResponse::Map(Box::new(build_world_map(&session.snapshot)))
             }
-            GameIpcCommand::Zoom(mut scope) => {
-                if let farsite_game_proto::ZoomScope::Entity { target } = scope {
-                    if !target.matches_snapshot(&session.snapshot) {
-                        return stale_resp(target);
-                    }
-                    let prev_epoch = session.snapshot.scene_epoch;
-                    if let Err(diagnostic) = session.refresh_snapshot(providers).await {
-                        return GameIpcResponse::Error { diagnostic };
-                    }
-                    if session.snapshot.scene_epoch != prev_epoch {
-                        return stale_resp(target);
-                    }
-                    scope = farsite_game_proto::ZoomScope::Entity {
-                        target: session.snapshot.entity_ref(target.entity_id),
-                    };
-                } else if let Err(diagnostic) = session.refresh_snapshot(providers).await {
-                    return GameIpcResponse::Error { diagnostic };
-                }
-                match zoom_snapshot(&session.snapshot, &scope) {
-                    Ok(view) => GameIpcResponse::Zoom(Box::new(view)),
-                    Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+            Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+        },
+        GameIpcCommand::Detach => match session.adapter.detach().await {
+            Ok(()) => {
+                session.target = None;
+                GameIpcResponse::Json {
+                    value: json!({ "detached": true }),
                 }
             }
-            GameIpcCommand::Find(mut query) => {
-                if let Some(near) = query.near {
-                    if !near.matches_snapshot(&session.snapshot) {
-                        return stale_resp(near);
-                    }
-                    let prev_epoch = session.snapshot.scene_epoch;
-                    if let Err(diagnostic) = session.refresh_snapshot(providers).await {
-                        return GameIpcResponse::Error { diagnostic };
-                    }
-                    if session.snapshot.scene_epoch != prev_epoch {
-                        return stale_resp(near);
-                    }
-                    query.near = Some(session.snapshot.entity_ref(near.entity_id));
-                } else if let Err(diagnostic) = session.refresh_snapshot(providers).await {
-                    return GameIpcResponse::Error { diagnostic };
-                }
-                let hits_res = match session.adapter.find_entities(&query).await {
-                    Ok(AdapterDispatch::Handled(ents)) if !query.ui_only => {
-                        let hits: Vec<farsite_game_proto::FindGameHit> = ents
-                            .into_iter()
-                            .take(query.limit.max(1))
-                            .map(|e| farsite_game_proto::FindGameHit {
-                                r#ref: session.snapshot.entity_ref(e.id),
-                                domain: "world".into(),
-                                kind: e.kind,
-                                label: e.name,
-                                score: 100,
-                                rect: e.screen_rect,
-                                distance: e.distance_to_camera,
-                            })
-                            .collect();
-                        if query.strict && hits.len() != 1 {
-                            Err(GameDiagnostic {
-                                code: DiagnosticCode::InvalidQuery,
-                                message: format!(
-                                    "strict find '{}' expected 1 target, found {}",
-                                    query.query,
-                                    hits.len()
-                                ),
-                                target: None,
-                            })
-                        } else {
-                            Ok(hits)
-                        }
-                    }
-                    _ => find_targets(&session.snapshot, &query),
-                };
-                match hits_res {
-                    Ok(hits) => GameIpcResponse::Json {
-                        value: json!({
-                            "query": query.query,
-                            "tick": session.snapshot.clock.tick,
-                            "count": hits.len(),
-                            "hits": hits,
-                        }),
-                    },
-                    Err(diagnostic) => GameIpcResponse::Error { diagnostic },
-                }
+            Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+        },
+        GameIpcCommand::Map => {
+            if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                return GameIpcResponse::Error { diagnostic };
             }
-            GameIpcCommand::Inspect { target } => {
+            GameIpcResponse::Map(Box::new(build_world_map(&session.snapshot)))
+        }
+        GameIpcCommand::Zoom(mut scope) => {
+            if let farsite_game_proto::ZoomScope::Entity { target } = scope {
                 if !target.matches_snapshot(&session.snapshot) {
                     return stale_resp(target);
                 }
-                match session.adapter.get_props(target.entity_id).await {
-                    Ok(AdapterDispatch::Handled(props)) => GameIpcResponse::Json {
-                        value: json!({ "ref": target, "properties": props }),
-                    },
+                let prev_epoch = session.snapshot.scene_epoch;
+                if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                    return GameIpcResponse::Error { diagnostic };
+                }
+                if session.snapshot.scene_epoch != prev_epoch {
+                    return stale_resp(target);
+                }
+                scope = farsite_game_proto::ZoomScope::Entity {
+                    target: session.snapshot.entity_ref(target.entity_id),
+                };
+            } else if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                return GameIpcResponse::Error { diagnostic };
+            }
+            match zoom_snapshot(&session.snapshot, &scope) {
+                Ok(view) => GameIpcResponse::Zoom(Box::new(view)),
+                Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+            }
+        }
+        GameIpcCommand::Find(mut query) => {
+            if let Some(near) = query.near {
+                if !near.matches_snapshot(&session.snapshot) {
+                    return stale_resp(near);
+                }
+                let prev_epoch = session.snapshot.scene_epoch;
+                if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                    return GameIpcResponse::Error { diagnostic };
+                }
+                if session.snapshot.scene_epoch != prev_epoch {
+                    return stale_resp(near);
+                }
+                query.near = Some(session.snapshot.entity_ref(near.entity_id));
+            } else if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                return GameIpcResponse::Error { diagnostic };
+            }
+            let hits_res = match session.adapter.find_entities(&query).await {
+                Ok(AdapterDispatch::Handled(ents)) if !query.ui_only => {
+                    let hits: Vec<farsite_game_proto::FindGameHit> = ents
+                        .into_iter()
+                        .take(query.limit.max(1))
+                        .map(|e| farsite_game_proto::FindGameHit {
+                            r#ref: session.snapshot.entity_ref(e.id),
+                            domain: "world".into(),
+                            kind: e.kind,
+                            label: e.name,
+                            score: 100,
+                            rect: e.screen_rect,
+                            distance: e.distance_to_camera,
+                        })
+                        .collect();
+                    if query.strict && hits.len() != 1 {
+                        Err(GameDiagnostic {
+                            code: DiagnosticCode::InvalidQuery,
+                            message: format!(
+                                "strict find '{}' expected 1 target, found {}",
+                                query.query,
+                                hits.len()
+                            ),
+                            target: None,
+                        })
+                    } else {
+                        Ok(hits)
+                    }
+                }
+                _ => find_targets(&session.snapshot, &query),
+            };
+            match hits_res {
+                Ok(hits) => GameIpcResponse::Json {
+                    value: json!({
+                        "query": query.query,
+                        "tick": session.snapshot.clock.tick,
+                        "count": hits.len(),
+                        "hits": hits,
+                    }),
+                },
+                Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+            }
+        }
+        GameIpcCommand::Inspect { target } => {
+            if !target.matches_snapshot(&session.snapshot) {
+                return stale_resp(target);
+            }
+            match session.adapter.get_props(target.entity_id).await {
+                Ok(AdapterDispatch::Handled(props)) => GameIpcResponse::Json {
+                    value: json!({ "ref": target, "properties": props }),
+                },
+                Ok(AdapterDispatch::UseCoreDefault) => {
+                    if let Some(props) = lookup_snapshot_props(&session.snapshot, target.entity_id)
+                    {
+                        GameIpcResponse::Json {
+                            value: json!({ "ref": target, "properties": props }),
+                        }
+                    } else {
+                        err_resp(
+                            DiagnosticCode::Detached,
+                            format!("entity {target} not found"),
+                        )
+                    }
+                }
+                Ok(AdapterDispatch::Unsupported(msg)) => err_resp(DiagnosticCode::Unsupported, msg),
+                Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+            }
+        }
+        GameIpcCommand::SetProp { target, key, value } => {
+            if !target.matches_snapshot(&session.snapshot) {
+                return stale_resp(target);
+            }
+            let before = session.snapshot.clone();
+            match session
+                .adapter
+                .set_prop(target.entity_id, &key, value)
+                .await
+            {
+                Ok(AdapterDispatch::Handled(())) => {
+                    if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                        return GameIpcResponse::Error { diagnostic };
+                    }
+                    let diff = diff_snapshots(&before, &session.snapshot, 0.01);
+                    session.last_diff = Some(diff.clone());
+                    GameIpcResponse::Diff {
+                        diff: Box::new(diff),
+                        filmstrip: None,
+                        diagnostic: None,
+                    }
+                }
+                Ok(AdapterDispatch::UseCoreDefault | AdapterDispatch::Unsupported(_)) => err_resp(
+                    DiagnosticCode::Unsupported,
+                    "set_prop unsupported by adapter",
+                ),
+                Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+            }
+        }
+        GameIpcCommand::Call {
+            target,
+            method,
+            args,
+        } => match session.adapter.invoke(&target, &method, &args).await {
+            Ok(AdapterDispatch::Handled(result)) => GameIpcResponse::Json {
+                value: json!({ "target": target, "method": method, "result": result }),
+            },
+            Ok(AdapterDispatch::UseCoreDefault) => {
+                err_resp(DiagnosticCode::Unsupported, "invoke unsupported")
+            }
+            Ok(AdapterDispatch::Unsupported(msg)) => err_resp(DiagnosticCode::Unsupported, msg),
+            Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+        },
+        GameIpcCommand::UiAction { target, op } => {
+            if !target.matches_snapshot(&session.snapshot) {
+                return stale_resp(target);
+            }
+            let before = session.snapshot.clone();
+            match session.adapter.ui_action(target.entity_id, &op).await {
+                Ok(AdapterDispatch::Handled(())) => {}
+                Ok(AdapterDispatch::UseCoreDefault) => {
+                    let Some(provider) = &providers.accessibility else {
+                        return err_resp(
+                            DiagnosticCode::Unsupported,
+                            "no accessibility UI provider configured",
+                        );
+                    };
+                    let Some(pid) = session.target_pid() else {
+                        return err_resp(DiagnosticCode::Detached, "no target PID for UI action");
+                    };
+                    if let Err(diagnostic) = provider.invoke_ui_action(pid, target.entity_id, &op) {
+                        return GameIpcResponse::Error { diagnostic };
+                    }
+                }
+                Ok(AdapterDispatch::Unsupported(msg)) => {
+                    return err_resp(DiagnosticCode::Unsupported, msg);
+                }
+                Err(diagnostic) => return GameIpcResponse::Error { diagnostic },
+            }
+            if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                return GameIpcResponse::Error { diagnostic };
+            }
+            let diff = diff_snapshots(&before, &session.snapshot, 0.01);
+            session.last_diff = Some(diff.clone());
+            GameIpcResponse::Diff {
+                diff: Box::new(diff),
+                filmstrip: None,
+                diagnostic: None,
+            }
+        }
+        GameIpcCommand::Input {
+            event,
+            filmstrip,
+            watch,
+        } => {
+            let mut watch_ids = Vec::new();
+            for spec in &watch {
+                if let Some((ref_str, _)) = spec.rsplit_once(':')
+                    && let Ok(r) = ref_str.parse::<EntityRef>()
+                {
+                    if !r.matches_snapshot(&session.snapshot) {
+                        return stale_resp(r);
+                    }
+                    watch_ids.push(r.entity_id);
+                }
+            }
+            let before = session.snapshot.clone();
+            let before_frame = if filmstrip.is_some() {
+                capture_rendered_frame(session, providers).await.ok()
+            } else {
+                None
+            };
+            match session.adapter.send_input(&event).await {
+                Ok(AdapterDispatch::Handled(())) => {}
+                Ok(AdapterDispatch::UseCoreDefault) => {
+                    let Some(provider) = &providers.os_input else {
+                        return err_resp(
+                            DiagnosticCode::Unsupported,
+                            "no OS input provider configured",
+                        );
+                    };
+                    if let Err(diagnostic) = provider.send_input(session.target_pid(), &event) {
+                        return GameIpcResponse::Error { diagnostic };
+                    }
+                }
+                Ok(AdapterDispatch::Unsupported(msg)) => {
+                    return err_resp(DiagnosticCode::Unsupported, msg);
+                }
+                Err(diagnostic) => return GameIpcResponse::Error { diagnostic },
+            }
+            if let Some(ref mut rec) = session.recorded_inputs {
+                rec.push((session.snapshot.clock.tick, event.clone()));
+            }
+            session.had_input = true;
+            if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                return GameIpcResponse::Error { diagnostic };
+            }
+            if !watch_ids.is_empty()
+                && let Ok(AdapterDispatch::Handled(watched_map)) =
+                    session.adapter.watch_props(&watch_ids).await
+            {
+                for (eid, props) in watched_map {
+                    if let Some(ent) = session.snapshot.entities.iter_mut().find(|e| e.id == eid) {
+                        for (k, v) in props {
+                            ent.properties.insert(k, v);
+                        }
+                    }
+                }
+            }
+            let mut diff = diff_snapshots(&before, &session.snapshot, 0.01);
+            if !watch.is_empty() {
+                append_watchlist_deltas(&before, &session.snapshot, &watch, &mut diff);
+            }
+            let fs_report = if let (Some(opts), Some(f0)) = (filmstrip, before_frame) {
+                let layout = collect_layout_targets(&session.snapshot);
+                let cfg = FilmstripConfig {
+                    roi: opts.roi,
+                    ..FilmstripConfig::default()
+                };
+                let mut fs = FilmstripSession::new(f0.width, f0.height, cfg, layout);
+                let _ = fs.push_rgba(0, f0.width, &f0.rgba);
+                let extra_frames = opts.frames.unwrap_or(4).clamp(3, 16) as usize - 1;
+                let step_ms = if opts.duration_ms == 0 {
+                    0
+                } else {
+                    (opts.duration_ms / (extra_frames as u64)).max(16)
+                };
+                let start = tokio::time::Instant::now();
+                for i in 1..=extra_frames {
+                    if step_ms > 0 {
+                        tokio::time::sleep_until(
+                            start + std::time::Duration::from_millis(i as u64 * step_ms),
+                        )
+                        .await;
+                    }
+                    let ts_ms = if step_ms == 0 {
+                        i as u64 * 16
+                    } else {
+                        start.elapsed().as_millis() as u64
+                    };
+                    if let Ok(fi) = capture_rendered_frame(session, providers).await {
+                        let _ = fs.push_rgba(ts_ms, fi.width, &fi.rgba);
+                    }
+                }
+                fs.finish().ok().map(|o| Box::new(o.report))
+            } else {
+                None
+            };
+            session.last_diff = Some(diff.clone());
+            session.last_input_diff = Some(diff.clone());
+            GameIpcResponse::Diff {
+                diff: Box::new(diff),
+                filmstrip: fs_report,
+                diagnostic: None,
+            }
+        }
+        GameIpcCommand::InputRecordStart => {
+            session.recorded_inputs = Some(Vec::new());
+            GameIpcResponse::Json {
+                value: json!({ "recording_input": true, "session": session_name }),
+            }
+        }
+        GameIpcCommand::InputRecordStop { out } => {
+            let Some(events) = session.recorded_inputs.take() else {
+                return err_resp(
+                    DiagnosticCode::InvalidQuery,
+                    "no active input recording on this session; run input record start first",
+                );
+            };
+            let p = resolve_path(caller_cwd, &out);
+            let payload = json!({
+                "session": session_name,
+                "count": events.len(),
+                "events": events.iter().map(|(tick, ev)| json!({ "tick": tick, "event": ev })).collect::<Vec<_>>(),
+            });
+            let bytes = match serde_json::to_vec_pretty(&payload) {
+                Ok(b) => b,
+                Err(e) => return err_resp(DiagnosticCode::EngineError, e.to_string()),
+            };
+            if let Err(e) = std::fs::write(&p, bytes) {
+                return err_resp(
+                    DiagnosticCode::EngineError,
+                    format!("write input recording: {e}"),
+                );
+            }
+            GameIpcResponse::Json {
+                value: json!({
+                    "count": events.len(),
+                    "out": farsite_core::format_display_path(&p),
+                }),
+            }
+        }
+        GameIpcCommand::InputReplay { file } => {
+            let p = resolve_path(caller_cwd, &file);
+            let raw = match std::fs::read_to_string(&p) {
+                Ok(s) => s,
+                Err(e) => {
+                    return err_resp(
+                        DiagnosticCode::InvalidQuery,
+                        format!("read input recording {file}: {e}"),
+                    );
+                }
+            };
+            let parsed: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    return err_resp(
+                        DiagnosticCode::InvalidQuery,
+                        format!("parse input recording {file}: {e}"),
+                    );
+                }
+            };
+            let Some(arr) = parsed.get("events").and_then(Value::as_array) else {
+                return err_resp(
+                    DiagnosticCode::InvalidQuery,
+                    "input recording missing 'events' array",
+                );
+            };
+            let before = session.snapshot.clone();
+            let mut replayed = 0usize;
+            let mut prev_tick: Option<u64> = None;
+            for item in arr {
+                if let Some(tick) = item.get("tick").and_then(Value::as_u64) {
+                    if let Some(pt) = prev_tick
+                        && tick > pt
+                    {
+                        let delta_ms = (tick - pt).min(120) * 16;
+                        tokio::time::sleep(std::time::Duration::from_millis(delta_ms)).await;
+                    }
+                    prev_tick = Some(tick);
+                }
+                let ev_val = item.get("event").unwrap_or(item);
+                let ev: InputEvent = match serde_json::from_value(ev_val.clone()) {
+                    Ok(ev) => ev,
+                    Err(e) => {
+                        return err_resp(
+                            DiagnosticCode::InvalidQuery,
+                            format!("invalid event #{replayed} in {file}: {e}"),
+                        );
+                    }
+                };
+                match session.adapter.send_input(&ev).await {
+                    Ok(AdapterDispatch::Handled(())) => {}
                     Ok(AdapterDispatch::UseCoreDefault) => {
-                        if let Some(props) = lookup_snapshot_props(&session.snapshot, target.entity_id) {
-                            GameIpcResponse::Json {
-                                value: json!({ "ref": target, "properties": props }),
-                            }
-                        } else {
-                            err_resp(DiagnosticCode::Detached, format!("entity {target} not found"))
+                        let Some(provider) = &providers.os_input else {
+                            return err_resp(
+                                DiagnosticCode::Unsupported,
+                                "no OS input provider configured",
+                            );
+                        };
+                        if let Err(diagnostic) = provider.send_input(session.target_pid(), &ev) {
+                            return GameIpcResponse::Error { diagnostic };
                         }
                     }
                     Ok(AdapterDispatch::Unsupported(msg)) => {
-                        err_resp(DiagnosticCode::Unsupported, msg)
+                        return err_resp(DiagnosticCode::Unsupported, msg);
                     }
-                    Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+                    Err(diagnostic) => return GameIpcResponse::Error { diagnostic },
                 }
+                replayed += 1;
             }
-            GameIpcCommand::SetProp { target, key, value } => {
-                if !target.matches_snapshot(&session.snapshot) {
-                    return stale_resp(target);
-                }
-                let before = session.snapshot.clone();
-                match session
-                    .adapter
-                    .set_prop(target.entity_id, &key, value)
-                    .await
-                {
-                    Ok(AdapterDispatch::Handled(())) => {
+            session.had_input = true;
+            if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                return GameIpcResponse::Error { diagnostic };
+            }
+            let diff = diff_snapshots(&before, &session.snapshot, 0.01);
+            session.last_diff = Some(diff.clone());
+            session.last_input_diff = Some(diff.clone());
+            GameIpcResponse::Json {
+                value: json!({
+                    "replayed": replayed,
+                    "file": farsite_core::format_display_path(&p),
+                    "diff": diff,
+                }),
+            }
+        }
+        GameIpcCommand::Audio(op) => handle_audio(session, providers, &op, caller_cwd).await,
+        GameIpcCommand::Clock(op) => {
+            let before = session.snapshot.clone();
+            let is_step = matches!(op, ClockOp::Step { .. });
+            let is_status = matches!(op, ClockOp::Status);
+            match session.adapter.clock_op(&op).await {
+                Ok(AdapterDispatch::Handled(clock)) => {
+                    session.snapshot.clock = clock.clone();
+                    if is_step {
                         if let Err(diagnostic) = session.refresh_snapshot(providers).await {
                             return GameIpcResponse::Error { diagnostic };
                         }
@@ -505,532 +824,253 @@ async fn execute_session_cmd(
                             filmstrip: None,
                             diagnostic: None,
                         }
+                    } else {
+                        GameIpcResponse::Json {
+                            value: serde_json::to_value(&clock).unwrap_or_default(),
+                        }
                     }
-                    Ok(AdapterDispatch::UseCoreDefault | AdapterDispatch::Unsupported(_)) => {
-                        err_resp(DiagnosticCode::Unsupported, "set_prop unsupported by adapter")
+                }
+                Ok(AdapterDispatch::UseCoreDefault) if is_status => {
+                    let wall = session.wall_clock_state();
+                    session.snapshot.clock = wall.clone();
+                    GameIpcResponse::Json {
+                        value: serde_json::to_value(&wall).unwrap_or_default(),
                     }
-                    Err(diagnostic) => GameIpcResponse::Error { diagnostic },
                 }
-            }
-            GameIpcCommand::Call {
-                target,
-                method,
-                args,
-            } => match session.adapter.invoke(&target, &method, &args).await {
-                Ok(AdapterDispatch::Handled(result)) => GameIpcResponse::Json {
-                    value: json!({ "target": target, "method": method, "result": result }),
-                },
-                Ok(AdapterDispatch::UseCoreDefault) => {
-                    err_resp(DiagnosticCode::Unsupported, "invoke unsupported")
-                }
-                Ok(AdapterDispatch::Unsupported(msg)) => {
-                    err_resp(DiagnosticCode::Unsupported, msg)
-                }
+                Ok(AdapterDispatch::UseCoreDefault) => err_resp(
+                    DiagnosticCode::Unsupported,
+                    "clock control unsupported by adapter (wall-clock status only)",
+                ),
+                Ok(AdapterDispatch::Unsupported(msg)) => err_resp(DiagnosticCode::Unsupported, msg),
                 Err(diagnostic) => GameIpcResponse::Error { diagnostic },
-            },
-            GameIpcCommand::UiAction { target, op } => {
+            }
+        }
+        GameIpcCommand::Wait(spec) => evaluate_wait(session, providers, &spec).await,
+        GameIpcCommand::Assert { mut op, negate } => {
+            if let GameAssertOp::Prop { target, .. } = op {
                 if !target.matches_snapshot(&session.snapshot) {
                     return stale_resp(target);
                 }
-                let before = session.snapshot.clone();
-                match session.adapter.ui_action(target.entity_id, &op).await {
-                    Ok(AdapterDispatch::Handled(())) => {}
-                    Ok(AdapterDispatch::UseCoreDefault) => {
-                        let Some(provider) = &providers.accessibility else {
-                            return err_resp(
-                                DiagnosticCode::Unsupported,
-                                "no accessibility UI provider configured",
-                            );
-                        };
-                        let Some(pid) = session.target_pid() else {
-                            return err_resp(DiagnosticCode::Detached, "no target PID for UI action");
-                        };
-                        if let Err(diagnostic) =
-                            provider.invoke_ui_action(pid, target.entity_id, &op)
-                        {
-                            return GameIpcResponse::Error { diagnostic };
-                        }
-                    }
-                    Ok(AdapterDispatch::Unsupported(msg)) => {
-                        return err_resp(DiagnosticCode::Unsupported, msg);
-                    }
-                    Err(diagnostic) => return GameIpcResponse::Error { diagnostic },
-                }
+                let prev_epoch = session.snapshot.scene_epoch;
                 if let Err(diagnostic) = session.refresh_snapshot(providers).await {
                     return GameIpcResponse::Error { diagnostic };
                 }
-                let diff = diff_snapshots(&before, &session.snapshot, 0.01);
-                session.last_diff = Some(diff.clone());
-                GameIpcResponse::Diff {
-                    diff: Box::new(diff),
-                    filmstrip: None,
-                    diagnostic: None,
+                if session.snapshot.scene_epoch != prev_epoch {
+                    return stale_resp(target);
                 }
-            }
-            GameIpcCommand::Input {
-                event,
-                filmstrip,
-                watch,
-            } => {
-                let mut watch_ids = Vec::new();
-                for spec in &watch {
-                    if let Some((ref_str, _)) = spec.rsplit_once(':')
-                        && let Ok(r) = ref_str.parse::<EntityRef>()
-                    {
-                        if !r.matches_snapshot(&session.snapshot) {
-                            return stale_resp(r);
-                        }
-                        watch_ids.push(r.entity_id);
-                    }
-                }
-                let before = session.snapshot.clone();
-                let before_frame = if filmstrip.is_some() {
-                    capture_rendered_frame(session, providers).await.ok()
-                } else {
-                    None
-                };
-                match session.adapter.send_input(&event).await {
-                    Ok(AdapterDispatch::Handled(())) => {}
-                    Ok(AdapterDispatch::UseCoreDefault) => {
-                        let Some(provider) = &providers.os_input else {
-                            return err_resp(
-                                DiagnosticCode::Unsupported,
-                                "no OS input provider configured",
-                            );
-                        };
-                        if let Err(diagnostic) = provider.send_input(session.target_pid(), &event) {
-                            return GameIpcResponse::Error { diagnostic };
-                        }
-                    }
-                    Ok(AdapterDispatch::Unsupported(msg)) => {
-                        return err_resp(DiagnosticCode::Unsupported, msg);
-                    }
-                    Err(diagnostic) => return GameIpcResponse::Error { diagnostic },
-                }
-                if let Some(ref mut rec) = session.recorded_inputs {
-                    rec.push((session.snapshot.clock.tick, event.clone()));
-                }
-                session.had_input = true;
-                if let Err(diagnostic) = session.refresh_snapshot(providers).await {
-                    return GameIpcResponse::Error { diagnostic };
-                }
-                if !watch_ids.is_empty()
-                    && let Ok(AdapterDispatch::Handled(watched_map)) =
-                        session.adapter.watch_props(&watch_ids).await
+                if let GameAssertOp::Prop {
+                    target: ref mut t, ..
+                } = op
                 {
-                    for (eid, props) in watched_map {
-                        if let Some(ent) = session.snapshot.entities.iter_mut().find(|e| e.id == eid)
-                        {
-                            for (k, v) in props {
-                                ent.properties.insert(k, v);
-                            }
-                        }
+                    *t = session.snapshot.entity_ref(target.entity_id);
+                }
+                // Hydrate live properties for the target entity so lazy-property adapters
+                // (Godot, Unity SDB, Unreal Remote Control) reflect engine-side mutations.
+                if let Ok(AdapterDispatch::Handled(props)) =
+                    session.adapter.get_props(target.entity_id).await
+                    && let Some(ent) = session
+                        .snapshot
+                        .entities
+                        .iter_mut()
+                        .find(|e| e.id == target.entity_id)
+                {
+                    for (k, v) in props {
+                        ent.properties.insert(k, v);
                     }
                 }
-                let mut diff = diff_snapshots(&before, &session.snapshot, 0.01);
-                if !watch.is_empty() {
-                    append_watchlist_deltas(&before, &session.snapshot, &watch, &mut diff);
-                }
-                let fs_report = if let (Some(opts), Some(f0)) = (filmstrip, before_frame) {
-                    let layout = collect_layout_targets(&session.snapshot);
-                    let cfg = FilmstripConfig {
-                        roi: opts.roi,
-                        ..FilmstripConfig::default()
-                    };
-                    let mut fs = FilmstripSession::new(f0.width, f0.height, cfg, layout);
-                    let _ = fs.push_rgba(0, f0.width, &f0.rgba);
-                    let extra_frames = opts.frames.unwrap_or(4).clamp(3, 16) as usize - 1;
-                    let step_ms = if opts.duration_ms == 0 {
-                        0
-                    } else {
-                        (opts.duration_ms / (extra_frames as u64)).max(16)
-                    };
-                    let start = tokio::time::Instant::now();
-                    for i in 1..=extra_frames {
-                        if step_ms > 0 {
-                            tokio::time::sleep_until(
-                                start + std::time::Duration::from_millis(i as u64 * step_ms),
-                            )
-                            .await;
-                        }
-                        let ts_ms = if step_ms == 0 {
-                            i as u64 * 16
-                        } else {
-                            start.elapsed().as_millis() as u64
-                        };
-                        if let Ok(fi) = capture_rendered_frame(session, providers).await {
-                            let _ = fs.push_rgba(ts_ms, fi.width, &fi.rgba);
-                        }
-                    }
-                    fs.finish().ok().map(|o| Box::new(o.report))
-                } else {
-                    None
-                };
-                session.last_diff = Some(diff.clone());
-                session.last_input_diff = Some(diff.clone());
-                GameIpcResponse::Diff {
-                    diff: Box::new(diff),
-                    filmstrip: fs_report,
-                    diagnostic: None,
-                }
+            } else if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                return GameIpcResponse::Error { diagnostic };
             }
-            GameIpcCommand::InputRecordStart => {
-                session.recorded_inputs = Some(Vec::new());
-                GameIpcResponse::Json {
-                    value: json!({ "recording_input": true, "session": session_name }),
-                }
-            }
-            GameIpcCommand::InputRecordStop { out } => {
-                let Some(events) = session.recorded_inputs.take() else {
-                    return err_resp(
-                        DiagnosticCode::InvalidQuery,
-                        "no active input recording on this session; run input record start first",
-                    );
-                };
-                let p = resolve_path(caller_cwd, &out);
-                let payload = json!({
-                    "session": session_name,
-                    "count": events.len(),
-                    "events": events.iter().map(|(tick, ev)| json!({ "tick": tick, "event": ev })).collect::<Vec<_>>(),
-                });
-                let bytes = match serde_json::to_vec_pretty(&payload) {
-                    Ok(b) => b,
-                    Err(e) => return err_resp(DiagnosticCode::EngineError, e.to_string()),
-                };
-                if let Err(e) = std::fs::write(&p, bytes) {
-                    return err_resp(DiagnosticCode::EngineError, format!("write input recording: {e}"));
-                }
-                GameIpcResponse::Json {
-                    value: json!({
-                        "count": events.len(),
-                        "out": farsite_core::format_display_path(&p),
-                    }),
-                }
-            }
-            GameIpcCommand::InputReplay { file } => {
-                let p = resolve_path(caller_cwd, &file);
-                let raw = match std::fs::read_to_string(&p) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return err_resp(
-                            DiagnosticCode::InvalidQuery,
-                            format!("read input recording {file}: {e}"),
-                        );
-                    }
-                };
-                let parsed: Value = match serde_json::from_str(&raw) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return err_resp(
-                            DiagnosticCode::InvalidQuery,
-                            format!("parse input recording {file}: {e}"),
-                        );
-                    }
-                };
-                let Some(arr) = parsed.get("events").and_then(Value::as_array) else {
-                    return err_resp(
-                        DiagnosticCode::InvalidQuery,
-                        "input recording missing 'events' array",
-                    );
-                };
-                let before = session.snapshot.clone();
-                let mut replayed = 0usize;
-                let mut prev_tick: Option<u64> = None;
-                for item in arr {
-                    if let Some(tick) = item.get("tick").and_then(Value::as_u64) {
-                        if let Some(pt) = prev_tick
-                            && tick > pt
-                        {
-                            let delta_ms = (tick - pt).min(120) * 16;
-                            tokio::time::sleep(std::time::Duration::from_millis(delta_ms)).await;
-                        }
-                        prev_tick = Some(tick);
-                    }
-                    let ev_val = item.get("event").unwrap_or(item);
-                    let ev: InputEvent = match serde_json::from_value(ev_val.clone()) {
-                        Ok(ev) => ev,
-                        Err(e) => {
-                            return err_resp(
-                                DiagnosticCode::InvalidQuery,
-                                format!("invalid event #{replayed} in {file}: {e}"),
-                            );
-                        }
-                    };
-                    match session.adapter.send_input(&ev).await {
-                        Ok(AdapterDispatch::Handled(())) => {}
-                        Ok(AdapterDispatch::UseCoreDefault) => {
-                            let Some(provider) = &providers.os_input else {
-                                return err_resp(
-                                    DiagnosticCode::Unsupported,
-                                    "no OS input provider configured",
-                                );
-                            };
-                            if let Err(diagnostic) = provider.send_input(session.target_pid(), &ev)
-                            {
-                                return GameIpcResponse::Error { diagnostic };
-                            }
-                        }
-                        Ok(AdapterDispatch::Unsupported(msg)) => {
-                            return err_resp(DiagnosticCode::Unsupported, msg);
-                        }
-                        Err(diagnostic) => return GameIpcResponse::Error { diagnostic },
-                    }
-                    replayed += 1;
-                }
-                session.had_input = true;
-                if let Err(diagnostic) = session.refresh_snapshot(providers).await {
-                    return GameIpcResponse::Error { diagnostic };
-                }
-                let diff = diff_snapshots(&before, &session.snapshot, 0.01);
-                session.last_diff = Some(diff.clone());
-                session.last_input_diff = Some(diff.clone());
-                GameIpcResponse::Json {
-                    value: json!({
-                        "replayed": replayed,
-                        "file": farsite_core::format_display_path(&p),
-                        "diff": diff,
-                    }),
-                }
-            }
-            GameIpcCommand::Audio(op) => handle_audio(session, providers, &op, caller_cwd).await,
-            GameIpcCommand::Clock(op) => {
-                let before = session.snapshot.clone();
-                let is_step = matches!(op, ClockOp::Step { .. });
-                let is_status = matches!(op, ClockOp::Status);
-                match session.adapter.clock_op(&op).await {
-                    Ok(AdapterDispatch::Handled(clock)) => {
-                        session.snapshot.clock = clock.clone();
-                        if is_step {
-                            if let Err(diagnostic) = session.refresh_snapshot(providers).await {
-                                return GameIpcResponse::Error { diagnostic };
-                            }
-                            let diff = diff_snapshots(&before, &session.snapshot, 0.01);
-                            session.last_diff = Some(diff.clone());
-                            GameIpcResponse::Diff {
-                                diff: Box::new(diff),
-                                filmstrip: None,
-                                diagnostic: None,
-                            }
-                        } else {
-                            GameIpcResponse::Json {
-                                value: serde_json::to_value(&clock).unwrap_or_default(),
-                            }
-                        }
-                    }
-                    Ok(AdapterDispatch::UseCoreDefault) if is_status => {
-                        let wall = session.wall_clock_state();
-                        session.snapshot.clock = wall.clone();
-                        GameIpcResponse::Json {
-                            value: serde_json::to_value(&wall).unwrap_or_default(),
-                        }
-                    }
-                    Ok(AdapterDispatch::UseCoreDefault) => {
-                        err_resp(DiagnosticCode::Unsupported, "clock control unsupported by adapter (wall-clock status only)")
-                    }
-                    Ok(AdapterDispatch::Unsupported(msg)) => {
-                        err_resp(DiagnosticCode::Unsupported, msg)
-                    }
-                    Err(diagnostic) => GameIpcResponse::Error { diagnostic },
-                }
-            }
-            GameIpcCommand::Wait(spec) => evaluate_wait(session, providers, &spec).await,
-            GameIpcCommand::Assert { mut op, negate } => {
-                if let GameAssertOp::Prop { target, .. } = op {
-                    if !target.matches_snapshot(&session.snapshot) {
-                        return stale_resp(target);
-                    }
-                    let prev_epoch = session.snapshot.scene_epoch;
-                    if let Err(diagnostic) = session.refresh_snapshot(providers).await {
-                        return GameIpcResponse::Error { diagnostic };
-                    }
-                    if session.snapshot.scene_epoch != prev_epoch {
-                        return stale_resp(target);
-                    }
-                    if let GameAssertOp::Prop { target: ref mut t, .. } = op {
-                        *t = session.snapshot.entity_ref(target.entity_id);
-                    }
-                    // Hydrate live properties for the target entity so lazy-property adapters
-                    // (Godot, Unity SDB, Unreal Remote Control) reflect engine-side mutations.
-                    if let Ok(AdapterDispatch::Handled(props)) =
-                        session.adapter.get_props(target.entity_id).await
-                        && let Some(ent) = session
-                            .snapshot
-                            .entities
-                            .iter_mut()
-                            .find(|e| e.id == target.entity_id)
-                    {
-                        for (k, v) in props {
-                            ent.properties.insert(k, v);
-                        }
-                    }
-                } else if let Err(diagnostic) = session.refresh_snapshot(providers).await {
-                    return GameIpcResponse::Error { diagnostic };
-                }
-                evaluate_assert(session, providers, &op, negate, caller_cwd).await
-            }
-            GameIpcCommand::Probe(op) => handle_probe(session, providers, &op, caller_cwd).await,
-            GameIpcCommand::Shot {
+            evaluate_assert(session, providers, &op, negate, caller_cwd).await
+        }
+        GameIpcCommand::Probe(op) => handle_probe(session, providers, &op, caller_cwd).await,
+        GameIpcCommand::Shot {
+            annotate,
+            target,
+            format,
+            out,
+            base64,
+        } => {
+            handle_shot(
+                session,
+                providers,
                 annotate,
                 target,
                 format,
-                out,
+                out.as_deref(),
                 base64,
-            } => {
-                handle_shot(
-                    session,
-                    providers,
-                    annotate,
-                    target,
-                    format,
-                    out.as_deref(),
-                    base64,
-                    caller_cwd,
-                )
-                .await
+                caller_cwd,
+            )
+            .await
+        }
+        GameIpcCommand::BuffersList => {
+            let caps = session.adapter.capabilities();
+            let available: Vec<BufferKind> = if caps.deep_buffers {
+                vec![
+                    BufferKind::Color,
+                    BufferKind::Depth,
+                    BufferKind::Normals,
+                    BufferKind::BaseColor,
+                    BufferKind::Roughness,
+                    BufferKind::CustomDepth,
+                    BufferKind::GBuffer,
+                ]
+            } else {
+                vec![BufferKind::Color]
+            };
+            GameIpcResponse::Json {
+                value: json!({
+                    "deep_buffers": caps.deep_buffers,
+                    "available": available,
+                }),
             }
-            GameIpcCommand::BuffersList => {
-                let caps = session.adapter.capabilities();
-                let available: Vec<BufferKind> = if caps.deep_buffers {
-                    vec![
-                        BufferKind::Color,
-                        BufferKind::Depth,
-                        BufferKind::Normals,
-                        BufferKind::BaseColor,
-                        BufferKind::Roughness,
-                        BufferKind::CustomDepth,
-                        BufferKind::GBuffer,
-                    ]
-                } else {
-                    vec![BufferKind::Color]
-                };
-                GameIpcResponse::Json {
-                    value: json!({
-                        "deep_buffers": caps.deep_buffers,
-                        "available": available,
-                    }),
-                }
-            }
-            GameIpcCommand::Buffers { kinds } => match session.adapter.capture_buffers(&kinds).await {
-                Ok(AdapterDispatch::Handled(bufs)) => GameIpcResponse::Json {
-                    value: json!({ "count": bufs.len(), "buffers": bufs }),
-                },
-                Ok(AdapterDispatch::UseCoreDefault) => {
-                    err_resp(DiagnosticCode::Unsupported, "deep buffers unsupported")
-                }
-                Ok(AdapterDispatch::Unsupported(msg)) => {
-                    err_resp(DiagnosticCode::Unsupported, msg)
-                }
-                Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+        }
+        GameIpcCommand::Buffers { kinds } => match session.adapter.capture_buffers(&kinds).await {
+            Ok(AdapterDispatch::Handled(bufs)) => GameIpcResponse::Json {
+                value: json!({ "count": bufs.len(), "buffers": bufs }),
             },
-            GameIpcCommand::DebugDraw { mode } => match session.adapter.set_debug_draw(mode).await {
-                Ok(AdapterDispatch::Handled(())) => GameIpcResponse::Json {
-                    value: json!({ "debug_draw": mode }),
-                },
-                Ok(AdapterDispatch::UseCoreDefault | AdapterDispatch::Unsupported(_)) => {
-                    err_resp(DiagnosticCode::Unsupported, "debug_draw unsupported by adapter")
-                }
-                Err(diagnostic) => GameIpcResponse::Error { diagnostic },
-            },
-            GameIpcCommand::Filmstrip(opts) => {
-                handle_filmstrip(session, providers, &opts, caller_cwd).await
+            Ok(AdapterDispatch::UseCoreDefault) => {
+                err_resp(DiagnosticCode::Unsupported, "deep buffers unsupported")
             }
-            GameIpcCommand::DiffShot {
-                baseline,
+            Ok(AdapterDispatch::Unsupported(msg)) => err_resp(DiagnosticCode::Unsupported, msg),
+            Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+        },
+        GameIpcCommand::DebugDraw { mode } => match session.adapter.set_debug_draw(mode).await {
+            Ok(AdapterDispatch::Handled(())) => GameIpcResponse::Json {
+                value: json!({ "debug_draw": mode }),
+            },
+            Ok(AdapterDispatch::UseCoreDefault | AdapterDispatch::Unsupported(_)) => err_resp(
+                DiagnosticCode::Unsupported,
+                "debug_draw unsupported by adapter",
+            ),
+            Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+        },
+        GameIpcCommand::Filmstrip(opts) => {
+            handle_filmstrip(session, providers, &opts, caller_cwd).await
+        }
+        GameIpcCommand::DiffShot {
+            baseline,
+            crisp_ui,
+            threshold,
+            masks,
+            out,
+            base64,
+        } => {
+            handle_diff_shot(
+                session,
+                providers,
+                &baseline,
                 crisp_ui,
                 threshold,
-                out,
+                &masks,
+                out.as_deref(),
                 base64,
-            } => {
-                handle_diff_shot(
-                    session,
-                    providers,
-                    &baseline,
-                    crisp_ui,
-                    threshold,
-                    out.as_deref(),
-                    base64,
-                    caller_cwd,
-                )
-                .await
-            }
-            GameIpcCommand::AuditUi => {
+                caller_cwd,
+            )
+            .await
+        }
+        GameIpcCommand::SceneLoad { path } => match session.adapter.scene_load(&path).await {
+            Ok(AdapterDispatch::Handled(())) => {
                 if let Err(diagnostic) = session.refresh_snapshot(providers).await {
                     return GameIpcResponse::Error { diagnostic };
                 }
-                let report = audit_ui(&session.snapshot);
-                GameIpcResponse::Json {
-                    value: serde_json::to_value(&report).unwrap_or_default(),
-                }
+                GameIpcResponse::Map(Box::new(build_world_map(&session.snapshot)))
             }
-            GameIpcCommand::AuditWiring => {
-                if let Err(diagnostic) = session.refresh_snapshot(providers).await {
-                    return GameIpcResponse::Error { diagnostic };
-                }
-                let report = audit_wiring(
-                    &session.snapshot,
-                    session.last_input_diff.as_ref(),
-                    session.had_input,
+            Ok(AdapterDispatch::UseCoreDefault) => err_resp(
+                DiagnosticCode::Unsupported,
+                "scene_load unsupported by adapter",
+            ),
+            Ok(AdapterDispatch::Unsupported(msg)) => err_resp(DiagnosticCode::Unsupported, msg),
+            Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+        },
+        GameIpcCommand::Console { command } => {
+            match session.adapter.console_command(&command).await {
+                Ok(AdapterDispatch::Handled(output)) => GameIpcResponse::Json {
+                    value: json!({ "command": command, "output": output }),
+                },
+                Ok(AdapterDispatch::UseCoreDefault) => err_resp(
+                    DiagnosticCode::Unsupported,
+                    "console command unsupported by adapter",
+                ),
+                Ok(AdapterDispatch::Unsupported(msg)) => err_resp(DiagnosticCode::Unsupported, msg),
+                Err(diagnostic) => GameIpcResponse::Error { diagnostic },
+            }
+        }
+        GameIpcCommand::AuditUi => {
+            if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                return GameIpcResponse::Error { diagnostic };
+            }
+            let report = audit_ui(&session.snapshot);
+            GameIpcResponse::Json {
+                value: serde_json::to_value(&report).unwrap_or_default(),
+            }
+        }
+        GameIpcCommand::AuditWiring => {
+            if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                return GameIpcResponse::Error { diagnostic };
+            }
+            let report = audit_wiring(
+                &session.snapshot,
+                session.last_input_diff.as_ref(),
+                session.had_input,
+            );
+            GameIpcResponse::Json {
+                value: serde_json::to_value(&report).unwrap_or_default(),
+            }
+        }
+        GameIpcCommand::Diag => {
+            if let Err(diagnostic) = session.refresh_snapshot(providers).await {
+                return GameIpcResponse::Error { diagnostic };
+            }
+            let audio = collect_audio_snapshot(session, providers).await.ok();
+            GameIpcResponse::Json {
+                value: json!({
+                    "scene": session.snapshot.scene,
+                    "tick": session.snapshot.clock.tick,
+                    "capabilities": session.adapter.capabilities(),
+                    "perf": session.snapshot.telemetry.perf,
+                    "audio": audio,
+                    "logs": session.snapshot.telemetry.logs,
+                }),
+            }
+        }
+        GameIpcCommand::TraceStart => {
+            session.active_trace = Some(TraceBundle {
+                session: session_name.to_string(),
+                engine: format!("{:?}", session.adapter.engine_kind()),
+                steps: Vec::new(),
+            });
+            GameIpcResponse::Json {
+                value: json!({ "tracing": true, "session": session_name }),
+            }
+        }
+        GameIpcCommand::TraceStop { out } => {
+            let Some(bundle) = session.active_trace.take() else {
+                return err_resp(
+                    DiagnosticCode::InvalidQuery,
+                    "no active trace on this session; run trace start first",
                 );
-                GameIpcResponse::Json {
-                    value: serde_json::to_value(&report).unwrap_or_default(),
-                }
+            };
+            let p = resolve_path(caller_cwd, &out);
+            let serialized = match serde_json::to_vec_pretty(&bundle) {
+                Ok(b) => b,
+                Err(e) => return err_resp(DiagnosticCode::EngineError, e.to_string()),
+            };
+            if let Err(e) = std::fs::write(&p, serialized) {
+                return err_resp(DiagnosticCode::EngineError, format!("write trace: {e}"));
             }
-            GameIpcCommand::Diag => {
-                if let Err(diagnostic) = session.refresh_snapshot(providers).await {
-                    return GameIpcResponse::Error { diagnostic };
-                }
-                let audio = collect_audio_snapshot(session, providers).await.ok();
-                GameIpcResponse::Json {
-                    value: json!({
-                        "scene": session.snapshot.scene,
-                        "tick": session.snapshot.clock.tick,
-                        "capabilities": session.adapter.capabilities(),
-                        "perf": session.snapshot.telemetry.perf,
-                        "audio": audio,
-                        "logs": session.snapshot.telemetry.logs,
-                    }),
-                }
+            let digest =
+                build_trace_digest(&bundle, true, Some(farsite_core::format_display_path(&p)));
+            GameIpcResponse::Json {
+                value: serde_json::to_value(&digest).unwrap_or_default(),
             }
-            GameIpcCommand::TraceStart => {
-                session.active_trace = Some(TraceBundle {
-                    session: session_name.to_string(),
-                    engine: format!("{:?}", session.adapter.engine_kind()),
-                    steps: Vec::new(),
-                });
-                GameIpcResponse::Json {
-                    value: json!({ "tracing": true, "session": session_name }),
-                }
-            }
-            GameIpcCommand::TraceStop { out } => {
-                let Some(bundle) = session.active_trace.take() else {
-                    return err_resp(
-                        DiagnosticCode::InvalidQuery,
-                        "no active trace on this session; run trace start first",
-                    );
-                };
-                let p = resolve_path(caller_cwd, &out);
-                let serialized = match serde_json::to_vec_pretty(&bundle) {
-                    Ok(b) => b,
-                    Err(e) => return err_resp(DiagnosticCode::EngineError, e.to_string()),
-                };
-                if let Err(e) = std::fs::write(&p, serialized) {
-                    return err_resp(DiagnosticCode::EngineError, format!("write trace: {e}"));
-                }
-                let digest = build_trace_digest(
-                    &bundle,
-                    true,
-                    Some(farsite_core::format_display_path(&p)),
-                );
-                GameIpcResponse::Json {
-                    value: serde_json::to_value(&digest).unwrap_or_default(),
-                }
-            }
-            GameIpcCommand::DaemonStatus
-            | GameIpcCommand::DaemonStop
-            | GameIpcCommand::SessionList
-            | GameIpcCommand::SessionClose { .. }
-            | GameIpcCommand::Batch { .. }
-            | GameIpcCommand::TraceInspect { .. } => unreachable!(),
+        }
+        GameIpcCommand::DaemonStatus
+        | GameIpcCommand::DaemonStop
+        | GameIpcCommand::SessionList
+        | GameIpcCommand::SessionClose { .. }
+        | GameIpcCommand::Batch { .. }
+        | GameIpcCommand::TraceInspect { .. } => unreachable!(),
     }
 }
 
@@ -1060,6 +1100,8 @@ fn command_label(cmd: &GameIpcCommand) -> &'static str {
         GameIpcCommand::DebugDraw { .. } => "debug-draw",
         GameIpcCommand::Filmstrip(_) => "filmstrip",
         GameIpcCommand::DiffShot { .. } => "diff-shot",
+        GameIpcCommand::SceneLoad { .. } => "scene-load",
+        GameIpcCommand::Console { .. } => "console",
         GameIpcCommand::AuditUi => "audit-ui",
         GameIpcCommand::AuditWiring => "audit-wiring",
         GameIpcCommand::Diag => "diag",
@@ -1148,11 +1190,7 @@ fn lookup_snapshot_props(
     None
 }
 
-fn record_response_into_trace(
-    session: &mut GameSession,
-    cmd_label: &str,
-    resp: &GameIpcResponse,
-) {
+fn record_response_into_trace(session: &mut GameSession, cmd_label: &str, resp: &GameIpcResponse) {
     let (passed, summary, diff, filmstrip, errors) = match resp {
         GameIpcResponse::Diff {
             diff, filmstrip, ..
@@ -1198,8 +1236,18 @@ fn record_response_into_trace(
                 .get("detail")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .unwrap_or_else(|| if failed { "check failed".into() } else { "ok".into() });
-            let errs = if failed { vec![sum.clone()] } else { Vec::new() };
+                .unwrap_or_else(|| {
+                    if failed {
+                        "check failed".into()
+                    } else {
+                        "ok".into()
+                    }
+                });
+            let errs = if failed {
+                vec![sum.clone()]
+            } else {
+                Vec::new()
+            };
             let fs = serde_json::from_value::<farsite_game_proto::FilmstripReport>(value.clone())
                 .ok()
                 .filter(|f| f.frames_analyzed > 0);
@@ -1249,13 +1297,27 @@ fn handle_trace_inspect(
     let p = resolve_path(caller_cwd, file);
     let raw = match std::fs::read_to_string(&p) {
         Ok(s) => s,
-        Err(e) => return err_resp(DiagnosticCode::InvalidQuery, format!("read trace {file}: {e}")),
+        Err(e) => {
+            return err_resp(
+                DiagnosticCode::InvalidQuery,
+                format!("read trace {file}: {e}"),
+            );
+        }
     };
     let bundle: TraceBundle = match serde_json::from_str(&raw) {
         Ok(b) => b,
-        Err(e) => return err_resp(DiagnosticCode::InvalidQuery, format!("parse trace {file}: {e}")),
+        Err(e) => {
+            return err_resp(
+                DiagnosticCode::InvalidQuery,
+                format!("parse trace {file}: {e}"),
+            );
+        }
     };
-    let digest = build_trace_digest(&bundle, failures_only, Some(farsite_core::format_display_path(&p)));
+    let digest = build_trace_digest(
+        &bundle,
+        failures_only,
+        Some(farsite_core::format_display_path(&p)),
+    );
     GameIpcResponse::Json {
         value: serde_json::to_value(&digest).unwrap_or_default(),
     }
@@ -1404,6 +1466,7 @@ async fn evaluate_assert(
         baseline,
         crisp_ui,
         threshold,
+        masks,
     } = op
     {
         let base_bytes = match std::fs::read(resolve_path(caller_cwd, baseline)) {
@@ -1423,10 +1486,11 @@ async fn evaluate_assert(
         } else {
             VisualDiffMode::Perceptual3d
         };
-        let (diff_report, _) = match diff_baseline(&expected, &actual, mode, *threshold) {
-            Ok(r) => r,
-            Err(e) => return err_resp(DiagnosticCode::EngineError, e.to_string()),
-        };
+        let (diff_report, _) =
+            match diff_baseline_masked(&expected, &actual, mode, *threshold, masks) {
+                Ok(r) => r,
+                Err(e) => return err_resp(DiagnosticCode::EngineError, e.to_string()),
+            };
         let passed = if negate {
             !diff_report.matched
         } else {
@@ -1475,7 +1539,10 @@ async fn evaluate_assert(
             ),
             AudioAssertKind::NoClipping => (
                 !audio.clipping,
-                format!("audio no-clipping (clipping={}, peak_db={:?})", audio.clipping, audio.peak_db),
+                format!(
+                    "audio no-clipping (clipping={}, peak_db={:?})",
+                    audio.clipping, audio.peak_db
+                ),
             ),
             AudioAssertKind::Source { name } => {
                 let needle = name.to_ascii_lowercase();
@@ -1511,11 +1578,9 @@ async fn evaluate_assert(
             if !target.matches_snapshot(snap) {
                 return stale_resp(*target);
             }
-            let got = lookup_snapshot_props(snap, target.entity_id)
-                .and_then(|p| p.get(key).cloned());
-            let ok = got
-                .as_ref()
-                .is_some_and(|v| compare_value(v, *cmp, value));
+            let got =
+                lookup_snapshot_props(snap, target.entity_id).and_then(|p| p.get(key).cloned());
+            let ok = got.as_ref().is_some_and(|v| compare_value(v, *cmp, value));
             (ok, format!("{target}.{key} {cmp:?} {value}"), got)
         }
         GameAssertOp::Exists { query, ui_only } => {
@@ -1525,7 +1590,11 @@ async fn evaluate_assert(
                 ..Default::default()
             };
             let count = find_targets(snap, &q).map(|h| h.len()).unwrap_or(0);
-            (count > 0, format!("exists('{query}') -> {count}"), Some(json!(count)))
+            (
+                count > 0,
+                format!("exists('{query}') -> {count}"),
+                Some(json!(count)),
+            )
         }
         GameAssertOp::UiAuditClean => {
             let report = audit_ui(snap);
@@ -1552,6 +1621,47 @@ async fn evaluate_assert(
             let vram = snap.telemetry.perf.vram_mb;
             let ok = vram.is_some_and(|v| v <= *max_mb);
             (ok, format!("vram_mb <= {max_mb}"), json!(vram).into())
+        }
+        GameAssertOp::FrameTimeP95 { max_ms } => {
+            let p95 = snap.telemetry.perf.frame_time_p95_ms;
+            let ok = p95.is_some_and(|v| v <= *max_ms);
+            (
+                ok,
+                format!("frame_time_p95_ms <= {max_ms}"),
+                json!(p95).into(),
+            )
+        }
+        GameAssertOp::HitchRate {
+            max_pct,
+            threshold_ms,
+        } => {
+            let total = session.frame_times_ms.len();
+            if total == 0 {
+                (
+                    false,
+                    format!("hitch_rate <= {max_pct}% (threshold {threshold_ms}ms, 0 samples)"),
+                    Some(json!(null)),
+                )
+            } else {
+                let hitches = session
+                    .frame_times_ms
+                    .iter()
+                    .filter(|&&ms| ms > *threshold_ms)
+                    .count();
+                let pct = (hitches as f32 / total as f32) * 100.0;
+                (
+                    pct <= *max_pct,
+                    format!(
+                        "hitch_rate={pct:.2}% <= {max_pct}% ({hitches}/{total} > {threshold_ms}ms)"
+                    ),
+                    Some(json!({
+                        "hitch_pct": pct,
+                        "hitches": hitches,
+                        "samples": total,
+                        "threshold_ms": threshold_ms,
+                    })),
+                )
+            }
         }
         GameAssertOp::DiffShot { .. } | GameAssertOp::Audio { .. } => unreachable!(),
     };
@@ -1584,6 +1694,31 @@ async fn handle_probe(
         return GameIpcResponse::Error { diagnostic };
     }
     match op {
+        GameProbeOp::Pixel { x, y } => {
+            let frame = match capture_rendered_frame(session, providers).await {
+                Ok(f) => f,
+                Err(diagnostic) => return GameIpcResponse::Error { diagnostic },
+            };
+            match sample_pixel_rgba(&frame, *x, *y) {
+                Some([r, g, b, a]) => GameIpcResponse::Json {
+                    value: json!({
+                        "x": x,
+                        "y": y,
+                        "width": frame.width,
+                        "height": frame.height,
+                        "rgba": [r, g, b, a],
+                        "hex": format!("#{r:02x}{g:02x}{b:02x}{a:02x}"),
+                    }),
+                },
+                None => err_resp(
+                    DiagnosticCode::InvalidQuery,
+                    format!(
+                        "pixel ({x}, {y}) is out of bounds for {}x{} frame",
+                        frame.width, frame.height
+                    ),
+                ),
+            }
+        }
         GameProbeOp::Point { x, y } => {
             let ui_hits: Vec<Value> = session
                 .snapshot
@@ -1660,14 +1795,18 @@ async fn handle_probe(
                 Ok(s) => s,
                 Err(e) => return err_resp(DiagnosticCode::InvalidQuery, e.to_string()),
             };
-            let encoded = match optimize_frame(&strip, farsite_game_proto::ShotFormat::Png, 85, None, None) {
-                Ok(opt) => opt,
-                Err(e) => return err_resp(DiagnosticCode::EngineError, e.to_string()),
-            };
+            let encoded =
+                match optimize_frame(&strip, farsite_game_proto::ShotFormat::Png, 85, None, None) {
+                    Ok(opt) => opt,
+                    Err(e) => return err_resp(DiagnosticCode::EngineError, e.to_string()),
+                };
             let out_path = if let Some(path) = out {
                 let p = resolve_path(caller_cwd, path);
                 if let Err(e) = std::fs::write(&p, &encoded.bytes) {
-                    return err_resp(DiagnosticCode::EngineError, format!("write probe strip: {e}"));
+                    return err_resp(
+                        DiagnosticCode::EngineError,
+                        format!("write probe strip: {e}"),
+                    );
                 }
                 Some(farsite_core::format_display_path(&p))
             } else {
@@ -1857,8 +1996,15 @@ async fn handle_filmstrip(
         } else {
             start.elapsed().as_millis() as u64
         };
-        match push_live_frame_to_filmstrip(session, providers, &mut fs_session, &cfg, &layout, ts_ms)
-            .await
+        match push_live_frame_to_filmstrip(
+            session,
+            providers,
+            &mut fs_session,
+            &cfg,
+            &layout,
+            ts_ms,
+        )
+        .await
         {
             Ok(()) => {}
             Err(diag) => return GameIpcResponse::Error { diagnostic: diag },
@@ -1866,7 +2012,10 @@ async fn handle_filmstrip(
     }
 
     let Some(fs) = fs_session else {
-        return err_resp(DiagnosticCode::EngineError, "no frames captured for filmstrip");
+        return err_resp(
+            DiagnosticCode::EngineError,
+            "no frames captured for filmstrip",
+        );
     };
     let mut out = match fs.finish() {
         Ok(o) => o,
@@ -1877,10 +2026,11 @@ async fn handle_filmstrip(
             Ok(s) => s,
             Err(e) => return err_resp(DiagnosticCode::EngineError, e.to_string()),
         };
-        let encoded = match optimize_frame(&strip, farsite_game_proto::ShotFormat::Png, 85, None, None) {
-            Ok(enc) => enc,
-            Err(e) => return err_resp(DiagnosticCode::EngineError, e.to_string()),
-        };
+        let encoded =
+            match optimize_frame(&strip, farsite_game_proto::ShotFormat::Png, 85, None, None) {
+                Ok(enc) => enc,
+                Err(e) => return err_resp(DiagnosticCode::EngineError, e.to_string()),
+            };
         let p = resolve_path(caller_cwd, strip_path);
         if let Err(e) = std::fs::write(&p, &encoded.bytes) {
             return err_resp(DiagnosticCode::EngineError, format!("write strip: {e}"));
@@ -1910,7 +2060,8 @@ async fn push_live_frame_to_filmstrip(
         let pushed = gpu_handle.with_locked_strided_rgba(|slice, w, h, bpr| {
             let s = fs_session
                 .get_or_insert_with(|| FilmstripSession::new(w, h, cfg.clone(), layout.to_vec()));
-            s.push_strided_rgba(ts_ms, slice, bpr).map_err(|e| e.to_string())
+            s.push_strided_rgba(ts_ms, slice, bpr)
+                .map_err(|e| e.to_string())
         });
         gpu_handle.release();
         if pushed.is_ok() {
@@ -1937,6 +2088,7 @@ async fn handle_diff_shot(
     baseline_path: &str,
     crisp_ui: bool,
     threshold: f64,
+    masks: &[Rect],
     out: Option<&str>,
     base64: bool,
     caller_cwd: Option<&str>,
@@ -1958,7 +2110,8 @@ async fn handle_diff_shot(
     } else {
         VisualDiffMode::Perceptual3d
     };
-    let (report, highlight) = match diff_baseline(&expected, &actual, mode, threshold) {
+    let (report, highlight) = match diff_baseline_masked(&expected, &actual, mode, threshold, masks)
+    {
         Ok(r) => r,
         Err(e) => return err_resp(DiagnosticCode::EngineError, e.to_string()),
     };
@@ -2124,7 +2277,11 @@ fn append_watchlist_deltas(
             .find(|e| e.id == eref.entity_id)
             .and_then(|e| {
                 if prop_key == "pos" {
-                    Some(json!([e.transform.position.x, e.transform.position.y, e.transform.position.z]))
+                    Some(json!([
+                        e.transform.position.x,
+                        e.transform.position.y,
+                        e.transform.position.z
+                    ]))
                 } else {
                     e.properties.get(prop_key).cloned()
                 }
@@ -2135,7 +2292,11 @@ fn append_watchlist_deltas(
             .find(|e| e.id == eref.entity_id)
             .and_then(|e| {
                 if prop_key == "pos" {
-                    Some(json!([e.transform.position.x, e.transform.position.y, e.transform.position.z]))
+                    Some(json!([
+                        e.transform.position.x,
+                        e.transform.position.y,
+                        e.transform.position.z
+                    ]))
                 } else {
                     e.properties.get(prop_key).cloned()
                 }
@@ -2146,12 +2307,13 @@ fn append_watchlist_deltas(
                 .iter()
                 .any(|p| p.r#ref.entity_id == eref.entity_id && p.key == prop_key);
             if !already {
-                diff.property_changes.push(farsite_game_proto::PropertyDelta {
-                    r#ref: after.entity_ref(eref.entity_id),
-                    key: prop_key.to_string(),
-                    before: bv,
-                    after: av,
-                });
+                diff.property_changes
+                    .push(farsite_game_proto::PropertyDelta {
+                        r#ref: after.entity_ref(eref.entity_id),
+                        key: prop_key.to_string(),
+                        before: bv,
+                        after: av,
+                    });
             }
         }
     }
@@ -2257,9 +2419,7 @@ async fn handle_audio(
                     DiagnosticCode::Unsupported,
                     "audio mute/unmute is not supported natively by this adapter",
                 ),
-                Ok(AdapterDispatch::Unsupported(msg)) => {
-                    err_resp(DiagnosticCode::Unsupported, msg)
-                }
+                Ok(AdapterDispatch::Unsupported(msg)) => err_resp(DiagnosticCode::Unsupported, msg),
                 Err(diagnostic) => GameIpcResponse::Error { diagnostic },
             }
         }
@@ -2299,10 +2459,7 @@ async fn handle_audio(
             let out_path = if let Some(raw) = out {
                 let p = resolve_path(caller_cwd, raw);
                 if let Err(e) = std::fs::write(&p, &wav) {
-                    return err_resp(
-                        DiagnosticCode::EngineError,
-                        format!("write audio wav: {e}"),
-                    );
+                    return err_resp(DiagnosticCode::EngineError, format!("write audio wav: {e}"));
                 }
                 Some(farsite_core::format_display_path(&p))
             } else {
