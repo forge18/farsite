@@ -1,0 +1,62 @@
+---
+title: CLI Reference
+description: Complete farsite-game command and global flag reference.
+---
+
+Run `farsite-game <command> --help` for full per-command option details.
+
+## Global options
+
+| Flag | Description |
+| :--- | :--- |
+| `--session <name>` | Isolated session namespace for parallel playtesting. |
+| `--engine <auto\|godot\|unreal\|unity\|sdk\|external>` | Target engine adapter (`auto` default). |
+| `--socket <path>` | Custom local daemon socket path. |
+| `--timeout-ms <ms>` | Request timeout in milliseconds. |
+| `--json` | Emit machine-readable JSON instead of compact text. |
+| `--fields <a,b,c>` | Comma-separated JSON field projection. |
+
+## Command index
+
+### Targets, setup & SDKs
+
+- `doctor [--project <path>]` · `setup [--project <path>] [--open] [--non-interactive]`
+- `sdk install [path] [--language <lang>] [--library-url <url>]`
+- `targets` · `launch <target> [--no-accessibility] [-- <args>...]`
+- `attach <target>` · `detach` · `scene load <path>` · `console <command...>`
+
+### Perception & state mutation
+
+- `map` · `zoom <scope>`
+- `find [query] [--ui] [--world] [--kind <type>] [--near <ref>] [--within <dist>] [--in-frustum] [--strict] [--limit <n>]`
+- `inspect <ref>` · `set <ref> <k=v>` · `call <ref> <method> [args...]`
+- `ui click|focus|set`
+
+### Input & clock
+
+- `input [--filmstrip] [--watch <props>] key|hold|down|up|type|chord|click|move|drag|scroll|delta`
+- `input gamepad-axis|gamepad-button|gamepad-state|gamepad-read`
+- `input record start|stop <out>` · `input replay <file>`
+- `clock pause|resume|step [frames]|timescale <scale>|status`
+
+### Waits, assertions & audits
+
+- `wait [--scene] [--ui-text] [--entity] [--prop] [--error] [--ticks] [--audio] [--any] [--timeout <ms>]`
+- `assert [--not] prop|exists|ui|wiring|fps|vram|frame-time-p95|hitch-rate|pixel|mem-growth|diff-shot`
+- `assert [--not] audio playing|silent|no-clipping|source <name>|band <min_hz> <max_hz>`
+- `audit ui|wiring` · `diag`
+
+### Audio, visuals & render buffers
+
+- `audio [status|mute|unmute|capture --duration-ms <ms> --out <path>]`
+- `shot [--annotate] [--ref <ref>] [--format png|jpeg|webp] [--out <path>] [--base64]`
+- `diff-shot <baseline> [--crisp-ui] [--mode 3d|ui] [--threshold <f>] [--mask <rect>]`
+- `filmstrip [--duration-ms <ms>] [--frames <n>] [--roi <rect>] [--strip-out <path>]`
+- `probe [refs...] [--at <x,y>] [--pixel <x,y>] [--padding <px>]`
+- `buffers [--list] [color|depth|normals|basecolor|roughness|custom-depth|gbuffer]`
+- `debug-draw normal|wireframe|overdraw|lighting|unshaded`
+
+### Batch, traces & operations
+
+- `batch [--file <path>]` · `trace start|stop <out>|inspect <file> [--failures]`
+- `session list|close [name]` · `daemon [status|stop]` · `skill print`

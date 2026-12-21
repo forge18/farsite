@@ -1,0 +1,95 @@
+---
+title: Engines & Attach
+description: Drive Chrome (CDP), Firefox (WebDriver BiDi), and WebKit natively, or attach to running Chrome, Edge, Electron, and Windows WebView2 targets.
+---
+
+`farsite-web` drives three native browser engines directly from Rust and can attach to existing Chromium CDP windows without launching a new browser.
+
+## Selecting an engine
+
+Pass `--engine chrome|firefox|webkit` (or set a default in `.farsite.toml`):
+
+```sh
+# Default: real Chrome over CDP (prefers chrome-headless-shell when installed)
+farsite-web open https://example.com --engine chrome
+
+# Real Firefox over WebDriver BiDi
+farsite-web open https://example.com --engine firefox
+
+# Real WebKit over its native inspector pipe (or W3C WebDriver via FARSITE_WEBKIT_WEBDRIVER=1)
+farsite-web open https://example.com --engine webkit
+```
+
+In headless mode on Chrome, `farsite-web` automatically prefers `chrome-headless-shell` when installed for faster cold start and lower RAM, unless `--headed`, `--extension`, or `FARSITE_CHROME_PATH` is specified.
+
+## Headed windows & live attach/detach
+
+Launch or control visible OS windows when debugging or verifying HiDPI layouts:
+
+```sh
+farsite-web open https://example.com --headed
+farsite-web window get
+farsite-web window maximize
+farsite-web window rect 0 0 1280 800
+farsite-web window restore
+```
+
+You can also attach a chromeless viewport window to a live headless tab and detach it later without closing the tab:
+
+```sh
+farsite-web attach
+farsite-web detach
+```
+
+## Attaching to Chrome, Edge, Electron, or WebView2
+
+Use `--connect <url>` to drive any running Chromium-based application that exposes a CDP debugging port (`--remote-debugging-port=9222`), including:
+
+- Running **Google Chrome** or **Microsoft Edge**
+- **Electron** desktop applications
+- **Windows WebView2 / Tauri** desktop apps
+- **CEF**, **Qt WebEngine**, and Chrome MV3 extension popups
+
+```sh
+# 1. List available debuggable targets
+farsite-web --connect http://127.0.0.1:9222 targets
+
+# 2. Attach to a specific target by ID or URL pattern
+farsite-web --connect http://127.0.0.1:9222 attach-target --url-match "*localhost:3000*"
+
+# 3. Inspect and act normally
+farsite-web --connect http://127.0.0.1:9222 map
+farsite-web --connect http://127.0.0.1:9222 find "Settings" --role button
+
+# 4. Detach cleanly without closing the host application
+farsite-web session detach
+```
+
+## Persistent profiles & Chrome MV3 extensions
+
+Reuse an on-disk browser profile (guarded by an exclusive lockfile):
+
+```sh
+farsite-web --profile-dir ./my-profile open https://app.example
+```
+
+Load and inspect unpacked Chrome MV3 extensions:
+
+```sh
+farsite-web --engine chrome --extension ./my-ext open https://example.com
+farsite-web extension list
+farsite-web extension open-popup <extension-id>
+farsite-web extension eval "chrome.runtime.id"
+```
+
+## Device emulation
+
+Emulate viewports, DPR, touch, color scheme, reduced motion, locale, timezone, geolocation, or network conditions:
+
+```sh
+farsite-web emulate --device "iPhone 15"
+farsite-web emulate --viewport 1440x900 --landscape true --color-scheme dark
+farsite-web emulate --offline true
+```
+
+In `--json` output, inspect `applied`, `js_shimmed`, and `unsupported` to see which emulation fields were applied natively by the active engine.

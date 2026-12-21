@@ -1,0 +1,56 @@
+---
+title: Configuration
+description: Configure project defaults with .farsite.toml, environment variables, sessions, and daemon controls.
+---
+
+## Project config (`.farsite.toml`)
+
+Place a `.farsite.toml` (or `farsite.toml`) in your repository root to share defaults across developers and coding agents. Explicit CLI flags always override config file values.
+
+```toml
+engine = "chrome"
+session = "dev"
+timeout = 15000
+clear_overlays = true
+allow_origin = ["https://localhost:3000", "https://staging.example.com"]
+```
+
+## Common environment variables
+
+| Variable | Purpose |
+| :--- | :--- |
+| `FARSITE_SOCKET` | Override the local daemon socket path (`--socket` takes precedence). |
+| `FARSITE_CHROME_PATH` | Explicit path to a Chrome/Chromium executable (skips auto-discovery and `chrome-headless-shell`). |
+| `FARSITE_WEBKIT_WEBDRIVER` | Set to `1` to force the W3C WebDriver fallback instead of WebKit's native inspector pipe. |
+| `FARSITE_VAULT_PATH` | Override the default encrypted vault storage file location. |
+
+## Session & daemon lifecycle
+
+`farsite-web` auto-starts a lightweight background daemon on first command and multiplexes concurrent sessions over one socket:
+
+```sh
+# Inspect or close sessions
+farsite-web session list
+farsite-web session list --owner pr-42
+farsite-web session close my-session
+farsite-web session close-all
+
+# Inspect or stop the local daemon
+farsite-web daemon status
+farsite-web daemon logs --lines 100
+farsite-web daemon drain --timeout-ms 30000
+farsite-web daemon stop
+```
+
+## CLI assertions (`assert`)
+
+Run standalone assertions that return exit code `0` (pass), `1` (fail), or `2` (error), with optional `--not` negation and `--timeout <ms>` polling:
+
+```sh
+farsite-web assert text "Order #1001 Saved"
+farsite-web assert url "**/orders/*"
+farsite-web assert visible @g1:e2
+farsite-web assert --not text "Error"
+farsite-web assert count ".order-row" 500
+farsite-web assert a11y --wcag aa
+```

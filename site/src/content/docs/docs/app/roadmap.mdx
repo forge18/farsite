@@ -1,0 +1,31 @@
+---
+title: Roadmap
+description: Planned native desktop app automation for Qt, WinUI, AppKit, and GTK under the Farsite umbrella.
+---
+
+:::caution[On the Roadmap — Not Yet Released]
+`farsite-app` is planned and has not been released yet. Use [`farsite-web`](/farsite/docs/web/engines-and-attach/) (`--connect`) today if your desktop app is built with **Electron**, **CEF**, or **Windows WebView2 / Tauri**.
+:::
+
+## What `farsite-app` will cover
+
+`farsite-app` brings the same `farsite-core` local daemon, compact region maps, snapshot-qualified refs, and inline `--expect` assertions to **native desktop applications and GUIs** — so AI agents don't need separate AppleScript, UIAutomation, and AT-SPI scripts for each OS.
+
+### Planned targets
+
+- **Qt** — widget tree inspection and action bridge
+- **Windows** — WinUI / UIAutomation (UIA)
+- **macOS** — AppKit / `AXUIElement`
+- **Linux** — GTK / AT-SPI
+
+### Planned shared CLI grammar
+
+```sh
+# Planned CLI syntax (subject to change before initial release)
+farsite-app attach --app "MyQtStudio"
+farsite-app find "Export Project" --role button
+farsite-app act @w1:g1:e9 click --expect "text~Export complete"
+farsite-app diff-shot baseline.png --mask @w1:g1:e3
+```
+
+Follow development and track milestones on [GitHub](https://github.com/forge18/farsite).

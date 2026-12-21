@@ -1,0 +1,1326 @@
+# Farsite — Complete Documentation
+
+Source: https://forge18.github.io/farsite/docs/
+
+---
+
+# Overview
+
+URL: https://forge18.github.io/farsite/docs/
+
+Farsite is a suite of token-efficient Rust CLI tools that let AI agents interact with and verify real software across **web browsers**, **game development builds**, and **native desktop apps** — returning only what matters.
+
+## The Farsite Suite
+
+All three tools share **`farsite-core`** for local daemon sessions, bounded agent output, and cross-OS reliability across macOS, Linux, and Windows:
+
+| Tool | Status | Surfaces | What it does |
+| :--- | :--- | :--- | :--- |
+| **[`farsite-web`](/farsite/docs/web/quickstart/)** | **v0.9.0 (Ready)** | Chrome, Firefox, WebKit, CDP attach (Edge, Electron, WebView2) | Drives real browsers with compact region maps, inline `--expect` assertions, encrypted credential/TOTP vault, and unattended guardrails. |
+| **[`farsite-game`](/farsite/docs/game/overview/)** | **Alpha** | Godot 4, Unreal Engine 5, Unity, Defold, 14-language dev SDKs | Zero-injection playtesting, world/UI inspection, gamepad & input synthesis, performance/audio assertions, and render buffer capture. |
+| **[`farsite-app`](/farsite/docs/app/roadmap/)** | **Roadmap** | Qt, WinUI / UIA, macOS AppKit, Linux GTK / AT-SPI | Planned native desktop app automation sharing the same region-map and ref grammar. |
+
+## Core mental model
+
+Traditional browser and UI automation tools dump entire accessibility trees or DOM snapshots on every turn (often 30,000–130,000+ tokens on real dashboards) and require a separate turn to verify whether an action worked.
+
+Farsite flips that loop into three compact steps:
+
+1. **Map:** Open or attach to a surface and receive a compact summary of top-level regions (`r1 nav`, `r2 actions`, `r3 table(500 rows)`) — large tables and boilerplate stay collapsed until you explicitly `zoom`.
+2. **Locate:** Query targets by accessible role, name, label, spatial relation, or selector to get a snapshot-qualified ref (e.g. `@g1:e2` for web, `@s1:t10:e10` for game entities).
+3. **Act & verify:** Execute the action with optional inline assertions (`--expect` on web, `--watch` / `assert` on game). Farsite waits for the UI to settle and returns **only the causal semantic diff** — what appeared, changed, or failed.
+
+## Next steps
+
+- [Install `farsite-web`](/farsite/docs/install/) via `curl`, Homebrew, or Cargo.
+- Follow the [5-minute `farsite-web` quickstart](/farsite/docs/web/quickstart/).
+- Wire Farsite into your coding agent with [Agent Integration](/farsite/docs/agent-integration/).
+- Explore [`farsite-game`](/farsite/docs/game/overview/) if you are automating game builds.
+
+---
+
+# Install
+
+URL: https://forge18.github.io/farsite/docs/install/
+
+`farsite-web` (`v0.9.0`) ships as a single native Rust binary with no Node.js, Python, or MCP server requirement.
+
+## Install `farsite-web`
+
+### curl (macOS / Linux)
+
+Downloads the latest release binary and verifies its SHA-256 checksum automatically:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.sh | sh
+```
+
+### Homebrew (macOS / Linux)
+
+```sh
+brew install forge18/tap/farsite-web
+```
+
+### Cargo (macOS / Linux / Windows)
+
+```sh
+cargo install --git https://github.com/forge18/farsite farsite-web
+```
+
+## Verify your environment
+
+Run `doctor` to inspect installed browser engines, daemon health, and permissions:
+
+```sh
+farsite-web doctor
+```
+
+List which managed or system browsers Farsite can drive:
+
+```sh
+farsite-web install --list
+```
+
+## Install managed browsers (optional)
+
+Farsite automatically discovers system Chrome, Firefox, and WebKit where available, and can also download pinned browser builds into its local cache (verified by SHA-256):
+
+```sh
+# Install or update Chrome (includes chrome-headless-shell for fast headless startup)
+farsite-web install --update chrome
+
+# Install or update Firefox (WebDriver BiDi)
+farsite-web install --update firefox
+
+# Install managed WebKit
+farsite-web install --update webkit
+```
+
+Remove cached browser downloads at any time:
+
+```sh
+farsite-web install --clean
+```
+
+## Shell completions
+
+Generate completions for your shell:
+
+```sh
+farsite-web completions zsh   # bash | zsh | fish | powershell
+```
+
+## Installing `farsite-game` (Alpha)
+
+`farsite-game` is currently in Alpha and built from source with Cargo:
+
+```sh
+cargo install --git https://github.com/forge18/farsite farsite-game-cli
+```
+
+See the [`farsite-game` overview](/farsite/docs/game/overview/) for engine setup and host OS permissions.
+
+---
+
+# Agent Integration
+
+URL: https://forge18.github.io/farsite/docs/agent-integration/
+
+Farsite works with **any** coding agent that can run shell commands — no MCP server, no LLM API key inside the tool, and no vendor lock-in.
+
+## Install the built-in agent skill
+
+`farsite-web` bundles a concise skill file (`SKILL.md`) that teaches coding agents the compact `open → find → act --expect` loop and guardrail flags:
+
+```sh
+# Install for Claude Code, Codex, generic .agents/, or all of them
+farsite-web skill install --target claude
+farsite-web skill install --target codex
+farsite-web skill install --target agents
+farsite-web skill install --target all
+```
+
+To inspect or embed the raw skill markdown directly into a system prompt:
+
+```sh
+farsite-web skill print
+```
+
+For `farsite-game`, print its bundled skill with:
+
+```sh
+farsite-game skill print
+```
+
+## Machine-readable JSON & field projection
+
+Default text output is already optimized for low token counts. When your agent harness parses structured JSON, add `--json` and trim fields with `--fields`:
+
+```sh
+farsite-web --json find "Checkout" --role button
+farsite-web --json --fields hits,count find "Checkout" --role button
+```
+
+## Output budgeting & pagination
+
+Cap the maximum byte size of any response deterministically with `--max-bytes`. When truncated, Farsite returns a continuation offset you can pass to `--cursor`:
+
+```sh
+farsite-web --max-bytes 4096 map
+farsite-web --max-bytes 4096 --cursor 4096 map
+```
+
+## Persistent `stdio` mode (zero spawn overhead)
+
+For tight multi-step agent loops, `farsite-web stdio` opens a persistent NDJSON command stream over a single daemon socket (~3.3 ms warm perceive):
+
+```sh
+farsite-web --session agent-1 --allow-origin https://staging.example.com stdio
+```
+
+Outer flags (`--session`, `--allow-origin`, `--read-only-http`, `--confirm-writes`) are locked monotonically for the entire `stdio` stream — inner commands cannot weaken them.
+
+## Parallel agents & session isolation
+
+Always pass `--session <name>` (and optional `--owner <tag>`) when running multiple agents in parallel so cookies, storage, virtual clipboard, and tabs stay isolated:
+
+```sh
+farsite-web --session worker-a --owner pr-42 open https://staging.example.com
+farsite-web --session worker-b --owner pr-43 open https://staging.example.com
+
+# Inspect and clean up sessions
+farsite-web session list --owner pr-42
+farsite-web session close worker-a
+```
+
+## Exit codes
+
+Every Farsite CLI uses a strict three-state exit code contract:
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Command succeeded (and all assertions / `--expect` checks passed). |
+| `1` | Expected failure — an `assert`, `--expect`, `wait` timeout, or batch step failed. |
+| `2` | Usage, transport, or runtime error (bad flag, unreachable target, daemon error). |
+
+## Machine-readable docs (`/llms.txt`)
+
+Agents fetching documentation over HTTP can read:
+
+- `/farsite/llms.txt` — Compact directory of all documentation pages and summaries.
+- `/farsite/llms-full.txt` — Full plain-text bundle of every documentation page in one request.
+
+---
+
+# farsite-web: Quickstart
+
+URL: https://forge18.github.io/farsite/docs/web/quickstart/
+
+This walkthrough covers the core `farsite-web` agent loop: **open → locate → act & verify → extract**.
+
+## 1. Check your setup
+
+```sh
+farsite-web doctor
+```
+
+If you want managed pinned browsers instead of system browsers, run `farsite-web install --update chrome`.
+
+## 2. Open a page and read the RegionMap
+
+```sh
+farsite-web open https://example.com
+```
+
+Instead of dumping the raw DOM or full accessibility tree, `farsite-web` returns a compact `RegionMap` summarizing top-level landmarks (`r1 nav`, `r2 form`, `r3 table(500 rows)`). Large tables stay collapsed until you ask for them.
+
+Navigate the active tab in place with `goto`, or pass `--clear-overlays` to dismiss cookie banners automatically:
+
+```sh
+farsite-web goto https://app.example/orders --clear-overlays
+```
+
+## 3. Locate targets without fragile selectors
+
+Zoom into a single region when you want its interactive controls:
+
+```sh
+farsite-web zoom r2
+```
+
+Or search across the page by accessible name, role, label, placeholder, test ID, spatial relation, or shadow-piercing CSS/XPath:
+
+```sh
+farsite-web find "Save Changes" --role button --exact --visible --strict
+farsite-web find --label "Email"
+farsite-web find --css "host >>> .submit-btn"
+farsite-web find --near @g1:e2 --role checkbox
+```
+
+`find` returns snapshot-qualified refs (`@t1:d1:g1:e2`; compact `@g1:e2` is also accepted).
+
+## 4. Act and verify in one turn
+
+Pass `--expect` on any action to verify state immediately after the page settles — returning only the causal semantic diff:
+
+```sh
+farsite-web act @g1:e2 click \
+  --expect "url~/orders" \
+  --expect "text~Saved" \
+  --expect "net-ok:/api/orders"
+```
+
+Common actions:
+
+```sh
+farsite-web act @g1:e4 type "alice@acme.test" --clear
+farsite-web fill r2 email=alice@acme.test password=vault:demo
+farsite-web act @g1:e6 check
+farsite-web pick @g1:e8 "Austin"
+farsite-web set-date @g1:e9 2026-12-25
+farsite-web act @g1:e10 drag-to @g1:e20
+farsite-web press Tab
+```
+
+## 5. Extract structured data or read clean prose
+
+```sh
+# Structured table or CSV written directly to disk (zero context burn)
+farsite-web extract r3 --format table
+farsite-web extract r3 --format csv --out orders.csv
+
+# Zero-LLM JSON Schema extraction
+farsite-web extract r2 --schema '{"type":"object","properties":{"title":{"type":"string"},"total":{"type":"number"}},"required":["title","total"]}'
+
+# Clean Readability Markdown for articles and docs
+farsite-web read --format md
+```
+
+## 6. Clean up your session
+
+```sh
+farsite-web session close
+```
+
+Always pass `--session <name>` when running multiple tasks concurrently.
+
+---
+
+# farsite-web: Engines & Attach
+
+URL: https://forge18.github.io/farsite/docs/web/engines-and-attach/
+
+`farsite-web` drives three native browser engines directly from Rust and can attach to existing Chromium CDP windows without launching a new browser.
+
+## Selecting an engine
+
+Pass `--engine chrome|firefox|webkit` (or set a default in `.farsite.toml`):
+
+```sh
+# Default: real Chrome over CDP (prefers chrome-headless-shell when installed)
+farsite-web open https://example.com --engine chrome
+
+# Real Firefox over WebDriver BiDi
+farsite-web open https://example.com --engine firefox
+
+# Real WebKit over its native inspector pipe (or W3C WebDriver via FARSITE_WEBKIT_WEBDRIVER=1)
+farsite-web open https://example.com --engine webkit
+```
+
+In headless mode on Chrome, `farsite-web` automatically prefers `chrome-headless-shell` when installed for faster cold start and lower RAM, unless `--headed`, `--extension`, or `FARSITE_CHROME_PATH` is specified.
+
+## Headed windows & live attach/detach
+
+Launch or control visible OS windows when debugging or verifying HiDPI layouts:
+
+```sh
+farsite-web open https://example.com --headed
+farsite-web window get
+farsite-web window maximize
+farsite-web window rect 0 0 1280 800
+farsite-web window restore
+```
+
+You can also attach a chromeless viewport window to a live headless tab and detach it later without closing the tab:
+
+```sh
+farsite-web attach
+farsite-web detach
+```
+
+## Attaching to Chrome, Edge, Electron, or WebView2
+
+Use `--connect <url>` to drive any running Chromium-based application that exposes a CDP debugging port (`--remote-debugging-port=9222`), including:
+
+- Running **Google Chrome** or **Microsoft Edge**
+- **Electron** desktop applications
+- **Windows WebView2 / Tauri** desktop apps
+- **CEF**, **Qt WebEngine**, and Chrome MV3 extension popups
+
+```sh
+# 1. List available debuggable targets
+farsite-web --connect http://127.0.0.1:9222 targets
+
+# 2. Attach to a specific target by ID or URL pattern
+farsite-web --connect http://127.0.0.1:9222 attach-target --url-match "*localhost:3000*"
+
+# 3. Inspect and act normally
+farsite-web --connect http://127.0.0.1:9222 map
+farsite-web --connect http://127.0.0.1:9222 find "Settings" --role button
+
+# 4. Detach cleanly without closing the host application
+farsite-web session detach
+```
+
+## Persistent profiles & Chrome MV3 extensions
+
+Reuse an on-disk browser profile (guarded by an exclusive lockfile):
+
+```sh
+farsite-web --profile-dir ./my-profile open https://app.example
+```
+
+Load and inspect unpacked Chrome MV3 extensions:
+
+```sh
+farsite-web --engine chrome --extension ./my-ext open https://example.com
+farsite-web extension list
+farsite-web extension open-popup <extension-id>
+farsite-web extension eval "chrome.runtime.id"
+```
+
+## Device emulation
+
+Emulate viewports, DPR, touch, color scheme, reduced motion, locale, timezone, geolocation, or network conditions:
+
+```sh
+farsite-web emulate --device "iPhone 15"
+farsite-web emulate --viewport 1440x900 --landscape true --color-scheme dark
+farsite-web emulate --offline true
+```
+
+In `--json` output, inspect `applied`, `js_shimmed`, and `unsupported` to see which emulation fields were applied natively by the active engine.
+
+---
+
+# farsite-web: Workflows
+
+URL: https://forge18.github.io/farsite/docs/web/workflows/
+
+## OAuth popups, tabs, and iframes
+
+### Adopting OAuth / SSO popups
+
+Pass `--wait-popup` on any click that opens a popup window. Farsite adopts the popup tab, activates it, and automatically returns focus to the opener tab when the popup closes:
+
+```sh
+farsite-web act @g1:e6 click --wait-popup --popup-timeout 5000
+```
+
+Manage tabs directly with `tab`:
+
+```sh
+farsite-web tab list
+farsite-web tab new https://app.example/docs
+farsite-web tab switch 2
+farsite-web tab close 2
+```
+
+### Iframes & Shadow DOM
+
+`find` and `act` pierce open and closed Shadow DOM automatically (`host >>> .btn` for explicit deep CSS selectors). For iframes, inspect stitched frames and switch context when needed:
+
+```sh
+farsite-web frames
+farsite-web frame switch 1
+farsite-web --frame 1 eval "document.title"
+farsite-web frame switch main
+```
+
+## Deterministic waits & racing
+
+Wait for text, URL globs, element visibility, network idle, or semantic region changes — or pass `--any` to race success vs. error states:
+
+```sh
+farsite-web wait --text "Order Confirmed" --url "**/checkout/done*" --any --timeout 8000
+farsite-web wait --ref @g2:e9 --state visible --network-idle
+farsite-web wait --region r3 --changed --settle 500
+farsite-web wait --response "**/api/checkout" --status 200
+```
+
+## Batch pipelines & `$last_ref`
+
+Execute multi-step flows in a single IPC round-trip using CLI lines or JSONL:
+
+```text
+# steps.txt
+open https://app.example/login
+fill r1 email=alice@acme.test password=vault:demo
+find "Sign in" --role button --exact --strict
+act $last_ref click --expect "url~/dashboard"
+```
+
+```sh
+farsite-web batch --file steps.txt
+```
+
+Supported batch substitutions include `$last_ref`, `$last_url`, `$last_text`, and named captures (`--save-as <name>` → `$<name>`). Batches stop on the first failed step unless `--continue-on-error` is passed.
+
+## Persistent `stdio` streaming
+
+Eliminate CLI process spawn overhead (~3.3 ms warm perceive) by streaming newline-delimited CLI or JSON commands over `stdio`:
+
+```sh
+farsite-web --session loop-1 stdio
+```
+
+## Paginated collection & polite crawling
+
+Collect items from virtualized or paginated tables/lists with automatic deduplication:
+
+```sh
+farsite-web collect r2 --scroll-all --max-pages 10 --out rows.jsonl --format jsonl
+farsite-web collect r2 --next-ref @g1:e99 --max-pages 5 --out rows.jsonl
+```
+
+Crawl multiple pages politely (respects per-origin `robots.txt`, `Crawl-delay`, `429`/`503` `Retry-After`, and session `HttpPolicy`):
+
+```sh
+farsite-web crawl https://docs.example.com --max-pages 20 --max-depth 2 --rps 2
+```
+
+## Human-in-the-loop handoff
+
+When an agent hits a login wall, 2FA prompt, or CAPTCHA, `RegionMap` flags the gate (`login_wall`, `challenge_gate`). Pause cleanly with `handoff` so a human can complete the step in a headed window, save encrypted state, and resume headless:
+
+```sh
+farsite-web handoff --until-url "**/home" --save-state auth.json
+```
+
+## Checkpoints, recipes, and replay
+
+Save and rewind tab state (DOM, cookies, storage) during exploratory agent runs:
+
+```sh
+farsite-web checkpoint before-submit
+farsite-web fork branch-a
+farsite-web rewind before-submit
+```
+
+Export verified sessions as deterministic replay recipes (JSON, shell, or Playwright) with parameterized `{{key}}` slots supplied via `farsite-web env set`:
+
+```sh
+farsite-web export --recipe flow.json --format json
+farsite-web env set input_value "alice"
+farsite-web replay flow.json
+```
+
+---
+
+# farsite-web: Guardrails & Vault
+
+URL: https://forge18.github.io/farsite/docs/web/guardrails-and-vault/
+
+`farsite-web` enforces safety policies inside the local daemon rather than relying on the LLM to self-police.
+
+## Origin & HTTP method policies
+
+Lock a session to specific origins and prevent accidental writes or exfiltration:
+
+```sh
+# Allow only staging; block analytics; forbid POST/PUT/PATCH/DELETE at the HTTP layer
+farsite-web \
+  --session review \
+  --allow-origin https://staging.acme.test \
+  --block-origin analytics.acme.test \
+  --read-only-http \
+  open https://staging.acme.test
+```
+
+Preview mutations without executing side effects (`--dry-run`), or gate destructive clicks and write requests (`--confirm-writes`):
+
+```sh
+farsite-web --confirm-writes act @g1:e8 click
+farsite-web --dry-run fill r1 email=alice@acme.test
+```
+
+## Prompt-injection masking (`--mask-untrusted`)
+
+Enable untrusted content masking (`--mask-untrusted`) to mask user-generated content and strip hidden prompt-injection elements (including divergent `aria-label` / `title` text) before output reaches the agent:
+
+```sh
+farsite-web --mask-untrusted open https://forum.example.com
+```
+
+## Encrypted credential & TOTP vault
+
+Store secrets locally so agents never read raw passwords or 2FA seeds in prompts, logs, HAR files, or traces:
+
+```sh
+# Store a password scoped to one origin
+farsite-web vault set staging-pass "s3cr3t" --origin https://staging.acme.test
+
+# Store a Base32 TOTP secret for 2FA codes
+farsite-web vault set-totp staging-2fa JBSWY3DPEHPK3PXP --origin https://staging.acme.test
+
+# Fill directly from the vault — value is never echoed back to stdout
+farsite-web vault fill staging-pass @g1:e4
+farsite-web vault fill-totp staging-2fa @g1:e6
+
+# Or reference vault:<name> inline in form fill
+farsite-web fill r2 email=alice@acme.test password=vault:staging-pass
+```
+
+Vault files reject symlinks and enforce owner-only permissions (`0o600` on Unix, owner DACL on Windows).
+
+## Encrypted storage state
+
+Save cookies, `localStorage`, `sessionStorage`, and IndexedDB to an encrypted file for reuse across sessions:
+
+```sh
+farsite-web storage-state save auth.json --encrypt
+farsite-web open https://staging.acme.test --storage-state auth.json
+```
+
+Encrypted state files are decrypted transparently on load.
+
+## Enterprise proxies, HTTP auth, and mTLS
+
+```sh
+farsite-web \
+  --proxy http://user:pass@proxy.corp:8080 \
+  --proxy-bypass localhost,127.0.0.1 \
+  --client-cert https://internal.corp=./client.pem \
+  --client-key ./client.key \
+  open https://internal.corp
+```
+
+For staging environments with self-signed certificates, pass `--ignore-https-errors`.
+
+---
+
+# farsite-web: Debugging & Audits
+
+URL: https://forge18.github.io/farsite/docs/web/debugging-and-audits/
+
+## One-shot failure digest (`query` & `tail`)
+
+Fetch multiple diagnostic slices in a single IPC call instead of burning multiple agent turns:
+
+```sh
+farsite-web query --include map,health,net:failed,console:error,shot
+```
+
+Stream live console, network, or error events for a bounded window:
+
+```sh
+farsite-web tail --console --network --errors --duration 2000 --limit 100
+```
+
+## Network inspection, mocking, HAR & GraphQL cassettes
+
+```sh
+farsite-web net list
+farsite-web net inspect <id>
+farsite-web net body <id>
+farsite-web net curl <id>
+
+# Mock or patch a live API response
+farsite-web net intercept "**/api/orders" --stage response --patch-json '{"status":"ok"}'
+farsite-web assert route-hits "**/api/orders" 1
+
+# Export scrubbed HAR 1.2 or replay offline
+farsite-web har capture.har --scrub-pii
+farsite-web har-replay capture.har --ignore-params ts,utm_* --strict
+
+# GraphQL-aware cassette recording & replay
+farsite-web cassette record gql.json
+farsite-web cassette stop
+farsite-web cassette replay gql.json
+```
+
+Inspect or mock WebSockets and SSE streams with `farsite-web ws list|messages|mock|send|wait --match <pat>`.
+
+## Visual diffs, screenshots, probes, and PDF
+
+```sh
+# Annotated screenshot or cropped region
+farsite-web shot --annotate --out page.png
+farsite-web shot --clip 0,0,640,480 --mask @g1:e2 --animations disabled --out card.png
+
+# Perceptual visual diff mapped back to @g:e refs
+farsite-web diff-shot baseline.png --mask @g1:e2
+
+# Bidirectional visual probe (micro-crop refs or reverse hit-test coordinates)
+farsite-web probe @g1:e2 @g1:e5 --padding 8 --base64
+farsite-web probe --at 120,240
+
+# Export PDF across Chrome, Firefox, and WebKit
+farsite-web pdf report.pdf --format A4 --margin 12mm --page-ranges 1-3
+```
+
+## WCAG accessibility & layout audits
+
+Run zero-JS Rust WCAG audits with optional rendered-pixel contrast and keyboard focus checks:
+
+```sh
+farsite-web a11y --wcag aa --check-pixels --check-keyboard --diff
+```
+
+Catch horizontal overflow, clipped text, overlapping interactive controls, broken images/fonts, and focus traps with `audit-ui`:
+
+```sh
+farsite-web audit-ui
+```
+
+Run security header, mixed-content, CORS, and cookie-flag checks:
+
+```sh
+farsite-web audit-security
+```
+
+## Core Web Vitals, memory leaks, coverage & virtual clock
+
+```sh
+farsite-web vitals
+farsite-web assert vitals --lcp-ms 2500 --cls 0.1
+
+farsite-web memory --set-baseline
+# ... perform interactions ...
+farsite-web memory --diff-baseline
+
+# V8 JS & CSS rule coverage (Chromium)
+farsite-web coverage start
+farsite-web coverage stop
+
+# Deterministic virtual clock & rAF frame stepping
+farsite-web clock freeze
+farsite-web clock fast-forward 5000
+farsite-web clock step 3 --fps 60
+farsite-web clock resume
+```
+
+## Offline HTML trace bundles
+
+Record full agent sessions (actions, diffs, network, console, screenshots) and render a standalone offline HTML viewer:
+
+```sh
+farsite-web trace start
+# ... run commands ...
+farsite-web trace stop run.json
+farsite-web trace inspect run.json --failures
+farsite-web trace view run.json --out report.html
+```
+
+---
+
+# farsite-web: Configuration
+
+URL: https://forge18.github.io/farsite/docs/web/configuration/
+
+## Project config (`.farsite.toml`)
+
+Place a `.farsite.toml` (or `farsite.toml`) in your repository root to share defaults across developers and coding agents. Explicit CLI flags always override config file values.
+
+```toml
+engine = "chrome"
+session = "dev"
+timeout = 15000
+clear_overlays = true
+allow_origin = ["https://localhost:3000", "https://staging.example.com"]
+```
+
+## Common environment variables
+
+| Variable | Purpose |
+| :--- | :--- |
+| `FARSITE_SOCKET` | Override the local daemon socket path (`--socket` takes precedence). |
+| `FARSITE_CHROME_PATH` | Explicit path to a Chrome/Chromium executable (skips auto-discovery and `chrome-headless-shell`). |
+| `FARSITE_WEBKIT_WEBDRIVER` | Set to `1` to force the W3C WebDriver fallback instead of WebKit's native inspector pipe. |
+| `FARSITE_VAULT_PATH` | Override the default encrypted vault storage file location. |
+
+## Session & daemon lifecycle
+
+`farsite-web` auto-starts a lightweight background daemon on first command and multiplexes concurrent sessions over one socket:
+
+```sh
+# Inspect or close sessions
+farsite-web session list
+farsite-web session list --owner pr-42
+farsite-web session close my-session
+farsite-web session close-all
+
+# Inspect or stop the local daemon
+farsite-web daemon status
+farsite-web daemon logs --lines 100
+farsite-web daemon drain --timeout-ms 30000
+farsite-web daemon stop
+```
+
+## CLI assertions (`assert`)
+
+Run standalone assertions that return exit code `0` (pass), `1` (fail), or `2` (error), with optional `--not` negation and `--timeout <ms>` polling:
+
+```sh
+farsite-web assert text "Order #1001 Saved"
+farsite-web assert url "**/orders/*"
+farsite-web assert visible @g1:e2
+farsite-web assert --not text "Error"
+farsite-web assert count ".order-row" 500
+farsite-web assert a11y --wcag aa
+```
+
+---
+
+# farsite-web: CLI Reference
+
+URL: https://forge18.github.io/farsite/docs/web/cli-reference/
+
+Run `farsite-web <command> --help` for full per-command option details.
+
+## Global options
+
+| Flag | Description |
+| :--- | :--- |
+| `--session <name>` | Isolated session namespace (cookies, storage, clipboard, tabs). |
+| `--owner <tag>` | Owner label for multi-agent session attribution. |
+| `--engine <chrome\|firefox\|webkit>` | Execution engine (`chrome` default). |
+| `--connect <url>` | Attach to a running Chromium CDP browser (`http://127.0.0.1:9222` or `ws://...`). |
+| `--profile-dir <path>` | Persistent on-disk browser profile directory. |
+| `--device <preset>` | Device descriptor preset (`desktop-chrome`, `iphone-15`, `pixel-8`, `ipad-pro`, `galaxy-tab`). |
+| `--landscape` | Orient viewport in landscape mode. |
+| `--json` | Emit machine-readable JSON instead of compact text. |
+| `--fields <a,b,c>` | Project only specified fields in JSON output. |
+| `--max-bytes <n>` / `--cursor <off>` | Deterministic output size cap with byte continuation offset. |
+| `--expect <expr>` | Inline postcondition after an action (repeatable: `url~`, `url=`, `text~`, `!text~`, `title~`, `selector=`, `net-ok:`, `no-net-error`). |
+| `--allow-origin <origin>` / `--block-origin <origin>` | Origin capability policy (repeatable). |
+| `--read-only-http` | Block POST/PUT/PATCH/DELETE at the HTTP layer. |
+| `--confirm-writes` / `--dry-run` | Gate destructive mutations or preview without side effects. |
+| `--clear-overlays` | Dismiss cookie banners and blocking overlays automatically. |
+| `--mask-untrusted` | Mask untrusted/UGC text and hidden prompt-injection elements. |
+| `--storage-state <path>` | Preload saved (or encrypted) storage state on `open`. |
+| `--grant <permission>` | Grant browser permissions (repeatable, e.g. `geolocation`). |
+| `--extension <dir>` | Load unpacked Chrome MV3 extension directory (repeatable). |
+| `--proxy <url>` / `--proxy-bypass <hosts>` | HTTP or SOCKS5 proxy configuration. |
+| `--http-auth <user:pass>` | HTTP Basic auth (auto-redacted from logs and HAR). |
+| `--client-cert` / `--client-key` / `--ignore-https-errors` | Client mTLS certificates and staging TLS override. |
+| `--frame <index>` | Scope `eval`, `wait`, or `extract` to a child frame index. |
+| `--timeout <ms>` | Request deadline in milliseconds (`0` disables). |
+| `--socket <path>` | Custom local daemon socket path. |
+
+## Command index
+
+### Navigation & tabs
+
+- `open <url>` · `goto <url>` · `back` · `forward` · `reload`
+- `tabs` · `tab list|new <url>|switch <id>|close [id]`
+- `attach` · `detach` · `window get|maximize|minimize|fullscreen|restore|rect`
+- `targets` · `attach-target [<id> | --url-match <pat>]`
+
+### Perception & queries
+
+- `map` · `zoom <region>` · `find [query]` · `tree` · `dom`
+- `frames` · `frame switch <id>|main|current`
+- `get text|html|value|attr|box|styles|title|url|count` · `is visible|enabled|checked <ref>`
+- `extract <region>` · `collect <region>` · `read` · `links` · `crawl <url>`
+- `query --include <slices>` · `scene [ref]`
+
+### Actions & input
+
+- `act <ref> <op>` · `fill <region> k=v...` · `pick <ref> <val>` · `set-date <ref> <YYYY-MM-DD>`
+- `press <key>` · `keydown <key>` · `keyup <key>` · `type <text>`
+- `mouse move|down|up|wheel|click|dblclick` · `touch tap|pinch`
+- `scroll down|up|left|right [px]` · `scrollintoview <ref>`
+- `file-chooser set|status|clear` · `dialog` · `clipboard write|read|copy|paste`
+- `download list|get <ref>|wait` · `wait` · `handoff`
+
+### Streaming, batching & recipes
+
+- `stdio` · `batch --file <path>` · `checkpoint <name>` · `fork <name>` · `rewind <name>`
+- `export --recipe <file>` · `replay <file>` · `env`
+
+### Network, APIs & storage
+
+- `net list|inspect|body|curl|route-list|route-hits|unroute|headers|intercept` · `route`
+- `har <file>` · `har-replay <file>` · `cassette record|stop|replay|status`
+- `ws list|messages|mock|send|wait` · `sw list|clear|block`
+- `scan-js` · `api list|call <id>` · `req`
+- `storage cookies|local|session|indexeddb|cache` · `storage-state save|load`
+- `vault set|set-totp|list|delete|fill|fill-totp` · `webauthn enable|add-credential|list|clear`
+
+### DevTools, visuals & audits
+
+- `eval` · `cdp` · `bidi` · `workers` · `worker-eval` · `extension list|eval|open-popup`
+- `set-content` · `add-style-tag` · `add-script-tag` · `init-script add|list|clear` · `highlight <ref>`
+- `emulate` · `clock freeze|set|pending|next|fast-forward|step|resume` · `coverage start|stop`
+- `shot` · `diff-shot <baseline>` · `probe` · `pdf <out>` · `video start|status|stop`
+- `media list|play|pause|seek|mute|volume|rate` · `listen` · `speech <text>`
+- `a11y` · `audit-ui` · `audit-security` · `perf` · `vitals` · `memory` · `diag` · `tail`
+- `assert` · `trace start|stop|inspect|view`
+
+### Operations & agent setup
+
+- `doctor` · `install --list|--update|--clean` · `session list|close|close-all|detach`
+- `daemon status|logs|drain|stop` · `completions <shell>` · `skill print|install`
+
+---
+
+# farsite-game: Overview
+
+URL: https://forge18.github.io/farsite/docs/game/overview/
+
+:::note[Alpha — approaching Beta]
+`farsite-game` is currently in **Alpha**. The CLI grammar, engine adapters, and 14-language dev SDK wire protocol are implemented and actively stabilizing ahead of Beta.
+:::
+
+`farsite-game` is a standalone Rust CLI and local daemon for coding agents building games. It connects to **dev, debug, and Play-In-Editor (PIE) builds** with **strictly zero DLL/code injection** — relying on built-in engine dev protocols, native OS accessibility/input APIs, optional dev-only SDK bindings, and `wgpu` compute filmstrip diffing.
+
+## Install from source
+
+```sh
+cargo install --git https://github.com/forge18/farsite farsite-game-cli
+```
+
+## Preflight & OS permissions
+
+Run `doctor` against a Godot, Unreal, Unity, or Defold project to inspect OS permissions, installed engines, and dev protocol configuration:
+
+```sh
+farsite-game doctor --project ./my-game
+```
+
+Run the guided OS setup walkthrough (pass `--open` on macOS to open required System Settings panes automatically, or `--non-interactive` in CI):
+
+```sh
+farsite-game setup --project ./my-game --open
+```
+
+## Core agent loop
+
+1. **Discover or launch a dev target:**
+   ```sh
+   farsite-game targets
+   farsite-game launch ./my-game --engine godot
+   farsite-game attach tcp://127.0.0.1:9001 --engine godot
+   ```
+2. **Inspect the compact dual-tree `WorldMap`:**
+   ```sh
+   farsite-game map
+   farsite-game zoom ui
+   farsite-game zoom frustum
+   farsite-game zoom radius:10m
+   ```
+3. **Locate fail-closed refs (`@s<scene>:t<tick>:e<id>`):**
+   ```sh
+   farsite-game find "Play" --ui --strict
+   farsite-game find "Goblin" --world --near @s1:t10:e10 --within 15
+   ```
+4. **Drive input, mutate state, and verify regressions:**
+   ```sh
+   farsite-game ui click @s1:t10:e1
+   farsite-game input gamepad-state --axis left_x=0.8 --button a --for-ms 150
+   farsite-game assert frame-time-p95 16.7
+   farsite-game assert audio no-clipping
+   ```
+
+## Agent skill
+
+Print the bundled `farsite-game` agent skill for your coding agent:
+
+```sh
+farsite-game skill print
+```
+
+---
+
+# farsite-game: Engines & Dev SDKs
+
+URL: https://forge18.github.io/farsite/docs/game/engines-and-sdks/
+
+`farsite-game` supports major engines out of the box and provides lightweight, zero-dependency dev SDKs for custom engines and game loops.
+
+## Built-in engine adapters
+
+| Engine | Target flag | How `farsite-game` connects |
+| :--- | :--- | :--- |
+| **Godot 4.0+** | `--engine godot` | Native Godot debugger protocol + optional GDScript dev SDK (`127.0.0.1:9911`). |
+| **Unreal Engine 5** | `--engine unreal` | Built-in `RemoteControl` HTTP/WebSocket API + console execution + native input. |
+| **Unity 2022.3+ / 6** | `--engine unity` | Stock Mono Soft Debugger (SDB) + Unity `InputSystem`. |
+| **Custom / Defold / SDK** | `--engine sdk` | Line-delimited JSON-RPC over localhost TCP (`sdk://127.0.0.1:<port>`). |
+| **External plugin** | `--engine external` | External adapter plugin protocol. |
+
+### Unreal Engine 5.6+ setup
+
+Enable the `RemoteControl` plugin in your `.uproject`, then configure localhost access in `Config/DefaultRemoteControl.ini`:
+
+```ini
+[/Script/RemoteControlCommon.RemoteControlSettings]
+bAllowAnyRemoteFunctionCall=True
+bRestrictServerAccess=True
+bAllowConsoleCommandRemoteExecution=True
+```
+
+Restrict `AllowlistedClients` to localhost (`127.0.0.1`).
+
+## Installing a dev SDK (`farsite-game sdk install`)
+
+Use `farsite-game sdk install` to detect a project, preview the integration, and get explicit opt-in instructions before any file is modified:
+
+```sh
+# Auto-detect project (e.g. Defold) and preview changes
+farsite-game sdk install /path/to/project
+
+# Request manual integration instructions for a specific language
+farsite-game sdk install /path/to/project --language gdscript
+```
+
+In `--json` or non-interactive runs, `sdk install` only previews; it never mutates project files without explicit interactive confirmation.
+
+## 14 engine-agnostic language bindings
+
+Every binding implements the same tiny localhost JSON-RPC wire protocol (`sdk://127.0.0.1:<port>`), has zero external packages, and compiles out or rejects execution in release builds:
+
+| Language | Binding in repo | Notes |
+| :--- | :--- | :--- |
+| **C** | `sdks/c/farsite_game_sdk.h` | Single-header; no-ops unless `-DFARSITE_GAME_DEV`. |
+| **C++17** | `sdks/cpp/farsite_game_sdk.hpp` | RAII wrapper with `std::string_view` and `std::function` callbacks. |
+| **C#** | `sdks/csharp/FarsiteGameSdk.cs` | Single-file .NET 8+ (`TcpListener` + `System.Text.Json`). |
+| **Rust** | `sdks/rust/farsite-game-sdk` | `std::net` crate, zero async/graphics deps; gate with `#[cfg(debug_assertions)]`. |
+| **Go** | `sdks/go/farsite_game_sdk.go` | Go 1.21+ stdlib (`net` + `encoding/json`). |
+| **Zig** | `sdks/zig/farsite_game_sdk.zig` | Pure `std.net` + `std.json`; gated on `builtin.mode == .Debug`. |
+| **Odin** | `sdks/odin/farsite_game_sdk.odin` | Pure `core:net` + `core:encoding/json`; gated with `when ODIN_DEBUG`. |
+| **Java** | `sdks/java/FarsiteGameSdk.java` | Single-file Java 17+, zero external jars. |
+| **TypeScript / JS** | `sdks/ts/farsite_game_sdk.ts` | Node / Bun / Deno (`node:net`). |
+| **Python** | `sdks/python/farsite_game_sdk.py` | Pure stdlib (`socket` + `json`). |
+| **Ruby** | `sdks/ruby/farsite_game_sdk.rb` | Pure stdlib (`socket` + `json`). |
+| **Lua / LuaJIT** | `sdks/lua/farsite_game_sdk.lua` · `farsite_game_luajit.lua` | Lua 5.1–5.5 (LuaSocket), Defold package, and LuaJIT 2.1 FFI binding. |
+| **GDScript** | `sdks/gdscript/farsite_game_sdk.gd` | Godot 4 debug-only loopback TCP listener (`127.0.0.1:9911`). |
+| **Haxe** | `sdks/haxe/FarsiteGameSdk.hx` | Haxe 4 `sys.net.Socket`; gated with `#if (sys && debug)`. |
+
+## Optional UI middleware modules
+
+- **Dear ImGui:** `sdks/c/farsite_game_imgui.h` (`IMGUI_ENABLE_TEST_ENGINE` hooks, zero per-widget code).
+- **RmlUi:** `sdks/c/farsite_game_rmlui.h` (`Rml::Context` DOM traversal and `DispatchEvent`).
+
+Unregistered optional SDK callbacks return `-32601` (`method not found`) so `farsite-game` cleanly falls back to native OS providers (e.g. per-process OS audio loopback) or reports `Unsupported`.
+
+---
+
+# farsite-game: Workflows
+
+URL: https://forge18.github.io/farsite/docs/game/workflows/
+
+## Inspecting scenes, entities, and UI
+
+```sh
+farsite-game scene load res://Main.tscn
+farsite-game map
+farsite-game zoom ui
+farsite-game find "Player" --world --in-frustum
+farsite-game inspect @s1:t10:e10
+farsite-game set @s1:t10:e10 hp=100
+farsite-game call @s1:t10:e10 respawn
+farsite-game console "stat fps"
+```
+
+After any tick step, scene load, or input action, refresh refs from the returned causal diff or a fresh `map`/`find`.
+
+## Player input & deterministic simulation
+
+Drive keyboard, mouse, drags, scroll, and composite gamepad states (axes + buttons held simultaneously), optionally recording a filmstrip and watching entity properties:
+
+```sh
+farsite-game input --filmstrip --watch @s1:t10:e10:pos key W --for-ms 300
+farsite-game input hold W --for-ms 500
+farsite-game input chord Control Shift R --for-ms 100
+farsite-game input drag 100 100 300 200 --for-ms 150
+farsite-game input scroll 0 -3 --x 320 --y 180
+farsite-game input gamepad-state --axis left_x=0.8 --button a --for-ms 150
+farsite-game input gamepad-read
+```
+
+Record and replay real playtest input sequences:
+
+```sh
+farsite-game input record start
+# ... play ...
+farsite-game input record stop run-inputs.json
+farsite-game input replay run-inputs.json
+```
+
+Control the simulation clock when supported by the engine or SDK:
+
+```sh
+farsite-game clock pause
+farsite-game clock step 5
+farsite-game clock timescale 0.5
+farsite-game clock resume
+```
+
+## Performance, memory, UI & audio assertions
+
+```sh
+# Runtime & memory gates
+farsite-game assert fps 30
+farsite-game assert frame-time-p95 16.7
+farsite-game assert hitch-rate 5.0 --threshold-ms 33.3
+farsite-game assert vram 2048
+farsite-game assert mem-growth 25.0 --max-mb-per-min 10.0
+
+# State, UI, and wiring checks
+farsite-game assert prop @s1:t15:e10 hp lt 100
+farsite-game assert exists "Respawn" --ui
+farsite-game assert ui
+farsite-game assert wiring
+
+# Audio status, capture, and frequency-band assertions
+farsite-game audio
+farsite-game audio capture --duration-ms 500 --out clip.wav
+farsite-game assert audio playing
+farsite-game assert audio no-clipping
+farsite-game assert audio source BGM
+farsite-game assert audio band 400 500 --min-db -20
+```
+
+## Visual diffs, filmstrips, probes & render buffers
+
+```sh
+# Annotated screenshot, pixel probe, and entity hit-test
+farsite-game shot --annotate --ref @s1:t15:e1 --out frame.png
+farsite-game probe --at 320,180
+farsite-game probe --pixel 320,180
+farsite-game assert pixel 100 100 "#385f61" --tolerance 8
+
+# Masked diff-shot (3D perceptual or crisp UI mode)
+farsite-game diff-shot baseline.png --mask 0,0,120,40 --threshold 0.02 --out diff.png
+farsite-game diff-shot ui-baseline.png --crisp-ui --out ui-diff.png
+
+# Bounded wgpu filmstrip capture
+farsite-game filmstrip --duration-ms 500 --frames 8 --roi 0,0,640,360 --strip-out strip.png
+
+# Debug draw modes & render buffer passes
+farsite-game debug-draw wireframe   # normal | wireframe | overdraw | lighting | unshaded
+farsite-game buffers list
+farsite-game buffers depth normals
+```
+
+## Racing waits, batch pipelines & traces
+
+```sh
+# Race multiple conditions with --any
+farsite-game wait --scene GameOver --ui-text "Retry" --prop @s1:t10:e10.hp<=0 --audio --error --any --timeout 5000
+
+# Record and inspect traces
+farsite-game trace start
+farsite-game trace stop run-trace.json
+farsite-game trace inspect run-trace.json --failures
+```
+
+Run multi-step CLI or JSONL pipelines with `$last_ref` substitution (fails closed on first error):
+
+```sh
+farsite-game batch --file steps.txt
+```
+
+---
+
+# farsite-game: CLI Reference
+
+URL: https://forge18.github.io/farsite/docs/game/cli-reference/
+
+Run `farsite-game <command> --help` for full per-command option details.
+
+## Global options
+
+| Flag | Description |
+| :--- | :--- |
+| `--session <name>` | Isolated session namespace for parallel playtesting. |
+| `--engine <auto\|godot\|unreal\|unity\|sdk\|external>` | Target engine adapter (`auto` default). |
+| `--socket <path>` | Custom local daemon socket path. |
+| `--timeout-ms <ms>` | Request timeout in milliseconds. |
+| `--json` | Emit machine-readable JSON instead of compact text. |
+| `--fields <a,b,c>` | Comma-separated JSON field projection. |
+
+## Command index
+
+### Targets, setup & SDKs
+
+- `doctor [--project <path>]` · `setup [--project <path>] [--open] [--non-interactive]`
+- `sdk install [path] [--language <lang>] [--library-url <url>]`
+- `targets` · `launch <target> [--no-accessibility] [-- <args>...]`
+- `attach <target>` · `detach` · `scene load <path>` · `console <command...>`
+
+### Perception & state mutation
+
+- `map` · `zoom <scope>`
+- `find [query] [--ui] [--world] [--kind <type>] [--near <ref>] [--within <dist>] [--in-frustum] [--strict] [--limit <n>]`
+- `inspect <ref>` · `set <ref> <k=v>` · `call <ref> <method> [args...]`
+- `ui click|focus|set`
+
+### Input & clock
+
+- `input [--filmstrip] [--watch <props>] key|hold|down|up|type|chord|click|move|drag|scroll|delta`
+- `input gamepad-axis|gamepad-button|gamepad-state|gamepad-read`
+- `input record start|stop <out>` · `input replay <file>`
+- `clock pause|resume|step [frames]|timescale <scale>|status`
+
+### Waits, assertions & audits
+
+- `wait [--scene] [--ui-text] [--entity] [--prop] [--error] [--ticks] [--audio] [--any] [--timeout <ms>]`
+- `assert [--not] prop|exists|ui|wiring|fps|vram|frame-time-p95|hitch-rate|pixel|mem-growth|diff-shot`
+- `assert [--not] audio playing|silent|no-clipping|source <name>|band <min_hz> <max_hz>`
+- `audit ui|wiring` · `diag`
+
+### Audio, visuals & render buffers
+
+- `audio [status|mute|unmute|capture --duration-ms <ms> --out <path>]`
+- `shot [--annotate] [--ref <ref>] [--format png|jpeg|webp] [--out <path>] [--base64]`
+- `diff-shot <baseline> [--crisp-ui] [--mode 3d|ui] [--threshold <f>] [--mask <rect>]`
+- `filmstrip [--duration-ms <ms>] [--frames <n>] [--roi <rect>] [--strip-out <path>]`
+- `probe [refs...] [--at <x,y>] [--pixel <x,y>] [--padding <px>]`
+- `buffers [--list] [color|depth|normals|basecolor|roughness|custom-depth|gbuffer]`
+- `debug-draw normal|wireframe|overdraw|lighting|unshaded`
+
+### Batch, traces & operations
+
+- `batch [--file <path>]` · `trace start|stop <out>|inspect <file> [--failures]`
+- `session list|close [name]` · `daemon [status|stop]` · `skill print`
+
+---
+
+# farsite-app: Roadmap
+
+URL: https://forge18.github.io/farsite/docs/app/roadmap/
+
+:::caution[On the Roadmap — Not Yet Released]
+`farsite-app` is planned and has not been released yet. Use [`farsite-web`](/farsite/docs/web/engines-and-attach/) (`--connect`) today if your desktop app is built with **Electron**, **CEF**, or **Windows WebView2 / Tauri**.
+:::
+
+## What `farsite-app` will cover
+
+`farsite-app` brings the same `farsite-core` local daemon, compact region maps, snapshot-qualified refs, and inline `--expect` assertions to **native desktop applications and GUIs** — so AI agents don't need separate AppleScript, UIAutomation, and AT-SPI scripts for each OS.
+
+### Planned targets
+
+- **Qt** — widget tree inspection and action bridge
+- **Windows** — WinUI / UIAutomation (UIA)
+- **macOS** — AppKit / `AXUIElement`
+- **Linux** — GTK / AT-SPI
+
+### Planned shared CLI grammar
+
+```sh
+# Planned CLI syntax (subject to change before initial release)
+farsite-app attach --app "MyQtStudio"
+farsite-app find "Export Project" --role button
+farsite-app act @w1:g1:e9 click --expect "text~Export complete"
+farsite-app diff-shot baseline.png --mask @w1:g1:e3
+```
+
+Follow development and track milestones on [GitHub](https://github.com/forge18/farsite).
+
+---
+
+# Benchmarks
+
+URL: https://forge18.github.io/farsite/docs/benchmarks/
+
+All benchmark numbers on the landing page and README come directly from real local runs of [`benchmarks/compare_browsers.py`](https://github.com/forge18/farsite/blob/main/benchmarks/compare_browsers.py) against the same local Chrome binary on `127.0.0.1`.
+
+## Summary of results
+
+### Token usage (3-step task: open, locate, click + verify)
+
+*Estimated tokens use the standard `chars / 4` heuristic across all stdout/payload returned to the agent over the 3-step task. Lower is better.*
+
+| Tool | 25-element form | 500-row table |
+| :--- | ---: | ---: |
+| **`farsite-web` 0.9** | **~185 tokens (742 B)** | **~221 tokens (885 B)** |
+| WebdriverIO 10.1 | ~783 tokens (3.1 KB) | ~35,908 tokens (143.6 KB) |
+| Stagehand 4.5 | ~913 tokens (3.7 KB) | ~64,553 tokens (258.2 KB) |
+| Playwright CLI 0.1 | ~944 tokens (3.8 KB) | ~65,708 tokens (262.8 KB) |
+| Puppeteer 26.3 | ~2,579 tokens (10.3 KB) | ~134,123 tokens (536.5 KB) |
+
+### Latency (warm median of 5 runs & cold start)
+
+*Lower is better. Note that Stagehand, Puppeteer, and WebdriverIO run in-process inside a single Node.js script, whereas `farsite-web` and Playwright CLI spawn a CLI process per command.*
+
+| Tool | Perceive page | Click button | Screenshot | Cold start (launch + open) |
+| :--- | ---: | ---: | ---: | ---: |
+| **`farsite-web` 0.9** | **9.6 ms CLI (3.3 ms stdio)** | 104.1 ms (CLI + diff) | 47.2 ms (CLI) | 425.3 ms |
+| Puppeteer 26.3 | 110.7 ms | **9.5 ms** (in-process) | **37.7 ms** (in-process) | **411.0 ms** |
+| WebdriverIO 10.1 | 14.6 ms (raw HTML) | 20.4 ms (in-process) | 60.2 ms (in-process) | 664.8 ms |
+| Stagehand 4.5 | 170.0 ms | 94.3 ms (in-process) | 90.3 ms (in-process) | 622.0 ms |
+| Playwright CLI 0.1 | 286.4 ms | 836.4 ms (CLI) | 246.3 ms (CLI) | 1,136.6 ms |
+
+## Why click latency differs from in-process libraries
+
+In-process libraries like Puppeteer (`9.5 ms`) dispatch a raw click and return immediately without waiting for DOM mutations or returning what changed. `farsite-web` (`104.1 ms`) spawns a CLI process, clicks, waits for the page to settle, evaluates inline assertions, and computes the compact causal diff — roughly **8× faster** than Playwright CLI (`836.4 ms`) while returning ~297× fewer tokens on the 500-row table.
+
+## Methodology & environment
+
+- **Machine:** Apple M4 Max, macOS (`arm64`)
+- **Browser:** Same local Chrome binary on `127.0.0.1` across all 5 tools
+- **Pages:** Local synthetic 25-element form and 500-row table served on loopback (`127.0.0.1`)
+- **Runs:** Median of 5 warm runs per metric; cold start measures fresh process launch through initial page open
+- **Raw data:** [`benchmarks/browser_comparison.json`](https://github.com/forge18/farsite/blob/main/benchmarks/browser_comparison.json)
+
+## Reproduce locally
+
+Install the JS competitor dependencies in a temporary directory outside the repo, then run the benchmark harness:
+
+```sh
+mkdir -p /tmp/farsite-bench-deps && cd /tmp/farsite-bench-deps
+npm init -y
+npm install puppeteer webdriverio @browserbasehq/stagehand
+
+cd /path/to/farsite
+python3 benchmarks/compare_browsers.py
+```
+
+---
+
+# Security & Stability Contract
+
+URL: https://forge18.github.io/farsite/docs/security-and-stability/
+
+Farsite is built for unattended coding agents operating in real developer environments and CI pipelines.
+
+## Exit codes
+
+| Exit code | Meaning |
+| :--- | :--- |
+| `0` | Success (including passing `assert` and `--expect` checks). |
+| `1` | Expected check failure (failed `assert`, `--expect`, `wait` timeout, or batch step failure). |
+| `2` | Usage, transport, or runtime error. |
+
+## IPC wire protocol
+
+- CLI and local daemon negotiate **`IPC_PROTOCOL_VERSION = 2`** over a Unix domain socket (macOS / Linux) or authenticated loopback socket (Windows).
+- Messages enforce a **16 MiB line cap**.
+- Idle daemons with a mismatched protocol version are automatically restarted on upgrade.
+- Independent sessions execute concurrently without head-of-line blocking.
+- JSON response envelopes evolve additively.
+
+## Filesystem & credential safety
+
+- **Symlink rejection:** Sensitive files (encrypted storage state, credential/TOTP vault, profile lockfiles, and downloaded archives) reject symlinked paths.
+- **Owner-only permissions:** Private files and session directories are written atomically with mode `0o600` / `0o700` on Unix and owner-only DACLs on Windows.
+- **Automatic redaction:** Vault secrets, HTTP basic auth credentials, and sensitive headers are scrubbed automatically from HAR exports, trace bundles, and logs.
+- **Archive safety:** Managed browser installers validate download hosts, verify SHA-256 digests, and reject path-traversal entries inside archives before extraction.
+
+## Monotonic policy enforcement
+
+When you start a session or `stdio` stream with guardrails (`--allow-origin`, `--block-origin`, `--read-only-http`, `--confirm-writes`, `--mask-untrusted`), those restrictions are enforced by the local daemon at the HTTP and action layer and **cannot be weakened** by subsequent commands in the same session, batch file, or `stdio` stream.
+
+## Process lifecycle
+
+- Managed browser hosts check `try_wait()` and protocol health before reuse; crashed or exited browsers are reaped before relaunch.
+- `SIGINT` and `SIGTERM` trigger clean session teardown without leaving stray browser processes behind.
+
+## Supply-chain & release verification
+
+- **Release binaries:** Built for macOS (`arm64`, `x64`), Linux (`x64`, `arm64`), and Windows (`x64`) via GitHub Actions (`.github/workflows/release-web.yml`) alongside `SHA256SUMS.txt`.
+- **Installer verification:** `scripts/install.sh` and `scripts/install.ps1` verify SHA-256 checksums before placing binaries on disk.
+- **Dependency hygiene:** `deny.toml` enforces `cargo deny check advisories licenses bans sources` in CI (`.github/workflows/security.yml`).
+- **License:** Dual-licensed under `MIT OR Apache-2.0`.

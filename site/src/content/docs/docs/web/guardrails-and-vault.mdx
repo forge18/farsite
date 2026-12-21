@@ -1,0 +1,80 @@
+---
+title: Guardrails & Vault
+description: Restrict unattended agents with origin policies, read-only HTTP, write confirmation, prompt-injection masking, and an encrypted credential/TOTP vault.
+---
+
+`farsite-web` enforces safety policies inside the local daemon rather than relying on the LLM to self-police.
+
+## Origin & HTTP method policies
+
+Lock a session to specific origins and prevent accidental writes or exfiltration:
+
+```sh
+# Allow only staging; block analytics; forbid POST/PUT/PATCH/DELETE at the HTTP layer
+farsite-web \
+  --session review \
+  --allow-origin https://staging.acme.test \
+  --block-origin analytics.acme.test \
+  --read-only-http \
+  open https://staging.acme.test
+```
+
+Preview mutations without executing side effects (`--dry-run`), or gate destructive clicks and write requests (`--confirm-writes`):
+
+```sh
+farsite-web --confirm-writes act @g1:e8 click
+farsite-web --dry-run fill r1 email=alice@acme.test
+```
+
+## Prompt-injection masking (`--mask-untrusted`)
+
+Enable untrusted content masking (`--mask-untrusted`) to mask user-generated content and strip hidden prompt-injection elements (including divergent `aria-label` / `title` text) before output reaches the agent:
+
+```sh
+farsite-web --mask-untrusted open https://forum.example.com
+```
+
+## Encrypted credential & TOTP vault
+
+Store secrets locally so agents never read raw passwords or 2FA seeds in prompts, logs, HAR files, or traces:
+
+```sh
+# Store a password scoped to one origin
+farsite-web vault set staging-pass "s3cr3t" --origin https://staging.acme.test
+
+# Store a Base32 TOTP secret for 2FA codes
+farsite-web vault set-totp staging-2fa JBSWY3DPEHPK3PXP --origin https://staging.acme.test
+
+# Fill directly from the vault — value is never echoed back to stdout
+farsite-web vault fill staging-pass @g1:e4
+farsite-web vault fill-totp staging-2fa @g1:e6
+
+# Or reference vault:<name> inline in form fill
+farsite-web fill r2 email=alice@acme.test password=vault:staging-pass
+```
+
+Vault files reject symlinks and enforce owner-only permissions (`0o600` on Unix, owner DACL on Windows).
+
+## Encrypted storage state
+
+Save cookies, `localStorage`, `sessionStorage`, and IndexedDB to an encrypted file for reuse across sessions:
+
+```sh
+farsite-web storage-state save auth.json --encrypt
+farsite-web open https://staging.acme.test --storage-state auth.json
+```
+
+Encrypted state files are decrypted transparently on load.
+
+## Enterprise proxies, HTTP auth, and mTLS
+
+```sh
+farsite-web \
+  --proxy http://user:pass@proxy.corp:8080 \
+  --proxy-bypass localhost,127.0.0.1 \
+  --client-cert https://internal.corp=./client.pem \
+  --client-key ./client.key \
+  open https://internal.corp
+```
+
+For staging environments with self-signed certificates, pass `--ignore-https-errors`.

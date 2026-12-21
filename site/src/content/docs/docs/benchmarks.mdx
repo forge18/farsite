@@ -1,0 +1,57 @@
+---
+title: Benchmarks
+description: Reproducible 5-tool token usage and latency benchmarks comparing farsite-web against Playwright CLI, Stagehand, Puppeteer, and WebdriverIO.
+---
+
+All benchmark numbers on the landing page and README come directly from real local runs of [`benchmarks/compare_browsers.py`](https://github.com/forge18/farsite/blob/main/benchmarks/compare_browsers.py) against the same local Chrome binary on `127.0.0.1`.
+
+## Summary of results
+
+### Token usage (3-step task: open, locate, click + verify)
+
+*Estimated tokens use the standard `chars / 4` heuristic across all stdout/payload returned to the agent over the 3-step task. Lower is better.*
+
+| Tool | 25-element form | 500-row table |
+| :--- | ---: | ---: |
+| **`farsite-web` 0.9** | **~185 tokens (742 B)** | **~221 tokens (885 B)** |
+| WebdriverIO 10.1 | ~783 tokens (3.1 KB) | ~35,908 tokens (143.6 KB) |
+| Stagehand 4.5 | ~913 tokens (3.7 KB) | ~64,553 tokens (258.2 KB) |
+| Playwright CLI 0.1 | ~944 tokens (3.8 KB) | ~65,708 tokens (262.8 KB) |
+| Puppeteer 26.3 | ~2,579 tokens (10.3 KB) | ~134,123 tokens (536.5 KB) |
+
+### Latency (warm median of 5 runs & cold start)
+
+*Lower is better. Note that Stagehand, Puppeteer, and WebdriverIO run in-process inside a single Node.js script, whereas `farsite-web` and Playwright CLI spawn a CLI process per command.*
+
+| Tool | Perceive page | Click button | Screenshot | Cold start (launch + open) |
+| :--- | ---: | ---: | ---: | ---: |
+| **`farsite-web` 0.9** | **9.6 ms CLI (3.3 ms stdio)** | 104.1 ms (CLI + diff) | 47.2 ms (CLI) | 425.3 ms |
+| Puppeteer 26.3 | 110.7 ms | **9.5 ms** (in-process) | **37.7 ms** (in-process) | **411.0 ms** |
+| WebdriverIO 10.1 | 14.6 ms (raw HTML) | 20.4 ms (in-process) | 60.2 ms (in-process) | 664.8 ms |
+| Stagehand 4.5 | 170.0 ms | 94.3 ms (in-process) | 90.3 ms (in-process) | 622.0 ms |
+| Playwright CLI 0.1 | 286.4 ms | 836.4 ms (CLI) | 246.3 ms (CLI) | 1,136.6 ms |
+
+## Why click latency differs from in-process libraries
+
+In-process libraries like Puppeteer (`9.5 ms`) dispatch a raw click and return immediately without waiting for DOM mutations or returning what changed. `farsite-web` (`104.1 ms`) spawns a CLI process, clicks, waits for the page to settle, evaluates inline assertions, and computes the compact causal diff — roughly **8× faster** than Playwright CLI (`836.4 ms`) while returning ~297× fewer tokens on the 500-row table.
+
+## Methodology & environment
+
+- **Machine:** Apple M4 Max, macOS (`arm64`)
+- **Browser:** Same local Chrome binary on `127.0.0.1` across all 5 tools
+- **Pages:** Local synthetic 25-element form and 500-row table served on loopback (`127.0.0.1`)
+- **Runs:** Median of 5 warm runs per metric; cold start measures fresh process launch through initial page open
+- **Raw data:** [`benchmarks/browser_comparison.json`](https://github.com/forge18/farsite/blob/main/benchmarks/browser_comparison.json)
+
+## Reproduce locally
+
+Install the JS competitor dependencies in a temporary directory outside the repo, then run the benchmark harness:
+
+```sh
+mkdir -p /tmp/farsite-bench-deps && cd /tmp/farsite-bench-deps
+npm init -y
+npm install puppeteer webdriverio @browserbasehq/stagehand
+
+cd /path/to/farsite
+python3 benchmarks/compare_browsers.py
+```

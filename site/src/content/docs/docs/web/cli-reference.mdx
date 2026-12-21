@@ -1,0 +1,91 @@
+---
+title: CLI Reference
+description: Complete farsite-web command and global flag reference for v0.9.0.
+---
+
+Run `farsite-web <command> --help` for full per-command option details.
+
+## Global options
+
+| Flag | Description |
+| :--- | :--- |
+| `--session <name>` | Isolated session namespace (cookies, storage, clipboard, tabs). |
+| `--owner <tag>` | Owner label for multi-agent session attribution. |
+| `--engine <chrome\|firefox\|webkit>` | Execution engine (`chrome` default). |
+| `--connect <url>` | Attach to a running Chromium CDP browser (`http://127.0.0.1:9222` or `ws://...`). |
+| `--profile-dir <path>` | Persistent on-disk browser profile directory. |
+| `--device <preset>` | Device descriptor preset (`desktop-chrome`, `iphone-15`, `pixel-8`, `ipad-pro`, `galaxy-tab`). |
+| `--landscape` | Orient viewport in landscape mode. |
+| `--json` | Emit machine-readable JSON instead of compact text. |
+| `--fields <a,b,c>` | Project only specified fields in JSON output. |
+| `--max-bytes <n>` / `--cursor <off>` | Deterministic output size cap with byte continuation offset. |
+| `--expect <expr>` | Inline postcondition after an action (repeatable: `url~`, `url=`, `text~`, `!text~`, `title~`, `selector=`, `net-ok:`, `no-net-error`). |
+| `--allow-origin <origin>` / `--block-origin <origin>` | Origin capability policy (repeatable). |
+| `--read-only-http` | Block POST/PUT/PATCH/DELETE at the HTTP layer. |
+| `--confirm-writes` / `--dry-run` | Gate destructive mutations or preview without side effects. |
+| `--clear-overlays` | Dismiss cookie banners and blocking overlays automatically. |
+| `--mask-untrusted` | Mask untrusted/UGC text and hidden prompt-injection elements. |
+| `--storage-state <path>` | Preload saved (or encrypted) storage state on `open`. |
+| `--grant <permission>` | Grant browser permissions (repeatable, e.g. `geolocation`). |
+| `--extension <dir>` | Load unpacked Chrome MV3 extension directory (repeatable). |
+| `--proxy <url>` / `--proxy-bypass <hosts>` | HTTP or SOCKS5 proxy configuration. |
+| `--http-auth <user:pass>` | HTTP Basic auth (auto-redacted from logs and HAR). |
+| `--client-cert` / `--client-key` / `--ignore-https-errors` | Client mTLS certificates and staging TLS override. |
+| `--frame <index>` | Scope `eval`, `wait`, or `extract` to a child frame index. |
+| `--timeout <ms>` | Request deadline in milliseconds (`0` disables). |
+| `--socket <path>` | Custom local daemon socket path. |
+
+## Command index
+
+### Navigation & tabs
+
+- `open <url>` · `goto <url>` · `back` · `forward` · `reload`
+- `tabs` · `tab list|new <url>|switch <id>|close [id]`
+- `attach` · `detach` · `window get|maximize|minimize|fullscreen|restore|rect`
+- `targets` · `attach-target [<id> | --url-match <pat>]`
+
+### Perception & queries
+
+- `map` · `zoom <region>` · `find [query]` · `tree` · `dom`
+- `frames` · `frame switch <id>|main|current`
+- `get text|html|value|attr|box|styles|title|url|count` · `is visible|enabled|checked <ref>`
+- `extract <region>` · `collect <region>` · `read` · `links` · `crawl <url>`
+- `query --include <slices>` · `scene [ref]`
+
+### Actions & input
+
+- `act <ref> <op>` · `fill <region> k=v...` · `pick <ref> <val>` · `set-date <ref> <YYYY-MM-DD>`
+- `press <key>` · `keydown <key>` · `keyup <key>` · `type <text>`
+- `mouse move|down|up|wheel|click|dblclick` · `touch tap|pinch`
+- `scroll down|up|left|right [px]` · `scrollintoview <ref>`
+- `file-chooser set|status|clear` · `dialog` · `clipboard write|read|copy|paste`
+- `download list|get <ref>|wait` · `wait` · `handoff`
+
+### Streaming, batching & recipes
+
+- `stdio` · `batch --file <path>` · `checkpoint <name>` · `fork <name>` · `rewind <name>`
+- `export --recipe <file>` · `replay <file>` · `env`
+
+### Network, APIs & storage
+
+- `net list|inspect|body|curl|route-list|route-hits|unroute|headers|intercept` · `route`
+- `har <file>` · `har-replay <file>` · `cassette record|stop|replay|status`
+- `ws list|messages|mock|send|wait` · `sw list|clear|block`
+- `scan-js` · `api list|call <id>` · `req`
+- `storage cookies|local|session|indexeddb|cache` · `storage-state save|load`
+- `vault set|set-totp|list|delete|fill|fill-totp` · `webauthn enable|add-credential|list|clear`
+
+### DevTools, visuals & audits
+
+- `eval` · `cdp` · `bidi` · `workers` · `worker-eval` · `extension list|eval|open-popup`
+- `set-content` · `add-style-tag` · `add-script-tag` · `init-script add|list|clear` · `highlight <ref>`
+- `emulate` · `clock freeze|set|pending|next|fast-forward|step|resume` · `coverage start|stop`
+- `shot` · `diff-shot <baseline>` · `probe` · `pdf <out>` · `video start|status|stop`
+- `media list|play|pause|seek|mute|volume|rate` · `listen` · `speech <text>`
+- `a11y` · `audit-ui` · `audit-security` · `perf` · `vitals` · `memory` · `diag` · `tail`
+- `assert` · `trace start|stop|inspect|view`
+
+### Operations & agent setup
+
+- `doctor` · `install --list|--update|--clean` · `session list|close|close-all|detach`
+- `daemon status|logs|drain|stop` · `completions <shell>` · `skill print|install`

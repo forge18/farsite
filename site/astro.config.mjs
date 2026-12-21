@@ -48,9 +48,48 @@ export default defineConfig({
       ],
       sidebar: [
         {
-          label: 'Getting Started',
+          label: 'Start Here',
           items: [
             { label: 'Overview', slug: 'docs' },
+            { label: 'Install', slug: 'docs/install' },
+            { label: 'Agent Integration', slug: 'docs/agent-integration' },
+          ],
+        },
+        {
+          label: 'farsite-web',
+          badge: { text: 'v0.9.0', variant: 'tip' },
+          items: [
+            { label: 'Quickstart', slug: 'docs/web/quickstart' },
+            { label: 'Engines & Attach', slug: 'docs/web/engines-and-attach' },
+            { label: 'Workflows', slug: 'docs/web/workflows' },
+            { label: 'Guardrails & Vault', slug: 'docs/web/guardrails-and-vault' },
+            { label: 'Debugging & Audits', slug: 'docs/web/debugging-and-audits' },
+            { label: 'Configuration', slug: 'docs/web/configuration' },
+            { label: 'CLI Reference', slug: 'docs/web/cli-reference' },
+          ],
+        },
+        {
+          label: 'farsite-game',
+          badge: { text: 'Alpha', variant: 'note' },
+          items: [
+            { label: 'Overview', slug: 'docs/game/overview' },
+            { label: 'Engines & Dev SDKs', slug: 'docs/game/engines-and-sdks' },
+            { label: 'Workflows', slug: 'docs/game/workflows' },
+            { label: 'CLI Reference', slug: 'docs/game/cli-reference' },
+          ],
+        },
+        {
+          label: 'farsite-app',
+          badge: { text: 'Roadmap', variant: 'caution' },
+          items: [
+            { label: 'Roadmap', slug: 'docs/app/roadmap' },
+          ],
+        },
+        {
+          label: 'Reference',
+          items: [
+            { label: 'Benchmarks', slug: 'docs/benchmarks' },
+            { label: 'Security & Stability', slug: 'docs/security-and-stability' },
           ],
         },
       ],

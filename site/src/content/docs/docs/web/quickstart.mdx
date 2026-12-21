@@ -1,0 +1,92 @@
+---
+title: Quickstart
+description: Drive a real browser in 5 minutes using farsite-web's compact RegionMap and causal action diffs.
+---
+
+This walkthrough covers the core `farsite-web` agent loop: **open → locate → act & verify → extract**.
+
+## 1. Check your setup
+
+```sh
+farsite-web doctor
+```
+
+If you want managed pinned browsers instead of system browsers, run `farsite-web install --update chrome`.
+
+## 2. Open a page and read the RegionMap
+
+```sh
+farsite-web open https://example.com
+```
+
+Instead of dumping the raw DOM or full accessibility tree, `farsite-web` returns a compact `RegionMap` summarizing top-level landmarks (`r1 nav`, `r2 form`, `r3 table(500 rows)`). Large tables stay collapsed until you ask for them.
+
+Navigate the active tab in place with `goto`, or pass `--clear-overlays` to dismiss cookie banners automatically:
+
+```sh
+farsite-web goto https://app.example/orders --clear-overlays
+```
+
+## 3. Locate targets without fragile selectors
+
+Zoom into a single region when you want its interactive controls:
+
+```sh
+farsite-web zoom r2
+```
+
+Or search across the page by accessible name, role, label, placeholder, test ID, spatial relation, or shadow-piercing CSS/XPath:
+
+```sh
+farsite-web find "Save Changes" --role button --exact --visible --strict
+farsite-web find --label "Email"
+farsite-web find --css "host >>> .submit-btn"
+farsite-web find --near @g1:e2 --role checkbox
+```
+
+`find` returns snapshot-qualified refs (`@t1:d1:g1:e2`; compact `@g1:e2` is also accepted).
+
+## 4. Act and verify in one turn
+
+Pass `--expect` on any action to verify state immediately after the page settles — returning only the causal semantic diff:
+
+```sh
+farsite-web act @g1:e2 click \
+  --expect "url~/orders" \
+  --expect "text~Saved" \
+  --expect "net-ok:/api/orders"
+```
+
+Common actions:
+
+```sh
+farsite-web act @g1:e4 type "alice@acme.test" --clear
+farsite-web fill r2 email=alice@acme.test password=vault:demo
+farsite-web act @g1:e6 check
+farsite-web pick @g1:e8 "Austin"
+farsite-web set-date @g1:e9 2026-12-25
+farsite-web act @g1:e10 drag-to @g1:e20
+farsite-web press Tab
+```
+
+## 5. Extract structured data or read clean prose
+
+```sh
+# Structured table or CSV written directly to disk (zero context burn)
+farsite-web extract r3 --format table
+farsite-web extract r3 --format csv --out orders.csv
+
+# Zero-LLM JSON Schema extraction
+farsite-web extract r2 --schema '{"type":"object","properties":{"title":{"type":"string"},"total":{"type":"number"}},"required":["title","total"]}'
+
+# Clean Readability Markdown for articles and docs
+farsite-web read --format md
+```
+
+## 6. Clean up your session
+
+```sh
+farsite-web session close
+```
+
+Always pass `--session <name>` when running multiple tasks concurrently.

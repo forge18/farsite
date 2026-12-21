@@ -1,12 +1,33 @@
 ---
-title: Farsite Documentation
-description: Documentation for farsite-web, farsite-game, and farsite-app.
+title: Overview
+description: What Farsite is, how its three domain CLIs fit together, and why compact semantic output beats raw DOM dumps.
 ---
 
-Welcome to the Farsite documentation.
+Farsite is a suite of token-efficient Rust CLI tools that let AI agents interact with and verify real software across **web browsers**, **game development builds**, and **native desktop apps** — returning only what matters.
 
-- **`farsite-web` (v0.9.0)** — Ready today for Chrome, Firefox, WebKit, and CDP attach targets (Edge, Electron, WebView2).
-- **`farsite-game` (Alpha)** — Agent-first playtesting and inspection for game development across Godot, Unreal, Unity, and custom engine SDKs.
-- **`farsite-app` (Roadmap)** — Planned native desktop app automation across Qt, WinUI, AppKit, and GTK.
+## The Farsite Suite
 
-Full guides and command references are coming next.
+All three tools share **`farsite-core`** for local daemon sessions, bounded agent output, and cross-OS reliability across macOS, Linux, and Windows:
+
+| Tool | Status | Surfaces | What it does |
+| :--- | :--- | :--- | :--- |
+| **[`farsite-web`](/farsite/docs/web/quickstart/)** | **v0.9.0 (Ready)** | Chrome, Firefox, WebKit, CDP attach (Edge, Electron, WebView2) | Drives real browsers with compact region maps, inline `--expect` assertions, encrypted credential/TOTP vault, and unattended guardrails. |
+| **[`farsite-game`](/farsite/docs/game/overview/)** | **Alpha** | Godot 4, Unreal Engine 5, Unity, Defold, 14-language dev SDKs | Zero-injection playtesting, world/UI inspection, gamepad & input synthesis, performance/audio assertions, and render buffer capture. |
+| **[`farsite-app`](/farsite/docs/app/roadmap/)** | **Roadmap** | Qt, WinUI / UIA, macOS AppKit, Linux GTK / AT-SPI | Planned native desktop app automation sharing the same region-map and ref grammar. |
+
+## Core mental model
+
+Traditional browser and UI automation tools dump entire accessibility trees or DOM snapshots on every turn (often 30,000–130,000+ tokens on real dashboards) and require a separate turn to verify whether an action worked.
+
+Farsite flips that loop into three compact steps:
+
+1. **Map:** Open or attach to a surface and receive a compact summary of top-level regions (`r1 nav`, `r2 actions`, `r3 table(500 rows)`) — large tables and boilerplate stay collapsed until you explicitly `zoom`.
+2. **Locate:** Query targets by accessible role, name, label, spatial relation, or selector to get a snapshot-qualified ref (e.g. `@g1:e2` for web, `@s1:t10:e10` for game entities).
+3. **Act & verify:** Execute the action with optional inline assertions (`--expect` on web, `--watch` / `assert` on game). Farsite waits for the UI to settle and returns **only the causal semantic diff** — what appeared, changed, or failed.
+
+## Next steps
+
+- [Install `farsite-web`](/farsite/docs/install/) via `curl`, Homebrew, or Cargo.
+- Follow the [5-minute `farsite-web` quickstart](/farsite/docs/web/quickstart/).
+- Wire Farsite into your coding agent with [Agent Integration](/farsite/docs/agent-integration/).
+- Explore [`farsite-game`](/farsite/docs/game/overview/) if you are automating game builds.

@@ -1,0 +1,112 @@
+---
+title: Workflows
+description: Multi-step agent flows with popups, iframes, Shadow DOM, waits, batch pipelines, stdio streaming, pagination, crawling, and human handoff.
+---
+
+## OAuth popups, tabs, and iframes
+
+### Adopting OAuth / SSO popups
+
+Pass `--wait-popup` on any click that opens a popup window. Farsite adopts the popup tab, activates it, and automatically returns focus to the opener tab when the popup closes:
+
+```sh
+farsite-web act @g1:e6 click --wait-popup --popup-timeout 5000
+```
+
+Manage tabs directly with `tab`:
+
+```sh
+farsite-web tab list
+farsite-web tab new https://app.example/docs
+farsite-web tab switch 2
+farsite-web tab close 2
+```
+
+### Iframes & Shadow DOM
+
+`find` and `act` pierce open and closed Shadow DOM automatically (`host >>> .btn` for explicit deep CSS selectors). For iframes, inspect stitched frames and switch context when needed:
+
+```sh
+farsite-web frames
+farsite-web frame switch 1
+farsite-web --frame 1 eval "document.title"
+farsite-web frame switch main
+```
+
+## Deterministic waits & racing
+
+Wait for text, URL globs, element visibility, network idle, or semantic region changes — or pass `--any` to race success vs. error states:
+
+```sh
+farsite-web wait --text "Order Confirmed" --url "**/checkout/done*" --any --timeout 8000
+farsite-web wait --ref @g2:e9 --state visible --network-idle
+farsite-web wait --region r3 --changed --settle 500
+farsite-web wait --response "**/api/checkout" --status 200
+```
+
+## Batch pipelines & `$last_ref`
+
+Execute multi-step flows in a single IPC round-trip using CLI lines or JSONL:
+
+```text
+# steps.txt
+open https://app.example/login
+fill r1 email=alice@acme.test password=vault:demo
+find "Sign in" --role button --exact --strict
+act $last_ref click --expect "url~/dashboard"
+```
+
+```sh
+farsite-web batch --file steps.txt
+```
+
+Supported batch substitutions include `$last_ref`, `$last_url`, `$last_text`, and named captures (`--save-as <name>` → `$<name>`). Batches stop on the first failed step unless `--continue-on-error` is passed.
+
+## Persistent `stdio` streaming
+
+Eliminate CLI process spawn overhead (~3.3 ms warm perceive) by streaming newline-delimited CLI or JSON commands over `stdio`:
+
+```sh
+farsite-web --session loop-1 stdio
+```
+
+## Paginated collection & polite crawling
+
+Collect items from virtualized or paginated tables/lists with automatic deduplication:
+
+```sh
+farsite-web collect r2 --scroll-all --max-pages 10 --out rows.jsonl --format jsonl
+farsite-web collect r2 --next-ref @g1:e99 --max-pages 5 --out rows.jsonl
+```
+
+Crawl multiple pages politely (respects per-origin `robots.txt`, `Crawl-delay`, `429`/`503` `Retry-After`, and session `HttpPolicy`):
+
+```sh
+farsite-web crawl https://docs.example.com --max-pages 20 --max-depth 2 --rps 2
+```
+
+## Human-in-the-loop handoff
+
+When an agent hits a login wall, 2FA prompt, or CAPTCHA, `RegionMap` flags the gate (`login_wall`, `challenge_gate`). Pause cleanly with `handoff` so a human can complete the step in a headed window, save encrypted state, and resume headless:
+
+```sh
+farsite-web handoff --until-url "**/home" --save-state auth.json
+```
+
+## Checkpoints, recipes, and replay
+
+Save and rewind tab state (DOM, cookies, storage) during exploratory agent runs:
+
+```sh
+farsite-web checkpoint before-submit
+farsite-web fork branch-a
+farsite-web rewind before-submit
+```
+
+Export verified sessions as deterministic replay recipes (JSON, shell, or Playwright) with parameterized `{{key}}` slots supplied via `farsite-web env set`:
+
+```sh
+farsite-web export --recipe flow.json --format json
+farsite-web env set input_value "alice"
+farsite-web replay flow.json
+```
