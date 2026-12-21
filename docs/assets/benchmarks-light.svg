@@ -1,0 +1,197 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 756" width="940" height="756" role="img" aria-label="5-Tool Benchmark: farsite-web vs playwright-cli, Stagehand, Puppeteer, and WebdriverIO (Light)">
+  <rect width="940" height="756" rx="16" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Header bar: Farsite Cyan vs Competitors Monochrome Slate -->
+  <g transform="translate(32, 30)" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11.5">
+    <rect width="12" height="12" rx="3" fill="#0891B2"/>
+    <text x="18" y="10.5" fill="#0F172A" font-weight="600">farsite-web 0.9</text>
+    <rect x="156" width="12" height="12" rx="3" fill="#94A3B8"/>
+    <text x="174" y="10.5" fill="#475569">Competitors</text>
+    <text x="876" y="10.5" text-anchor="end" fill="#475569" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="11">Lower is better</text>
+  </g>
+
+  <!-- Group 1: 25-element form -->
+  <g transform="translate(32, 68)">
+    <text x="0" y="14" fill="#0F172A" font-family="'Space Grotesk', system-ui, sans-serif" font-size="13.5" font-weight="600">25-element form</text>
+    <text x="0" y="31" fill="#475569" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">3-step task (tokens)</text>
+
+    <g font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">
+      <text x="278" y="10.5" text-anchor="end" fill="#0E7490" font-weight="600">farsite-web</text>
+      <rect x="290" y="1.5" width="27" height="11" rx="2.5" fill="#0891B2"/>
+      <text x="325" y="10.5" fill="#0E7490" font-weight="600">~185 tokens (742 B)</text>
+
+      <text x="278" y="25.5" text-anchor="end" fill="#475569">WebdriverIO</text>
+      <rect x="290" y="16.5" width="112" height="11" rx="2.5" fill="#64748B"/>
+      <text x="410" y="25.5" fill="#334155">~783 tokens (3.1 KB)</text>
+
+      <text x="278" y="40.5" text-anchor="end" fill="#475569">Stagehand</text>
+      <rect x="290" y="31.5" width="131" height="11" rx="2.5" fill="#94A3B8"/>
+      <text x="429" y="40.5" fill="#334155">~913 tokens (3.7 KB)</text>
+
+      <text x="278" y="55.5" text-anchor="end" fill="#475569">Playwright CLI</text>
+      <rect x="290" y="46.5" width="135" height="11" rx="2.5" fill="#AEB9C9"/>
+      <text x="433" y="55.5" fill="#334155">~944 tokens (3.8 KB)</text>
+
+      <text x="278" y="70.5" text-anchor="end" fill="#475569">Puppeteer</text>
+      <rect x="290" y="61.5" width="370" height="11" rx="2.5" fill="#CBD5E1"/>
+      <text x="668" y="70.5" fill="#334155">~2,579 tokens (10.3 KB)</text>
+    </g>
+  </g>
+
+  <!-- Group 2: 500-row table -->
+  <g transform="translate(32, 166)">
+    <text x="0" y="14" fill="#0F172A" font-family="'Space Grotesk', system-ui, sans-serif" font-size="13.5" font-weight="600">500-row table</text>
+    <text x="0" y="31" fill="#475569" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">3-step task (tokens)</text>
+
+    <g font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">
+      <text x="278" y="10.5" text-anchor="end" fill="#0E7490" font-weight="600">farsite-web</text>
+      <rect x="290" y="1.5" width="4" height="11" rx="2" fill="#0891B2"/>
+      <text x="302" y="10.5" fill="#0E7490" font-weight="600">~221 tokens (885 B)</text>
+
+      <text x="278" y="25.5" text-anchor="end" fill="#475569">WebdriverIO</text>
+      <rect x="290" y="16.5" width="99" height="11" rx="2.5" fill="#64748B"/>
+      <text x="397" y="25.5" fill="#334155">~35,908 tokens (143.6 KB)</text>
+
+      <text x="278" y="40.5" text-anchor="end" fill="#475569">Stagehand</text>
+      <rect x="290" y="31.5" width="178" height="11" rx="2.5" fill="#94A3B8"/>
+      <text x="476" y="40.5" fill="#334155">~64,553 tokens (258.2 KB)</text>
+
+      <text x="278" y="55.5" text-anchor="end" fill="#475569">Playwright CLI</text>
+      <rect x="290" y="46.5" width="181" height="11" rx="2.5" fill="#AEB9C9"/>
+      <text x="479" y="55.5" fill="#334155">~65,708 tokens (262.8 KB)</text>
+
+      <text x="278" y="70.5" text-anchor="end" fill="#475569">Puppeteer</text>
+      <rect x="290" y="61.5" width="370" height="11" rx="2.5" fill="#CBD5E1"/>
+      <text x="668" y="70.5" fill="#334155">~134,123 tokens (536.5 KB)</text>
+    </g>
+  </g>
+
+  <!-- Group 3: Warm perceive -->
+  <g transform="translate(32, 264)">
+    <text x="0" y="14" fill="#0F172A" font-family="'Space Grotesk', system-ui, sans-serif" font-size="13.5" font-weight="600">Perceive page</text>
+    <text x="0" y="31" fill="#475569" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">warm median (ms)</text>
+
+    <g font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">
+      <text x="278" y="10.5" text-anchor="end" fill="#0E7490" font-weight="600">farsite-web</text>
+      <rect x="290" y="1.5" width="12" height="11" rx="2.5" fill="#0891B2"/>
+      <text x="310" y="10.5" fill="#0E7490" font-weight="600">9.6 ms CLI (3.3 ms stdio)</text>
+
+      <text x="278" y="25.5" text-anchor="end" fill="#475569">WebdriverIO</text>
+      <rect x="290" y="16.5" width="19" height="11" rx="2.5" fill="#64748B"/>
+      <text x="317" y="25.5" fill="#334155">14.6 ms (raw HTML)</text>
+
+      <text x="278" y="40.5" text-anchor="end" fill="#475569">Puppeteer</text>
+      <rect x="290" y="31.5" width="143" height="11" rx="2.5" fill="#94A3B8"/>
+      <text x="441" y="40.5" fill="#334155">110.7 ms</text>
+
+      <text x="278" y="55.5" text-anchor="end" fill="#475569">Stagehand</text>
+      <rect x="290" y="46.5" width="220" height="11" rx="2.5" fill="#AEB9C9"/>
+      <text x="518" y="55.5" fill="#334155">170.0 ms</text>
+
+      <text x="278" y="70.5" text-anchor="end" fill="#475569">Playwright CLI</text>
+      <rect x="290" y="61.5" width="370" height="11" rx="2.5" fill="#CBD5E1"/>
+      <text x="668" y="70.5" fill="#334155">286.4 ms</text>
+    </g>
+  </g>
+
+  <!-- Group 4: Warm click -->
+  <g transform="translate(32, 362)">
+    <text x="0" y="14" fill="#0F172A" font-family="'Space Grotesk', system-ui, sans-serif" font-size="13.5" font-weight="600">Click button</text>
+    <text x="0" y="31" fill="#475569" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">warm median (ms)</text>
+
+    <g font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">
+      <text x="278" y="10.5" text-anchor="end" fill="#475569">Puppeteer</text>
+      <rect x="290" y="1.5" width="5" height="11" rx="2" fill="#64748B"/>
+      <text x="303" y="10.5" fill="#334155">9.5 ms (in-process)</text>
+
+      <text x="278" y="25.5" text-anchor="end" fill="#475569">WebdriverIO</text>
+      <rect x="290" y="16.5" width="9" height="11" rx="2.5" fill="#94A3B8"/>
+      <text x="307" y="25.5" fill="#334155">20.4 ms (in-process)</text>
+
+      <text x="278" y="40.5" text-anchor="end" fill="#475569">Stagehand</text>
+      <rect x="290" y="31.5" width="42" height="11" rx="2.5" fill="#AEB9C9"/>
+      <text x="340" y="40.5" fill="#334155">94.3 ms (in-process)</text>
+
+      <text x="278" y="55.5" text-anchor="end" fill="#0E7490" font-weight="600">farsite-web</text>
+      <rect x="290" y="46.5" width="46" height="11" rx="2.5" fill="#0891B2"/>
+      <text x="344" y="55.5" fill="#0E7490" font-weight="600">104.1 ms (CLI + diff)</text>
+
+      <text x="278" y="70.5" text-anchor="end" fill="#475569">Playwright CLI</text>
+      <rect x="290" y="61.5" width="370" height="11" rx="2.5" fill="#CBD5E1"/>
+      <text x="668" y="70.5" fill="#334155">836.4 ms (CLI)</text>
+    </g>
+  </g>
+
+  <!-- Group 5: Warm screenshot -->
+  <g transform="translate(32, 460)">
+    <text x="0" y="14" fill="#0F172A" font-family="'Space Grotesk', system-ui, sans-serif" font-size="13.5" font-weight="600">Screenshot</text>
+    <text x="0" y="31" fill="#475569" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">warm median (ms)</text>
+
+    <g font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">
+      <text x="278" y="10.5" text-anchor="end" fill="#475569">Puppeteer</text>
+      <rect x="290" y="1.5" width="57" height="11" rx="2.5" fill="#64748B"/>
+      <text x="355" y="10.5" fill="#334155">37.7 ms (in-process)</text>
+
+      <text x="278" y="25.5" text-anchor="end" fill="#0E7490" font-weight="600">farsite-web</text>
+      <rect x="290" y="16.5" width="71" height="11" rx="2.5" fill="#0891B2"/>
+      <text x="369" y="25.5" fill="#0E7490" font-weight="600">47.2 ms (CLI)</text>
+
+      <text x="278" y="40.5" text-anchor="end" fill="#475569">WebdriverIO</text>
+      <rect x="290" y="31.5" width="90" height="11" rx="2.5" fill="#94A3B8"/>
+      <text x="388" y="40.5" fill="#334155">60.2 ms (in-process)</text>
+
+      <text x="278" y="55.5" text-anchor="end" fill="#475569">Stagehand</text>
+      <rect x="290" y="46.5" width="136" height="11" rx="2.5" fill="#AEB9C9"/>
+      <text x="434" y="55.5" fill="#334155">90.3 ms (in-process)</text>
+
+      <text x="278" y="70.5" text-anchor="end" fill="#475569">Playwright CLI</text>
+      <rect x="290" y="61.5" width="370" height="11" rx="2.5" fill="#CBD5E1"/>
+      <text x="668" y="70.5" fill="#334155">246.3 ms (CLI)</text>
+    </g>
+  </g>
+
+  <!-- Group 6: Cold start -->
+  <g transform="translate(32, 558)">
+    <text x="0" y="14" fill="#0F172A" font-family="'Space Grotesk', system-ui, sans-serif" font-size="13.5" font-weight="600">Cold start</text>
+    <text x="0" y="31" fill="#475569" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">launch + open (ms)</text>
+
+    <g font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">
+      <text x="278" y="10.5" text-anchor="end" fill="#475569">Puppeteer</text>
+      <rect x="290" y="1.5" width="134" height="11" rx="2.5" fill="#64748B"/>
+      <text x="432" y="10.5" fill="#334155">411.0 ms</text>
+
+      <text x="278" y="25.5" text-anchor="end" fill="#0E7490" font-weight="600">farsite-web</text>
+      <rect x="290" y="16.5" width="138" height="11" rx="2.5" fill="#0891B2"/>
+      <text x="436" y="25.5" fill="#0E7490" font-weight="600">425.3 ms</text>
+
+      <text x="278" y="40.5" text-anchor="end" fill="#475569">Stagehand</text>
+      <rect x="290" y="31.5" width="202" height="11" rx="2.5" fill="#94A3B8"/>
+      <text x="500" y="40.5" fill="#334155">622.0 ms</text>
+
+      <text x="278" y="55.5" text-anchor="end" fill="#475569">WebdriverIO</text>
+      <rect x="290" y="46.5" width="216" height="11" rx="2.5" fill="#AEB9C9"/>
+      <text x="514" y="55.5" fill="#334155">664.8 ms</text>
+
+      <text x="278" y="70.5" text-anchor="end" fill="#475569">Playwright CLI</text>
+      <rect x="290" y="61.5" width="370" height="11" rx="2.5" fill="#CBD5E1"/>
+      <text x="668" y="70.5" fill="#334155">1,136.6 ms</text>
+    </g>
+  </g>
+
+  <!-- Structured 3-column methodology footnote -->
+  <line x1="32" y1="652" x2="908" y2="652" stroke="#E2E8F0" stroke-width="1"/>
+  <g transform="translate(32, 674)" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="10.5">
+    <text x="0" y="0" fill="#0F172A" font-weight="600">Environment</text>
+    <text x="0" y="18" fill="#475569">Apple M4 Max, macOS (arm64)</text>
+    <text x="0" y="34" fill="#475569">Same local Chrome on 127.0.0.1</text>
+
+    <text x="268" y="0" fill="#0F172A" font-weight="600">Method</text>
+    <text x="268" y="18" fill="#475569">3-step task: open, locate, click + verify</text>
+    <text x="268" y="34" fill="#475569">Median of 5 warm runs; tokens = chars / 4</text>
+
+    <text x="536" y="0" fill="#0F172A" font-weight="600">Notes &amp; source</text>
+    <text x="536" y="18" fill="#475569" font-size="9.8">Playwright CLI 0.1 · Stagehand 4.5 · Puppeteer 26.3 · WebdriverIO 10.1</text>
+    <text x="536" y="34" fill="#475569">Stagehand, Puppeteer &amp; WebdriverIO run in-process</text>
+    <text x="536" y="50" fill="#475569" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10">python3 benchmarks/compare_browsers.py</text>
+  </g>
+</svg>

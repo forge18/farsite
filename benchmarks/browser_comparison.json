@@ -1,0 +1,129 @@
+{
+  "date": "2026-12-21",
+  "environment": {
+    "os": "Darwin 25.6.0",
+    "arch": "arm64",
+    "cpu": "Apple M4 Max",
+    "tools": {
+      "farsite_web": "farsite-web 0.9.0",
+      "playwright_cli": "0.1.25",
+      "stagehand": "4.5.0",
+      "puppeteer": "26.3.0",
+      "webdriverio": "10.1.0"
+    },
+    "token_method": "ceil(chars / 4) from exact captured output per tool",
+    "warm_runs": 5
+  },
+  "fixtures": {
+    "form_25": {
+      "description": "25-element workspace settings form on 127.0.0.1",
+      "farsite_web": {
+        "cold_start_ms": 425.3,
+        "snapshot_bytes": 191,
+        "snapshot_est_tokens": 48,
+        "task_3step_bytes": 742,
+        "task_3step_est_tokens": 185
+      },
+      "playwright_cli": {
+        "cold_start_ms": 1136.6,
+        "snapshot_bytes": 1609,
+        "snapshot_est_tokens": 403,
+        "task_3step_bytes": 3775,
+        "task_3step_est_tokens": 944
+      },
+      "stagehand": {
+        "cold_start_ms": 622,
+        "snapshot_bytes": 1824,
+        "snapshot_est_tokens": 456,
+        "task_3step_bytes": 3651,
+        "task_3step_est_tokens": 913
+      },
+      "puppeteer": {
+        "cold_start_ms": 411,
+        "snapshot_bytes": 5148,
+        "snapshot_est_tokens": 1287,
+        "task_3step_bytes": 10314,
+        "task_3step_est_tokens": 2579
+      },
+      "webdriverio": {
+        "cold_start_ms": 664.8,
+        "snapshot_bytes": 1563,
+        "snapshot_est_tokens": 391,
+        "task_3step_bytes": 3129,
+        "task_3step_est_tokens": 783
+      }
+    },
+    "dashboard_500": {
+      "description": "500-row orders table + interactive button on 127.0.0.1",
+      "farsite_web": {
+        "cold_start_ms": 335.4,
+        "snapshot_bytes": 333,
+        "snapshot_est_tokens": 83,
+        "task_3step_bytes": 885,
+        "task_3step_est_tokens": 221,
+        "warm_median_ms": {
+          "perceive": 9.6,
+          "perceive_stdio": 3.3,
+          "navigate": 112.7,
+          "click": 104.1,
+          "eval": 73.3,
+          "eval_stdio": 65.1,
+          "screenshot": 47.2
+        }
+      },
+      "playwright_cli": {
+        "cold_start_ms": 949.0,
+        "snapshot_bytes": 131131,
+        "snapshot_est_tokens": 32783,
+        "task_3step_bytes": 262830,
+        "task_3step_est_tokens": 65708,
+        "warm_median_ms": {
+          "perceive": 286.4,
+          "navigate": 350.9,
+          "click": 836.4,
+          "eval": 723.3,
+          "screenshot": 246.3
+        }
+      },
+      "stagehand": {
+        "snapshot_bytes": 129103,
+        "snapshot_est_tokens": 32276,
+        "task_3step_bytes": 258210,
+        "task_3step_est_tokens": 64553,
+        "warm_median_ms": {
+          "perceive": 170,
+          "navigate": 38.9,
+          "click": 94.3,
+          "eval": 2.7,
+          "screenshot": 90.3
+        }
+      },
+      "puppeteer": {
+        "snapshot_bytes": 268235,
+        "snapshot_est_tokens": 67059,
+        "task_3step_bytes": 536490,
+        "task_3step_est_tokens": 134123,
+        "warm_median_ms": {
+          "perceive": 110.7,
+          "navigate": 10.9,
+          "click": 9.5,
+          "eval": 0.8,
+          "screenshot": 37.7
+        }
+      },
+      "webdriverio": {
+        "snapshot_bytes": 71813,
+        "snapshot_est_tokens": 17954,
+        "task_3step_bytes": 143629,
+        "task_3step_est_tokens": 35908,
+        "warm_median_ms": {
+          "perceive": 14.6,
+          "navigate": 11.7,
+          "click": 20.4,
+          "eval": 1.8,
+          "screenshot": 60.2
+        }
+      }
+    }
+  }
+}

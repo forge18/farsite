@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 344" width="920" height="344" role="img" aria-label="The Farsite Suite: farsite-core powering farsite-web, farsite-game, and farsite-app">
+  <defs>
+    <linearGradient id="optD-ud" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="920" height="344" rx="16" fill="#0B0F17" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Full-width farsite-core foundation rail -->
+  <g transform="translate(28, 24)">
+    <rect width="864" height="72" rx="14" fill="#111824" stroke="#1E2A3B" stroke-width="1.5"/>
+    <path d="M14 1 H850" stroke="#06B6D4" stroke-width="2"/>
+    <g transform="translate(20, 17) scale(0.6)">
+      <polygon points="4,32 22,12 46,12 64,32 46,52 22,52" fill="none" stroke="url(#optD-ud)" stroke-width="4" stroke-linejoin="round"/>
+      <polygon points="34,20 46,32 34,44 22,32" fill="#083344" stroke="#22D3EE" stroke-width="2.6" stroke-linejoin="round"/>
+      <circle cx="34" cy="32" r="4.5" fill="#F8FAFC"/>
+    </g>
+    <text x="74" y="33" fill="#F1F5F9" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="16" font-weight="700">farsite-core</text>
+    <text x="74" y="53" fill="#94A3B8" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="12.5">Shared Rust foundation</text>
+
+    <!-- 3 right-aligned capability chips -->
+    <g transform="translate(362, 22)" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="11">
+      <rect width="144" height="28" rx="7" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="72" y="18" text-anchor="middle" fill="#CBD5E1">Fast local sessions</text>
+
+      <rect x="152" width="154" height="28" rx="7" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="229" y="18" text-anchor="middle" fill="#CBD5E1">Compact agent output</text>
+
+      <rect x="314" width="168" height="28" rx="7" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="398" y="18" text-anchor="middle" fill="#CBD5E1">macOS · Linux · Windows</text>
+    </g>
+  </g>
+
+  <!-- Branching connecting lines -->
+  <path d="M460 96 V116" stroke="#475569" stroke-width="1.6" fill="none"/>
+  <path d="M166 116 H754" stroke="#334155" stroke-width="1.6" fill="none"/>
+  <path d="M166 116 V140" stroke="#06B6D4" stroke-width="1.8" fill="none"/>
+  <path d="M460 116 V140" stroke="#8B5CF6" stroke-width="1.8" fill="none"/>
+  <path d="M754 116 V140" stroke="#F59E0B" stroke-width="1.6" stroke-dasharray="4 3" fill="none"/>
+
+  <!-- Card 1: farsite-web -->
+  <g transform="translate(28, 140)">
+    <rect width="276" height="176" rx="14" fill="#111824" stroke="#1E2A3B" stroke-width="1.5"/>
+    <path d="M14 1 H262" stroke="#06B6D4" stroke-width="2"/>
+    <rect x="18" y="18" width="58" height="22" rx="11" fill="#083344" stroke="#06B6D4"/>
+    <text x="47" y="33" text-anchor="middle" fill="#22D3EE" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600">v0.9.0</text>
+    <text x="258" y="33" text-anchor="end" fill="#22D3EE" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600">READY</text>
+
+    <text x="18" y="68" fill="#F1F5F9" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="16" font-weight="700">farsite-web</text>
+    <text x="18" y="92" fill="#94A3B8" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="12.5">Agent-first control for real</text>
+    <text x="18" y="110" fill="#94A3B8" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="12.5">browsers and web apps.</text>
+
+    <g transform="translate(18, 132)" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">
+      <rect width="60" height="24" rx="6" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="30" y="16" text-anchor="middle" fill="#CBD5E1">Chrome</text>
+      <rect x="66" width="64" height="24" rx="6" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="98" y="16" text-anchor="middle" fill="#CBD5E1">Firefox</text>
+      <rect x="136" width="58" height="24" rx="6" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="165" y="16" text-anchor="middle" fill="#CBD5E1">WebKit</text>
+    </g>
+  </g>
+
+  <!-- Card 2: farsite-game -->
+  <g transform="translate(322, 140)">
+    <rect width="276" height="176" rx="14" fill="#111824" stroke="#1E2A3B" stroke-width="1.5"/>
+    <path d="M14 1 H262" stroke="#8B5CF6" stroke-width="2"/>
+    <rect x="18" y="18" width="58" height="22" rx="11" fill="#26124E" stroke="#8B5CF6"/>
+    <text x="47" y="33" text-anchor="middle" fill="#C4B5FD" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600">ALPHA</text>
+    <text x="258" y="33" text-anchor="end" fill="#C4B5FD" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600">IN WORK</text>
+
+    <text x="18" y="68" fill="#F1F5F9" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="16" font-weight="700">farsite-game</text>
+    <text x="18" y="92" fill="#94A3B8" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="12.5">Agent-first playtesting and</text>
+    <text x="18" y="110" fill="#94A3B8" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="12.5">inspection for game development.</text>
+
+    <g transform="translate(18, 132)" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">
+      <rect width="54" height="24" rx="6" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="27" y="16" text-anchor="middle" fill="#CBD5E1">Godot</text>
+      <rect x="60" width="58" height="24" rx="6" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="89" y="16" text-anchor="middle" fill="#CBD5E1">Unreal</text>
+      <rect x="124" width="52" height="24" rx="6" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="150" y="16" text-anchor="middle" fill="#CBD5E1">Unity</text>
+      <rect x="182" width="46" height="24" rx="6" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="205" y="16" text-anchor="middle" fill="#CBD5E1">SDKs</text>
+    </g>
+  </g>
+
+  <!-- Card 3: farsite-app -->
+  <g transform="translate(616, 140)">
+    <rect width="276" height="176" rx="14" fill="#111824" stroke="#1E2A3B" stroke-width="1.5"/>
+    <path d="M14 1 H262" stroke="#F59E0B" stroke-width="2" stroke-dasharray="6 4"/>
+    <rect x="18" y="18" width="72" height="22" rx="11" fill="#3D1D06" stroke="#F59E0B"/>
+    <text x="54" y="33" text-anchor="middle" fill="#FCD34D" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600">ROADMAP</text>
+    <text x="258" y="33" text-anchor="end" fill="#FCD34D" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600">PLANNED</text>
+
+    <text x="18" y="68" fill="#F1F5F9" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="16" font-weight="700">farsite-app</text>
+    <text x="18" y="92" fill="#94A3B8" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="12.5">Agent-first control for native</text>
+    <text x="18" y="110" fill="#94A3B8" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="12.5">desktop apps and GUIs.</text>
+
+    <g transform="translate(18, 132)" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5">
+      <rect width="40" height="24" rx="6" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="20" y="16" text-anchor="middle" fill="#CBD5E1">Qt</text>
+      <rect x="46" width="54" height="24" rx="6" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="73" y="16" text-anchor="middle" fill="#CBD5E1">WinUI</text>
+      <rect x="106" width="60" height="24" rx="6" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="136" y="16" text-anchor="middle" fill="#CBD5E1">AppKit</text>
+      <rect x="172" width="46" height="24" rx="6" fill="#0A1019" stroke="#1E2A3B"/>
+      <text x="195" y="16" text-anchor="middle" fill="#CBD5E1">GTK</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,36 @@
+:root,
+:root[data-theme='dark'],
+:root[data-theme='light'] {
+  color-scheme: dark;
+  --sl-font: 'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif;
+  --sl-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --sl-color-white: #f1f5f9;
+  --sl-color-gray-1: #e2e8f0;
+  --sl-color-gray-2: #cbd5e1;
+  --sl-color-gray-3: #94a3b8;
+  --sl-color-gray-4: #475569;
+  --sl-color-gray-5: #1e2a3b;
+  --sl-color-gray-6: #111824;
+  --sl-color-black: #080c12;
+
+  --sl-color-accent-low: #083344;
+  --sl-color-accent: #06b6d4;
+  --sl-color-accent-high: #22d3ee;
+
+  --sl-color-bg: #080c12;
+  --sl-color-bg-nav: #0c111a;
+  --sl-color-bg-sidebar: #0c111a;
+  --sl-color-hairline: #1e2a3b;
+  --sl-color-hairline-light: #1e2a3b;
+}
+
+h1, h2, h3, h4, .site-title {
+  font-family: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
+}
+
+.site-title {
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  font-weight: 700;
+}

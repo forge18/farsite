@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 260" width="920" height="260" role="img" aria-label="Raw DOM Dump vs Farsite Semantic RegionMap and Causal Diff (Light)">
+  <rect width="920" height="260" rx="18" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <g transform="translate(28, 24)">
+    <rect width="404" height="212" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+    <text x="18" y="28" fill="#DC2626" font-family="'JetBrains Mono', monospace" font-size="12" font-weight="700">ARIA / DOM SNAPSHOT</text>
+    <rect x="220" y="13" width="168" height="22" rx="6" fill="#FEF2F2" stroke="#EF4444" stroke-width="1"/>
+    <text x="304" y="28" text-anchor="middle" fill="#B91C1C" font-family="'JetBrains Mono', monospace" font-size="10.5">131 KB (~32.8k tokens)</text>
+
+    <g font-family="'JetBrains Mono', monospace" font-size="11" fill="#64748B">
+      <text x="18" y="58">- generic [ref=e1]:</text>
+      <text x="28" y="75">- banner [ref=e2]: navigation [ref=e3]...</text>
+      <text x="28" y="92">- table [ref=e41]: rowgroup [ref=e42]:</text>
+      <text x="38" y="109">- row "Order #1001 · Alice · $84" [ref=e43]</text>
+      <text x="38" y="126">- row "Order #1002 · Bob · $42" [ref=e49]</text>
+      <text x="38" y="143">- row "Order #1003 · Carol · $19" [ref=e55]</text>
+      <text x="38" y="160">... 497 more rows dumped every single turn ...</text>
+    </g>
+    <rect x="18" y="176" width="368" height="22" rx="5" fill="#FEF2F2"/>
+    <text x="28" y="191" fill="#991B1B" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="11.5">High token burn · No causal diff · Re-dumps entire tree after every click</text>
+  </g>
+
+  <g transform="translate(442, 118)">
+    <line x1="0" y1="12" x2="28" y2="12" stroke="#0891B2" stroke-width="2.5" stroke-linecap="round"/>
+    <polyline points="20,5 29,12 20,19" fill="none" stroke="#0891B2" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <g transform="translate(486, 24)">
+    <rect width="406" height="212" rx="12" fill="#FFFFFF" stroke="#0891B2" stroke-width="1.5"/>
+    <text x="18" y="28" fill="#0E7490" font-family="'JetBrains Mono', monospace" font-size="12" font-weight="700">FARSITE MAP + DIFF</text>
+    <rect x="244" y="13" width="146" height="22" rx="6" fill="#ECFEFF" stroke="#0891B2" stroke-width="1"/>
+    <text x="317" y="28" text-anchor="middle" fill="#0E7490" font-family="'JetBrains Mono', monospace" font-size="10.5">333 B (~83 tokens)</text>
+
+    <g font-family="'JetBrains Mono', monospace" font-size="11.5">
+      <text x="18" y="58" fill="#0369A1">$ farsite-web open https://app.example/orders</text>
+      <text x="18" y="77" fill="#0F172A">r1 nav(6) · r2 filters(4) · r3 table(500 rows)</text>
+      <text x="18" y="102" fill="#0369A1">$ farsite-web act @g1:e12 click --expect text~Saved</text>
+      <text x="18" y="121" fill="#15803D">+ toast "Order #1001 Saved" · net 200 /api/save</text>
+      <text x="18" y="140" fill="#64748B">~ @g2:e12 [disabled] (1 region changed)</text>
+    </g>
+    <rect x="18" y="176" width="370" height="22" rx="5" fill="#ECFEFF"/>
+    <text x="28" y="191" fill="#155E75" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="11.5">Compact context · Inline assertions · Only changed semantics returned</text>
+  </g>
+</svg>

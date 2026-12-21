@@ -1,0 +1,1419 @@
+---
+import '@fontsource/space-grotesk/500.css';
+import '@fontsource/space-grotesk/600.css';
+import '@fontsource/space-grotesk/700.css';
+import '@fontsource/ibm-plex-sans/400.css';
+import '@fontsource/ibm-plex-sans/500.css';
+import '@fontsource/ibm-plex-sans/600.css';
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/500.css';
+import '@fontsource/jetbrains-mono/600.css';
+import '@fontsource/jetbrains-mono/700.css';
+
+const base = import.meta.env.BASE_URL.endsWith('/')
+  ? import.meta.env.BASE_URL
+  : `${import.meta.env.BASE_URL}/`;
+const docsHref = `${base}docs/`;
+const repoHref = 'https://github.com/forge18/farsite';
+---
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Farsite — Let your agents do the driving.</title>
+  <meta name="description" content="Farsite is a set of token-efficient automation tools that let AI agents interact with and verify real software across web, games, and desktop apps — returning only what matters." />
+  <link rel="icon" href={`${base}favicon.ico`} sizes="any" />
+  <link rel="icon" type="image/svg+xml" href={`${base}favicon.svg`} />
+  <link rel="apple-touch-icon" href={`${base}apple-touch-icon.png`} />
+  <style is:global>
+    :root {
+      color-scheme: dark;
+      --font-display: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+      --font-body: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+      --bg: #080C12;
+      --band-alt: #0C111A;
+      --surface: #111824;
+      --surface-2: #0A1019;
+      --surface-elev: #151E2E;
+      --border: #1E2A3B;
+      --control-border: #475569;
+      --hairline: rgba(255, 255, 255, 0.06);
+
+      --text: #F1F5F9;
+      --muted: #94A3B8;
+      --subtle: #8B9BB0;
+
+      /* Single brand accent = Cyan (farsite-web + primary interactive) */
+      --accent: #06B6D4;
+      --accent-bright: #22D3EE;
+      --accent-btn: #06B6D4;
+      --accent-bg: #083344;
+      --accent-ink: #041A24;
+      --accent-glow: rgba(6, 182, 212, 0.14);
+
+      /* Product-only semantic accents (never reused for competitors) */
+      --game: #8B5CF6;
+      --game-bright: #C4B5FD;
+      --game-bg: #26124E;
+      --app: #F59E0B;
+      --app-bright: #FCD34D;
+      --app-bg: #3D1D06;
+
+      /* Competitor monochrome slate bars */
+      --comp-1: #64748B;
+      --comp-2: #4B5B72;
+      --comp-3: #3B495E;
+      --comp-4: #2E3A4D;
+
+      --danger: #F87171;
+      --danger-bg: #2B1318;
+      --danger-border: #7F1D1D;
+      --good: #4ADE80;
+      --focus-ring: #22D3EE;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--font-body);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    h1, h2, h3 { font-family: var(--font-display); }
+    code, pre { font-family: var(--font-mono); }
+    a { color: var(--accent-bright); text-decoration: none; }
+    :focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: 6px; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+
+    .skip-link {
+      position: absolute; left: -9999px; top: 8px; z-index: 100;
+      background: var(--accent-bg); color: var(--accent-bright); border: 1px solid var(--accent);
+      padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 600;
+    }
+    .skip-link:focus { left: 16px; }
+
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 0 28px; }
+    @media (max-width: 560px) { .wrap { padding: 0 16px; } }
+
+    /* Header & Navbar */
+    header {
+      position: sticky; top: 0; z-index: 30;
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner { min-height: 64px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .brand {
+      display: inline-flex; align-items: center; gap: 10px;
+      font-family: var(--font-display); font-weight: 700; letter-spacing: 0.14em; font-size: 16px;
+      color: var(--text); white-space: nowrap; flex-shrink: 0;
+    }
+    .nav-right { display: flex; align-items: center; gap: 8px; }
+    .nav-links { display: flex; align-items: center; gap: 4px; font-size: 14px; font-weight: 500; }
+    .nav-links a {
+      color: var(--muted); white-space: nowrap;
+      display: inline-flex; align-items: center; min-height: 36px; padding: 6px 12px; border-radius: 8px;
+      transition: color 160ms ease, background 160ms ease;
+    }
+    @media (hover: hover) { .nav-links a:hover { color: var(--text); background: var(--surface); } }
+    .menu-btn {
+      background: var(--surface); border: 1px solid var(--control-border); color: var(--text);
+      border-radius: 8px; padding: 0 12px; min-height: 36px; font-size: 13px; font-weight: 500;
+      font-family: var(--font-body); cursor: pointer; white-space: nowrap; display: none; align-items: center;
+    }
+    @media (max-width: 720px) {
+      .menu-btn { display: inline-flex; }
+      .nav-links {
+        display: none; position: absolute; left: 0; right: 0; top: 100%;
+        background: var(--bg); border-bottom: 1px solid var(--border);
+        flex-direction: column; align-items: stretch; padding: 10px 16px 14px; gap: 4px;
+      }
+      .nav-links.open { display: flex; }
+      .nav-links a { min-height: 44px; padding: 10px 12px; }
+    }
+
+    /* Alternating structural bands */
+    .band { padding: 76px 0; scroll-margin-top: 72px; }
+    .band-alt { background: var(--band-alt); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+    @media (max-width: 720px) { .band { padding: 52px 0; } }
+
+    /* Hero */
+    .hero-band {
+      padding: 72px 0 80px;
+      position: relative;
+      overflow-x: clip;
+      background:
+        radial-gradient(640px 380px at 78% 36%, var(--accent-glow), transparent 70%),
+        var(--bg);
+    }
+    @media (max-width: 720px) { .hero-band { padding: 48px 0 56px; } }
+    .hero-grid { display: grid; grid-template-columns: 1fr 1.12fr; gap: 44px; align-items: center; }
+    .hero-grid > * { min-width: 0; }
+    @media (max-width: 920px) { .hero-grid { grid-template-columns: 1fr; gap: 32px; align-items: start; } }
+
+    h1 {
+      margin: 0 0 18px;
+      font-size: clamp(38px, 4.6vw, 54px);
+      line-height: 1.06;
+      letter-spacing: -0.035em;
+      font-weight: 700;
+      text-wrap: balance;
+    }
+    .lead {
+      margin: 0 0 28px;
+      color: var(--muted);
+      font-size: 17px;
+      line-height: 1.58;
+      max-width: 50ch;
+      text-wrap: pretty;
+    }
+
+    /* Install switcher */
+    .install-box {
+      background: var(--surface);
+      border: 1px solid var(--control-border);
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: inset 0 1px 0 var(--hairline);
+    }
+    .tabs { display: flex; border-bottom: 1px solid var(--border); background: var(--surface-2); }
+    .tab {
+      border: 0; background: transparent; color: var(--muted);
+      padding: 0 16px; min-height: 40px; font-size: 13px; font-weight: 600;
+      font-family: var(--font-mono); cursor: pointer;
+      border-bottom: 2px solid transparent; white-space: nowrap;
+      transition: color 150ms ease;
+    }
+    .tab.active { color: var(--accent-bright); border-bottom-color: var(--accent); }
+    .cmd-row { display: flex; justify-content: space-between; align-items: center; padding: 12px 14px; gap: 12px; min-width: 0; }
+    .cmd-scroll { flex: 1; min-width: 0; overflow-x: auto; padding-bottom: 4px; scrollbar-width: thin; scrollbar-color: #334155 transparent; }
+    .cmd-scroll::-webkit-scrollbar { height: 5px; }
+    .cmd-scroll::-webkit-scrollbar-track { background: transparent; }
+    .cmd-scroll::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
+    .cmd-scroll code { font-size: 13px; color: var(--text); white-space: nowrap; display: inline-block; }
+    .copy-btn {
+      background: var(--accent-bg); color: var(--accent-bright); border: 1px solid var(--accent);
+      border-radius: 6px; padding: 0 12px; min-height: 32px; font-size: 12.5px; font-weight: 600;
+      font-family: var(--font-body); cursor: pointer; flex-shrink: 0; white-space: nowrap;
+    }
+
+    /* Hero CTAs */
+    .cta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 20px; }
+    .btn-primary {
+      display: inline-flex; align-items: center; gap: 8px;
+      background: var(--accent-btn); color: var(--accent-ink);
+      border: 1px solid var(--accent-btn); border-radius: 9px;
+      padding: 0 18px; min-height: 42px; font-size: 14px; font-weight: 600;
+      font-family: var(--font-display); white-space: nowrap;
+      transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), filter 140ms ease;
+    }
+    .btn-secondary {
+      display: inline-flex; align-items: center; gap: 8px;
+      background: var(--surface); color: var(--text);
+      border: 1px solid var(--control-border); border-radius: 9px;
+      padding: 0 16px; min-height: 42px; font-size: 14px; font-weight: 500;
+      font-family: var(--font-display); white-space: nowrap;
+      transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms ease;
+    }
+    @media (hover: hover) {
+      .btn-primary:hover { filter: brightness(1.08); }
+      .btn-secondary:hover { border-color: var(--accent); }
+    }
+    .btn-primary:active, .btn-secondary:active { transform: scale(0.98); }
+
+    /* Visual App + Semantic Region Overlay Hero Demo */
+    .hero-demo {
+      background: #0B1220;
+      border: 1px solid #243042;
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    }
+    .mock-browser-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 14px; background: #080D17; border-bottom: 1px solid #1B2638;
+    }
+    .mock-dots { display: inline-flex; gap: 6px; }
+    .mock-dots span { width: 9px; height: 9px; border-radius: 50%; background: #2A384D; }
+    .mock-url {
+      flex: 1; text-align: center; font-family: var(--font-mono); font-size: 11.5px;
+      color: #94A3B8; background: #0E1624; border: 1px solid #1E293B;
+      border-radius: 6px; padding: 3px 10px; max-width: 240px; margin: 0 auto;
+    }
+    .mock-tok { font-family: var(--font-mono); font-size: 11.5px; color: #22D3EE; font-weight: 600; white-space: nowrap; }
+
+    .mock-viewport { padding: 18px 14px 14px; display: flex; flex-direction: column; gap: 16px; background: #0D1422; }
+    .reg-box {
+      position: relative;
+      border: 1px dashed rgba(34, 211, 238, 0.42);
+      background: rgba(6, 182, 212, 0.04);
+      border-radius: 9px;
+      padding: 12px 12px 10px;
+    }
+    .reg-box.focus-reg {
+      border-style: solid;
+      border-color: #06B6D4;
+      background: rgba(6, 182, 212, 0.08);
+    }
+    .reg-tag {
+      position: absolute; top: -9px; left: 10px;
+      background: #083344; color: #22D3EE; border: 1px solid #06B6D4;
+      border-radius: 4px; padding: 1px 6px;
+      font-family: var(--font-mono); font-size: 10px; font-weight: 600; line-height: 1.4;
+    }
+    .mock-nav { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: #94A3B8; padding-top: 2px; }
+    .mock-nav-links { display: flex; gap: 14px; }
+    .mock-nav-links .cur { color: #F1F5F9; font-weight: 600; }
+
+    .mock-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding-top: 2px; }
+    .mock-page-title { font-family: var(--font-display); font-size: 14px; font-weight: 600; color: #F1F5F9; }
+    .mock-action-right { display: flex; align-items: center; gap: 8px; }
+    .mock-toast {
+      font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+      color: #4ADE80; background: #0B261A; border: 1px solid #166534;
+      border-radius: 6px; padding: 3px 8px;
+    }
+    .mock-save-wrap { display: inline-flex; align-items: center; gap: 6px; }
+    .ref-chip {
+      font-family: var(--font-mono); font-size: 10.5px; font-weight: 700;
+      color: #041A24; background: #22D3EE; border-radius: 4px; padding: 2px 5px;
+    }
+    .mock-save-btn {
+      font-family: var(--font-body); font-size: 12px; font-weight: 600;
+      color: #F1F5F9; background: #1E293B; border: 1px solid #22D3EE;
+      border-radius: 6px; padding: 4px 10px; cursor: pointer;
+    }
+
+    .mock-table { display: flex; flex-direction: column; gap: 5px; padding-top: 4px; font-family: var(--font-mono); font-size: 11px; }
+    .mock-row {
+      display: flex; justify-content: space-between; color: #8B9BB0;
+      padding: 4px 8px; border-radius: 5px; background: rgba(15, 23, 42, 0.55);
+    }
+    .mock-row.fade-1 { opacity: 0.58; }
+    .mock-row.fade-2 { opacity: 0.34; }
+    .mock-collapsed {
+      text-align: center; font-family: var(--font-mono); font-size: 11px;
+      color: #94A3B8; background: #0B1220; border: 1px solid #243042;
+      border-radius: 6px; padding: 5px 8px; margin-top: 2px;
+    }
+
+    .mock-cli {
+      background: #070C15; border-top: 1px solid #1B2638;
+      padding: 12px 16px; margin: 0; font-family: var(--font-mono);
+      font-size: 12px; line-height: 1.65; color: #E2E8F0; overflow-x: auto;
+    }
+
+    .term {
+      background: #0B1220; border: 1px solid #2A384D; border-radius: 12px;
+      padding: 18px 20px; color: #E2E8F0; font-size: 12.5px; line-height: 1.65;
+      overflow-x: auto; margin: 0; max-width: 100%;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }
+    .dim { color: #94A3B8; }
+    .cmd { color: #38BDF8; }
+    .ok { color: #4ADE80; }
+    .note { color: #CBD5E1; font-style: italic; }
+
+    /* Section Headings */
+    .sec-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px; margin-bottom: 24px; }
+    h2 {
+      margin: 0 0 8px;
+      font-size: clamp(26px, 3vw, 32px);
+      letter-spacing: -0.025em; line-height: 1.15; font-weight: 700;
+    }
+    .sec-head h2 { margin: 0; }
+    .sec-intro { margin: 0 0 32px; color: var(--muted); font-size: 16px; max-width: 78ch; text-wrap: pretty; }
+
+    /* 2. Native Interactive Suite Architecture */
+    .suite-arch { display: flex; flex-direction: column; }
+    .core-card {
+      width: 100%;
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: 2px solid var(--accent);
+      border-radius: 14px; padding: 16px 22px;
+      box-shadow: inset 0 1px 0 var(--hairline);
+    }
+    .core-left { display: flex; align-items: center; gap: 14px; }
+    .core-name { font-family: var(--font-mono); font-size: 16px; font-weight: 700; color: var(--text); }
+    .core-desc { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
+    .core-caps { display: flex; flex-wrap: wrap; gap: 8px; }
+    .core-cap {
+      font-family: var(--font-mono); font-size: 11.5px; color: #CBD5E1;
+      background: var(--surface-2); border: 1px solid var(--border);
+      border-radius: 7px; padding: 5px 10px;
+    }
+
+    .suite-connectors { width: 100%; height: 42px; }
+    .suite-connectors svg { width: 100%; height: 100%; display: block; }
+    @media (max-width: 780px) { .suite-connectors { height: 18px; } .suite-connectors svg { display: none; } }
+
+    .suite-grid { width: 100%; display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+    @media (max-width: 780px) { .suite-grid { grid-template-columns: 1fr; gap: 14px; } }
+    .suite-card {
+      text-align: left; width: 100%; cursor: pointer;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 20px;
+      display: flex; flex-direction: column; gap: 12px;
+      box-shadow: inset 0 1px 0 var(--hairline);
+      transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease;
+    }
+    .suite-card[data-prod="web"] { border-top: 2px solid var(--accent); }
+    .suite-card[data-prod="game"] { border-top: 2px solid var(--game); }
+    .suite-card[data-prod="app"] { border-top: 2px dashed var(--app); }
+    @media (hover: hover) {
+      .suite-card:hover { transform: translateY(-2px); }
+      .suite-card[data-prod="web"]:hover { border-color: var(--accent); }
+      .suite-card[data-prod="game"]:hover { border-color: var(--game); }
+      .suite-card[data-prod="app"]:hover { border-color: var(--app); }
+    }
+    .suite-card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .suite-state { font-family: var(--font-mono); font-size: 11px; font-weight: 600; letter-spacing: 0.06em; }
+    .suite-state.web { color: var(--accent-bright); }
+    .suite-state.game { color: var(--game-bright); }
+    .suite-state.app { color: var(--app-bright); }
+    .suite-card h3 { margin: 0; font-family: var(--font-mono); font-size: 16px; font-weight: 700; color: var(--text); }
+    .suite-card p { margin: 0; font-size: 13px; color: var(--muted); flex: 1; }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 4px; }
+    .chip {
+      font-family: var(--font-mono); font-size: 11.5px; color: #CBD5E1;
+      background: var(--surface-2); border: 1px solid var(--border);
+      border-radius: 7px; padding: 4px 9px;
+    }
+
+    /* 3. How Farsite compares */
+    .cmp-switch {
+      display: inline-flex; background: var(--surface); border: 1px solid var(--control-border);
+      border-radius: 10px; padding: 3px; gap: 4px;
+    }
+    .cmp-tab {
+      border: 0; background: transparent; color: var(--muted);
+      border-radius: 7px; padding: 0 14px; min-height: 34px;
+      font-family: var(--font-display); font-size: 13.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    }
+    .cmp-tab.active { color: var(--accent-bright); background: var(--accent-bg); }
+
+    .bench-shell {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 24px; box-shadow: inset 0 1px 0 var(--hairline);
+    }
+    .bench-legend {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+      padding-bottom: 18px; margin-bottom: 22px; border-bottom: 1px solid var(--border);
+      font-family: var(--font-mono); font-size: 12px;
+    }
+    .legend-items { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; }
+    .legend-key { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
+    .legend-key.primary { color: var(--text); font-weight: 600; }
+    .swatch { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+    .swatch.farsite { background: var(--accent); }
+    .swatch.comp { background: var(--comp-1); }
+
+    .bench-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 28px 36px; }
+    @media (max-width: 880px) { .bench-cols { grid-template-columns: 1fr; gap: 28px; } }
+    .bench-col-title {
+      font-family: var(--font-mono); font-size: 11.5px; font-weight: 600; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--subtle); margin: 0 0 16px;
+    }
+    .bench-group { margin-bottom: 22px; }
+    .bench-group:last-child { margin-bottom: 0; }
+    .bench-group-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 10px; }
+    .bench-group-name { font-family: var(--font-display); font-size: 15px; font-weight: 600; color: var(--text); }
+    .bench-group-unit { font-family: var(--font-mono); font-size: 11.5px; color: var(--subtle); }
+
+    .bar-list { display: flex; flex-direction: column; gap: 7px; }
+    .bar-row {
+      display: grid; grid-template-columns: 108px 1fr; gap: 10px; align-items: center;
+      font-family: var(--font-mono); font-size: 11.5px; font-variant-numeric: tabular-nums;
+    }
+    @media (max-width: 480px) {
+      .bar-row { grid-template-columns: 1fr; gap: 3px; font-size: 11px; }
+      .bar-tool { text-align: left !important; }
+    }
+    .bar-tool { text-align: right; color: var(--muted); white-space: nowrap; }
+    .bar-row.is-farsite .bar-tool { color: var(--accent-bright); font-weight: 600; }
+    .bar-track { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .bar-fill { height: 11px; border-radius: 3px; flex-shrink: 0; min-width: 4px; }
+    .bar-row.is-farsite .bar-fill { background: var(--accent); }
+    .bar-row.c1 .bar-fill { background: var(--comp-1); }
+    .bar-row.c2 .bar-fill { background: var(--comp-2); }
+    .bar-row.c3 .bar-fill { background: var(--comp-3); }
+    .bar-row.c4 .bar-fill { background: var(--comp-4); }
+    .bar-val { color: var(--muted); white-space: nowrap; }
+    .bar-row.is-farsite .bar-val { color: var(--accent-bright); font-weight: 600; }
+
+    .bench-footnote {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px;
+      margin-top: 24px; padding-top: 18px; border-top: 1px solid var(--border);
+      font-size: 12px; color: var(--subtle);
+    }
+    @media (max-width: 720px) { .bench-footnote { grid-template-columns: 1fr; gap: 12px; } }
+    .bench-footnote strong { display: block; color: var(--text); font-weight: 600; margin-bottom: 3px; }
+    .bench-footnote code { font-size: 11px; color: var(--muted); }
+
+    /* Comparison table */
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; min-width: 760px; }
+    th, td { text-align: left; padding: 13px 15px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--surface-2); font-family: var(--font-display); font-weight: 600; color: var(--text); }
+    td { color: var(--muted); }
+    td:first-child { color: var(--text); font-weight: 600; white-space: nowrap; }
+    th:nth-child(2), td:nth-child(2) { background: color-mix(in srgb, var(--accent-bg) 42%, transparent); color: var(--text); }
+    th:nth-child(2) { color: var(--accent-bright); }
+    tr:last-child td { border-bottom: 0; }
+    .scroll-hint { display: none; margin: 10px 0 0; font-size: 12px; color: var(--subtle); }
+    @media (max-width: 760px) { .scroll-hint { display: block; } }
+
+    /* 4. Product selector + workflow tabs */
+    .prod-bar { display: flex; flex-wrap: wrap; gap: 8px; }
+    .prod-btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      background: var(--surface); border: 1px solid var(--control-border); color: var(--muted);
+      border-radius: 10px; padding: 0 12px; min-height: 38px;
+      font-size: 13px; font-weight: 700; cursor: pointer;
+      font-family: var(--font-mono); white-space: nowrap;
+    }
+    .pill { font-size: 10.5px; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
+    .prod-btn.active[data-prod="web"] { border-color: var(--accent); background: var(--accent-bg); color: var(--accent-bright); }
+    .prod-btn.active[data-prod="game"] { border-color: var(--game); background: var(--game-bg); color: var(--game-bright); }
+    .prod-btn.active[data-prod="app"] { border-color: var(--app); background: var(--app-bg); color: var(--app-bright); }
+    .pill-web { background: var(--accent-bg); color: var(--accent-bright); border: 1px solid var(--accent); }
+    .pill-game { background: var(--game-bg); color: var(--game-bright); border: 1px solid var(--game); }
+    .pill-app { background: var(--app-bg); color: var(--app-bright); border: 1px solid var(--app); }
+
+    .wf-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
+    @media (max-width: 760px) { .wf-tabs { grid-template-columns: repeat(2, 1fr); } }
+    @media (max-width: 420px) { .wf-tabs { grid-template-columns: 1fr; } }
+    .wf-tab {
+      text-align: left; background: var(--surface); border: 1px solid var(--control-border);
+      border-radius: 10px; padding: 13px 15px; cursor: pointer; color: var(--muted);
+      transition: border-color 150ms ease, background 150ms ease;
+    }
+    .wf-tab strong { display: block; color: var(--text); font-family: var(--font-display); font-size: 14px; margin-bottom: 2px; }
+    .wf-tab span { font-size: 12px; }
+    .wf-tabs[data-prod="web"] .wf-tab.active { border-color: var(--accent); background: var(--accent-bg); }
+    .wf-tabs[data-prod="web"] .wf-tab.active strong { color: var(--accent-bright); }
+    .wf-tabs[data-prod="game"] .wf-tab.active { border-color: var(--game); background: var(--game-bg); }
+    .wf-tabs[data-prod="game"] .wf-tab.active strong { color: var(--game-bright); }
+    .wf-tabs[data-prod="app"] .wf-tab.active { border-color: var(--app); background: var(--app-bg); }
+    .wf-tabs[data-prod="app"] .wf-tab.active strong { color: var(--app-bright); }
+
+    .wf-panel {
+      display: grid; grid-template-columns: 0.9fr 1.1fr; gap: 28px;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 24px; align-items: start;
+      box-shadow: inset 0 1px 0 var(--hairline);
+    }
+    .wf-panel > * { min-width: 0; }
+    @media (max-width: 860px) { .wf-panel { grid-template-columns: 1fr; padding: 18px; } }
+    .wf-panel h3 { margin: 0 0 8px; font-size: 19px; letter-spacing: -0.015em; }
+    .wf-panel p { margin: 0 0 14px; color: var(--muted); font-size: 14.5px; text-wrap: pretty; }
+    .wf-panel ul { margin: 0; padding-inline-start: 18px; color: var(--muted); font-size: 14px; }
+    .wf-panel li { margin-bottom: 7px; }
+
+    /* 5. Compact Output Comparison */
+    .compact-grid { display: grid; grid-template-columns: 1fr auto 1fr; gap: 18px; align-items: stretch; }
+    @media (max-width: 860px) { .compact-grid { grid-template-columns: 1fr; } }
+    .diff-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 20px; display: flex; flex-direction: column; gap: 14px; min-width: 0;
+      box-shadow: inset 0 1px 0 var(--hairline);
+    }
+    .diff-card.farsite { border-color: var(--accent); }
+    .diff-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .diff-label { font-family: var(--font-mono); font-size: 12px; font-weight: 700; letter-spacing: 0.05em; }
+    .diff-label.raw { color: var(--danger); }
+    .diff-label.farsite { color: var(--accent-bright); }
+    .diff-size {
+      font-family: var(--font-mono); font-size: 11.5px; font-weight: 600;
+      padding: 4px 10px; border-radius: 999px; font-variant-numeric: tabular-nums;
+    }
+    .diff-size.raw { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger-border); }
+    .diff-size.farsite { background: var(--accent-bg); color: var(--accent-bright); border: 1px solid var(--accent); }
+    .diff-code {
+      background: #0B1220; border: 1px solid #243042; border-radius: 10px;
+      padding: 14px 16px; margin: 0; font-size: 12px; line-height: 1.65;
+      color: #CBD5E1; overflow-x: auto; flex: 1;
+    }
+    .diff-note { font-size: 12.5px; padding: 9px 12px; border-radius: 8px; margin: 0; }
+    .diff-note.raw { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger-border); }
+    .diff-note.farsite { background: var(--accent-bg); color: var(--accent-bright); border: 1px solid var(--accent); }
+    .diff-arrow {
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+      font-family: var(--font-mono); font-size: 11.5px; font-weight: 600; color: var(--accent-bright);
+    }
+    .diff-arrow span.sym { font-size: 20px; line-height: 1; }
+    @media (max-width: 860px) { .diff-arrow { flex-direction: row; padding: 2px 0; } .diff-arrow span.sym { transform: rotate(90deg); } }
+
+    /* Closing CTA */
+    .closing-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-top: 2px solid var(--accent);
+      border-radius: 16px; padding: 36px 32px;
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 24px;
+      box-shadow: inset 0 1px 0 var(--hairline);
+    }
+    @media (max-width: 640px) { .closing-card { padding: 24px 20px; } }
+    .closing-card h2 { margin: 0 0 6px; font-size: clamp(22px, 2.6vw, 28px); }
+    .closing-card p { margin: 0; color: var(--muted); font-size: 15px; }
+    .closing-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+
+    footer {
+      padding: 28px 0 36px; border-top: 1px solid var(--border);
+      color: var(--subtle); font-size: 13px;
+      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header>
+    <nav class="wrap nav-inner" aria-label="Primary">
+      <a class="brand" href="#main">
+        <img src={`${base}logo-mark-dark.svg`} height="28" alt="" aria-hidden="true" />
+        <span>FARSITE</span>
+      </a>
+      <div class="nav-right">
+        <div class="nav-links" id="nav-links">
+          <a href="#suite">Suite</a>
+          <a href="#compare">Compare</a>
+          <a href="#workflow">How it works</a>
+          <a href={docsHref}>Docs</a>
+        </div>
+        <button class="menu-btn" id="menu-btn" type="button" aria-expanded="false" aria-controls="nav-links">Menu</button>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main">
+    <!-- 1. Hero -->
+    <div class="hero-band">
+      <div class="wrap hero-grid">
+        <div>
+          <h1>Let your agents do the driving.</h1>
+          <p class="lead">
+            Farsite is a set of token-efficient automation tools that let AI agents interact with and verify real software across web, games, and desktop apps — returning only what matters.
+          </p>
+
+          <div class="install-box">
+            <div class="tabs" role="tablist" aria-label="Install method" id="install-tablist">
+              <button class="tab active" type="button" role="tab" aria-selected="true" tabindex="0" data-install="curl">curl</button>
+              <button class="tab" type="button" role="tab" aria-selected="false" tabindex="-1" data-install="brew">Homebrew</button>
+              <button class="tab" type="button" role="tab" aria-selected="false" tabindex="-1" data-install="cargo">Cargo</button>
+            </div>
+            <div class="cmd-row" role="tabpanel">
+              <div class="cmd-scroll">
+                <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.sh | sh</code>
+              </div>
+              <button class="copy-btn" id="copy-btn" type="button">Copy</button>
+            </div>
+            <span class="sr-only" role="status" aria-live="polite" id="copy-status"></span>
+          </div>
+
+          <div class="cta-row">
+            <a class="btn-primary" href={docsHref}>Read the Docs →</a>
+            <a class="btn-secondary" href={repoHref} target="_blank" rel="noreferrer">GitHub</a>
+          </div>
+        </div>
+
+        <!-- Visual App + Semantic Region Overlay -->
+        <div class="hero-demo" aria-label="Visual example showing how Farsite maps a 500-row orders page into 3 regions and clicks Save Changes">
+          <div class="mock-browser-bar">
+            <span class="mock-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+            <span class="mock-url">app.example/orders</span>
+            <span class="mock-tok">~221 tokens</span>
+          </div>
+
+          <div class="mock-viewport">
+            <div class="reg-box">
+              <span class="reg-tag">r1 · nav (3)</span>
+              <div class="mock-nav">
+                <div class="mock-nav-links">
+                  <span>Overview</span>
+                  <span class="cur">Orders</span>
+                  <span>Settings</span>
+                </div>
+                <span>Acme</span>
+              </div>
+            </div>
+
+            <div class="reg-box focus-reg">
+              <span class="reg-tag">r2 · actions</span>
+              <div class="mock-actions">
+                <span class="mock-page-title">Orders</span>
+                <div class="mock-action-right">
+                  <span class="mock-toast" id="demo-toast">+ Saved 1</span>
+                  <span class="mock-save-wrap">
+                    <span class="ref-chip">@e2</span>
+                    <button class="mock-save-btn" id="demo-save-btn" type="button">Save Changes</button>
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div class="reg-box">
+              <span class="reg-tag">r3 · table (500 rows)</span>
+              <div class="mock-table">
+                <div class="mock-row"><span>#1001 · Alice</span><span>$84.00</span></div>
+                <div class="mock-row fade-1"><span>#1002 · Bob</span><span>$42.00</span></div>
+                <div class="mock-row fade-2"><span>#1003 · Carol</span><span>$19.00</span></div>
+                <div class="mock-collapsed">497 more rows collapsed — not dumped into agent context</div>
+              </div>
+            </div>
+          </div>
+
+          <pre class="mock-cli"><span class="cmd">$ farsite-web act @e2 click --expect "text~Saved"</span>
+<span class="ok">ok</span>  + text "<span id="demo-cli-text">Saved 1</span>" · 1 region changed (0 table rows re-sent)</pre>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2. The Farsite Suite -->
+    <section id="suite" class="band band-alt">
+      <div class="wrap">
+        <h2>The Farsite Suite</h2>
+        <p class="sec-intro">
+          One shared foundation across every surface. Three focused CLI tools, written in Rust.
+        </p>
+
+        <div class="suite-arch">
+          <div class="core-card">
+            <div class="core-left">
+              <img src={`${base}logo-mark-dark.svg`} width="40" height="34" alt="" aria-hidden="true" />
+              <div>
+                <div class="core-name">farsite-core</div>
+                <p class="core-desc">Shared Rust foundation</p>
+              </div>
+            </div>
+            <div class="core-caps">
+              <span class="core-cap">Fast local sessions</span>
+              <span class="core-cap">Compact agent output</span>
+              <span class="core-cap">macOS · Linux · Windows</span>
+            </div>
+          </div>
+
+          <div class="suite-connectors" aria-hidden="true">
+            <svg viewBox="0 0 900 42" preserveAspectRatio="none">
+              <path d="M450 0 V18" stroke="#475569" stroke-width="1.6" fill="none"/>
+              <path d="M148 18 H752" stroke="#334155" stroke-width="1.6" fill="none"/>
+              <path d="M148 18 V42" stroke="#06B6D4" stroke-width="1.8" fill="none"/>
+              <path d="M450 18 V42" stroke="#8B5CF6" stroke-width="1.8" fill="none"/>
+              <path d="M752 18 V42" stroke="#F59E0B" stroke-width="1.6" stroke-dasharray="4 3" fill="none"/>
+            </svg>
+          </div>
+
+          <div class="suite-grid">
+            <button class="suite-card" type="button" data-prod="web">
+              <div class="suite-card-top">
+                <span class="pill pill-web">v0.9.0</span>
+                <span class="suite-state web">READY</span>
+              </div>
+              <h3>farsite-web</h3>
+              <p>Agent-first control for real browsers and web apps.</p>
+              <div class="chip-row">
+                <span class="chip">Chrome</span>
+                <span class="chip">Firefox</span>
+                <span class="chip">WebKit</span>
+              </div>
+            </button>
+
+            <button class="suite-card" type="button" data-prod="game">
+              <div class="suite-card-top">
+                <span class="pill pill-game">ALPHA</span>
+                <span class="suite-state game">IN WORK</span>
+              </div>
+              <h3>farsite-game</h3>
+              <p>Agent-first playtesting and inspection for game development.</p>
+              <div class="chip-row">
+                <span class="chip">Godot</span>
+                <span class="chip">Unreal</span>
+                <span class="chip">Unity</span>
+                <span class="chip">SDKs</span>
+              </div>
+            </button>
+
+            <button class="suite-card" type="button" data-prod="app">
+              <div class="suite-card-top">
+                <span class="pill pill-app">ROADMAP</span>
+                <span class="suite-state app">PLANNED</span>
+              </div>
+              <h3>farsite-app</h3>
+              <p>Agent-first control for native desktop apps and GUIs.</p>
+              <div class="chip-row">
+                <span class="chip">Qt</span>
+                <span class="chip">WinUI</span>
+                <span class="chip">AppKit</span>
+                <span class="chip">GTK</span>
+              </div>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. How Farsite compares -->
+    <section id="compare" class="band">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>How Farsite compares</h2>
+          <div class="cmp-switch" role="tablist" aria-label="Comparison view" id="compare-tablist">
+            <button class="cmp-tab active" type="button" role="tab" id="cmp-tab-bench" aria-selected="true" aria-controls="cmp-panel-bench" tabindex="0" data-cmp="bench">Benchmarks</button>
+            <button class="cmp-tab" type="button" role="tab" id="cmp-tab-feat" aria-selected="false" aria-controls="cmp-panel-feat" tabindex="-1" data-cmp="feat">Features</button>
+          </div>
+        </div>
+
+        <div id="cmp-panel-bench" role="tabpanel" aria-labelledby="cmp-tab-bench">
+          <div class="bench-shell">
+            <div class="bench-legend">
+              <div class="legend-items">
+                <span class="legend-key primary"><span class="swatch farsite"></span> farsite-web 0.9</span>
+                <span class="legend-key"><span class="swatch comp"></span> Competitors</span>
+              </div>
+              <span style="color:var(--subtle)">Lower is better</span>
+            </div>
+
+            <div class="bench-cols">
+              <div>
+                <h3 class="bench-col-title">Token usage &amp; cold start</h3>
+
+                <div class="bench-group">
+                  <div class="bench-group-head">
+                    <span class="bench-group-name">25-element form</span>
+                    <span class="bench-group-unit">3-step task (tokens)</span>
+                  </div>
+                  <div class="bar-list">
+                    <div class="bar-row is-farsite"><span class="bar-tool">farsite-web</span><div class="bar-track"><span class="bar-fill" style="width:7.2%"></span><span class="bar-val">~185 tokens (742 B)</span></div></div>
+                    <div class="bar-row c1"><span class="bar-tool">WebdriverIO</span><div class="bar-track"><span class="bar-fill" style="width:30.4%"></span><span class="bar-val">~783 tokens</span></div></div>
+                    <div class="bar-row c2"><span class="bar-tool">Stagehand</span><div class="bar-track"><span class="bar-fill" style="width:35.4%"></span><span class="bar-val">~913 tokens</span></div></div>
+                    <div class="bar-row c3"><span class="bar-tool">Playwright CLI</span><div class="bar-track"><span class="bar-fill" style="width:36.6%"></span><span class="bar-val">~944 tokens</span></div></div>
+                    <div class="bar-row c4"><span class="bar-tool">Puppeteer</span><div class="bar-track"><span class="bar-fill" style="width:68%"></span><span class="bar-val">~2,579 tokens</span></div></div>
+                  </div>
+                </div>
+
+                <div class="bench-group">
+                  <div class="bench-group-head">
+                    <span class="bench-group-name">500-row table</span>
+                    <span class="bench-group-unit">3-step task (tokens)</span>
+                  </div>
+                  <div class="bar-list">
+                    <div class="bar-row is-farsite"><span class="bar-tool">farsite-web</span><div class="bar-track"><span class="bar-fill" style="width:1.2%"></span><span class="bar-val">~221 tokens (885 B)</span></div></div>
+                    <div class="bar-row c1"><span class="bar-tool">WebdriverIO</span><div class="bar-track"><span class="bar-fill" style="width:18.2%"></span><span class="bar-val">~35,908 tokens</span></div></div>
+                    <div class="bar-row c2"><span class="bar-tool">Stagehand</span><div class="bar-track"><span class="bar-fill" style="width:32.7%"></span><span class="bar-val">~64,553 tokens</span></div></div>
+                    <div class="bar-row c3"><span class="bar-tool">Playwright CLI</span><div class="bar-track"><span class="bar-fill" style="width:33.3%"></span><span class="bar-val">~65,708 tokens</span></div></div>
+                    <div class="bar-row c4"><span class="bar-tool">Puppeteer</span><div class="bar-track"><span class="bar-fill" style="width:66%"></span><span class="bar-val">~134,123 tokens</span></div></div>
+                  </div>
+                </div>
+
+                <div class="bench-group">
+                  <div class="bench-group-head">
+                    <span class="bench-group-name">Cold start</span>
+                    <span class="bench-group-unit">launch + open (ms)</span>
+                  </div>
+                  <div class="bar-list">
+                    <div class="bar-row c1"><span class="bar-tool">Puppeteer</span><div class="bar-track"><span class="bar-fill" style="width:24.6%"></span><span class="bar-val">411.0 ms</span></div></div>
+                    <div class="bar-row is-farsite"><span class="bar-tool">farsite-web</span><div class="bar-track"><span class="bar-fill" style="width:25.4%"></span><span class="bar-val">425.3 ms</span></div></div>
+                    <div class="bar-row c2"><span class="bar-tool">Stagehand</span><div class="bar-track"><span class="bar-fill" style="width:37.2%"></span><span class="bar-val">622.0 ms</span></div></div>
+                    <div class="bar-row c3"><span class="bar-tool">WebdriverIO</span><div class="bar-track"><span class="bar-fill" style="width:39.8%"></span><span class="bar-val">664.8 ms</span></div></div>
+                    <div class="bar-row c4"><span class="bar-tool">Playwright CLI</span><div class="bar-track"><span class="bar-fill" style="width:68%"></span><span class="bar-val">1,136.6 ms</span></div></div>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <h3 class="bench-col-title">Warm latency</h3>
+
+                <div class="bench-group">
+                  <div class="bench-group-head">
+                    <span class="bench-group-name">Perceive page</span>
+                    <span class="bench-group-unit">warm median (ms)</span>
+                  </div>
+                  <div class="bar-list">
+                    <div class="bar-row is-farsite"><span class="bar-tool">farsite-web</span><div class="bar-track"><span class="bar-fill" style="width:2.3%"></span><span class="bar-val">9.6 ms CLI (3.3 ms stdio)</span></div></div>
+                    <div class="bar-row c1"><span class="bar-tool">WebdriverIO</span><div class="bar-track"><span class="bar-fill" style="width:3.5%"></span><span class="bar-val">14.6 ms (raw HTML)</span></div></div>
+                    <div class="bar-row c2"><span class="bar-tool">Puppeteer</span><div class="bar-track"><span class="bar-fill" style="width:26.3%"></span><span class="bar-val">110.7 ms</span></div></div>
+                    <div class="bar-row c3"><span class="bar-tool">Stagehand</span><div class="bar-track"><span class="bar-fill" style="width:40.4%"></span><span class="bar-val">170.0 ms</span></div></div>
+                    <div class="bar-row c4"><span class="bar-tool">Playwright CLI</span><div class="bar-track"><span class="bar-fill" style="width:68%"></span><span class="bar-val">286.4 ms</span></div></div>
+                  </div>
+                </div>
+
+                <div class="bench-group">
+                  <div class="bench-group-head">
+                    <span class="bench-group-name">Click button</span>
+                    <span class="bench-group-unit">warm median (ms)</span>
+                  </div>
+                  <div class="bar-list">
+                    <div class="bar-row c1"><span class="bar-tool">Puppeteer</span><div class="bar-track"><span class="bar-fill" style="width:1.2%"></span><span class="bar-val">9.5 ms (in-process)</span></div></div>
+                    <div class="bar-row c2"><span class="bar-tool">WebdriverIO</span><div class="bar-track"><span class="bar-fill" style="width:2%"></span><span class="bar-val">20.4 ms (in-process)</span></div></div>
+                    <div class="bar-row c3"><span class="bar-tool">Stagehand</span><div class="bar-track"><span class="bar-fill" style="width:7.7%"></span><span class="bar-val">94.3 ms (in-process)</span></div></div>
+                    <div class="bar-row is-farsite"><span class="bar-tool">farsite-web</span><div class="bar-track"><span class="bar-fill" style="width:8.5%"></span><span class="bar-val">104.1 ms (CLI + diff)</span></div></div>
+                    <div class="bar-row c4"><span class="bar-tool">Playwright CLI</span><div class="bar-track"><span class="bar-fill" style="width:68%"></span><span class="bar-val">836.4 ms (CLI)</span></div></div>
+                  </div>
+                </div>
+
+                <div class="bench-group">
+                  <div class="bench-group-head">
+                    <span class="bench-group-name">Screenshot</span>
+                    <span class="bench-group-unit">warm median (ms)</span>
+                  </div>
+                  <div class="bar-list">
+                    <div class="bar-row c1"><span class="bar-tool">Puppeteer</span><div class="bar-track"><span class="bar-fill" style="width:10.4%"></span><span class="bar-val">37.7 ms (in-process)</span></div></div>
+                    <div class="bar-row is-farsite"><span class="bar-tool">farsite-web</span><div class="bar-track"><span class="bar-fill" style="width:13%"></span><span class="bar-val">47.2 ms (CLI)</span></div></div>
+                    <div class="bar-row c2"><span class="bar-tool">WebdriverIO</span><div class="bar-track"><span class="bar-fill" style="width:16.6%"></span><span class="bar-val">60.2 ms (in-process)</span></div></div>
+                    <div class="bar-row c3"><span class="bar-tool">Stagehand</span><div class="bar-track"><span class="bar-fill" style="width:24.9%"></span><span class="bar-val">90.3 ms (in-process)</span></div></div>
+                    <div class="bar-row c4"><span class="bar-tool">Playwright CLI</span><div class="bar-track"><span class="bar-fill" style="width:68%"></span><span class="bar-val">246.3 ms (CLI)</span></div></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="bench-footnote">
+              <div>
+                <strong>Environment</strong>
+                Apple M4 Max, macOS (arm64)<br />
+                Same local Chrome on 127.0.0.1
+              </div>
+              <div>
+                <strong>Method</strong>
+                3-step task: open, locate, click + verify<br />
+                Median of 5 warm runs; tokens = chars / 4
+              </div>
+              <div>
+                <strong>Notes &amp; source</strong>
+                Playwright CLI 0.1 · Stagehand 4.5 · Puppeteer 26.3 · WebdriverIO 10.1<br />
+                Stagehand, Puppeteer &amp; WebdriverIO run in-process · <code>python3 benchmarks/compare_browsers.py</code>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="cmp-panel-feat" role="tabpanel" aria-labelledby="cmp-tab-feat" hidden>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Dimension</th>
+                  <th>Farsite</th>
+                  <th>Playwright CLI</th>
+                  <th>Stagehand</th>
+                  <th>Puppeteer</th>
+                  <th>WebdriverIO</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Surfaces covered</td>
+                  <td>Web (ready), Games (alpha), Desktop apps (roadmap)</td>
+                  <td>Web browsers only</td>
+                  <td>Web browsers only</td>
+                  <td>Web browsers only</td>
+                  <td>Web, mobile, Electron / desktop</td>
+                </tr>
+                <tr>
+                  <td>Runtime &amp; setup</td>
+                  <td>Single native Rust binary</td>
+                  <td>Node.js + Playwright</td>
+                  <td>Node.js / Python SDK + LLM API key</td>
+                  <td>Node.js library</td>
+                  <td>Node.js + WebDriver / BiDi</td>
+                </tr>
+                <tr>
+                  <td>Default output per turn</td>
+                  <td>Compact region map + action diffs</td>
+                  <td>Full YAML accessibility snapshot</td>
+                  <td>Trimmed accessibility tree + LLM calls</td>
+                  <td>Raw accessibility JSON / DOM</td>
+                  <td>Scripted runner / raw page source</td>
+                </tr>
+                <tr>
+                  <td>Verify on action</td>
+                  <td>Inline <code>--expect</code> on any click/submit</td>
+                  <td>Separate snapshot or eval turn</td>
+                  <td>Separate extract / observe call</td>
+                  <td>Manual script assertions</td>
+                  <td>Test-file assertion chains</td>
+                </tr>
+                <tr>
+                  <td>Model / vendor lock-in</td>
+                  <td>None — works with any agent</td>
+                  <td>None</td>
+                  <td>Requires configured LLM for <code>act</code>/<code>observe</code></td>
+                  <td>None</td>
+                  <td>None</td>
+                </tr>
+                <tr>
+                  <td>Unattended agent guardrails</td>
+                  <td>Origin allowlist, read-only HTTP, confirm-writes, secret vault &amp; TOTP</td>
+                  <td>External / manual</td>
+                  <td>Domain policy hooks</td>
+                  <td>Manual / external</td>
+                  <td>External / manual</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="scroll-hint">Swipe horizontally to compare all 5 tools →</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. How agents use Farsite -->
+    <section id="workflow" class="band band-alt">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>How agents use Farsite</h2>
+          <div class="prod-bar" role="tablist" aria-label="Farsite product" id="product-tablist">
+            <button class="prod-btn active" type="button" role="tab" aria-selected="true" tabindex="0" data-prod="web">farsite-web <span class="pill pill-web">v0.9.0</span></button>
+            <button class="prod-btn" type="button" role="tab" aria-selected="false" tabindex="-1" data-prod="game">farsite-game <span class="pill pill-game">ALPHA</span></button>
+            <button class="prod-btn" type="button" role="tab" aria-selected="false" tabindex="-1" data-prod="app">farsite-app <span class="pill pill-app">ROADMAP</span></button>
+          </div>
+        </div>
+
+        <div class="wf-tabs" id="wf-tabs" role="tablist" aria-label="Workflow steps" data-prod="web"></div>
+        <div class="wf-panel" id="wf-panel" role="tabpanel"></div>
+      </div>
+    </section>
+
+    <!-- 5. Why output stays compact -->
+    <section id="compact" class="band">
+      <div class="wrap">
+        <h2>Why output stays compact</h2>
+        <p class="sec-intro">
+          Compact page maps and action diffs instead of full DOM dumps.
+        </p>
+
+        <div class="compact-grid">
+          <div class="diff-card">
+            <div class="diff-head">
+              <span class="diff-label raw">ARIA / DOM SNAPSHOT</span>
+              <span class="diff-size raw">131 KB (~32,800 tokens)</span>
+            </div>
+            <pre class="diff-code">- generic [ref=e1]:
+  - banner [ref=e2]: navigation [ref=e3]...
+  - table [ref=e41]: rowgroup [ref=e42]:
+    - row "Order #1001 · Alice · $84" [ref=e43]
+    - row "Order #1002 · Bob · $42" [ref=e49]
+    - row "Order #1003 · Carol · $19" [ref=e55]
+  ... 497 more rows dumped every single turn ...</pre>
+            <p class="diff-note raw">High token burn · No causal diff · Re-dumps entire tree after every click</p>
+          </div>
+
+          <div class="diff-arrow" aria-hidden="true">
+            <span class="sym">→</span>
+            <span>395×</span>
+          </div>
+
+          <div class="diff-card farsite">
+            <div class="diff-head">
+              <span class="diff-label farsite">FARSITE MAP + DIFF</span>
+              <span class="diff-size farsite">333 B (~83 tokens)</span>
+            </div>
+            <pre class="diff-code"><span class="cmd">$ farsite-web open https://app.example/orders</span>
+r1 nav(6) · r2 filters(4) · r3 table(500 rows)
+
+<span class="cmd">$ farsite-web act @g1:e12 click --expect text~Saved</span>
+<span class="ok">+ toast "Order #1001 Saved" · net 200 /api/save</span>
+~ @g2:e12 [disabled] (1 region changed)</pre>
+            <p class="diff-note farsite">Compact context · Inline assertions · Only changed semantics returned</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Closing CTA -->
+    <section class="band band-alt">
+      <div class="wrap">
+        <div class="closing-card">
+          <div>
+            <h2>Start driving with farsite-web</h2>
+            <p>Install the native Rust binary for macOS, Linux, or Windows and run your first session in seconds.</p>
+          </div>
+          <div class="closing-actions">
+            <a class="btn-primary" href={docsHref}>Read the Docs →</a>
+            <a class="btn-secondary" href={repoHref} target="_blank" rel="noreferrer">View on GitHub</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <span>Farsite · MIT OR Apache-2.0</span>
+    <span>Built with Astro + Starlight · Hosted on GitHub Pages</span>
+  </footer>
+
+  <script>
+    const cmds: Record<string, string> = {
+      curl: "curl -fsSL https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.sh | sh",
+      brew: "brew install forge18/tap/farsite-web",
+      cargo: "cargo install --git https://github.com/forge18/farsite farsite-web"
+    };
+
+    const installTabs = document.querySelectorAll<HTMLButtonElement>("#install-tablist .tab");
+    const installCmd = document.getElementById("install-cmd")!;
+    installTabs.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.install!;
+        installCmd.textContent = cmds[key];
+        installTabs.forEach((t) => {
+          t.classList.remove("active");
+          t.setAttribute("aria-selected", "false");
+          t.tabIndex = -1;
+        });
+        btn.classList.add("active");
+        btn.setAttribute("aria-selected", "true");
+        btn.tabIndex = 0;
+      });
+    });
+
+    let copyTimer: number | undefined;
+    document.getElementById("copy-btn")?.addEventListener("click", () => {
+      const cmd = installCmd.textContent || "";
+      navigator.clipboard?.writeText(cmd);
+      const btn = document.getElementById("copy-btn")!;
+      const status = document.getElementById("copy-status")!;
+      btn.textContent = "Copied";
+      status.textContent = "Install command copied to clipboard.";
+      window.clearTimeout(copyTimer);
+      copyTimer = window.setTimeout(() => {
+        btn.textContent = "Copy";
+        status.textContent = "";
+      }, 1800);
+    });
+
+    let heroCount = 1;
+    document.getElementById("demo-save-btn")?.addEventListener("click", () => {
+      heroCount += 1;
+      document.getElementById("demo-toast")!.textContent = `+ Saved ${heroCount}`;
+      document.getElementById("demo-cli-text")!.textContent = `Saved ${heroCount}`;
+    });
+
+    type Step = { id: string; label: string; sub: string; title: string; desc: string; bullets: string[]; code: string };
+    const products: Record<string, Step[]> = {
+      web: [
+        {
+          id: "open", label: "1. Open & Map", sub: "Real browsers & attach",
+          title: "Open any real browser — or attach to an existing app",
+          desc: "Drive Chrome (CDP), Firefox (BiDi), or WebKit natively, or attach to running Chrome, Edge, Electron, or Windows WebView2 apps with --connect.",
+          bullets: [
+            "Returns a compact RegionMap instead of a full DOM dump",
+            "Zoom into one region (zoom r3) only when you need its elements",
+            "Persistent stdio mode streams NDJSON over one socket (~3.3 ms perceive)"
+          ],
+          code: `<span class="cmd">$ farsite-web open https://app.example \\
+    --engine chrome</span>
+r1 nav(4) · r2 form(login) · r3 footer(6)
+
+<span class="dim"># Attach to Edge, Electron, or WebView2</span>
+<span class="cmd">$ farsite-web --connect http://127.0.0.1:9222 \\
+    targets</span>
+<span class="cmd">$ farsite-web --connect http://127.0.0.1:9222 \\
+    map</span>`
+        },
+        {
+          id: "act", label: "2. Act & Verify", sub: "Click, fill & assert inline",
+          title: "Act and verify in one turn",
+          desc: "Actions pierce Shadow DOM, handle iframes and OAuth popups, wait for the page to settle, and return only what changed.",
+          bullets: [
+            "Inline --expect checks URL, text, selectors, and network status in the same call",
+            "Automatic popup adoption (--wait-popup) for SSO and OAuth flows",
+            "Batch multi-step flows with $last_ref and named captures"
+          ],
+          code: `<span class="cmd">$ farsite-web fill r2 email=alice@acme.test \\
+    password=vault:demo</span>
+<span class="cmd">$ farsite-web act @g1:e5 click --wait-popup \\
+    --expect "url~/dashboard" \\
+    --expect "net-ok:/api/login"</span>
+<span class="ok">ok</span>  url → /dashboard · net 200 · 2 passed`
+        },
+        {
+          id: "guard", label: "3. Guard & Isolate", sub: "Origins, writes & vault",
+          title: "Built-in guardrails for unattended agents",
+          desc: "Restrict what an agent can reach, mutate, or read — enforced by the local daemon across CLI, batch, and stdio.",
+          bullets: [
+            "Origin allowlists/blocklists, --read-only-http, and --confirm-writes",
+            "Encrypted credential & TOTP vault scoped by origin with auto-redaction",
+            "Human handoff pauses for 2FA/CAPTCHAs, saves encrypted state, then resumes"
+          ],
+          code: `<span class="cmd">$ farsite-web --allow-origin https://staging.acme.test \\
+    --confirm-writes open https://staging.acme.test</span>
+<span class="cmd">$ farsite-web vault set-totp staging SECRET \\
+    --origin https://staging.acme.test</span>
+<span class="cmd">$ farsite-web handoff --until-url "**/home" \\
+    --save-state auth.json</span>`
+        },
+        {
+          id: "debug", label: "4. Debug & Prove", sub: "Traces, diffs & audits",
+          title: "Inspect failures without guessing",
+          desc: "Pull network payloads, console errors, masked visual diffs, accessibility/layout audits, or offline HTML trace bundles.",
+          bullets: [
+            "Network list, response bodies, HAR export/replay, and request mocking",
+            "Visual diff-shot with masks, WCAG a11y checks, and UI overlap audits",
+            "Offline HTML trace bundles (trace view) for reviewing agent runs"
+          ],
+          code: `<span class="cmd">$ farsite-web query --include health,net:failed</span>
+<span class="cmd">$ farsite-web diff-shot base.png --mask @g1:e4</span>
+<span class="cmd">$ farsite-web a11y --wcag aa --check-pixels</span>
+<span class="cmd">$ farsite-web trace stop run.json &amp;&amp; \\
+    farsite-web trace view run.json -o report.html</span>`
+        }
+      ],
+      game: [
+        {
+          id: "attach", label: "1. Attach & Scene", sub: "Godot, Unreal, Unity, SDK",
+          title: "Attach to live game builds without fragile pixel scripting",
+          desc: "Connect to Godot, Unreal, Unity, or custom engines via lightweight SDKs in 13 languages and inspect live entities, cameras, and UI trees.",
+          bullets: [
+            "Structured world entity & UI snapshots instead of blind screenshots",
+            "Load scenes and query entity properties directly from the shell",
+            "Graceful fallback when engine plugins or accessibility APIs are absent"
+          ],
+          code: `<span class="cmd">$ farsite-game --engine godot \\
+    attach tcp://127.0.0.1:9001</span>
+<span class="cmd">$ farsite-game scene load res://Main.tscn</span>
+<span class="cmd">$ farsite-game map</span>
+scene Main · entities(14): Player(hp=100) · ui(2)`
+        },
+        {
+          id: "input", label: "2. Playtest Input", sub: "Gamepad, keyboard & mouse",
+          title: "Drive real player input deterministically",
+          desc: "Send keyboard, mouse, drag, scroll, and composite gamepad states (axes + buttons + hold durations) to exercise actual gameplay loops.",
+          bullets: [
+            "Composite gamepad states (--axis left_x=0.8 --button a --for-ms 120)",
+            "Timed key/mouse holds, drags, and console command execution",
+            "Deterministic simulation stepping when supported by the engine"
+          ],
+          code: `<span class="cmd">$ farsite-game input gamepad-state \\
+    --axis left_x=0.8 --button a --for-ms 120</span>
+<span class="cmd">$ farsite-game input drag 10 20 80 90 \\
+    --for-ms 250</span>
+<span class="cmd">$ farsite-game console "stat fps"</span>
+<span class="ok">ok</span>  input applied · Player moved (1.0 → 4.6)`
+        },
+        {
+          id: "assert", label: "3. Perf & Audio Asserts", sub: "Frame time, hitches, bands",
+          title: "Catch performance, memory, visual, and audio regressions",
+          desc: "Assert frame-time p95, hitch rates, memory growth slope, exact pixel colors, and audio frequency bands automatically.",
+          bullets: [
+            "Performance gates: frame-time-p95, hitch-rate, and mem-growth",
+            "Visual checks: pixel probes and masked diff-shot (3D perceptual or crisp UI)",
+            "Audio verification: frequency-band decibel assertions and WAV capture"
+          ],
+          code: `<span class="cmd">$ farsite-game assert frame-time-p95 16.7</span>
+<span class="cmd">$ farsite-game assert hitch-rate 5</span>
+<span class="cmd">$ farsite-game assert mem-growth 25 \\
+    --max-mb-per-min 10</span>
+<span class="cmd">$ farsite-game assert audio band 400 500 \\
+    --min-db -20</span>
+<span class="ok">ok</span>  all 4 runtime assertions passed`
+        },
+        {
+          id: "buffers", label: "4. Buffers & Traces", sub: "Depth, wireframe & traces",
+          title: "Inspect render buffers and export agent-readable traces",
+          desc: "Toggle wireframe/overdraw debug draw modes, capture depth/normals/gbuffer passes, and bundle full test runs into traces.",
+          bullets: [
+            "Switch debug draw modes (wireframe, overdraw, lighting, unshaded)",
+            "Capture color, depth, normals, roughness, and gbuffer frames",
+            "Record portable traces for CI and agent debugging"
+          ],
+          code: `<span class="cmd">$ farsite-game debug-draw wireframe</span>
+<span class="cmd">$ farsite-game buffers depth</span>
+<span class="cmd">$ farsite-game diff-shot base.png \\
+    --mask 0,0,100,40</span>
+<span class="ok">ok</span>  depth captured (1280×720) · diff 0.02%`
+        }
+      ],
+      app: [
+        {
+          id: "attach", label: "1. Attach Window", sub: "Qt, WinUI, AppKit, GTK",
+          title: "Planned: attach to native desktop applications",
+          desc: "farsite-app (on the roadmap) brings the same compact region map and ref model to native desktop toolkits — Qt, WinUI/UIA, macOS AppKit, and GTK/AT-SPI.",
+          bullets: [
+            "Target running desktop windows by process, title, or bundle ID",
+            "Compact semantic widget tree instead of sprawling OS accessibility dumps",
+            "Shares farsite-core daemon, sessions, and output budgeting"
+          ],
+          code: `<span class="dim"># Planned CLI grammar (Roadmap)</span>
+<span class="cmd">$ farsite-app attach --app "MyQtStudio"</span>
+r1 menubar(6) · r2 toolbar(12) · r3 inspector(18)
+
+<span class="cmd">$ farsite-app find "Export Project" --role button</span>
+@w1:g1:e9  button "Export Project"`
+        },
+        {
+          id: "act", label: "2. Act & Verify", sub: "Native controls & dialogs",
+          title: "Planned: operate native menus, dialogs, and controls",
+          desc: "Click buttons, fill native fields, drive menu shortcuts, handle OS file dialogs, and verify state changes with the same --expect syntax.",
+          bullets: [
+            "Unified act/find/wait/assert grammar matching farsite-web and farsite-game",
+            "Native dialog, menu, tree-view, and table interaction",
+            "Returns only changed UI regions after every action"
+          ],
+          code: `<span class="dim"># Planned CLI grammar (Roadmap)</span>
+<span class="cmd">$ farsite-app act @w1:g1:e9 click \\
+    --expect "text~Export complete"</span>
+<span class="ok">ok</span>  + dialog "Export complete" · 1 region changed`
+        },
+        {
+          id: "visual", label: "3. Visual & Layout", sub: "Window shots & diffs",
+          title: "Planned: DPI-aware screenshots and layout checks",
+          desc: "Capture individual windows or cropped widget regions cleanly across HiDPI monitors and verify visual diffs across releases.",
+          bullets: [
+            "Per-window capture without stealing desktop focus where supported",
+            "Masked diff-shot and clipped-text / overlap checks",
+            "Consistent JSON envelopes for CI and coding agents"
+          ],
+          code: `<span class="dim"># Planned CLI grammar (Roadmap)</span>
+<span class="cmd">$ farsite-app shot --out window.png</span>
+<span class="cmd">$ farsite-app diff-shot baseline.png \\
+    --mask @w1:g1:e3</span>`
+        },
+        {
+          id: "toolkits", label: "4. Cross-OS Parity", sub: "macOS, Windows, Linux",
+          title: "Planned: one CLI across desktop OS toolkits",
+          desc: "Agents shouldn't need separate AppleScript, UIAutomation, and AT-SPI scripts. farsite-app normalizes them behind one interface.",
+          bullets: [
+            "Qt widget inspection + native OS accessibility bridges",
+            "Windows UIA / WinUI, macOS AXUIElement / AppKit, Linux AT-SPI / GTK",
+            "Same safety guardrails and bounded output as farsite-web"
+          ],
+          code: `<span class="dim"># Planned cross-OS driver discovery</span>
+<span class="cmd">$ farsite-app doctor</span>
+macos: AXUIElement ready · qt-bridge: ready`
+        }
+      ]
+    };
+
+    let currentProd = "web";
+    const tabsEl = document.getElementById("wf-tabs")!;
+    const panelEl = document.getElementById("wf-panel")!;
+    const prodBtns = document.querySelectorAll<HTMLButtonElement>("#product-tablist .prod-btn");
+
+    function setStep(idx: number, btn?: HTMLButtonElement | null) {
+      const d = products[currentProd][idx];
+      tabsEl.querySelectorAll<HTMLButtonElement>(".wf-tab").forEach((t) => {
+        t.classList.remove("active");
+        t.setAttribute("aria-selected", "false");
+        t.tabIndex = -1;
+      });
+      if (btn) {
+        btn.classList.add("active");
+        btn.setAttribute("aria-selected", "true");
+        btn.tabIndex = 0;
+      }
+      panelEl.innerHTML = `
+        <div>
+          <h3>${d.title}</h3>
+          <p>${d.desc}</p>
+          <ul>${d.bullets.map((b) => `<li>${b}</li>`).join("")}</ul>
+        </div>
+        <pre class="term">${d.code}</pre>
+      `;
+    }
+
+    function setProduct(prod: string, btn?: HTMLButtonElement | null) {
+      currentProd = prod;
+      prodBtns.forEach((b) => {
+        b.classList.remove("active");
+        b.setAttribute("aria-selected", "false");
+        b.tabIndex = -1;
+      });
+      if (btn) {
+        btn.classList.add("active");
+        btn.setAttribute("aria-selected", "true");
+        btn.tabIndex = 0;
+      }
+      tabsEl.dataset.prod = prod;
+      tabsEl.innerHTML = products[prod]
+        .map(
+          (step, idx) =>
+            `<button class="wf-tab ${idx === 0 ? "active" : ""}" type="button" role="tab" aria-selected="${idx === 0}" tabindex="${idx === 0 ? 0 : -1}" data-step="${idx}"><strong>${step.label}</strong><span>${step.sub}</span></button>`
+        )
+        .join("");
+      tabsEl.querySelectorAll<HTMLButtonElement>(".wf-tab").forEach((el) => {
+        el.addEventListener("click", () => setStep(Number(el.dataset.step), el));
+      });
+      setStep(0, tabsEl.querySelector<HTMLButtonElement>(".wf-tab"));
+    }
+
+    prodBtns.forEach((btn) => {
+      btn.addEventListener("click", () => setProduct(btn.dataset.prod!, btn));
+    });
+
+    document.querySelectorAll<HTMLButtonElement>(".suite-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        const prod = card.dataset.prod!;
+        const targetBtn = document.querySelector<HTMLButtonElement>(`#product-tablist .prod-btn[data-prod="${prod}"]`);
+        setProduct(prod, targetBtn);
+        document.getElementById("workflow")?.scrollIntoView({ behavior: "smooth" });
+      });
+    });
+
+    const benchPanel = document.getElementById("cmp-panel-bench")!;
+    const featPanel = document.getElementById("cmp-panel-feat")!;
+    const tb = document.getElementById("cmp-tab-bench") as HTMLButtonElement;
+    const tf = document.getElementById("cmp-tab-feat") as HTMLButtonElement;
+    function setCompare(which: string) {
+      const isBench = which === "bench";
+      benchPanel.hidden = !isBench;
+      featPanel.hidden = isBench;
+      tb.classList.toggle("active", isBench);
+      tf.classList.toggle("active", !isBench);
+      tb.setAttribute("aria-selected", String(isBench));
+      tf.setAttribute("aria-selected", String(!isBench));
+      tb.tabIndex = isBench ? 0 : -1;
+      tf.tabIndex = !isBench ? 0 : -1;
+    }
+    tb.addEventListener("click", () => setCompare("bench"));
+    tf.addEventListener("click", () => setCompare("feat"));
+
+    const navLinks = document.getElementById("nav-links")!;
+    const menuBtn = document.getElementById("menu-btn")!;
+    menuBtn.addEventListener("click", () => {
+      const open = navLinks.classList.toggle("open");
+      menuBtn.setAttribute("aria-expanded", String(open));
+    });
+    navLinks.querySelectorAll("a").forEach((a) => {
+      a.addEventListener("click", () => {
+        navLinks.classList.remove("open");
+        menuBtn.setAttribute("aria-expanded", "false");
+      });
+    });
+
+    document.addEventListener("keydown", (e) => {
+      const tab = (e.target as HTMLElement)?.closest<HTMLButtonElement>('[role="tab"]');
+      if (!tab) return;
+      const list = tab.closest('[role="tablist"]');
+      if (!list) return;
+      const tabs = [...list.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+      const idx = tabs.indexOf(tab);
+      let next: HTMLButtonElement | null = null;
+      if (e.key === "ArrowRight") next = tabs[(idx + 1) % tabs.length];
+      else if (e.key === "ArrowLeft") next = tabs[(idx - 1 + tabs.length) % tabs.length];
+      else if (e.key === "Home") next = tabs[0];
+      else if (e.key === "End") next = tabs[tabs.length - 1];
+      if (next) {
+        e.preventDefault();
+        next.focus();
+        next.click();
+      }
+    });
+
+    setProduct("web", document.querySelector<HTMLButtonElement>('#product-tablist .prod-btn[data-prod="web"]'));
+  </script>
+</body>
+</html>

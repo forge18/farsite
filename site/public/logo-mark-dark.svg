@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 68 64" width="68" height="64" role="img" aria-label="Farsite mark (Dark)">
+  <defs>
+    <linearGradient id="fm-d" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+  </defs>
+  <polygon points="4,32 22,12 46,12 64,32 46,52 22,52" fill="none" stroke="url(#fm-d)" stroke-width="3.6" stroke-linejoin="round"/>
+  <polygon points="34,20 46,32 34,44 22,32" fill="#083344" stroke="#22D3EE" stroke-width="2.4" stroke-linejoin="round"/>
+  <circle cx="34" cy="32" r="4.5" fill="#F8FAFC"/>
+</svg>

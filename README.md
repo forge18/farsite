@@ -1,72 +1,126 @@
-# Farsite (`farsite-web`)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg" />
+    <img alt="Farsite" src="docs/assets/logo-dark.svg" width="260" />
+  </picture>
+</p>
 
-`farsite-web` is a Rust CLI and local daemon under the **Farsite** umbrella for browser automation by coding agents. It drives Chrome through CDP, Firefox through WebDriver BiDi, and WebKit through its inspector pipe or W3C WebDriver fallback. There is no MCP, Playwright, Puppeteer, or Node.js runtime dependency.
+<h3 align="center">Let your agents do the driving.</h3>
 
-## Installation
+<p align="center">
+  Farsite is a set of token-efficient automation tools that let AI agents interact with and verify real software across web, games, and desktop apps — returning only what matters.
+</p>
 
-- **Homebrew (macOS / Linux):**
-  ```sh
-  brew install forge18/tap/farsite-web
-  ```
-- **Winget (Windows):**
-  ```powershell
-  winget install forge18.farsite-web
-  ```
-- **Cargo (macOS / Linux / Windows):**
-  ```sh
-  cargo install --git https://github.com/forge18/farsite farsite-web
-  ```
-- **Direct release scripts (SHA-256 verified):**
-  ```sh
-  # macOS / Linux
-  curl -fsSL https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.sh | sh
-  ```
-  ```powershell
-  # Windows (PowerShell)
-  irm https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.ps1 | iex
-  ```
+<p align="center">
+  <a href="https://forge18.github.io/farsite/"><strong>Website &amp; Docs</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#install">Install</a>
+  &nbsp;·&nbsp;
+  <a href="#how-farsite-compares">Benchmarks</a>
+  &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">Changelog</a>
+  &nbsp;·&nbsp;
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+---
+
+## The Farsite Suite
+
+One shared foundation across every surface. Three focused CLI tools, written in Rust.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/umbrella-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/umbrella-light.svg" />
+    <img alt="The Farsite Suite: farsite-core powering farsite-web, farsite-game, and farsite-app" src="docs/assets/umbrella-dark.svg" width="100%" />
+  </picture>
+</p>
+
+## Install (`farsite-web` v0.9.0)
+
+**curl (macOS / Linux):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.sh | sh
+```
+
+**Homebrew:**
+
+```sh
+brew install forge18/tap/farsite-web
+```
+
+**Cargo (macOS / Linux / Windows):**
+
+```sh
+cargo install --git https://github.com/forge18/farsite farsite-web
+```
 
 ## Quick start
 
 ```sh
-farsite-web doctor
-farsite-web install --list
-farsite-web open https://example.com
-farsite-web goto https://example.com/login
-farsite-web find "Sign in" --role button --strict
-farsite-web act @g1:e5 click
+# Open real Chrome, Firefox, or WebKit — returns a compact region map
+farsite-web open https://app.example/orders
+
+# Locate a control by accessible role & name
+farsite-web find "Save Changes" --role button
+
+# Click and verify in one turn — returns only what changed
+farsite-web act @g1:e2 click --expect "text~Saved"
 ```
 
-Use `--json` for structured output, `--max-bytes <n>` / `--cursor <off>` for bounded output pagination, `--session <name>` + `--owner <tag>` to isolate and attribute browser state, and `.farsite.toml` / `farsite.toml` for project defaults (CLI flags always win). Select an engine with `--engine chrome|firefox|webkit` (headless Chrome automatically prefers `chrome-headless-shell` when installed unless `--headed`, `--extension`, or `FARSITE_CHROME_PATH` is used). For low-latency multi-command loops over a persistent socket, run `farsite-web stdio` with one CLI or JSON command per line.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/perception-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/perception-light.svg" />
+    <img alt="ARIA/DOM snapshot vs Farsite compact map and diff" src="docs/assets/perception-dark.svg" width="100%" />
+  </picture>
+</p>
 
-Generate shell completions with `farsite-web completions bash|zsh|fish|powershell` and install the built-in agent skill with `farsite-web skill install --target claude|codex|agents|all`.
+## How Farsite compares
 
-## Agent workflows
+### Benchmarks
 
-- Environment preflight & browser lifecycle: `doctor`, `install --update <engine>`, `install --clean [engine]`, `daemon status|logs|drain|stop`
-- Persistent streaming & batch pipelines: `stdio` (NDJSON stdin/stdout over a persistent daemon connection), `batch --file steps.jsonl [--continue-on-error]` (`--save-as`, `$last_ref`, `$last_url`, `$last_text`, `$<name>`), `goto <url>` (in-place tab navigation)
-- Human login handoff & encrypted state: `handoff [--until-url "**/home"] [--keep-headed] [--save-state auth.json]`, `storage-state save auth.json --encrypt`
-- Live event tailing & script evaluation: `tail [--console] [--network] [--errors]`, `eval --file script.js` or `eval -`
-- Wait for a semantic change: `wait --region <r> --changed --settle 200`
-- Paginated collection & polite crawling: `collect <r> --scroll-all|--next-ref <ref> --max-pages 10 --out rows.jsonl`, `crawl <url> --rps 2`
-- Visual capture, PDF & offline trace viewer: `shot --clip x,y,w,h --omit-background`, `diff-shot baseline.png --mask <ref>`, `pdf out.pdf --page-ranges 1-3 --scale 0.8`, `trace view run.json --out report.html`
-- Emulation, extensions & HAR replay: `emulate --device "iPhone 15"`, `extension list|eval|open-popup`, `har-replay capture.har`
-- Accessibility & layout audits: `a11y --wcag aa --check-pixels --check-keyboard --diff`, `audit-ui`
-- Record and replay GraphQL traffic: `cassette record file.json`, `cassette stop`, `cassette replay file.json`
-- Wait for a browser download & export recipes: `download wait [--out <path>]`, `export --recipe flow.json --format json|shell|playwright`
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks-light.svg" />
+    <img alt="5-tool benchmark comparing farsite-web, Playwright CLI, Stagehand, Puppeteer, and WebdriverIO" src="docs/assets/benchmarks-dark.svg" width="100%" />
+  </picture>
+</p>
 
-See [the farsite-web skill](skills/farsite-web/SKILL.md) for the full command reference and agent workflow details.
+Reproduce locally with `python3 benchmarks/compare_browsers.py` (raw data in [benchmarks/browser_comparison.json](benchmarks/browser_comparison.json)).
 
-## Packaging and release safeguards
+### Features
 
-Release binaries for macOS (`arm64`/`x64`), Linux (`x64`/`arm64`), and Windows (`x64`) plus `SHA256SUMS.txt` are built automatically by [.github/workflows/release-web.yml](.github/workflows/release-web.yml) on `farsite-web-v*` tags. Distribution manifests and SHA-256-verified installers live in [scripts/install.sh](scripts/install.sh), [scripts/install.ps1](scripts/install.ps1), [packaging/homebrew/farsite-web.rb](packaging/homebrew/farsite-web.rb), and [packaging/winget/](packaging/winget/manifests/f/forge18/farsite-web/0.9.0/forge18.farsite-web.yaml). `deny.toml` configures `cargo deny check advisories licenses bans sources`, enforced by [.github/workflows/security.yml](.github/workflows/security.yml). Server-side CI/CD jobs are prepared in [factory.yml](factory.yml) for when Factory is enabled.
+| Dimension | Farsite | Playwright CLI | Stagehand | Puppeteer | WebdriverIO |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Surfaces covered** | Web (ready), Games (alpha), Desktop apps (roadmap) | Web browsers only | Web browsers only | Web browsers only | Web, mobile, Electron / desktop |
+| **Runtime & setup** | Single native Rust binary | Node.js + Playwright | Node.js / Python SDK + LLM API key | Node.js library | Node.js + WebDriver / BiDi |
+| **Default output per turn** | Compact region map + action diffs | Full YAML accessibility snapshot | Trimmed accessibility tree + LLM calls | Raw accessibility JSON / DOM | Scripted runner / raw page source |
+| **Verify on action** | Inline `--expect` on any click/submit | Separate snapshot or eval turn | Separate extract / observe call | Manual script assertions | Test-file assertion chains |
+| **Model / vendor lock-in** | None — works with any agent | None | Requires configured LLM for `act`/`observe` | None | None |
+| **Unattended agent guardrails** | Origin allowlist, read-only HTTP, confirm-writes, secret vault & TOTP | External / manual | Domain policy hooks | Manual / external | External / manual |
 
-Sensitive files, encrypted storage state, vault entries, and profile locks reject symlinked paths and enforce owner-only permissions (`0o600` on Unix, owner-only DACL on Windows). HAR exports and trace bundles automatically scrub known vault secrets and sensitive headers. The CLI and daemon negotiate `IPC_PROTOCOL_VERSION = 2` (restarting idle mismatched daemons automatically), run independent sessions concurrently without head-of-line blocking, handle `SIGINT`/`SIGTERM` cleanly, verify browser installer SHA-256 digests, and reap crashed browser processes before relaunch.
+## Agent workflows (`farsite-web`)
 
-## Stability contract
+- **Real engines & attach:** Chrome (CDP), Firefox (WebDriver BiDi), WebKit (inspector pipe / WebDriver), or `--connect` to running Chrome, Edge, Electron, or Windows WebView2 targets.
+- **Low-latency loops:** `stdio` persistent NDJSON socket (`~3.3 ms` perceive), `batch --file steps.jsonl` (`--save-as`, `$last_ref`, `$last_url`, `$last_text`), and `goto` in-place navigation.
+- **Guardrails & handoff:** `--allow-origin`, `--read-only-http`, `--confirm-writes`, encrypted credential & TOTP `vault`, `handoff --until-url "**/home" --save-state auth.json`, and encrypted `storage-state`.
+- **Verification & debugging:** inline `--expect`, `query --include health,net:failed,console:error`, `diff-shot --mask`, `a11y --wcag aa --check-pixels`, `audit-ui`, `har-replay`, `cassette` GraphQL record/replay, `pdf`, and offline HTML `trace view`.
+- **Agent integration:** install the built-in skill with `farsite-web skill install --target claude|codex|agents|all` and shell completions with `farsite-web completions bash|zsh|fish|powershell`.
+
+See [skills/farsite-web/SKILL.md](skills/farsite-web/SKILL.md) for the full command reference.
+
+## Security & stability contract
 
 - **Exit codes:** `0` success, `1` failed assertion / expectation / step failure, `2` usage / transport / runtime error.
 - **Wire protocol:** `IPC_PROTOCOL_VERSION = 2` with a 16 MiB line cap, automatic restart of idle mismatched daemons, and additive JSON envelope evolution.
-- **Security defaults:** monotonic `HttpPolicy` / guardrail enforcement across sessions, batches, and `stdio`; authenticated loopback mTLS proxy with SSRF & framing checks; owner-only permissions (`0o600`/`0o700` on Unix, owner DACL on Windows) and symlink rejection on sensitive paths, profiles, and archives.
+- **Security defaults:** monotonic `HttpPolicy` guardrails across CLI, batch, and `stdio`; authenticated loopback mTLS proxy with SSRF & framing checks; owner-only permissions (`0o600`/`0o700` on Unix, owner DACL on Windows) and symlink rejection on sensitive paths; automatic redaction of vault secrets in HAR exports and trace bundles.
+- **Release verification:** SHA-256 verified release binaries built by [.github/workflows/release-web.yml](.github/workflows/release-web.yml) on `farsite-web-v*` tags; dependency & license checks enforced via `deny.toml` and [.github/workflows/security.yml](.github/workflows/security.yml).
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes and [PLAN.md](PLAN.md) for architecture and engine-specific details.
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option. See [CONTRIBUTING.md](CONTRIBUTING.md) to get involved.
