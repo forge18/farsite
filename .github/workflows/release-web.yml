@@ -209,3 +209,38 @@ jobs:
             git commit -m "farsite-web ${VERSION}"
             git push origin HEAD:main
           fi
+
+  verify-installs:
+    name: Smoke-test public installs (${{ matrix.os }})
+    needs: [publish, homebrew]
+    if: startsWith(github.ref, 'refs/tags/farsite-web-v')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - name: Verify curl installer + SHA-256 + --version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#farsite-web-v}"
+          INSTALL_DIR="$(mktemp -d)"
+          FARSITE_VERSION="${GITHUB_REF_NAME}" FARSITE_INSTALL_DIR="${INSTALL_DIR}" \
+            sh -c 'curl -fsSL https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.sh | sh'
+          OUT="$("${INSTALL_DIR}/farsite-web" --version)"
+          echo "curl install output: ${OUT}"
+          echo "${OUT}" | grep -Fq "${VERSION}"
+
+      - name: Verify Homebrew tap install & formula test
+        if: matrix.os == 'macos-15'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#farsite-web-v}"
+          brew update
+          brew install forge18/tap/farsite-web
+          brew test forge18/tap/farsite-web
+          OUT="$("$(brew --prefix)/bin/farsite-web" --version)"
+          echo "brew install output: ${OUT}"
+          echo "${OUT}" | grep -Fq "${VERSION}"
