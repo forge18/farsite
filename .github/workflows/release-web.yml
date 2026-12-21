@@ -239,6 +239,8 @@ jobs:
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#farsite-web-v}"
           brew update
+          brew tap forge18/tap
+          brew trust forge18/tap || true
           brew install forge18/tap/farsite-web
           brew test forge18/tap/farsite-web
           OUT="$("$(brew --prefix)/bin/farsite-web" --version)"
