@@ -271,25 +271,25 @@ impl EngineAdapter for JsonRpcEngineAdapter {
         Box::pin(async move {
             let path = Path::new(&config.target_path);
             let mut supplied_game_endpoint = None;
-            let client = if path.extension().and_then(|e| e.to_str()) == Some("json") && path.is_file() {
-                let raw = std::fs::read_to_string(path).map_err(|e| GameDiagnostic {
-                    code: DiagnosticCode::InvalidQuery,
-                    message: format!("read plugin manifest {}: {e}", path.display()),
-                    target: None,
-                })?;
-                let manifest: ExternalPluginManifest = serde_json::from_str(&raw).map_err(|e| {
-                    GameDiagnostic {
+            let client =
+                if path.extension().and_then(|e| e.to_str()) == Some("json") && path.is_file() {
+                    let raw = std::fs::read_to_string(path).map_err(|e| GameDiagnostic {
                         code: DiagnosticCode::InvalidQuery,
-                        message: format!("parse plugin manifest: {e}"),
+                        message: format!("read plugin manifest {}: {e}", path.display()),
                         target: None,
-                    }
-                })?;
-                self.caps = manifest.capabilities;
-                supplied_game_endpoint = manifest.game_endpoint;
-                JsonRpcClient::spawn_stdio(&manifest.command, &manifest.args)?
-            } else {
-                JsonRpcClient::spawn_stdio(&config.target_path, &config.args)?
-            };
+                    })?;
+                    let manifest: ExternalPluginManifest =
+                        serde_json::from_str(&raw).map_err(|e| GameDiagnostic {
+                            code: DiagnosticCode::InvalidQuery,
+                            message: format!("parse plugin manifest: {e}"),
+                            target: None,
+                        })?;
+                    self.caps = manifest.capabilities;
+                    supplied_game_endpoint = manifest.game_endpoint;
+                    JsonRpcClient::spawn_stdio(&manifest.command, &manifest.args)?
+                } else {
+                    JsonRpcClient::spawn_stdio(&config.target_path, &config.args)?
+                };
             self.client = Some(client);
             self.handshake(
                 format!("plugin://{}", config.target_path),
@@ -318,18 +318,18 @@ impl EngineAdapter for JsonRpcEngineAdapter {
             } else if Path::new(stripped).extension().and_then(|e| e.to_str()) == Some("json")
                 && Path::new(stripped).is_file()
             {
-                let raw_manifest = std::fs::read_to_string(stripped).map_err(|e| GameDiagnostic {
-                    code: DiagnosticCode::InvalidQuery,
-                    message: format!("read manifest {stripped}: {e}"),
-                    target: None,
-                })?;
-                let m: ExternalPluginManifest = serde_json::from_str(&raw_manifest).map_err(|e| {
-                    GameDiagnostic {
+                let raw_manifest =
+                    std::fs::read_to_string(stripped).map_err(|e| GameDiagnostic {
+                        code: DiagnosticCode::InvalidQuery,
+                        message: format!("read manifest {stripped}: {e}"),
+                        target: None,
+                    })?;
+                let m: ExternalPluginManifest =
+                    serde_json::from_str(&raw_manifest).map_err(|e| GameDiagnostic {
                         code: DiagnosticCode::InvalidQuery,
                         message: format!("parse manifest: {e}"),
                         target: None,
-                    }
-                })?;
+                    })?;
                 self.caps = m.capabilities;
                 if supplied_game_endpoint.is_none() {
                     supplied_game_endpoint = m.game_endpoint;
@@ -428,7 +428,10 @@ impl EngineAdapter for JsonRpcEngineAdapter {
         Box::pin(async move {
             let _ = self
                 .require_client()?
-                .call("set_prop", json!({ "id": entity_id, "key": key, "value": value }))
+                .call(
+                    "set_prop",
+                    json!({ "id": entity_id, "key": key, "value": value }),
+                )
                 .await?;
             if let Some(e) = self.entities.iter_mut().find(|e| e.id == entity_id) {
                 e.properties.insert(key, value);
@@ -449,7 +452,11 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                 if !seen.insert(id) {
                     continue;
                 }
-                match self.require_client()?.call("get_props", json!({ "id": id })).await {
+                match self
+                    .require_client()?
+                    .call("get_props", json!({ "id": id }))
+                    .await
+                {
                     Ok(val) => {
                         if let Ok(props) = serde_json::from_value::<BTreeMap<String, Value>>(val) {
                             if let Some(e) = self.entities.iter_mut().find(|e| e.id == id) {
@@ -490,7 +497,10 @@ impl EngineAdapter for JsonRpcEngineAdapter {
         Box::pin(async move {
             let res = self
                 .require_client()?
-                .call("invoke", json!({ "target": target_str, "method": method, "args": args }))
+                .call(
+                    "invoke",
+                    json!({ "target": target_str, "method": method, "args": args }),
+                )
                 .await?;
             Ok(AdapterDispatch::Handled(res))
         })
@@ -508,11 +518,7 @@ impl EngineAdapter for JsonRpcEngineAdapter {
         })
     }
 
-    fn ui_action(
-        &mut self,
-        ui_id: u64,
-        op: &UiActionOp,
-    ) -> AdapterFuture<'_, AdapterResult<()>> {
+    fn ui_action(&mut self, ui_id: u64, op: &UiActionOp) -> AdapterFuture<'_, AdapterResult<()>> {
         let src = self.caps.ui;
         let op = op.clone();
         Box::pin(async move {
@@ -548,12 +554,16 @@ impl EngineAdapter for JsonRpcEngineAdapter {
             if src == CapabilitySource::CoreDefault {
                 return Ok(AdapterDispatch::UseCoreDefault);
             }
-            let val = self.require_client()?.call("capture_frame", json!({})).await?;
-            let payload: PluginFramePayload = serde_json::from_value(val).map_err(|e| GameDiagnostic {
-                code: DiagnosticCode::EngineError,
-                message: format!("invalid capture_frame payload: {e}"),
-                target: None,
-            })?;
+            let val = self
+                .require_client()?
+                .call("capture_frame", json!({}))
+                .await?;
+            let payload: PluginFramePayload =
+                serde_json::from_value(val).map_err(|e| GameDiagnostic {
+                    code: DiagnosticCode::EngineError,
+                    message: format!("invalid capture_frame payload: {e}"),
+                    target: None,
+                })?;
             match payload {
                 PluginFramePayload::SharedMemory {
                     name,
@@ -614,20 +624,19 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                         message: "buffer entry missing required 'kind' field".into(),
                         target: None,
                     })?;
-                    let kind: BufferKind = serde_json::from_value(kind_val).map_err(|e| {
-                        GameDiagnostic {
+                    let kind: BufferKind =
+                        serde_json::from_value(kind_val).map_err(|e| GameDiagnostic {
                             code: DiagnosticCode::EngineError,
                             message: format!("invalid buffer kind in capture_buffers: {e}"),
                             target: None,
-                        }
-                    })?;
+                        })?;
                     let frame_val = item.get("frame").ok_or_else(|| GameDiagnostic {
                         code: DiagnosticCode::EngineError,
                         message: "buffer entry missing required 'frame' field".into(),
                         target: None,
                     })?;
-                    let payload: PluginFramePayload =
-                        serde_json::from_value(frame_val.clone()).map_err(|e| GameDiagnostic {
+                    let payload: PluginFramePayload = serde_json::from_value(frame_val.clone())
+                        .map_err(|e| GameDiagnostic {
                             code: DiagnosticCode::EngineError,
                             message: format!("invalid buffer frame payload: {e}"),
                             target: None,
@@ -639,11 +648,12 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                                 message: format!("read buffer file {path}: {e}"),
                                 target: None,
                             })?;
-                            let decoded = decode_image_to_frame(&raw).map_err(|e| GameDiagnostic {
-                                code: DiagnosticCode::EngineError,
-                                message: e.to_string(),
-                                target: None,
-                            })?;
+                            let decoded =
+                                decode_image_to_frame(&raw).map_err(|e| GameDiagnostic {
+                                    code: DiagnosticCode::EngineError,
+                                    message: e.to_string(),
+                                    target: None,
+                                })?;
                             FrameCapture::Rgba {
                                 width: decoded.width,
                                 height: decoded.height,
@@ -672,10 +682,7 @@ impl EngineAdapter for JsonRpcEngineAdapter {
         })
     }
 
-    fn set_debug_draw(
-        &mut self,
-        mode: DebugDrawMode,
-    ) -> AdapterFuture<'_, AdapterResult<()>> {
+    fn set_debug_draw(&mut self, mode: DebugDrawMode) -> AdapterFuture<'_, AdapterResult<()>> {
         Box::pin(async move {
             match self
                 .require_client()?
@@ -908,7 +915,10 @@ fn parse_localhost_endpoint_port(endpoint: &str) -> Option<u16> {
         return port_part.parse::<u16>().ok().filter(|&p| p > 0);
     }
     let (host, port_part) = authority.rsplit_once(':')?;
-    if !matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost") {
+    if !matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost"
+    ) {
         return None;
     }
     port_part.parse::<u16>().ok().filter(|&p| p > 0)
@@ -1104,12 +1114,18 @@ fn read_posix_shm(name: &str, needed: usize) -> Result<Vec<u8>, String> {
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
     let meta = file.metadata().map_err(|e| format!("fstat shm: {e}"))?;
     if (meta.len() as usize) < needed {
-        return Err(format!("truncated POSIX shm object: {} < {needed}", meta.len()));
+        return Err(format!(
+            "truncated POSIX shm object: {} < {needed}",
+            meta.len()
+        ));
     }
     // SAFETY: `needed <= meta.len()`, mapping read-only shared view of `fd`.
     let ptr = unsafe { mmap(std::ptr::null_mut(), needed, PROT_READ, MAP_SHARED, fd, 0) };
     if ptr.is_null() || ptr == MAP_FAILED {
-        return Err(format!("mmap shm failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "mmap shm failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     // SAFETY: `ptr` is valid for `needed` readable bytes until `munmap`.
     let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), needed).to_vec() };
@@ -1228,8 +1244,20 @@ mod tests {
         })
     }
 
+    async fn assert_clock_and_perf_unsupported(adapter: &mut ExternalPluginAdapter) {
+        adapter.sync_snapshot().await.unwrap();
+        assert!(matches!(
+            adapter.clock_state().await.unwrap(),
+            AdapterDispatch::Unsupported(_)
+        ));
+        assert!(matches!(
+            adapter.perf_metrics().await.unwrap(),
+            AdapterDispatch::Unsupported(_)
+        ));
+    }
+
     #[tokio::test]
-    async fn ignores_remote_host_and_keeps_session_attached_on_pid_lookup_failure() {
+    async fn ignores_remote_host_and_keeps_session_attached() {
         let probed_port = Arc::new(AtomicU16::new(0));
         let probed_bg = Arc::clone(&probed_port);
         let addr = spawn_mock_rpc_peer(
@@ -1244,22 +1272,33 @@ mod tests {
         let info = adapter.attach(&format!("plugin://{addr}")).await.unwrap();
         assert_eq!(info.pid, None);
         assert_eq!(probed_port.load(Ordering::SeqCst), 0);
-        assert!(matches!(adapter.sync_snapshot().await.unwrap(), AdapterDispatch::Handled(())));
+        assert!(matches!(
+            adapter.sync_snapshot().await.unwrap(),
+            AdapterDispatch::Handled(())
+        ));
         adapter.detach().await.unwrap();
+    }
 
-        let addr2 = spawn_mock_rpc_peer(
+    #[tokio::test]
+    async fn keeps_session_attached_when_localhost_pid_lookup_fails() {
+        let addr = spawn_mock_rpc_peer(
             json!({ "title": "FailedLookupGame" }),
             vec![json!({ "scene": "Main", "entities": [] })],
         )
         .await;
-        let mut adapter2 = ExternalPluginAdapter::new_external().with_pid_resolver(|_| None);
-        let info2 = adapter2
-            .attach(&format!("plugin://{addr2}?game_endpoint=http://127.0.0.1:8002"))
+        let mut adapter = ExternalPluginAdapter::new_external().with_pid_resolver(|_| None);
+        let info = adapter
+            .attach(&format!(
+                "plugin://{addr}?game_endpoint=http://127.0.0.1:8002"
+            ))
             .await
             .unwrap();
-        assert_eq!(info2.pid, None);
-        assert!(matches!(adapter2.sync_snapshot().await.unwrap(), AdapterDispatch::Handled(())));
-        adapter2.detach().await.unwrap();
+        assert_eq!(info.pid, None);
+        assert!(matches!(
+            adapter.sync_snapshot().await.unwrap(),
+            AdapterDispatch::Handled(())
+        ));
+        adapter.detach().await.unwrap();
     }
 
     #[tokio::test]
@@ -1273,7 +1312,9 @@ mod tests {
             Some(8888)
         });
         let info = adapter
-            .attach(&format!("plugin://{addr}?game_endpoint=127.0.0.1:{rpc_port}"))
+            .attach(&format!(
+                "plugin://{addr}?game_endpoint=127.0.0.1:{rpc_port}"
+            ))
             .await
             .unwrap();
         assert_eq!(info.pid, None);
@@ -1294,14 +1335,47 @@ mod tests {
         let mut adapter = ExternalPluginAdapter::new_external();
         adapter.attach(&format!("plugin://{addr}")).await.unwrap();
         adapter.sync_snapshot().await.unwrap();
-        assert!(matches!(adapter.clock_state().await.unwrap(), AdapterDispatch::UseCoreDefault));
+        assert!(matches!(
+            adapter.clock_state().await.unwrap(),
+            AdapterDispatch::UseCoreDefault
+        ));
         assert!(matches!(
             adapter.clock_op(&ClockOp::Status).await.unwrap(),
             AdapterDispatch::UseCoreDefault
         ));
-        assert!(matches!(adapter.perf_metrics().await.unwrap(), AdapterDispatch::UseCoreDefault));
-        assert!(matches!(adapter.drain_logs(0).await.unwrap(), AdapterDispatch::UseCoreDefault));
+        assert!(matches!(
+            adapter.perf_metrics().await.unwrap(),
+            AdapterDispatch::UseCoreDefault
+        ));
+        assert!(matches!(
+            adapter.drain_logs(0).await.unwrap(),
+            AdapterDispatch::UseCoreDefault
+        ));
         adapter.detach().await.unwrap();
+    }
+
+    async fn assert_zero_clock_and_perf(adapter: &mut ExternalPluginAdapter) {
+        adapter.sync_snapshot().await.unwrap();
+        let AdapterDispatch::Handled(clk) = adapter.clock_state().await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            (clk.tick, clk.sim_time_secs, clk.time_scale, clk.paused),
+            (0, 0.0, 0.0, false)
+        );
+        let AdapterDispatch::Handled(perf) = adapter.perf_metrics().await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            (
+                perf.fps,
+                perf.frame_time_ms,
+                perf.draw_calls,
+                perf.memory_mb,
+                perf.vram_mb
+            ),
+            (Some(0.0), Some(0.0), Some(0), Some(0.0), Some(0.0))
+        );
     }
 
     #[tokio::test]
@@ -1324,22 +1398,9 @@ mod tests {
         let mut adapter = ExternalPluginAdapter::new_external();
         adapter.attach(&format!("plugin://{addr}")).await.unwrap();
 
-        adapter.sync_snapshot().await.unwrap();
-        assert!(matches!(adapter.clock_state().await.unwrap(), AdapterDispatch::Unsupported(_)));
-        assert!(matches!(adapter.perf_metrics().await.unwrap(), AdapterDispatch::Unsupported(_)));
-
-        adapter.sync_snapshot().await.unwrap();
-        let AdapterDispatch::Handled(clk) = adapter.clock_state().await.unwrap() else { panic!() };
-        assert_eq!((clk.tick, clk.sim_time_secs, clk.time_scale, clk.paused), (0, 0.0, 0.0, false));
-        let AdapterDispatch::Handled(perf) = adapter.perf_metrics().await.unwrap() else { panic!() };
-        assert_eq!(
-            (perf.fps, perf.frame_time_ms, perf.draw_calls, perf.memory_mb, perf.vram_mb),
-            (Some(0.0), Some(0.0), Some(0), Some(0.0), Some(0.0))
-        );
-
-        adapter.sync_snapshot().await.unwrap();
-        assert!(matches!(adapter.clock_state().await.unwrap(), AdapterDispatch::Unsupported(_)));
-        assert!(matches!(adapter.perf_metrics().await.unwrap(), AdapterDispatch::Unsupported(_)));
+        assert_clock_and_perf_unsupported(&mut adapter).await;
+        assert_zero_clock_and_perf(&mut adapter).await;
+        assert_clock_and_perf_unsupported(&mut adapter).await;
         adapter.detach().await.unwrap();
     }
 }

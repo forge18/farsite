@@ -194,15 +194,11 @@ async fn external_plugin_and_degraded_non_a11y_mode_preserve_cli_parity() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn rust_sdk_conformance_covers_audio_input_debug_draw_buffers_and_new_asserts() {
-    let sandbox = GameSandbox::new("sdk-conf");
-    let sock = sandbox.socket("c.sock");
-    let buf_png = sandbox.file("depth.png");
-    let frame = solid_frame(32, 32, [40, 80, 120, 255]);
-    let png = farsite_core::image_ops::encode_png(&frame).unwrap();
-    std::fs::write(&buf_png, &png).unwrap();
+type RecordedEvents = Arc<std::sync::Mutex<Vec<String>>>;
 
+fn build_conformance_sdk_state(
+    buf_png: &std::path::Path,
+) -> (SdkWorldState, RecordedEvents, RecordedEvents) {
     let mut st = build_sdk_state();
     st.perf.memory_mb = Some(64.0);
     st.camera = Some(farsite_game_proto::CameraState {
@@ -246,7 +242,18 @@ async fn rust_sdk_conformance_covers_audio_input_debug_draw_buffers_and_new_asse
             "snapshot": snap,
         }))
     }));
+    (st, got_input, got_dd)
+}
 
+#[tokio::test]
+async fn rust_sdk_conformance_covers_audio_input_debug_draw_buffers_and_new_asserts() {
+    let sandbox = GameSandbox::new("sdk-conf");
+    let sock = sandbox.socket("c.sock");
+    let buf_png = sandbox.file("depth.png");
+    let png = farsite_core::image_ops::encode_png(&solid_frame(32, 32, [40, 80, 120, 255])).unwrap();
+    std::fs::write(&buf_png, &png).unwrap();
+
+    let (st, got_input, got_dd) = build_conformance_sdk_state(&buf_png);
     let sdk = SdkServer::start("127.0.0.1:0", st).unwrap();
     let endpoint = sdk.endpoint().to_string();
     let providers = CoreProviders {

@@ -740,7 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn new_scene_probe_and_assert_cli_commands_convert_to_expected_ipc_payloads() {
+    fn new_scene_probe_and_perf_assert_cli_commands_convert() {
         assert!(matches!(
             parse_cmd(&["scene", "load", "res://Main.tscn"]),
             GameIpcCommand::SceneLoad { ref path } if path == "res://Main.tscn"
@@ -767,6 +767,10 @@ mod tests {
             GameIpcCommand::Assert { op: GameAssertOp::HitchRate { max_pct, .. }, .. }
                 if (max_pct - 5.0).abs() < 0.01
         ));
+    }
+
+    #[test]
+    fn new_gamepad_pixel_mem_and_audio_band_cli_commands_convert() {
         assert!(matches!(
             parse_cmd(&["input", "gamepad-state", "--axis", "left_x=0.75", "--button", "a", "--for-ms", "120"]),
             GameIpcCommand::Input {
