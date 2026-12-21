@@ -234,3 +234,28 @@ async fn godot_4_5_threaded_protocol_supports_six_field_tree_raycast_and_core_fa
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn godot_attach_version_query_selects_legacy_dialect_automatically() {
+    let sandbox = GameSandbox::new("gver");
+    let sock = sandbox.socket("g.sock");
+    let (peer, _) = start_mock_godot_peer(EnvelopeFormat::V40Legacy, false).await;
+    // Adapter defaults to Godot 4.5, but `?version=4.0` overrides it to legacy 4.0 dialect.
+    let state = Arc::new(GameDaemonState::new(
+        CoreProviders::default(),
+        Arc::new(|_| Some(Box::new(GodotAdapter::new()))),
+    ));
+    let _server = GameDaemonServer::start(&sock, state).await.unwrap();
+    let sock_c = sock.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let tx = GameSocketTransport::new(&sock_c, false);
+        let peer_ver = format!("{peer}?version=4.0");
+        let (c, out) = run_cmd(&tx, &["--engine", "godot", "attach", &peer_ver]);
+        assert_eq!(c, 0);
+        assert!(out.contains("scene: Dungeon"));
+        assert!(out.contains("NameInput"));
+    })
+    .await
+    .unwrap();
+}
