@@ -68,7 +68,15 @@ brew install forge18/tap/farsite-web
 cargo install --git https://github.com/forge18/farsite farsite-web
 ```
 
-For `farsite-game` setup and host permissions, see [Game CLI Installation](https://forge18.github.io/farsite/docs/game/installation/).
+**Trying `farsite-game` (Alpha — build from source):**
+
+```sh
+cargo install --git https://github.com/forge18/farsite farsite-game-cli
+# or from a local clone:
+cargo build --release -p farsite-game-cli
+```
+
+See [Game CLI Installation](https://forge18.github.io/farsite/docs/game/installation/) for host permissions and engine setup.
 
 ## Web Benchmarks
 
