@@ -45,7 +45,7 @@ def installer_check(work: Path) -> None:
     served = work / "served"
     served.mkdir()
     binary = served / "farsite-web"
-    binary.write_text("#!/bin/sh\nprintf 'farsite-web 1.0.0\\n'\n", encoding="utf-8")
+    binary.write_text("#!/bin/sh\nprintf 'farsite-web 0.9.0\\n'\n", encoding="utf-8")
     binary.chmod(0o755)
     archive = served / archive_name
     with tarfile.open(archive, "w:gz") as bundle:
@@ -79,7 +79,7 @@ def installer_check(work: Path) -> None:
                 (served / "SHA256SUMS.txt").write_text(f"{'0' * 64}  {archive_name}\n", encoding="utf-8")
             prefix = work / ("bad-prefix" if bad else "prefix")
             env = os.environ.copy()
-            env.update(FARSITE_REPO="local/test", FARSITE_VERSION="v1.0.0", FARSITE_INSTALL_DIR=str(prefix), PATH=path)
+            env.update(FARSITE_REPO="local/test", FARSITE_VERSION="v0.9.0", FARSITE_INSTALL_DIR=str(prefix), PATH=path)
             result = subprocess.run(["sh", str(install_script)], env=env, capture_output=True, text=True)
             if bad:
                 require(result.returncode != 0, "installer accepted a bad checksum")
@@ -87,7 +87,7 @@ def installer_check(work: Path) -> None:
                 require(result.returncode == 0, f"installer failed: {result.stderr}")
                 installed = prefix / "farsite-web"
                 require(installed.is_file() and os.access(installed, os.X_OK), "installer did not install executable")
-                require(subprocess.check_output([str(installed)], text=True).strip() == "farsite-web 1.0.0", "installed binary failed")
+                require(subprocess.check_output([str(installed)], text=True).strip() == "farsite-web 0.9.0", "installed binary failed")
         server.shutdown()
         thread.join()
     print("PASS installer local install and checksum rejection")
@@ -97,14 +97,14 @@ def config_checks() -> None:
     cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     formula = (ROOT / "packaging/homebrew/farsite-web.rb").read_text(encoding="utf-8")
     version = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo)
-    require(version and version.group(1) == "1.0.0", "workspace version is not 1.0.0")
-    require(re.search(r'(?m)^\s*version\s+"1\.0\.0"', formula) is not None, "Homebrew version mismatch")
+    require(version and version.group(1) == "0.9.0", "workspace version is not 0.9.0")
+    require(re.search(r'(?m)^\s*version\s+"0\.9\.0"', formula) is not None, "Homebrew version mismatch")
     for field in ('desc "', 'homepage "', 'version "', 'bin.install "farsite-web"'):
         require(field in formula, f"Homebrew formula missing {field}")
     if shutil.which("ruby"):
         check = subprocess.run(["ruby", "-c", str(ROOT / "packaging/homebrew/farsite-web.rb")], capture_output=True, text=True)
         require(check.returncode == 0, f"Ruby syntax invalid: {check.stderr}")
-    winget_dir = ROOT / "packaging/winget/manifests/f/forge18/farsite-web/1.0.0"
+    winget_dir = ROOT / "packaging/winget/manifests/f/forge18/farsite-web/0.9.0"
     for name in ("forge18.farsite-web.yaml", "forge18.farsite-web.locale.en-US.yaml", "forge18.farsite-web.installer.yaml"):
         require((winget_dir / name).is_file(), f"Winget manifest missing {name}")
     require((ROOT / "scripts/install.ps1").is_file(), "Windows install.ps1 missing")

@@ -59,11 +59,11 @@ See [the farsite-web skill](skills/farsite-web/SKILL.md) for the full command re
 
 ## Packaging and release safeguards
 
-Release binaries for macOS (`arm64`/`x64`), Linux (`x64`/`arm64`), and Windows (`x64`) plus `SHA256SUMS.txt` are built automatically by [.github/workflows/release-web.yml](.github/workflows/release-web.yml) on `farsite-web-v*` tags. Distribution manifests and SHA-256-verified installers live in [scripts/install.sh](scripts/install.sh), [scripts/install.ps1](scripts/install.ps1), [packaging/homebrew/farsite-web.rb](packaging/homebrew/farsite-web.rb), and [packaging/winget/](packaging/winget/manifests/f/forge18/farsite-web/1.0.0/forge18.farsite-web.yaml). `deny.toml` configures `cargo deny check advisories licenses bans sources`, enforced by [.github/workflows/security.yml](.github/workflows/security.yml). Server-side CI/CD jobs are prepared in [factory.yml](factory.yml) for when Factory is enabled.
+Release binaries for macOS (`arm64`/`x64`), Linux (`x64`/`arm64`), and Windows (`x64`) plus `SHA256SUMS.txt` are built automatically by [.github/workflows/release-web.yml](.github/workflows/release-web.yml) on `farsite-web-v*` tags. Distribution manifests and SHA-256-verified installers live in [scripts/install.sh](scripts/install.sh), [scripts/install.ps1](scripts/install.ps1), [packaging/homebrew/farsite-web.rb](packaging/homebrew/farsite-web.rb), and [packaging/winget/](packaging/winget/manifests/f/forge18/farsite-web/0.9.0/forge18.farsite-web.yaml). `deny.toml` configures `cargo deny check advisories licenses bans sources`, enforced by [.github/workflows/security.yml](.github/workflows/security.yml). Server-side CI/CD jobs are prepared in [factory.yml](factory.yml) for when Factory is enabled.
 
 Sensitive files, encrypted storage state, vault entries, and profile locks reject symlinked paths and enforce owner-only permissions (`0o600` on Unix, owner-only DACL on Windows). HAR exports and trace bundles automatically scrub known vault secrets and sensitive headers. The CLI and daemon negotiate `IPC_PROTOCOL_VERSION = 2` (restarting idle mismatched daemons automatically), run independent sessions concurrently without head-of-line blocking, handle `SIGINT`/`SIGTERM` cleanly, verify browser installer SHA-256 digests, and reap crashed browser processes before relaunch.
 
-## 1.0 stability contract
+## Stability contract
 
 - **Exit codes:** `0` success, `1` failed assertion / expectation / step failure, `2` usage / transport / runtime error.
 - **Wire protocol:** `IPC_PROTOCOL_VERSION = 2` with a 16 MiB line cap, automatic restart of idle mismatched daemons, and additive JSON envelope evolution.
