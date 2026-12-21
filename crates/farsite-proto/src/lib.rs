@@ -1314,4 +1314,6 @@ fn json_response_failed(value: &serde_json::Value) -> bool {
 }
 
 #[cfg(test)]
+mod ir_coverage_tests;
+#[cfg(test)]
 mod tests;

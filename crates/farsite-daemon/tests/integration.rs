@@ -66,3 +66,23 @@ mod tabs_download_clipboard;
 mod webauthn_and_trace;
 #[path = "suite/ws_and_enterprise.rs"]
 mod ws_and_enterprise;
+#[path = "suite/assert_wait_crawl_coverage.rs"]
+mod assert_wait_crawl_coverage;
+#[path = "suite/enterprise_proxy_mtls_guardrails.rs"]
+mod enterprise_proxy_mtls_guardrails;
+#[path = "suite/input_widgets_media_coverage.rs"]
+mod input_widgets_media_coverage;
+#[path = "suite/multi_engine_advanced_parity.rs"]
+mod multi_engine_advanced_parity;
+#[path = "suite/multi_engine_core_parity.rs"]
+mod multi_engine_core_parity;
+#[path = "suite/nav_and_inspect_coverage.rs"]
+mod nav_and_inspect_coverage;
+#[path = "suite/net_api_storage_coverage.rs"]
+mod net_api_storage_coverage;
+#[path = "suite/preload_dom_and_profiles_coverage.rs"]
+mod preload_dom_and_profiles_coverage;
+#[path = "suite/visual_clock_window_emulate_coverage.rs"]
+mod visual_clock_window_emulate_coverage;
+#[path = "suite/workflows_ext_workers_admin_coverage.rs"]
+mod workflows_ext_workers_admin_coverage;

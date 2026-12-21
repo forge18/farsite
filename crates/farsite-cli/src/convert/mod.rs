@@ -704,10 +704,16 @@ impl Cli {
                 duration_ms: self.shot_duration,
                 interval_ms: self.shot_interval,
                 mask: s.mask.clone(),
-                disable_animations: s
-                    .animations
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case("disabled")),
+                disable_animations: match s.animations.as_deref() {
+                    None => false,
+                    Some(a) if a.eq_ignore_ascii_case("allow") => false,
+                    Some(a) if a.eq_ignore_ascii_case("disabled") => true,
+                    Some(other) => {
+                        return Err(CliError::InvalidArgument(format!(
+                            "invalid --animations value '{other}' (expected 'allow' or 'disabled')"
+                        )));
+                    }
+                },
                 clip: s.clip.as_deref().map(parse_clip_rect).transpose()?,
                 omit_background: s.omit_background,
             }),
