@@ -512,13 +512,12 @@ mod tests {
         let manifest = sandbox.file("game.project");
         let text = "[project]\ntitle = Example\n";
         fs::write(&manifest, text)?;
-        let version = env!("CARGO_PKG_VERSION");
+        let v = env!("CARGO_PKG_VERSION");
         let expected = format!(
-            "https://github.com/forge18/farsite/releases/download/v{version}/farsite-defold-{version}.zip"
+            "https://github.com/forge18/farsite/releases/download/v{v}/farsite-defold-{v}.zip"
         );
         for (override_url, expected_url) in [(None, expected.as_str()), (Some(URL), URL)] {
-            let outcome = run(Some(&manifest), None, override_url, true)?;
-            let report: Value = serde_json::from_str(&outcome.output)?;
+            let report: Value = serde_json::from_str(&run(Some(&manifest), None, override_url, true)?.output)?;
             assert_eq!(report["status"], "preview");
             assert_eq!(report["detection"]["recommended_sdk"], "lua");
             assert_eq!(report["library_url"], expected_url);
@@ -527,24 +526,11 @@ mod tests {
         let unknown = sandbox.file("other");
         fs::create_dir(&unknown)?;
         fs::write(unknown.join(".git"), "gitdir: elsewhere")?;
-        let outcome = run(Some(&unknown), None, None, true)?;
-        let report: Value = serde_json::from_str(&outcome.output)?;
+        let report: Value = serde_json::from_str(&run(Some(&unknown), None, None, true)?.output)?;
         assert_eq!(report["status"], "choose_language");
-        assert!(
-            report["languages"]
-                .as_array()
-                .is_some_and(|list| list.contains(&json!("lua")) && list.contains(&json!("luajit")))
-        );
-        let outcome = run(Some(&unknown), Some("Lua"), None, true)?;
-        assert_eq!(
-            serde_json::from_str::<Value>(&outcome.output)?["status"],
-            "manual"
-        );
-        let outcome = run(Some(&unknown), Some("TS"), None, true)?;
-        assert_eq!(
-            serde_json::from_str::<Value>(&outcome.output)?["language"],
-            "typescript"
-        );
+        assert!(report["languages"].as_array().is_some_and(|l| l.contains(&json!("lua")) && l.contains(&json!("luajit"))));
+        assert_eq!(serde_json::from_str::<Value>(&run(Some(&unknown), Some("Lua"), None, true)?.output)?["status"], "manual");
+        assert_eq!(serde_json::from_str::<Value>(&run(Some(&unknown), Some("TS"), None, true)?.output)?["language"], "typescript");
         Ok(())
     }
 
@@ -554,40 +540,21 @@ mod tests {
         let DependencyEdit::Added(updated) = add_dependency(indexed, URL)? else {
             return Err(CliError::Usage("expected an add edit".into()));
         };
-        assert_eq!(
-            updated,
-            indexed.replace("[display]", &format!("dependencies#5 = {URL}\r\n[display]"))
-        );
+        assert_eq!(updated, indexed.replace("[display]", &format!("dependencies#5 = {URL}\r\n[display]")));
         assert_eq!(add_dependency(&updated, URL)?, DependencyEdit::AlreadyPresent);
 
         // Upgrading an existing farsite-defold entry replaces in place rather than duplicating.
         let old_indexed = format!("[project]\ndependencies#0 = {OLD_URL}\n[display]\nwidth = 900\n");
-        let DependencyEdit::Updated {
-            updated: upgraded,
-            replaced,
-        } = add_dependency(&old_indexed, URL)?
-        else {
+        let DependencyEdit::Updated { updated: upgraded, replaced } = add_dependency(&old_indexed, URL)? else {
             return Err(CliError::Usage("expected an in-place upgrade".into()));
         };
         assert_eq!(replaced, OLD_URL);
-        assert_eq!(
-            upgraded,
-            format!("[project]\ndependencies#0 = {URL}\n[display]\nwidth = 900\n")
-        );
+        assert_eq!(upgraded, format!("[project]\ndependencies#0 = {URL}\n[display]\nwidth = 900\n"));
 
         // Legacy `dependencies = ...` handles trailing commas and trailing spaces cleanly.
         let plain_comma = "[project]\ndependencies = https://example.com/existing.zip,\n";
-        assert_eq!(
-            add_dependency(plain_comma, URL)?,
-            DependencyEdit::Added(format!(
-                "[project]\ndependencies = https://example.com/existing.zip,{URL}\n"
-            ))
-        );
-        let plain_empty = "[project]\ndependencies = \n";
-        assert_eq!(
-            add_dependency(plain_empty, URL)?,
-            DependencyEdit::Added(format!("[project]\ndependencies = {URL}\n"))
-        );
+        assert_eq!(add_dependency(plain_comma, URL)?, DependencyEdit::Added(format!("[project]\ndependencies = https://example.com/existing.zip,{URL}\n")));
+        assert_eq!(add_dependency("[project]\ndependencies = \n", URL)?, DependencyEdit::Added(format!("[project]\ndependencies = {URL}\n")));
         assert!(add_dependency("[project]\ndependencies=a\ndependencies#0=b\n", URL).is_err());
         Ok(())
     }
