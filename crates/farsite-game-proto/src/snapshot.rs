@@ -192,6 +192,9 @@ pub struct LogEntry {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PerfMetrics {
+    /// Completed frame count reported by the engine, distinct from reference ticks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_frame: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,13 +267,7 @@ impl AudioSnapshot {
             sum_sq += f64::from(s) * f64::from(s);
         }
         let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
-        let to_db = |v: f32| -> f32 {
-            if v <= 1e-6 {
-                -120.0
-            } else {
-                20.0 * v.log10()
-            }
-        };
+        let to_db = |v: f32| -> f32 { if v <= 1e-6 { -120.0 } else { 20.0 * v.log10() } };
         let rms_db = to_db(rms);
         let peak_db = to_db(peak);
         Self {
@@ -463,9 +460,7 @@ mod tests {
 
     #[test]
     fn wav_pcm16_roundtrip_preserves_rate_channels_and_signal() {
-        let src: Vec<f32> = (0..200)
-            .map(|i| 0.4 * (i as f32 * 0.1).sin())
-            .collect();
+        let src: Vec<f32> = (0..200).map(|i| 0.4 * (i as f32 * 0.1).sin()).collect();
         let wav = encode_wav_pcm16(&src, 44_100, 2);
         let (sr, ch, decoded) = decode_wav_to_f32(&wav).expect("decode wav");
         assert_eq!(sr, 44_100);

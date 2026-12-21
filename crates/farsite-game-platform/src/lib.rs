@@ -6,6 +6,7 @@
 pub mod accessibility;
 pub mod audio;
 pub mod capture;
+pub mod gamepad_read;
 pub mod input;
 pub mod keymap;
 pub mod permissions;

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "engine": "defold",
+  "manifest": "game.project",
+  "any_ini_key": [
+    { "section": "project", "key": "title" },
+    { "section": "bootstrap", "key": "main_collection" }
+  ],
+  "recommended_sdk": "lua"
+}

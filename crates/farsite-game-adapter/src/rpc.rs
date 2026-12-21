@@ -1,9 +1,7 @@
 //! Shared line-delimited JSON-RPC 2.0 client powering both `SdkAdapter` (TCP loopback)
 //! and `ExternalPluginAdapter` (out-of-process stdio or TCP plugin bridge).
 
-use farsite_game_proto::{
-    DiagnosticCode, GameDiagnostic, PluginRpcRequest, PluginRpcResponse,
-};
+use farsite_game_proto::{DiagnosticCode, GameDiagnostic, PluginRpcRequest, PluginRpcResponse};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -20,7 +18,7 @@ enum RpcTransport {
     Stdio {
         child: Box<Child>,
         reader: BufReader<ChildStdout>,
-        writer: ChildStdin,
+        writer: Option<ChildStdin>,
     },
 }
 
@@ -39,8 +37,18 @@ impl JsonRpcClient {
             .trim_start_matches("tcp://");
         let stream = tokio::time::timeout(RPC_TIMEOUT, TcpStream::connect(host_port))
             .await
-            .map_err(|_| rpc_err(DiagnosticCode::Timeout, format!("timeout connecting to {host_port}")))?
-            .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("connect {host_port}: {e}")))?;
+            .map_err(|_| {
+                rpc_err(
+                    DiagnosticCode::Timeout,
+                    format!("timeout connecting to {host_port}"),
+                )
+            })?
+            .map_err(|e| {
+                rpc_err(
+                    DiagnosticCode::TransportError,
+                    format!("connect {host_port}: {e}"),
+                )
+            })?;
         let (r, w) = stream.into_split();
         Ok(Self {
             transport: RpcTransport::Tcp {
@@ -58,7 +66,12 @@ impl JsonRpcClient {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .map_err(|e| rpc_err(DiagnosticCode::EngineError, format!("spawn plugin '{command}': {e}")))?;
+            .map_err(|e| {
+                rpc_err(
+                    DiagnosticCode::EngineError,
+                    format!("spawn plugin '{command}': {e}"),
+                )
+            })?;
         let stdin = child
             .stdin
             .take()
@@ -71,7 +84,7 @@ impl JsonRpcClient {
             transport: RpcTransport::Stdio {
                 child: Box::new(child),
                 reader: BufReader::new(stdout),
-                writer: stdin,
+                writer: Some(stdin),
             },
             next_id: 1,
         })
@@ -92,20 +105,27 @@ impl JsonRpcClient {
         let deadline = tokio::time::Instant::now() + RPC_TIMEOUT;
         match &mut self.transport {
             RpcTransport::Tcp { writer, .. } => {
-                writer
-                    .write_all(encoded.as_bytes())
-                    .await
-                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("write rpc '{method}': {e}")))?;
+                writer.write_all(encoded.as_bytes()).await.map_err(|e| {
+                    rpc_err(
+                        DiagnosticCode::TransportError,
+                        format!("write rpc '{method}': {e}"),
+                    )
+                })?;
                 writer
                     .flush()
                     .await
                     .map_err(|e| rpc_err(DiagnosticCode::TransportError, e.to_string()))?;
             }
             RpcTransport::Stdio { writer, .. } => {
-                writer
-                    .write_all(encoded.as_bytes())
-                    .await
-                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("write plugin '{method}': {e}")))?;
+                let writer = writer
+                    .as_mut()
+                    .ok_or_else(|| rpc_err(DiagnosticCode::Detached, "plugin stdin is closed"))?;
+                writer.write_all(encoded.as_bytes()).await.map_err(|e| {
+                    rpc_err(
+                        DiagnosticCode::TransportError,
+                        format!("write plugin '{method}': {e}"),
+                    )
+                })?;
                 writer
                     .flush()
                     .await
@@ -116,27 +136,58 @@ impl JsonRpcClient {
         loop {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
-                return Err(rpc_err(DiagnosticCode::Timeout, format!("rpc '{method}' timed out")));
+                return Err(rpc_err(
+                    DiagnosticCode::Timeout,
+                    format!("rpc '{method}' timed out"),
+                ));
             }
             let mut line = String::new();
             let n = match &mut self.transport {
-                RpcTransport::Tcp { reader, .. } => tokio::time::timeout(rem, reader.read_line(&mut line))
-                    .await
-                    .map_err(|_| rpc_err(DiagnosticCode::Timeout, format!("rpc '{method}' timed out")))?
-                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("read rpc '{method}': {e}")))?,
-                RpcTransport::Stdio { reader, .. } => tokio::time::timeout(rem, reader.read_line(&mut line))
-                    .await
-                    .map_err(|_| rpc_err(DiagnosticCode::Timeout, format!("plugin rpc '{method}' timed out")))?
-                    .map_err(|e| rpc_err(DiagnosticCode::TransportError, format!("read plugin '{method}': {e}")))?,
+                RpcTransport::Tcp { reader, .. } => {
+                    tokio::time::timeout(rem, reader.read_line(&mut line))
+                        .await
+                        .map_err(|_| {
+                            rpc_err(DiagnosticCode::Timeout, format!("rpc '{method}' timed out"))
+                        })?
+                        .map_err(|e| {
+                            rpc_err(
+                                DiagnosticCode::TransportError,
+                                format!("read rpc '{method}': {e}"),
+                            )
+                        })?
+                }
+                RpcTransport::Stdio { reader, .. } => {
+                    tokio::time::timeout(rem, reader.read_line(&mut line))
+                        .await
+                        .map_err(|_| {
+                            rpc_err(
+                                DiagnosticCode::Timeout,
+                                format!("plugin rpc '{method}' timed out"),
+                            )
+                        })?
+                        .map_err(|e| {
+                            rpc_err(
+                                DiagnosticCode::TransportError,
+                                format!("read plugin '{method}': {e}"),
+                            )
+                        })?
+                }
             };
             if n == 0 {
-                return Err(rpc_err(DiagnosticCode::Detached, "JSON-RPC peer closed connection"));
+                return Err(rpc_err(
+                    DiagnosticCode::Detached,
+                    "JSON-RPC peer closed connection",
+                ));
             }
             if line.trim().is_empty() {
                 continue;
             }
-            let resp: PluginRpcResponse = serde_json::from_str(&line)
-                .map_err(|e| rpc_err(DiagnosticCode::EngineError, format!("invalid rpc response: {e}")))?;
+            let resp: PluginRpcResponse = serde_json::from_str(&line).map_err(|e| {
+                rpc_err(
+                    DiagnosticCode::EngineError,
+                    format!("invalid rpc response: {e}"),
+                )
+            })?;
             // Skip stale/out-of-order responses or async notifications with non-matching IDs.
             if resp.id != id {
                 continue;
@@ -152,9 +203,16 @@ impl JsonRpcClient {
     }
 
     pub async fn shutdown(&mut self) {
-        if let RpcTransport::Stdio { child, .. } = &mut self.transport {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        if let RpcTransport::Stdio { child, writer, .. } = &mut self.transport {
+            // EOF lets a plugin reap a game process it owns before the host exits.
+            drop(writer.take());
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(1), child.wait()).await,
+                Ok(Ok(_))
+            ) {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
         }
     }
 }

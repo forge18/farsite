@@ -115,6 +115,14 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                     }
                 }
             }
+            InputSubcommand::GamepadRead => {
+                if *filmstrip || !watch.is_empty() {
+                    return Err(CliError::Usage(
+                        "--filmstrip and --watch are not supported on 'input gamepad-read'".into(),
+                    ));
+                }
+                GameIpcCommand::InputGamepadReadTarget
+            }
             InputSubcommand::Replay { file } => {
                 if *filmstrip || !watch.is_empty() {
                     return Err(CliError::Usage(
@@ -160,7 +168,9 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                             duration_ms: *for_ms,
                         }
                     }
-                    InputSubcommand::Record { .. } | InputSubcommand::Replay { .. } => {
+                    InputSubcommand::Record { .. }
+                    | InputSubcommand::Replay { .. }
+                    | InputSubcommand::GamepadRead => {
                         unreachable!()
                     }
                 },
@@ -223,7 +233,9 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
                 conditions.push(WaitCondition::AudioPlaying);
             }
             if conditions.is_empty() {
-                return Err(CliError::Usage("wait requires at least one condition".into()));
+                return Err(CliError::Usage(
+                    "wait requires at least one condition".into(),
+                ));
             }
             if *timeout > 120_000 {
                 return Err(CliError::Usage(
@@ -289,11 +301,17 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
             base64,
         } => {
             let op = if let Some(point) = at {
-                let (xs, ys) = point.split_once(',').ok_or_else(|| {
-                    CliError::Usage(format!("expected --at x,y, got '{point}'"))
-                })?;
-                let x = xs.trim().parse::<f32>().map_err(|_| CliError::Usage("invalid x".into()))?;
-                let y = ys.trim().parse::<f32>().map_err(|_| CliError::Usage("invalid y".into()))?;
+                let (xs, ys) = point
+                    .split_once(',')
+                    .ok_or_else(|| CliError::Usage(format!("expected --at x,y, got '{point}'")))?;
+                let x = xs
+                    .trim()
+                    .parse::<f32>()
+                    .map_err(|_| CliError::Usage("invalid x".into()))?;
+                let y = ys
+                    .trim()
+                    .parse::<f32>()
+                    .map_err(|_| CliError::Usage("invalid y".into()))?;
                 GameProbeOp::Point { x, y }
             } else {
                 let parsed: Result<Vec<_>, _> = refs.iter().map(|r| parse_ref(r)).collect();
@@ -407,10 +425,15 @@ pub fn cli_to_request(cli: &GameCli) -> Result<GameIpcRequest, CliError> {
         GameCommand::Daemon { op } => match op {
             Some(DaemonSubcommand::Status) => GameIpcCommand::DaemonStatus,
             Some(DaemonSubcommand::Stop) => GameIpcCommand::DaemonStop,
-            None => return Err(CliError::Usage("daemon server mode is handled directly".into())),
+            None => {
+                return Err(CliError::Usage(
+                    "daemon server mode is handled directly".into(),
+                ));
+            }
         },
         GameCommand::Batch { .. }
         | GameCommand::Skill { .. }
+        | GameCommand::Sdk { .. }
         | GameCommand::Doctor { .. }
         | GameCommand::Setup { .. } => {
             return Err(CliError::Usage("command is handled directly by CLI".into()));

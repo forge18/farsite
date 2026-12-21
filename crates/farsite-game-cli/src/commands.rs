@@ -327,15 +327,20 @@ pub enum GameCommand {
         #[command(subcommand)]
         op: SkillSubcommand,
     },
+    /// Preview and explicitly install a development SDK.
+    Sdk {
+        #[command(subcommand)]
+        op: SdkSubcommand,
+    },
     /// Check host OS permissions, installed engines, and optional project dev-protocol config.
     Doctor {
-        /// Optional path to a Godot, Unity, or Unreal project directory / file to validate.
+        /// Optional path to a Defold, Godot, Unity, or Unreal project to inspect.
         #[arg(long)]
         project: Option<PathBuf>,
     },
     /// Guided per-OS interactive walkthrough for enabling OS permissions and verifying engine setup.
     Setup {
-        /// Optional path to a Godot, Unity, or Unreal project directory / file to validate.
+        /// Optional path to a Defold, Godot, Unity, or Unreal project to inspect.
         #[arg(long)]
         project: Option<PathBuf>,
         /// Automatically open each required OS settings pane (e.g. macOS System Settings).
@@ -344,6 +349,21 @@ pub enum GameCommand {
         /// Print OS-specific instructions without prompting interactively.
         #[arg(long)]
         non_interactive: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SdkSubcommand {
+    /// Detect a project, preview its SDK, and ask before changing files.
+    Install {
+        /// Project directory or manifest; defaults to the current directory.
+        path: Option<PathBuf>,
+        /// Choose a language explicitly instead of using the detected recommendation.
+        #[arg(long)]
+        language: Option<String>,
+        /// Override the Defold SDK ZIP URL (by default, the GitHub release matching this CLI).
+        #[arg(long)]
+        library_url: Option<String>,
     },
 }
 
@@ -392,6 +412,8 @@ pub enum InputSubcommand {
         #[arg(long)]
         for_ms: Option<u64>,
     },
+    /// Read OS gamepad state while the attached game is focused; sends no input.
+    GamepadRead,
     Record {
         #[command(subcommand)]
         op: InputRecordSubcommand,

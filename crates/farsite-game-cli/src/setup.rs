@@ -1,6 +1,7 @@
 //! `farsite-game doctor` (diagnostic check) and `farsite-game setup` (guided per-OS
 //! interactive walkthrough for OS permissions and engine dev configurations).
 
+use crate::project_detection::detect_project;
 use farsite_game_platform::{
     OsEnvironment, PermissionCheck, PermissionStatus, check_os_permissions, open_settings_url,
     recheck_permission,
@@ -63,9 +64,7 @@ pub fn run_setup(
 
     if !interactive {
         let report = DoctorReport {
-            all_permissions_granted: checks
-                .iter()
-                .all(|c| c.status != PermissionStatus::Denied),
+            all_permissions_granted: checks.iter().all(|c| c.status != PermissionStatus::Denied),
             os: env,
             permissions: checks,
             engines: detect_installed_engines(),
@@ -76,10 +75,7 @@ pub fn run_setup(
 
     let mut stdout = io::stdout();
     let stdin = io::stdin();
-    let app = env
-        .terminal_app
-        .as_deref()
-        .unwrap_or("your terminal app");
+    let app = env.terminal_app.as_deref().unwrap_or("your terminal app");
     let _ = writeln!(
         stdout,
         "farsite-game setup — {} {} (session: {}, terminal: {})\n",
@@ -112,15 +108,16 @@ pub fn run_setup(
             let _ = writeln!(stdout, "           Command: {cmd}");
         }
 
-        if auto_open
-            && let Some(ref url) = check.settings_url
-        {
+        if auto_open && let Some(ref url) = check.settings_url {
             match open_settings_url(url) {
                 Ok(()) => {
                     let _ = writeln!(stdout, "           Opened OS settings pane.");
                 }
                 Err(e) => {
-                    let _ = writeln!(stdout, "           Could not open settings automatically: {e}");
+                    let _ = writeln!(
+                        stdout,
+                        "           Could not open settings automatically: {e}"
+                    );
                 }
             }
         }
@@ -132,7 +129,10 @@ pub fn run_setup(
                     "           Choose [o] open settings, [r] re-check, [s] skip (default: r): "
                 );
             } else {
-                let _ = write!(stdout, "           Choose [r] re-check, [s] skip (default: s): ");
+                let _ = write!(
+                    stdout,
+                    "           Choose [r] re-check, [s] skip (default: s): "
+                );
             }
             let _ = stdout.flush();
 
@@ -146,7 +146,10 @@ pub fn run_setup(
                     if let Some(ref url) = check.settings_url {
                         match open_settings_url(url) {
                             Ok(()) => {
-                                let _ = writeln!(stdout, "           Opened settings pane. Toggle it on, then press Enter to re-check.");
+                                let _ = writeln!(
+                                    stdout,
+                                    "           Opened settings pane. Toggle it on, then press Enter to re-check."
+                                );
                             }
                             Err(e) => {
                                 let _ = writeln!(stdout, "           Failed to open settings: {e}");
@@ -179,9 +182,7 @@ pub fn run_setup(
     }
 
     let report = DoctorReport {
-        all_permissions_granted: checks
-            .iter()
-            .all(|c| c.status != PermissionStatus::Denied),
+        all_permissions_granted: checks.iter().all(|c| c.status != PermissionStatus::Denied),
         os: env,
         permissions: checks,
         engines: detect_installed_engines(),
@@ -207,11 +208,7 @@ pub fn collect_doctor_report(project: Option<&Path>) -> DoctorReport {
 
 fn format_doctor_report(report: &DoctorReport) -> String {
     let mut out = String::new();
-    let app = report
-        .os
-        .terminal_app
-        .as_deref()
-        .unwrap_or("unknown");
+    let app = report.os.terminal_app.as_deref().unwrap_or("unknown");
     out.push_str(&format!(
         "Host: {} {} (session={}, terminal={})\n\nOS Permissions:\n",
         report.os.os,
@@ -433,7 +430,7 @@ fn find_unreal_binary() -> Option<PathBuf> {
     None
 }
 
-/// Inspect a Godot, Unity, or Unreal project path for required dev-protocol settings.
+/// Identify a game project and inspect its dev-protocol configuration where supported.
 pub fn inspect_project_config(path: &Path) -> ProjectConfigCheck {
     let resolved = path.to_path_buf();
 
@@ -455,7 +452,9 @@ pub fn inspect_project_config(path: &Path) -> ProjectConfigCheck {
         let mut issues = Vec::new();
         let uproj_text = std::fs::read_to_string(&uproj).unwrap_or_default();
         if !uproj_text.contains("\"RemoteControl\"") {
-            issues.push("Enable the built-in \"RemoteControl\" plugin in your .uproject file.".into());
+            issues.push(
+                "Enable the built-in \"RemoteControl\" plugin in your .uproject file.".into(),
+            );
         }
         let rc_ini = proj_dir.join("Config/DefaultRemoteControl.ini");
         let ini_text = std::fs::read_to_string(&rc_ini).unwrap_or_default();
@@ -507,7 +506,9 @@ AllowlistedClients=(LowerBound=(ClassA=127,ClassB=0,ClassC=0,ClassD=1),UpperBoun
         let text = std::fs::read_to_string(&gp).unwrap_or_default();
         let mut issues = Vec::new();
         if !text.contains("config_version=5") {
-            issues.push("project.godot does not declare config_version=5 (Godot 4.0+ required).".into());
+            issues.push(
+                "project.godot does not declare config_version=5 (Godot 4.0+ required).".into(),
+            );
         }
         return ProjectConfigCheck {
             engine: "godot".into(),
@@ -538,12 +539,24 @@ AllowlistedClients=(LowerBound=(ClassA=127,ClassB=0,ClassC=0,ClassD=1),UpperBoun
         };
     }
 
+    if let [detection] = detect_project(path).as_slice() {
+        return ProjectConfigCheck {
+            engine: detection.engine.clone(),
+            path: detection.evidence.display().to_string(),
+            ready: false,
+            issues: vec![
+                "Project detected; running dev-protocol availability was not checked.".into(),
+            ],
+            fix_snippet: None,
+        };
+    }
+
     ProjectConfigCheck {
         engine: "unknown".into(),
         path: resolved.display().to_string(),
         ready: false,
         issues: vec![
-            "Could not detect a Godot (project.godot), Unity (ProjectSettings/ProjectVersion.txt), or Unreal (.uproject) project at this path.".into(),
+            "Could not detect a Defold (game.project), Godot (project.godot), Unity (ProjectSettings/ProjectVersion.txt), or Unreal (.uproject) project at this path.".into(),
         ],
         fix_snippet: None,
     }
@@ -554,10 +567,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn doctor_report_runs_and_inspects_unreal_project_config() {
+    fn doctor_report_runs_and_inspects_unreal_project_config()
+    -> Result<(), Box<dyn std::error::Error>> {
         let sandbox = farsite_game_testkit::GameSandbox::new("doctor");
         let uproj = sandbox.file("Demo.uproject");
-        std::fs::write(&uproj, r#"{"FileVersion":3,"Plugins":[]}"#).unwrap();
+        std::fs::write(&uproj, r#"{"FileVersion":3,"Plugins":[]}"#)?;
 
         let check = inspect_project_config(&uproj);
         assert_eq!(check.engine, "unreal");
@@ -567,9 +581,10 @@ mod tests {
 
         let (json_out, code) = run_doctor(Some(&uproj), true);
         assert_eq!(code, 0);
-        let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json_out)?;
         assert!(v.get("os").is_some());
         assert!(v.get("permissions").and_then(|p| p.as_array()).is_some());
         assert!(v.get("engines").and_then(|e| e.as_array()).is_some());
+        Ok(())
     }
 }

@@ -35,6 +35,8 @@ pub struct JsonRpcEngineAdapter {
     camera: Option<CameraState>,
     perf: PerfMetrics,
     audio: Option<AudioSnapshot>,
+    audio_snapshot_rpc: bool,
+    gamepad_supported: bool,
 }
 
 /// Built-in adapter for custom-engine dev SDKs (`sdk://127.0.0.1:<port>`).
@@ -87,6 +89,8 @@ impl JsonRpcEngineAdapter {
             camera: None,
             perf: PerfMetrics::default(),
             audio: None,
+            audio_snapshot_rpc: false,
+            gamepad_supported: true,
         }
     }
 
@@ -99,7 +103,23 @@ impl JsonRpcEngineAdapter {
     }
 
     async fn handshake(&mut self, endpoint: String) -> Result<TargetInfo, GameDiagnostic> {
-        let res = self.require_client()?.call("handshake", json!({})).await?;
+        let res = match self.require_client()?.call("handshake", json!({})).await {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(mut client) = self.client.take() {
+                    client.shutdown().await;
+                }
+                return Err(err);
+            }
+        };
+        self.audio_snapshot_rpc = res
+            .get("audio_snapshot_rpc")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.gamepad_supported = res
+            .get("gamepad_supported")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         if let Some(c) = res.get("capabilities")
             && let Ok(parsed) = serde_json::from_value::<CapabilitySet>(c.clone())
         {
@@ -225,26 +245,27 @@ impl EngineAdapter for JsonRpcEngineAdapter {
     ) -> AdapterFuture<'_, Result<TargetInfo, GameDiagnostic>> {
         Box::pin(async move {
             let path = Path::new(&config.target_path);
-            let client = if path.extension().and_then(|e| e.to_str()) == Some("json") && path.is_file() {
-                let raw = std::fs::read_to_string(path).map_err(|e| GameDiagnostic {
-                    code: DiagnosticCode::InvalidQuery,
-                    message: format!("read plugin manifest {}: {e}", path.display()),
-                    target: None,
-                })?;
-                let manifest: ExternalPluginManifest = serde_json::from_str(&raw).map_err(|e| {
-                    GameDiagnostic {
+            let client =
+                if path.extension().and_then(|e| e.to_str()) == Some("json") && path.is_file() {
+                    let raw = std::fs::read_to_string(path).map_err(|e| GameDiagnostic {
                         code: DiagnosticCode::InvalidQuery,
-                        message: format!("parse plugin manifest: {e}"),
+                        message: format!("read plugin manifest {}: {e}", path.display()),
                         target: None,
-                    }
-                })?;
-                self.caps = manifest.capabilities;
-                JsonRpcClient::spawn_stdio(&manifest.command, &manifest.args)?
-            } else {
-                JsonRpcClient::spawn_stdio(&config.target_path, &config.args)?
-            };
+                    })?;
+                    let manifest: ExternalPluginManifest =
+                        serde_json::from_str(&raw).map_err(|e| GameDiagnostic {
+                            code: DiagnosticCode::InvalidQuery,
+                            message: format!("parse plugin manifest: {e}"),
+                            target: None,
+                        })?;
+                    self.caps = manifest.capabilities;
+                    JsonRpcClient::spawn_stdio(&manifest.command, &manifest.args)?
+                } else {
+                    JsonRpcClient::spawn_stdio(&config.target_path, &config.args)?
+                };
             self.client = Some(client);
-            self.handshake(format!("plugin://{}", config.target_path)).await
+            self.handshake(format!("plugin://{}", config.target_path))
+                .await
         })
     }
 
@@ -265,18 +286,18 @@ impl EngineAdapter for JsonRpcEngineAdapter {
             } else if Path::new(stripped).extension().and_then(|e| e.to_str()) == Some("json")
                 && Path::new(stripped).is_file()
             {
-                let raw_manifest = std::fs::read_to_string(stripped).map_err(|e| GameDiagnostic {
-                    code: DiagnosticCode::InvalidQuery,
-                    message: format!("read manifest {stripped}: {e}"),
-                    target: None,
-                })?;
-                let m: ExternalPluginManifest = serde_json::from_str(&raw_manifest).map_err(|e| {
-                    GameDiagnostic {
+                let raw_manifest =
+                    std::fs::read_to_string(stripped).map_err(|e| GameDiagnostic {
+                        code: DiagnosticCode::InvalidQuery,
+                        message: format!("read manifest {stripped}: {e}"),
+                        target: None,
+                    })?;
+                let m: ExternalPluginManifest =
+                    serde_json::from_str(&raw_manifest).map_err(|e| GameDiagnostic {
                         code: DiagnosticCode::InvalidQuery,
                         message: format!("parse manifest: {e}"),
                         target: None,
-                    }
-                })?;
+                    })?;
                 self.caps = m.capabilities;
                 JsonRpcClient::spawn_stdio(&m.command, &m.args)?
             } else {
@@ -357,7 +378,10 @@ impl EngineAdapter for JsonRpcEngineAdapter {
         Box::pin(async move {
             let _ = self
                 .require_client()?
-                .call("set_prop", json!({ "id": entity_id, "key": key, "value": value }))
+                .call(
+                    "set_prop",
+                    json!({ "id": entity_id, "key": key, "value": value }),
+                )
                 .await?;
             if let Some(e) = self.entities.iter_mut().find(|e| e.id == entity_id) {
                 e.properties.insert(key, value);
@@ -378,7 +402,11 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                 if !seen.insert(id) {
                     continue;
                 }
-                match self.require_client()?.call("get_props", json!({ "id": id })).await {
+                match self
+                    .require_client()?
+                    .call("get_props", json!({ "id": id }))
+                    .await
+                {
                     Ok(val) => {
                         if let Ok(props) = serde_json::from_value::<BTreeMap<String, Value>>(val) {
                             if let Some(e) = self.entities.iter_mut().find(|e| e.id == id) {
@@ -419,7 +447,10 @@ impl EngineAdapter for JsonRpcEngineAdapter {
         Box::pin(async move {
             let res = self
                 .require_client()?
-                .call("invoke", json!({ "target": target_str, "method": method, "args": args }))
+                .call(
+                    "invoke",
+                    json!({ "target": target_str, "method": method, "args": args }),
+                )
                 .await?;
             Ok(AdapterDispatch::Handled(res))
         })
@@ -437,11 +468,7 @@ impl EngineAdapter for JsonRpcEngineAdapter {
         })
     }
 
-    fn ui_action(
-        &mut self,
-        ui_id: u64,
-        op: &UiActionOp,
-    ) -> AdapterFuture<'_, AdapterResult<()>> {
+    fn ui_action(&mut self, ui_id: u64, op: &UiActionOp) -> AdapterFuture<'_, AdapterResult<()>> {
         let src = self.caps.ui;
         let op = op.clone();
         Box::pin(async move {
@@ -458,8 +485,19 @@ impl EngineAdapter for JsonRpcEngineAdapter {
 
     fn send_input(&mut self, event: &InputEvent) -> AdapterFuture<'_, AdapterResult<()>> {
         let src = self.caps.input;
+        let gamepad_supported = self.gamepad_supported;
         let event = event.clone();
         Box::pin(async move {
+            if !gamepad_supported
+                && matches!(
+                    event,
+                    InputEvent::GamepadAxis { .. } | InputEvent::GamepadButton { .. }
+                )
+            {
+                return Ok(AdapterDispatch::Unsupported(
+                    "gamepad input is unsupported by this plugin".into(),
+                ));
+            }
             if src == CapabilitySource::CoreDefault {
                 return Ok(AdapterDispatch::UseCoreDefault);
             }
@@ -477,12 +515,16 @@ impl EngineAdapter for JsonRpcEngineAdapter {
             if src == CapabilitySource::CoreDefault {
                 return Ok(AdapterDispatch::UseCoreDefault);
             }
-            let val = self.require_client()?.call("capture_frame", json!({})).await?;
-            let payload: PluginFramePayload = serde_json::from_value(val).map_err(|e| GameDiagnostic {
-                code: DiagnosticCode::EngineError,
-                message: format!("invalid capture_frame payload: {e}"),
-                target: None,
-            })?;
+            let val = self
+                .require_client()?
+                .call("capture_frame", json!({}))
+                .await?;
+            let payload: PluginFramePayload =
+                serde_json::from_value(val).map_err(|e| GameDiagnostic {
+                    code: DiagnosticCode::EngineError,
+                    message: format!("invalid capture_frame payload: {e}"),
+                    target: None,
+                })?;
             match payload {
                 PluginFramePayload::SharedMemory {
                     name,
@@ -543,20 +585,19 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                         message: "buffer entry missing required 'kind' field".into(),
                         target: None,
                     })?;
-                    let kind: BufferKind = serde_json::from_value(kind_val).map_err(|e| {
-                        GameDiagnostic {
+                    let kind: BufferKind =
+                        serde_json::from_value(kind_val).map_err(|e| GameDiagnostic {
                             code: DiagnosticCode::EngineError,
                             message: format!("invalid buffer kind in capture_buffers: {e}"),
                             target: None,
-                        }
-                    })?;
+                        })?;
                     let frame_val = item.get("frame").ok_or_else(|| GameDiagnostic {
                         code: DiagnosticCode::EngineError,
                         message: "buffer entry missing required 'frame' field".into(),
                         target: None,
                     })?;
-                    let payload: PluginFramePayload =
-                        serde_json::from_value(frame_val.clone()).map_err(|e| GameDiagnostic {
+                    let payload: PluginFramePayload = serde_json::from_value(frame_val.clone())
+                        .map_err(|e| GameDiagnostic {
                             code: DiagnosticCode::EngineError,
                             message: format!("invalid buffer frame payload: {e}"),
                             target: None,
@@ -568,11 +609,12 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                                 message: format!("read buffer file {path}: {e}"),
                                 target: None,
                             })?;
-                            let decoded = decode_image_to_frame(&raw).map_err(|e| GameDiagnostic {
-                                code: DiagnosticCode::EngineError,
-                                message: e.to_string(),
-                                target: None,
-                            })?;
+                            let decoded =
+                                decode_image_to_frame(&raw).map_err(|e| GameDiagnostic {
+                                    code: DiagnosticCode::EngineError,
+                                    message: e.to_string(),
+                                    target: None,
+                                })?;
                             FrameCapture::Rgba {
                                 width: decoded.width,
                                 height: decoded.height,
@@ -601,10 +643,7 @@ impl EngineAdapter for JsonRpcEngineAdapter {
         })
     }
 
-    fn set_debug_draw(
-        &mut self,
-        mode: DebugDrawMode,
-    ) -> AdapterFuture<'_, AdapterResult<()>> {
+    fn set_debug_draw(&mut self, mode: DebugDrawMode) -> AdapterFuture<'_, AdapterResult<()>> {
         Box::pin(async move {
             let _ = self
                 .require_client()?
@@ -615,13 +654,24 @@ impl EngineAdapter for JsonRpcEngineAdapter {
     }
 
     fn clock_state(&mut self) -> AdapterFuture<'_, AdapterResult<ClockState>> {
-        let c = self.clock.clone();
-        Box::pin(async move { Ok(AdapterDispatch::Handled(c)) })
+        let clock = self.clock.clone();
+        let core = self.caps.clock == CapabilitySource::CoreDefault;
+        Box::pin(async move {
+            if core {
+                Ok(AdapterDispatch::UseCoreDefault)
+            } else {
+                Ok(AdapterDispatch::Handled(clock))
+            }
+        })
     }
 
     fn clock_op(&mut self, op: &ClockOp) -> AdapterFuture<'_, AdapterResult<ClockState>> {
         let op = op.clone();
+        let core = self.caps.clock == CapabilitySource::CoreDefault;
         Box::pin(async move {
+            if core {
+                return Ok(AdapterDispatch::UseCoreDefault);
+            }
             let val = self
                 .require_client()?
                 .call("clock_op", json!({ "op": op }))
@@ -644,9 +694,21 @@ impl EngineAdapter for JsonRpcEngineAdapter {
     }
 
     fn audio_snapshot(&mut self) -> AdapterFuture<'_, AdapterResult<AudioSnapshot>> {
-        let audio = self.audio.clone();
         Box::pin(async move {
-            if let Some(snap) = audio {
+            if self.audio_snapshot_rpc {
+                let response = self
+                    .require_client()?
+                    .call("audio_snapshot", json!({}))
+                    .await?;
+                return serde_json::from_value::<AudioSnapshot>(response)
+                    .map(AdapterDispatch::Handled)
+                    .map_err(|err| GameDiagnostic {
+                        code: DiagnosticCode::EngineError,
+                        message: format!("invalid audio_snapshot payload: {err}"),
+                        target: None,
+                    });
+            }
+            if let Some(snap) = self.audio.clone() {
                 Ok(AdapterDispatch::Handled(snap))
             } else {
                 Ok(AdapterDispatch::UseCoreDefault)
@@ -667,7 +729,11 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                     }
                     Ok(AdapterDispatch::Handled(()))
                 }
-                Err(e) if e.message.contains("-32601") || e.message.contains("not found") || e.message.contains("unknown SDK method") => {
+                Err(e)
+                    if e.message.contains("-32601")
+                        || e.message.contains("not found")
+                        || e.message.contains("unknown SDK method") =>
+                {
                     Ok(AdapterDispatch::Unsupported(
                         "SDK peer does not implement audio_set_muted".into(),
                     ))
@@ -868,12 +934,18 @@ fn read_posix_shm(name: &str, needed: usize) -> Result<Vec<u8>, String> {
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
     let meta = file.metadata().map_err(|e| format!("fstat shm: {e}"))?;
     if (meta.len() as usize) < needed {
-        return Err(format!("truncated POSIX shm object: {} < {needed}", meta.len()));
+        return Err(format!(
+            "truncated POSIX shm object: {} < {needed}",
+            meta.len()
+        ));
     }
     // SAFETY: `needed <= meta.len()`, mapping read-only shared view of `fd`.
     let ptr = unsafe { mmap(std::ptr::null_mut(), needed, PROT_READ, MAP_SHARED, fd, 0) };
     if ptr.is_null() || ptr == MAP_FAILED {
-        return Err(format!("mmap shm failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "mmap shm failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     // SAFETY: `ptr` is valid for `needed` readable bytes until `munmap`.
     let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), needed).to_vec() };

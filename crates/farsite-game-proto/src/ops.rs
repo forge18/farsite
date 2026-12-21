@@ -273,6 +273,7 @@ pub enum GameIpcCommand {
         #[serde(default)]
         watch: Vec<String>,
     },
+    InputGamepadReadTarget,
     InputRecordStart,
     InputRecordStop {
         out: String,

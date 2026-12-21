@@ -18,11 +18,34 @@ Zero-injection, dev-only SDK for any custom engine or non-engine game loop. Ever
 | **Python** | [python/farsite_game_sdk.py](python/farsite_game_sdk.py) | Pure stdlib (`socket` + `json`) |
 | **Ruby** | [ruby/farsite_game_sdk.rb](ruby/farsite_game_sdk.rb) | Pure stdlib (`socket` + `json`) |
 | **Lua / LuaJIT** | [lua/farsite_game_sdk.lua](lua/farsite_game_sdk.lua) · [lua/farsite_game_luajit.lua](lua/farsite_game_luajit.lua) | Lua 5.1–5.5 (LuaSocket) + standalone LuaJIT 2.1 `ffi` binding |
+| **GDScript** | [gdscript/farsite_game_sdk.gd](gdscript/farsite_game_sdk.gd) | Godot 4; shared SDK protocol over debug-only loopback TCP |
 | **Haxe** | [haxe/FarsiteGameSdk.hx](haxe/FarsiteGameSdk.hx) | Haxe 4 `sys.net.Socket` + `haxe.Json`; gated with `#if (sys && debug)` |
 
+## Use the GDScript SDK in Godot
+
+Run `farsite-game sdk install /path/to/project --language gdscript` for manual integration instructions. Copy the binding to the project only after the user approves. Instantiate it from a dev script, call `start()` to listen on `127.0.0.1:9911`, call `poll()` in `_process()` even while game simulation is paused, and call `close()` on teardown. `start()` rejects release builds.
+
+Publish entities, UI, performance, logs, and audio with the shared SDK payload shapes. Set callbacks for game-defined calls, property changes, UI actions, audio mute, raycasts, and frame capture as applicable. If no UI handler is registered, drain the action queue with `take_ui_actions()`. The game must honor `clock.paused`, `clock.time_scale`, and `consume_step()` for clock commands to affect simulation. Use small positive IDs that remain exact as JSON numbers. The binding does not replace Godot's native debugger adapter or synthesize input.
+
+## Install the Lua SDK in Defold
+
+From an interactive terminal, run:
+
+```sh
+farsite-game sdk install /path/to/project
+```
+
+The default dependency is `https://github.com/forge18/farsite/releases/download/vVERSION/farsite-defold-VERSION.zip`, pinned to the CLI version. For each release, package it with `sh sdks/lua/defold/package.sh /path/to/farsite-defold-VERSION.zip` and attach that ZIP to the matching GitHub release before shipping the CLI. Use `--library-url` to test a different archive before publication.
+
+The command detects the project, shows the proposed `game.project` dependency, and waits for an explicit `y`. JSON mode and non-interactive runs only preview; `doctor` does not offer SDK installation. If no engine matches, choose a language (`--language` in non-interactive usage) for manual integration instructions.
+
+After approving, use **Project → Fetch Libraries** in Defold. The ZIP makes the SDK and `/farsite_lua/example.script` available, but attaches and runs nothing. To enable the example, explicitly attach it as a script component in a development project. It starts a loopback listener on port 9911 only in debug builds. An agent must ask the user before adding the dependency or wiring in the script. The example accepts only `example ping`; adapt its handler to expose the game commands you want. Those calls do not synthesize native input.
+
 ## Optional UI Middleware Modules
+
 - **Dear ImGui:** [c/farsite_game_imgui.h](c/farsite_game_imgui.h) (`IMGUI_ENABLE_TEST_ENGINE` hooks — zero per-widget code)
 - **RmlUi:** [c/farsite_game_rmlui.h](c/farsite_game_rmlui.h) (`Rml::Context` DOM traversal + `DispatchEvent`)
 
 ## Optional Audio Telemetry
+
 Every binding supports attaching an optional `audio` JSON payload (`AudioSnapshot` schema: `active_sources`, `rms_db`, `peak_db`, `silent`, `clipping`, `muted`, `latency_ms`, `source`) via `set_audio` / `SetAudio` / `fg_set_audio`. If omitted, `farsite-game audio` and `audio capture` automatically fall back to zero-injection OS per-process audio loopback.

@@ -3,6 +3,17 @@
 
 local socket = require("socket")
 
+---@class FarsiteTcpClient
+---@field close fun(self: FarsiteTcpClient)
+---@field receive fun(self: FarsiteTcpClient, pattern: string): string?, string?, string?
+---@field send fun(self: FarsiteTcpClient, data: string, first: integer, last: integer): integer?, string?, integer?
+---@field settimeout fun(self: FarsiteTcpClient, seconds: number)
+
+---@class FarsiteTcpServer
+---@field accept fun(self: FarsiteTcpServer): FarsiteTcpClient?
+---@field close fun(self: FarsiteTcpServer)
+---@field settimeout fun(self: FarsiteTcpServer, seconds: number)
+
 local M = {
   title = "LuaGame",
   scene = "Main",
@@ -18,7 +29,9 @@ local M = {
   entity_props = {},
   ui = {},
   logs = {},
+  ---@type FarsiteTcpServer?
   server = nil,
+  ---@type FarsiteTcpClient?
   client = nil,
   rx_buf = "",
   on_ui_action = nil,
@@ -196,9 +209,28 @@ local function send_all(client, data)
   return true
 end
 
+---@return FarsiteTcpServer?, string?
+local function bind_loopback(port)
+  if socket.bind then
+    local server, err = socket.bind("127.0.0.1", port)
+    ---@cast server FarsiteTcpServer?
+    return server, err
+  end
+  -- Defold includes LuaSocket's TCP primitives but not its Lua bind helper.
+  local server, err = socket.tcp()
+  if not server then return nil, err end
+  local ok
+  ok, err = server:bind("127.0.0.1", port)
+  if ok then ok, err = server:listen(32) end
+  -- LuaSocket keeps the close method when the TCP socket becomes a listener.
+  ---@cast server FarsiteTcpServer
+  if not ok then server:close(); return nil, err end
+  return server
+end
+
 function M.init(port, title)
   M.title = title or M.title
-  M.server = assert(socket.bind("127.0.0.1", port or 9911))
+  M.server = assert(bind_loopback(port or 9911))
   M.server:settimeout(0)
 end
 
@@ -304,7 +336,7 @@ local function dispatch_line(line)
       M.paused = false
     elseif op_name == "step" then
       local raw_f = tonumber(extract_top_field(op_obj, "frames"))
-      local frames = (is_finite(raw_f) and raw_f >= 1) and math.floor(raw_f) or 1
+      local frames = (raw_f and is_finite(raw_f) and raw_f >= 1) and math.floor(raw_f) or 1
       M.pending_steps = M.pending_steps + frames
       M.tick = M.tick + frames
     elseif op_name == "time_scale" then

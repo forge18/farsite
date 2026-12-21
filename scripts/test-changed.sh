@@ -21,9 +21,18 @@ if [ -z "$changed_files" ]; then
 fi
 
 full_fallback=0
+defold=0
+defold_contract=0
 crates=""
 
 for file in $changed_files; do
+  case "$file" in
+    sdks/plugins/defold/*) defold=1; defold_contract=1 ;;
+  esac
+  case "$file" in
+    crates/farsite-game-adapter/*|crates/farsite-game-cli/*|crates/farsite-game-daemon/*|crates/farsite-game-platform/*|crates/farsite-game-proto/*|crates/farsite-game-testkit/*)
+      defold_contract=1 ;;
+  esac
   case "$file" in
     Cargo.toml|Cargo.lock|deny.toml|crates/farsite-core/*|crates/farsite-proto/*|crates/farsite-runtime/*|crates/farsite-testkit/*)
       full_fallback=1
@@ -38,13 +47,34 @@ for file in $changed_files; do
   esac
 done
 
-if [ "$full_fallback" -eq 1 ] || [ -z "$crates" ]; then
+if [ "$full_fallback" -eq 1 ]; then
+  defold_contract=1
+fi
+
+run_test() {
+  if [ "$DRY_RUN" = 1 ]; then
+    printf 'Would run: cargo test %s\n' "$*"
+  else
+    CARGO_PROFILE_DEV_DEBUG=0 cargo test "$@"
+  fi
+}
+
+if [ "$defold" -eq 1 ]; then
+  run_test --locked --manifest-path sdks/plugins/defold/Cargo.toml
+fi
+if [ "$defold_contract" -eq 1 ]; then
+  run_test --locked -p farsite-game-cli --test defold_contract_e2e
+fi
+
+if [ "$full_fallback" -eq 1 ] || { [ -z "$crates" ] && [ "$defold" -eq 0 ]; }; then
   printf 'Shared foundation or workspace config changed; running full unit + hygiene suite.\n'
   [ "$DRY_RUN" = "1" ] && exit 0
   CARGO_PROFILE_DEV_DEBUG=0 cargo test -p farsite-testkit
   CARGO_PROFILE_DEV_DEBUG=0 cargo test --workspace --lib
   exit 0
 fi
+
+[ -n "$crates" ] || exit 0
 
 pkg_args=""
 for crate in $crates; do

@@ -1,0 +1,25 @@
+-- Attach this component only if you explicitly want a development SDK endpoint.
+local function handle_call(target, method)
+    if target == "example" and method == "ping" then
+        return '{"ok":true}'
+    end
+    return '{"ok":false,"error":"command not enabled"}'
+end
+
+function init(self)
+    if not sys.get_engine_info().is_debug then return end
+    local sdk = require "farsite_lua.farsite_game_sdk"
+    sdk.init(9911, "Defold")
+    sdk.on_invoke = handle_call
+    self.farsite_sdk = sdk
+end
+
+function update(self, dt)
+    if not self.farsite_sdk then return end
+    self.farsite_sdk.begin_frame("Defold")
+    self.farsite_sdk.poll()
+end
+
+function final(self)
+    if self.farsite_sdk then self.farsite_sdk.close() end
+end

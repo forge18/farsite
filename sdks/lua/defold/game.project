@@ -1,0 +1,5 @@
+[project]
+title = Farsite Lua SDK
+
+[library]
+include_dirs = farsite_lua
