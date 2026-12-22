@@ -127,6 +127,7 @@ impl From<CliCmp> for CompareOp {
 #[derive(Debug, Parser)]
 #[command(
     name = "farsite-game",
+    version,
     about = "Agent-first zero-injection runtime CLI for game engines"
 )]
 pub struct GameCli {
