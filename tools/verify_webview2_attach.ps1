@@ -31,7 +31,7 @@ $httpProc = $null
 $sock = Join-Path $work "farsite.sock"
 
 try {
-    $nupkg = Join-Path $work "Microsoft.Web.WebView2.nupkg"
+    $nupkg = Join-Path $work "Microsoft.Web.WebView2.zip"
     $pkgDir = Join-Path $work "pkg"
     Invoke-WebRequest -UseBasicParsing -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2" -OutFile $nupkg
     Expand-Archive -Path $nupkg -DestinationPath $pkgDir -Force
@@ -65,7 +65,7 @@ try {
 
     $httpPort = Get-FreeTcpPort
     $cdpPort = Get-FreeTcpPort
-    $httpProc = Start-Process -FilePath "python" -ArgumentList @("-m", "http.server", "$httpPort", "--bind", "127.0.0.1", "--directory", $work) -PassThru -WindowStyle Hidden
+    $httpProc = Start-Process -FilePath "python" -ArgumentList @("-m", "http.server", "$httpPort", "--bind", "127.0.0.1", "--directory", "`"$work`"") -PassThru -WindowStyle Hidden
 
     $hostScript = Join-Path $work "host.ps1"
     @"
@@ -82,6 +82,8 @@ Add-Type -AssemblyName System.Drawing
 `$wv.Dock = [System.Windows.Forms.DockStyle]::Fill
 `$wv.CreationProperties = New-Object Microsoft.Web.WebView2.WinForms.CoreWebView2CreationProperties
 `$wv.CreationProperties.UserDataFolder = `$userData
+`$wv.CreationProperties.AdditionalBrowserArguments = '--remote-debugging-port=$cdpPort'
+`$wv.add_CoreWebView2InitializationCompleted({ param(`$s, `$e) if (-not `$e.IsSuccess) { [Console]::Error.WriteLine("WV2 init failed: " + `$e.InitializationException) } })
 `$form.Controls.Add(`$wv)
 `$form.Add_Shown({
     `$wv.Source = [Uri]'http://127.0.0.1:$httpPort/index.html'
@@ -90,22 +92,24 @@ Add-Type -AssemblyName System.Drawing
 "@ | Set-Content -Path $hostScript -Encoding UTF8
 
     # Prefer Windows PowerShell 5.1 (STA + .NET Framework WinForms built-in) for WebView2 WinForms host.
+    $hostErr = Join-Path $work "host.err"
     $hostShell = if (Get-Command powershell.exe -ErrorAction SilentlyContinue) { "powershell.exe" } else { "pwsh.exe" }
-    $hostProc = Start-Process -FilePath $hostShell -ArgumentList @("-STA", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $hostScript) -PassThru
+    $hostProc = Start-Process -FilePath $hostShell -ArgumentList @("-STA", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$hostScript`"") -RedirectStandardError $hostErr -PassThru
 
     $ready = $false
-    for ($i = 0; $i -lt 60; $i++) {
+    for ($i = 0; $i -lt 40; $i++) {
         try {
-            $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$cdpPort/json/list" -TimeoutSec 2
+            $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$cdpPort/json/list" -TimeoutSec 1
             if ($resp -and ($resp | Where-Object { $_.url -match "127\.0\.0\.1:$httpPort" })) {
                 $ready = $true
                 break
             }
         } catch {}
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 300
     }
     if (-not $ready) {
-        throw "WebView2 CDP endpoint on port $cdpPort did not expose fixture page in time"
+        $errText = if (Test-Path $hostErr) { Get-Content $hostErr -Raw } else { "" }
+        throw "WebView2 CDP endpoint on port $cdpPort did not expose fixture page in time. host stderr: $errText"
     }
 
     function Invoke-Farsite {
@@ -117,15 +121,17 @@ Add-Type -AssemblyName System.Drawing
         return ($out -join "`n")
     }
 
-    $null = Invoke-Farsite @("--connect", "http://127.0.0.1:$cdpPort", "map")
+    $null = Invoke-Farsite @("--connect", "http://127.0.0.1:$cdpPort", "attach-target", "--url-match", "127.0.0.1:$httpPort")
+    $null = Invoke-Farsite @("map")
     $findJson = Invoke-Farsite @("find", "Click Me", "--role", "button") | ConvertFrom-Json
-    $btnRef = $findJson.value.matches[0].ref
+    $btnRef = if ($findJson.value.hits) { $findJson.value.hits[0].ref } else { $findJson.value.matches[0].ref }
     if (-not $btnRef) { throw "Failed to locate WebView2 button ref" }
 
     $null = Invoke-Farsite @("act", $btnRef, "click")
     $evalJson = Invoke-Farsite @("eval", "document.getElementById('status').textContent") | ConvertFrom-Json
-    if ($evalJson.value.value -ne "clicked") {
-        throw "Expected status='clicked' after WebView2 click, got: $($evalJson.value.value)"
+    $evalVal = if ($null -ne $evalJson.content) { $evalJson.content } elseif ($null -ne $evalJson.value.content) { $evalJson.value.content } else { $evalJson.value.value }
+    if ($evalVal -ne "clicked") {
+        throw "Expected status='clicked' after WebView2 click, got: $evalVal"
     }
 
     $shotPath = Join-Path $work "webview2.png"
