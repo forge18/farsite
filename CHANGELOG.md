@@ -2,6 +2,12 @@
 
 All notable changes to `farsite` are documented in this file.
 
+## [0.9.1] - 2026-12-22
+
+### Fixed
+- **Windows WebView2 live attach verification:** Fixed `tools/verify_webview2_attach.ps1` for Windows PowerShell 5.1 and paths containing spaces (`.zip` archive extraction, quoted `Start-Process` arguments, `CoreWebView2CreationProperties.AdditionalBrowserArguments`, explicit `attach-target`, and `farsite-web --json` field handling).
+- **CI & security:** Added post-release `curl` and Homebrew install smoke tests (trusting `forge18/tap`) and updated Astro, Starlight, and Sharp dependencies in the documentation site to clear production advisories.
+
 ## [0.9.0] - 2026-12-21
 
 ### Added

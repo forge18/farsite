@@ -4,7 +4,7 @@
 #   irm https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.ps1 | iex
 # Optional environment variables:
 #   FARSITE_REPO        (default: forge18/farsite)
-#   FARSITE_VERSION     (default: latest, or e.g. 0.9.0 / farsite-web-v0.9.0)
+#   FARSITE_VERSION     (default: latest, or e.g. 0.9.1 / farsite-web-v0.9.1)
 #   FARSITE_INSTALL_DIR (default: $env:LOCALAPPDATA\farsite-web\bin)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"

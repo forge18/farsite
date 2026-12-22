@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag to build (dry-run without publishing when run manually)"
         required: false
-        default: "farsite-web-v0.9.0"
+        default: "farsite-web-v0.9.1"
 
 permissions:
   contents: write

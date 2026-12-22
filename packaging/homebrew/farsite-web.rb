@@ -1,7 +1,7 @@
 class FarsiteWeb < Formula
   desc "Token-efficient browser automation CLI for AI agents"
   homepage "https://forge18.github.io/farsite/"
-  version "0.9.0"
+  version "0.9.1"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do
