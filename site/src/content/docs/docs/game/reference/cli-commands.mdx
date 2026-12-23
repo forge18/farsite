@@ -26,7 +26,10 @@ Global options apply to any command and may appear before or after `<COMMAND>`.
 | Flag | Values / Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--session <name>` | `string` | default session | Isolated session namespace for parallel playtesting. |
-| `--engine <engine>` | `auto \| godot \| unreal \| unity \| sdk \| external` | `auto` | Target engine adapter (`plugin` is accepted as an alias for `external`). |
+| `--engine <engine>` | `auto \| godot \| unreal \| unity \| gamemaker \| rpgmaker \| gdevelop \| sdk \| external` | `auto` | Target GUI-editor engine adapter (`rpg-maker` aliases `rpgmaker`, `plugin` aliases `external`). Mutually exclusive with `--framework`/`--ui`/`--language`. |
+| `--framework <fw>` | `sdl3 \| raylib \| monogame \| libgdx \| love \| bevy \| phaser \| sfml \| fna \| pygame \| cocos2dx \| renpy` | none | Target code-only framework adapter (`love2d`, `cocos-2dx`, `ren-py` aliases accepted). Must be passed with `--ui` and `--language`. |
+| `--ui <ui>` | `imgui \| rmlui \| raygui \| myra \| pygame_gui \| bevy-ui \| egui \| scene2d \| dom \| cocos-ui \| renpy-screens \| custom` | none | UI module for `--framework` (omitting `--ui` prints the default UI for the chosen framework). |
+| `--language <lang>` | `c \| cpp \| csharp \| gdscript \| go \| haxe \| java \| js \| lua \| odin \| python \| ruby \| rust \| ts \| zig \| other` | none | Implementation language for `--framework` (auto-enables `.NET`, JVM, or Go runtime inspection when applicable). |
 | `--socket <path>` | `path` | OS default daemon socket | Custom local daemon socket path. |
 | `--timeout-ms <ms>` | `u64` | transport default | Request timeout in milliseconds. |
 | `--json` | flag | `false` | Emit machine-readable JSON instead of compact text. |

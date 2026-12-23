@@ -66,8 +66,8 @@
     <rect width="276" height="176" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
     <path d="M14 1 H262" stroke="#7C3AED" stroke-width="2"/>
     <rect x="18" y="18" width="58" height="22" rx="11" fill="#F5F3FF" stroke="#7C3AED"/>
-    <text x="47" y="33" text-anchor="middle" fill="#6D28D9" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600">ALPHA</text>
-    <text x="258" y="33" text-anchor="end" fill="#6D28D9" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600">IN WORK</text>
+    <text x="47" y="33" text-anchor="middle" fill="#6D28D9" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600">BETA</text>
+    <text x="258" y="33" text-anchor="end" fill="#6D28D9" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="10.5" font-weight="600">v0.2</text>
 
     <text x="18" y="68" fill="#0F172A" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="16" font-weight="700">farsite-game</text>
     <text x="18" y="92" fill="#475569" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="12.5">Agent-first playtesting and</text>

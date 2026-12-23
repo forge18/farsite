@@ -1,0 +1,105 @@
+---
+title: Code-Only Frameworks (12)
+description: Drive and test 12 code-only game frameworks (SDL3, Raylib, MonoGame, Bevy, Phaser, LibGDX, LÖVE, SFML, FNA, Pygame, Cocos2d-x, Ren'Py) with zero injection.
+---
+
+import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+GUI-editor engines route through `--engine`. Code-only frameworks route through a three-part selector so every language binding works with identical zero-injection parity:
+
+```text
+farsite-game --framework <framework> --ui <ui> --language <lang> <launch|attach|...>
+```
+
+- `--framework`, `--ui`, and `--language` are required together and cannot be combined with `--engine`.
+- **Default UI hints:** If you omit `--ui`, `farsite-game` prints the default UI module for your chosen framework.
+- **Build first:** `farsite-game` is not a build tool—compile your game first, then pass the built binary/artifact (`.app`, executable, `.dll`, `.jar`, `.py`, `index.html`, or `<runtime> -- <args>`) to `launch`, or connect via `attach pid:<pid>` / `attach window:<title>`.
+
+## Supported frameworks & defaults
+
+| Framework (`--framework`) | Default `--ui` | Primary transport / inspection | Typical `--language` values |
+| :--- | :--- | :--- | :--- |
+| **`sdl3`** | `imgui` | Out-of-process runner + SDL3 log parser + OS capture/input/audio | `c`, `cpp`, `rust`, `csharp`, `go`, `zig`, `odin`, `python` |
+| **`raylib`** | `raygui` | Out-of-process runner + `TraceLog` parser + OS capture/input/audio | `c`, `cpp`, `csharp`, `rust`, `go`, `odin`, `zig`, `python` |
+| **`monogame`** | `myra` | Out-of-process runner + `.NET Diagnostics IPC` + stack/SDL log parser | `csharp` |
+| **`fna`** | `myra` | Out-of-process runner + `.NET Diagnostics IPC` + FNA3D/SDL log parser | `csharp` |
+| **`libgdx`** | `scene2d` | Out-of-process runner + HotSpot JVM `hsperfdata` v2 + log parser | `java` |
+| **`love`** (`love2d`) | `imgui` | Out-of-process runner + LÖVE / Lua traceback parser + OS capture/input/audio | `lua` |
+| **`bevy`** | `bevy-ui` | Native **Bevy Remote Protocol (`bevy_remote`)** (`entities`, `bevy_ui`, `camera`, `set`, `invoke`) + tracing log/OS fallback | `rust` |
+| **`phaser`** | `dom` | Loopback **CDP** (`Phaser.Game` scenes, camera, sprites, DOM UI, clock, audio) + OS fallback | `js`, `ts` |
+| **`sfml`** | `imgui` | Out-of-process runner + SFML log parser + OS capture/input/audio | `cpp`, `csharp`, `rust`, `python` |
+| **`pygame`** | `pygame_gui` | Out-of-process runner + Pygame/SDL log & traceback parser + OS capture/input/audio | `python` |
+| **`cocos2dx`** (`cocos-2dx`) | `cocos-ui` | Out-of-process runner + Cocos2d-x / Axmol log parser + OS capture/input/audio | `cpp`, `lua`, `js` |
+| **`renpy`** (`ren-py`) | `renpy-screens` | Out-of-process runner + Ren'Py log & traceback parser + OS capture/input/audio | `python` |
+
+Valid `--ui` values: `imgui`, `rmlui`, `raygui`, `myra`, `pygame_gui`, `bevy-ui`, `egui`, `scene2d`, `dom`, `cocos-ui`, `renpy-screens`, `custom`.
+
+## Automatic runtime inspection by `--language`
+
+Without injecting anything into your game, `farsite-game-runtime` automatically enables official runtime diagnostics based on `--language`:
+
+- **`--language csharp`:** Connects to CoreCLR's built-in `.NET Diagnostics IPC` (`DOTNET_IPC_V1`) for runtime version, command line, OS/arch, and managed metadata (works on MonoGame, FNA, Raylib-cs, SDL3-CS, SFML.Net).
+- **`--language java`:** Reads HotSpot JVM `hsperfdata` v2 counters (GC, threads, heap/classloader stats, JVM version) for LibGDX and LWJGL apps.
+- **`--language go`:** Reads embedded `.go.buildinfo` metadata from the target executable.
+- **Official debug env defaults:** Sets non-invasive framework logging env vars on `launch` when not already set in the environment.
+
+## Examples
+
+<Steps>
+
+1. **Launch a compiled native framework binary**
+
+   <Tabs>
+     <TabItem label="SDL3 / Raylib (C / Rust)">
+       ```sh title="Command"
+       farsite-game --framework raylib --ui raygui --language c launch ./build/my_game --session rl
+       farsite-game --framework sdl3 --ui imgui --language rust launch ./target/debug/my_sdl3 --session sdl
+       ```
+     </TabItem>
+     <TabItem label="MonoGame / FNA (C#)">
+       ```sh title="Command"
+       farsite-game --framework monogame --ui myra --language csharp launch ./bin/Debug/net9.0/MyGame.dll --session mg
+       farsite-game --framework fna --ui myra --language csharp launch ./bin/Debug/net9.0/MyFna.dll --session fna
+       ```
+     </TabItem>
+     <TabItem label="Bevy (BRP + fallback)">
+       ```sh title="Command"
+       # Enable RemotePlugin in dev builds for full ECS/bevy_ui/invoke inspection,
+       # or launch stock Bevy for tracing + OS capture/input/audio fallback:
+       farsite-game --framework bevy --ui bevy-ui --language rust launch ./target/debug/my_bevy --session bevy
+       # Or attach directly to a running Bevy Remote Protocol endpoint:
+       farsite-game --framework bevy --ui bevy-ui --language rust attach brp://127.0.0.1:15702 --session bevy
+       ```
+     </TabItem>
+     <TabItem label="Phaser / LibGDX / Pygame / LÖVE">
+       ```sh title="Command"
+       farsite-game --framework phaser --ui dom --language ts launch ./dist/index.html --session phaser
+       farsite-game --framework libgdx --ui scene2d --language java launch ./build/libs/desktop.jar --session gdx
+       farsite-game --framework pygame --ui pygame_gui --language python launch ./main.py --session pg
+       farsite-game --framework love --ui imgui --language lua launch love -- ./my-love-game --session love
+       ```
+     </TabItem>
+   </Tabs>
+
+2. **Drive input, inspect runtime diagnostics, and verify**
+
+   ```sh title="Command"
+   farsite-game --session rl diag
+   farsite-game --session rl input --filmstrip key D --for-ms 300
+   farsite-game --session rl shot --out frame.png
+   farsite-game --session rl audio capture --duration-ms 400 --out clip.wav
+   ```
+
+3. **Upgrade seamlessly with a same-PID Language SDK (optional)**
+
+   If you want game-internal entity vectors, semantic UI actions, custom `invoke`, or deterministic `clock step` inside a native framework game, add the matching Language SDK (`farsite-game sdk install --language <lang>`) listening on `127.0.0.1:9911` (or `FARSITE_GAME_PORT`).
+
+   Whenever the launched or attached PID listens on that port, `SdkOverlayAdapter` automatically composes it into the same session while keeping framework logs, runtime inspection, and OS capture/audio active.
+
+</Steps>
+
+## Related pages
+
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — all 14 zero-dependency language SDKs.
+- [Zero-Injection Architecture](/farsite/docs/game/concepts/zero-injection/) — how native adapters, runtime inspectors, SDK overlay, and OS fallbacks compose.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.

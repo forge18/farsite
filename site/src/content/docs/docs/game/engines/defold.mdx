@@ -52,13 +52,13 @@ Once connected, you get the same compact `WorldMap`, entity search, clock steppi
    Add this dependency? [y/N]
    ```
 
-   :::note[Alpha: use `--library-url` until `farsite-game` releases ship]
-   Prebuilt `farsite-game` GitHub releases (including `farsite-defold-0.9.0.zip`) are not published yet during Alpha. To test Defold now from a local clone, package the zip, serve it on loopback, and pass `--library-url`:
+   :::note[Beta: use `--library-url` for local Defold ZIP packaging]
+   The Defold library zip (`farsite-defold-0.2.0.zip`) is not yet bundled in the GitHub Release assets during Beta. Package it locally from a clone, serve it on loopback, and pass `--library-url`:
 
    ```sh title="Command"
-   sh sdks/lua/defold/package.sh /tmp/farsite-defold-0.9.0.zip
+   sh sdks/lua/defold/package.sh /tmp/farsite-defold-0.2.0.zip
    python3 -m http.server 8000 --bind 127.0.0.1 --directory /tmp &
-   farsite-game sdk install ./my-defold-game --library-url http://127.0.0.1:8000/farsite-defold-0.9.0.zip
+   farsite-game sdk install ./my-defold-game --library-url http://127.0.0.1:8000/farsite-defold-0.2.0.zip
    ```
 
    Alternatively, copy `sdks/lua/farsite_game_sdk.lua` directly into your project's `farsite_lua/` directory.

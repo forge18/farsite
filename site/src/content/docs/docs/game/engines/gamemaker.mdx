@@ -1,0 +1,65 @@
+---
+title: GameMaker
+description: Connect farsite-game to GameMaker dev builds with zero injection, native runner log parsing, OS input/audio, and optional same-PID C SDK composition.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` supports **GameMaker** (LTS and modern runtimes using `GMAssetCompiler` / `Mac_Runner` / Windows & Linux runners) out-of-process via `--engine gamemaker`.
+
+It never modifies `.yy` / `.yyp` files or injects into the runner. Out of the box it launches or attaches to your built runner, parses GameMaker runtime logs (version, renderer, viewport dimensions, and GML runtime errors), synthesizes OS input, captures screenshots/filmstrips, and records per-process audio. When your project also enables the optional C Dev SDK extension on the same PID, `farsite-game` automatically composes it into the same session for semantic entities, UI, and deterministic clock stepping.
+
+## What works out of the box
+
+| Capability | Without SDK (zero game changes) | With same-PID C SDK extension |
+| :--- | :--- | :--- |
+| **Launch / Attach** | `launch <runner-or-app> -- <args>` or `attach pid:<pid>` / `window:<title>` | Same session (auto-composed on matching PID) |
+| **Logs & Diagnostics** | GameMaker version, OpenGL/Metal/D3D renderer, viewport size, GML errors | Merged runner + SDK logs |
+| **Input** | Native OS keyboard, mouse, and gamepad | Native OS + optional SDK input handler |
+| **Visuals & Audio** | OS window capture, `wgpu` filmstrips, `diff-shot`, `probe --pixel`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility tree where available; `UNSUPPORTED` points to SDK | Full `map`, `find`, `inspect`, `set`, `ui click`, `clock` |
+
+## Connect to a GameMaker build
+
+<Steps>
+
+1. **Build or run your GameMaker project**
+
+   Compile a debug/test build from the GameMaker IDE or `Igor` / `GMAssetCompiler` so you have either a runnable game binary (`.app` / executable) or a live runner process.
+
+2. **Launch or attach with `--engine gamemaker`**
+
+   ```sh title="Command"
+   # Launch a built macOS / Linux / Windows GameMaker runner:
+   farsite-game --engine gamemaker launch ./build/MyGame.app --session gm
+
+   # Or attach to an already-running GameMaker test window:
+   farsite-game --engine gamemaker attach window:"MyGame" --session gm
+   ```
+   ```text title="Result"
+   scene: main (s1:t1, running, 1280x720) ui=0 entities=0
+   ```
+
+3. **Drive input, inspect diagnostics, and verify visuals/audio**
+
+   ```sh title="Command"
+   farsite-game --session gm diag
+   farsite-game --session gm input --filmstrip key Right --for-ms 300
+   farsite-game --session gm shot --out gm-frame.png
+   farsite-game --session gm audio
+   farsite-game --session gm session close gm
+   ```
+
+</Steps>
+
+## Optional: same-PID C Dev SDK composition
+
+If you want `map`, `find`, `inspect`, `set`, `ui`, or `clock step` inside GameMaker rooms, compile a tiny native debug extension wrapping [`sdks/c/farsite_game_sdk.h`](https://github.com/forge18/farsite/blob/main/sdks/c/farsite_game_sdk.h) (guarded so it is omitted from shipping builds) and start it on `127.0.0.1:9911` (or `FARSITE_GAME_PORT`).
+
+Because `farsite-game` checks the listening PID on localhost, the GameMaker session automatically upgrades in place when the same PID exposes the SDK—keeping runner logs and OS capture/audio alongside full game-internal state.
+
+## Related pages
+
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — wire protocol and C SDK setup.
+- [Input & Simulation Clock](/farsite/docs/game/guides/input-and-clock/) — key holds, filmstrips, and gamepads.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — full flag reference.
