@@ -97,6 +97,11 @@ impl GameSession {
     /// falling back gracefully to Core Providers whenever the adapter returns `UseCoreDefault`.
     pub async fn refresh_snapshot(&mut self, providers: &CoreProviders) -> Result<(), GameDiagnostic> {
         let _ = self.adapter.sync_snapshot().await?;
+        if let (Some(live_pid), Some(target)) = (self.adapter.active_pid(), self.target.as_mut())
+            && target.pid != Some(live_pid)
+        {
+            target.pid = Some(live_pid);
+        }
 
         if let AdapterDispatch::Handled((scene, epoch)) = self.adapter.scene_name().await? {
             self.snapshot.scene = scene;
@@ -115,6 +120,19 @@ impl GameSession {
                 self.snapshot.viewport = cam.viewport;
             }
             self.snapshot.camera = camera;
+        } else if let Some((w, h)) = self.adapter.observed_viewport()
+            && w > 0
+            && h > 0
+        {
+            self.snapshot.viewport = (w, h);
+        } else if let (Some(compositor), Some(pid)) = (&providers.compositor, self.target_pid())
+            && let Ok(Some(bounds)) = compositor.window_bounds(pid)
+        {
+            let w = bounds.width.round().max(0.0) as u32;
+            let h = bounds.height.round().max(0.0) as u32;
+            if w > 0 && h > 0 {
+                self.snapshot.viewport = (w, h);
+            }
         }
         if let AdapterDispatch::Handled(entities) = self.adapter.scene_tree().await? {
             self.snapshot.entities = entities;

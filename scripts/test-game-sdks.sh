@@ -40,14 +40,15 @@ port = int(sys.argv[1])
 label = sys.argv[2]
 expect_pid = sys.argv[3] == "1"
 
-# Retry brief startup race
+# Retry brief startup race using monotonic deadline (zero fixed sleep)
 sock = None
-for _ in range(40):
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
     try:
         sock = socket.create_connection(("127.0.0.1", port), timeout=3)
         break
     except OSError:
-        time.sleep(0.05)
+        continue
 if sock is None:
     raise SystemExit(f"{label}: failed to connect on 127.0.0.1:{port}")
 
@@ -238,7 +239,7 @@ echo "=== Part B: Live TCP JSON-RPC runtime conformance across installed runtime
 if command -v python3 >/dev/null 2>&1; then
   P="$(pick_port)"
   python3 - "$ROOT/sdks/python" "$P" << 'PYEOF' &
-import sys, time
+import signal, sys
 sys.path.insert(0, sys.argv[1])
 from farsite_game_sdk import FarsiteGameSdk
 sdk = FarsiteGameSdk(title="ConfPy", port=int(sys.argv[2]))
@@ -248,9 +249,12 @@ sdk.set_audio({"active_sources":[],"silent":True,"clipping":False,"muted":False,
 sdk.on_send_input = lambda ev: None
 sdk.on_set_debug_draw = lambda mode: None
 sdk.on_audio_capture = lambda dur: {"sample_rate":48000,"channels":1,"samples":[],"wav_bytes":[],"snapshot":{"active_sources":[],"silent":True,"clipping":False,"muted":False,"source":"sdk"}}
-sdk.on_capture_buffers = lambda kinds: {"buffers":[{"kind":kinds[0],"frame":{"transport":"file_path","path":"/tmp/x.png","width":8,"height":8}}]}
-time.sleep(5)
-sdk.close()
+sdk.on_capture_buffers = lambda kinds: {"buffers":[{"kind":kinds[0],"frame":{"transport":"file_path","path":"depth.png","width":8,"height":8}}]}
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+try:
+    signal.pause()
+finally:
+    sdk.close()
 PYEOF
   SRV=$!
   if python3 "$TMP/rpc_conformance.py" "$P" "Python" 1 >/dev/null; then ok "Python live RPC conformance"; else fail "Python live RPC conformance"; fi
@@ -268,8 +272,10 @@ sdk.set_audio({ active_sources: [], silent: true, clipping: false, muted: false,
 sdk.on_send_input = ->(_ev) {}
 sdk.on_set_debug_draw = ->(_m) {}
 sdk.on_audio_capture = ->(_d) { { sample_rate: 48000, channels: 1, samples: [], wav_bytes: [], snapshot: { active_sources: [], silent: true, clipping: false, muted: false, source: "sdk" } } }
-sdk.on_capture_buffers = ->(k) { { buffers: [{ kind: k[0], frame: { transport: "file_path", path: "/tmp/x.png", width: 8, height: 8 } }] } }
-sleep 5
+sdk.on_capture_buffers = ->(k) { { buffers: [{ kind: k[0], frame: { transport: "file_path", path: "depth.png", width: 8, height: 8 } }] } }
+r, w = IO.pipe
+Signal.trap("TERM") { w.close rescue nil }
+r.read rescue nil
 sdk.close
 ' "$P" &
   SRV=$!
@@ -294,18 +300,23 @@ static bool on_ac(uint64_t dur, char* out, size_t cap, void* ud) {
 static void on_dd(const char* mode, void* ud) { (void)mode; (void)ud; }
 static bool on_buf(const char* kinds, char* out, size_t cap, void* ud) {
     (void)kinds; (void)ud;
-    snprintf(out, cap, "{\"buffers\":[{\"kind\":\"depth\",\"frame\":{\"transport\":\"file_path\",\"path\":\"/tmp/x.png\",\"width\":8,\"height\":8}}]}");
+    snprintf(out, cap, "{\"buffers\":[{\"kind\":\"depth\",\"frame\":{\"transport\":\"file_path\",\"path\":\"depth.png\",\"width\":8,\"height\":8}}]}");
     return true;
 }
+#include <sched.h>
+#include <signal.h>
+static volatile sig_atomic_t fg_stop = 0;
+static void on_term(int sig) { (void)sig; fg_stop = 1; }
 int main(int argc, char** argv) {
     uint16_t port = (uint16_t)atoi(argv[1]);
+    signal(SIGTERM, on_term);
     if (!fg_init(port, "ConfC")) return 1;
     fg_set_scene("ConfArena");
     fg_set_camera("{\"name\":\"Cam\",\"transform\":{\"position\":{\"x\":0,\"y\":0,\"z\":0},\"rotation\":{\"x\":0,\"y\":0,\"z\":0,\"w\":1},\"scale\":{\"x\":1,\"y\":1,\"z\":1}},\"fov_deg\":60,\"orthographic\":false,\"viewport\":[1280,720]}");
     fg_set_audio("{\"active_sources\":[],\"silent\":true,\"clipping\":false,\"muted\":false,\"source\":\"sdk\"}");
     fg_set_input_callback(on_in, NULL);
     fg_set_media_callbacks(on_ac, on_dd, on_buf, NULL);
-    for (int i = 0; i < 400; i++) { fg_poll(); usleep(10000); }
+    while (!fg_stop) { fg_poll(); sched_yield(); }
     fg_shutdown();
     return 0;
 }
@@ -330,8 +341,9 @@ EOF
 package main
 import (
 	"os"
+	"os/signal"
 	"strconv"
-	"time"
+	"syscall"
 	fg "confgo/sdk"
 )
 func main() {
@@ -348,9 +360,11 @@ func main() {
 		return map[string]any{"sample_rate":48000,"channels":1,"samples":[]float32{},"wav_bytes":[]byte{},"snapshot":map[string]any{"active_sources":[]any{},"silent":true,"clipping":false,"muted":false,"source":"sdk"}}
 	})
 	s.OnCaptureBuffers(func(kinds []string) map[string]any {
-		return map[string]any{"buffers":[]map[string]any{{"kind":kinds[0],"frame":map[string]any{"transport":"file_path","path":"/tmp/x.png","width":8,"height":8}}}}
+		return map[string]any{"buffers":[]map[string]any{{"kind":kinds[0],"frame":map[string]any{"transport":"file_path","path":"depth.png","width":8,"height":8}}}}
 	})
-	time.Sleep(5 * time.Second)
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
+	<-ch
 }
 EOF
   mkdir -p "$TMP/gosrv/sdk"
@@ -376,8 +390,8 @@ public class ConfJava {
             sdk.setSendInputListener(ev -> {});
             sdk.setSetDebugDrawListener(mode -> {});
             sdk.setAudioCaptureListener(dur -> "{\"sample_rate\":48000,\"channels\":1,\"samples\":[],\"wav_bytes\":[],\"snapshot\":{\"active_sources\":[],\"silent\":true,\"clipping\":false,\"muted\":false,\"source\":\"sdk\"}}");
-            sdk.setCaptureBuffersListener(kinds -> "{\"buffers\":[{\"kind\":\"depth\",\"frame\":{\"transport\":\"file_path\",\"path\":\"/tmp/x.png\",\"width\":8,\"height\":8}}]}");
-            Thread.sleep(5000);
+            sdk.setCaptureBuffersListener(kinds -> "{\"buffers\":[{\"kind\":\"depth\",\"frame\":{\"transport\":\"file_path\",\"path\":\"depth.png\",\"width\":8,\"height\":8}}]}");
+            new java.util.concurrent.CountDownLatch(1).await();
         }
     }
 }

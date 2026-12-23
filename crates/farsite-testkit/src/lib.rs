@@ -296,6 +296,22 @@ mod hygiene {
         }
     }
 
+    fn contains_shell_sleep(line: &str) -> bool {
+        let needle = concat!("sl", "eep ");
+        let bytes = line.as_bytes();
+        let mut idx = 0;
+        while let Some(rel) = line[idx..].find(needle) {
+            let start = idx + rel;
+            let after = start + needle.len();
+            let boundary_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            if boundary_ok && bytes.get(after).is_some_and(u8::is_ascii_digit) {
+                return true;
+            }
+            idx = after;
+        }
+        false
+    }
+
     fn check_forbidden_patterns(
         label: &str,
         line_number: usize,
@@ -303,7 +319,9 @@ mod hygiene {
         scope: &str,
         out: &mut Vec<String>,
     ) {
-        if line.contains(concat!("thread::", "sleep")) || line.contains(concat!("time::", "sleep"))
+        if line.contains(concat!("thread::", "sleep"))
+            || line.contains(concat!("time::", "sleep"))
+            || contains_shell_sleep(line)
         {
             out.push(format!("{label}:{line_number}: forbidden sleep in {scope}"));
         }

@@ -27,6 +27,10 @@ local M = {
   pid = nil,
   camera_json = nil,
   audio_json = nil,
+  language = "lua",
+  framework = nil,
+  ui_middleware = nil,
+  hints = {},
   entities = {},
   entity_props = {},
   ui = {},
@@ -43,6 +47,7 @@ local M = {
   on_capture_frame = nil,
   on_send_input = nil,
   on_audio_capture = nil,
+  on_audio_mute = nil,
   on_set_debug_draw = nil,
   on_capture_buffers = nil,
 }
@@ -314,9 +319,19 @@ local function dispatch_line(line)
     local ren = M.on_capture_frame and "sdk" or "core_default"
     local deep = M.on_capture_buffers and "true" or "false"
     local pid_field = M.pid and string.format(',"pid":%s', fmt_id(M.pid)) or ""
+    local meta = string.format(',"language":%s', json_str(M.language or "lua"))
+    if M.framework and M.framework ~= "" then meta = meta .. ',"framework":' .. json_str(M.framework) end
+    if M.ui_middleware and M.ui_middleware ~= "" then meta = meta .. ',"ui":' .. json_str(M.ui_middleware) end
+    local hint_parts = {}
+    for k, v in pairs(M.hints or {}) do
+      hint_parts[#hint_parts + 1] = json_str(k) .. ":" .. json_str(v)
+    end
+    if #hint_parts > 0 then
+      meta = meta .. ',"hints":{' .. table.concat(hint_parts, ",") .. "}"
+    end
     return string.format(
-      '{"id":%s,"result":{"title":%s%s,"capabilities":{"lifecycle":"sdk","scene":"sdk","ui":"sdk","input":"%s","renderer":"%s","clock":"sdk","telemetry":"sdk","deep_buffers":%s,"invoke":true,"single_step":true}}}\n',
-      req_id, json_str(M.title), pid_field, inp, ren, deep
+      '{"id":%s,"result":{"title":%s%s%s,"capabilities":{"lifecycle":"sdk","scene":"sdk","ui":"sdk","input":"%s","renderer":"%s","clock":"sdk","telemetry":"sdk","deep_buffers":%s,"invoke":true,"single_step":true}}}\n',
+      req_id, json_str(M.title), pid_field, meta, inp, ren, deep
     ), false
   elseif method == "snapshot" then
     local log_arr = table.concat(M.logs, ",")
@@ -331,6 +346,7 @@ local function dispatch_line(line)
     ), true
   elseif method == "audio_set_muted" then
     local muted = extract_top_field(params, "muted") == "true"
+    if M.on_audio_mute then M.on_audio_mute(muted) end
     M.audio_json = string.format(
       '{"active_sources":[],"silent":%s,"clipping":false,"muted":%s,"source":"sdk"}',
       muted and "true" or "false", muted and "true" or "false"
@@ -468,6 +484,29 @@ function M.poll()
       return
     end
   end
+end
+
+function M.set_metadata(language, framework, ui)
+  if language and language ~= "" then M.language = language end
+  if framework and framework ~= "" then M.framework = framework end
+  if ui and ui ~= "" then M.ui_middleware = ui end
+end
+
+function M.set_hint(capability, hint)
+  if capability and capability ~= "" and hint and hint ~= "" then
+    M.hints[capability] = hint
+  end
+end
+
+function M.effective_dt(raw_dt)
+  if M.paused then
+    if M.pending_steps > 0 then
+      M.pending_steps = M.pending_steps - 1
+      return raw_dt
+    end
+    return 0.0
+  end
+  return raw_dt * (M.time_scale or 1.0)
 end
 
 return M

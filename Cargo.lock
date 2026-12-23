@@ -802,47 +802,68 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-adapter"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "farsite-core",
  "farsite-game-proto",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "farsite-game-bevy"
+version = "0.2.0"
+dependencies = [
+ "farsite-game-adapter",
+ "farsite-game-frameworks",
+ "farsite-game-proto",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
 [[package]]
 name = "farsite-game-cli"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "farsite-core",
  "farsite-game-adapter",
+ "farsite-game-bevy",
  "farsite-game-daemon",
+ "farsite-game-frameworks",
  "farsite-game-godot",
  "farsite-game-platform",
  "farsite-game-proto",
+ "farsite-game-runtime",
  "farsite-game-sdk",
  "farsite-game-semantic",
  "farsite-game-testkit",
  "farsite-game-unity",
  "farsite-game-unreal",
+ "farsite-game-webengines",
+ "futures-util",
+ "png",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "url",
 ]
 
 [[package]]
 name = "farsite-game-daemon"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "farsite-core",
  "farsite-game-adapter",
  "farsite-game-platform",
  "farsite-game-proto",
+ "farsite-game-runtime",
  "farsite-game-semantic",
  "farsite-game-testkit",
  "farsite-game-visual",
@@ -852,8 +873,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "farsite-game-frameworks"
+version = "0.2.0"
+dependencies = [
+ "farsite-game-adapter",
+ "farsite-game-platform",
+ "farsite-game-proto",
+ "farsite-game-runtime",
+ "farsite-game-testkit",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "farsite-game-godot"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "farsite-core",
  "farsite-game-adapter",
@@ -866,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-platform"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "farsite-core",
  "farsite-game-adapter",
@@ -883,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-proto"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "farsite-core",
  "serde",
@@ -892,8 +927,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "farsite-game-runtime"
+version = "0.2.0"
+dependencies = [
+ "farsite-game-adapter",
+ "farsite-game-proto",
+ "farsite-game-testkit",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "farsite-game-sdk"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "farsite-game-proto",
  "serde",
@@ -902,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-semantic"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "farsite-core",
  "farsite-game-proto",
@@ -912,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-testkit"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "farsite-core",
  "farsite-game-adapter",
@@ -922,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-unity"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "farsite-core",
  "farsite-game-adapter",
@@ -937,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-unreal"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "farsite-core",
  "farsite-game-adapter",
@@ -954,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "farsite-game-visual"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "farsite-core",
@@ -968,6 +1017,26 @@ dependencies = [
  "serde",
  "thiserror",
  "wgpu",
+]
+
+[[package]]
+name = "farsite-game-webengines"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "farsite-core",
+ "farsite-game-adapter",
+ "farsite-game-frameworks",
+ "farsite-game-proto",
+ "farsite-game-runtime",
+ "farsite-game-testkit",
+ "futures-util",
+ "image",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
 ]
 
 [[package]]

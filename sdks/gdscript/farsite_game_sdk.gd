@@ -24,6 +24,27 @@ var on_send_input := Callable() # (event dictionary) -> void
 var on_audio_capture := Callable() # (duration_ms: int) -> AudioCapture dictionary, or null
 var on_set_debug_draw := Callable() # (mode: String) -> void
 var on_capture_buffers := Callable() # (kinds: Array) -> BuffersCapture dictionary, or null
+var language: String = "gdscript"
+var framework: String = ""
+var ui_middleware: String = ""
+var hints: Dictionary = {}
+
+func set_metadata(lang: String = "", fw: String = "", ui_name: String = "") -> void:
+	if not lang.is_empty():
+		language = lang
+	if not fw.is_empty():
+		framework = fw
+	if not ui_name.is_empty():
+		ui_middleware = ui_name
+
+func set_hint(capability: String, hint: String) -> void:
+	if not capability.is_empty() and not hint.is_empty():
+		hints[capability] = hint
+
+func effective_dt(raw_dt: float) -> float:
+	if clock.get("paused", false):
+		return raw_dt if consume_step() else 0.0
+	return raw_dt * float(clock.get("time_scale", 1.0))
 
 var _server := TCPServer.new()
 var _client: StreamPeerTCP
@@ -141,7 +162,7 @@ func _reply(line: String) -> Dictionary:
 	var result: Variant
 	match method:
 		"handshake":
-			result = {"title": title, "pid": OS.get_process_id(), "capabilities": {
+			result = {"title": title, "pid": OS.get_process_id(), "language": language, "capabilities": {
 				"lifecycle": "sdk", "scene": "sdk", "ui": "sdk",
 				"input": "sdk" if on_send_input.is_valid() else "core_default",
 				"renderer": "sdk" if on_capture_frame.is_valid() else "core_default",
@@ -150,6 +171,12 @@ func _reply(line: String) -> Dictionary:
 				"invoke": on_invoke.is_valid(),
 				"single_step": true,
 			}}
+			if not framework.is_empty():
+				result["framework"] = framework
+			if not ui_middleware.is_empty():
+				result["ui"] = ui_middleware
+			if not hints.is_empty():
+				result["hints"] = hints.duplicate()
 		"snapshot":
 			result = {"scene": scene, "clock": clock, "entities": entities, "ui": ui,
 				"logs": _logs}

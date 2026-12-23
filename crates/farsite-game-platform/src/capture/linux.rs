@@ -3,7 +3,7 @@
 //! - PipeWire `dma-buf` handle readback/release (`mmap`/`munmap`/`close`).
 #![allow(unsafe_code)]
 
-use crate::capture::GpuFrameHandle;
+use crate::capture::{GpuFrameHandle, WindowInfo};
 use farsite_core::image_ops::RenderedFrame;
 use farsite_game_proto::{DiagnosticCode, GameDiagnostic, Rect};
 use std::ffi::c_void;
@@ -268,6 +268,46 @@ impl X11Conn {
         }
         Ok(None)
     }
+}
+
+pub fn list_windows() -> Vec<WindowInfo> {
+    let Ok(mut x11) = X11Conn::connect() else {
+        return Vec::new();
+    };
+    let Ok(pid_atom) = x11.intern_atom("_NET_WM_PID") else {
+        return Vec::new();
+    };
+    if pid_atom == 0 {
+        return Vec::new();
+    }
+    let Ok(mut stack) = x11.query_children(x11.root_window) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut visited = 0usize;
+    while let Some(win) = stack.pop() {
+        visited += 1;
+        if visited > 512 {
+            break;
+        }
+        if let Some(pid) = x11.window_pid(win, pid_atom)
+            && pid > 0
+            && let Ok(bounds) = x11.get_geometry(win)
+            && bounds.width > 0.0
+            && bounds.height > 0.0
+        {
+            let title = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .map(|s| s.trim().to_string())
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("pid-{pid}"));
+            out.push(WindowInfo { pid, title, bounds });
+        }
+        if let Ok(children) = x11.query_children(win) {
+            stack.extend(children);
+        }
+    }
+    out
 }
 
 pub fn window_bounds(pid: u32) -> Result<Option<Rect>, GameDiagnostic> {

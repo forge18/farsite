@@ -23,6 +23,10 @@ members = [
     "crates/farsite-game-godot",
     "crates/farsite-game-unreal",
     "crates/farsite-game-unity",
+    "crates/farsite-game-runtime",
+    "crates/farsite-game-frameworks",
+    "crates/farsite-game-bevy",
+    "crates/farsite-game-webengines",
     "crates/farsite-game-daemon",
     "crates/farsite-game-cli",
     "crates/farsite-game-testkit",
@@ -59,17 +63,21 @@ farsite-webkit = { version = "0.9.1", path = "crates/farsite-webkit" }
 farsite-daemon = { version = "0.9.1", path = "crates/farsite-daemon" }
 farsite-testkit = { version = "0.9.1", path = "crates/farsite-testkit" }
 # Game crates — versioned independently from farsite-web (never inherit workspace.package.version)
-farsite-game-proto = { version = "0.1.0-alpha.1", path = "crates/farsite-game-proto" }
-farsite-game-adapter = { version = "0.1.0-alpha.1", path = "crates/farsite-game-adapter" }
-farsite-game-semantic = { version = "0.1.0-alpha.1", path = "crates/farsite-game-semantic" }
-farsite-game-visual = { version = "0.1.0-alpha.1", path = "crates/farsite-game-visual" }
-farsite-game-platform = { version = "0.1.0-alpha.1", path = "crates/farsite-game-platform" }
-farsite-game-godot = { version = "0.1.0-alpha.1", path = "crates/farsite-game-godot" }
-farsite-game-unreal = { version = "0.1.0-alpha.1", path = "crates/farsite-game-unreal" }
-farsite-game-unity = { version = "0.1.0-alpha.1", path = "crates/farsite-game-unity" }
-farsite-game-daemon = { version = "0.1.0-alpha.1", path = "crates/farsite-game-daemon" }
-farsite-game-testkit = { version = "0.1.0-alpha.1", path = "crates/farsite-game-testkit" }
-farsite-game-sdk = { version = "0.1.0-alpha.1", path = "sdks/rust/farsite-game-sdk" }
+farsite-game-proto = { version = "0.2.0", path = "crates/farsite-game-proto" }
+farsite-game-adapter = { version = "0.2.0", path = "crates/farsite-game-adapter" }
+farsite-game-semantic = { version = "0.2.0", path = "crates/farsite-game-semantic" }
+farsite-game-visual = { version = "0.2.0", path = "crates/farsite-game-visual" }
+farsite-game-platform = { version = "0.2.0", path = "crates/farsite-game-platform" }
+farsite-game-godot = { version = "0.2.0", path = "crates/farsite-game-godot" }
+farsite-game-unreal = { version = "0.2.0", path = "crates/farsite-game-unreal" }
+farsite-game-unity = { version = "0.2.0", path = "crates/farsite-game-unity" }
+farsite-game-runtime = { version = "0.2.0", path = "crates/farsite-game-runtime" }
+farsite-game-frameworks = { version = "0.2.0", path = "crates/farsite-game-frameworks" }
+farsite-game-bevy = { version = "0.2.0", path = "crates/farsite-game-bevy" }
+farsite-game-webengines = { version = "0.2.0", path = "crates/farsite-game-webengines" }
+farsite-game-daemon = { version = "0.2.0", path = "crates/farsite-game-daemon" }
+farsite-game-testkit = { version = "0.2.0", path = "crates/farsite-game-testkit" }
+farsite-game-sdk = { version = "0.2.0", path = "sdks/rust/farsite-game-sdk" }
 
 # Core utilities
 base64 = "0.22"

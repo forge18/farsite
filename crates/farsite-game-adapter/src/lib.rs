@@ -8,9 +8,9 @@
 
 use farsite_game_proto::{
     AudioSnapshot, BufferKind, CameraState, CapabilitySet, ClockOp, ClockState, DebugDrawMode,
-    DiagnosticCode, FindGameQuery, GameDiagnostic, GameEngineKind, InputEvent, LaunchConfig,
-    LogEntry, LogLevel, PerfMetrics, PluginFramePayload, TargetInfo, UiActionOp, UiNode,
-    WorldEntity,
+    DiagnosticCode, FindGameQuery, FrameworkSpec, GameDiagnostic, GameEngineKind, GameTargetKind,
+    InputEvent, LaunchConfig, LogEntry, LogLevel, PerfMetrics, PluginFramePayload, TargetInfo,
+    UiActionOp, UiNode, WorldEntity,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,9 +20,11 @@ use std::pin::Pin;
 
 pub mod json_rpc_adapter;
 pub mod rpc;
+pub mod sdk_overlay;
 
 pub use json_rpc_adapter::{ExternalPluginAdapter, JsonRpcEngineAdapter, SdkAdapter};
 pub use rpc::JsonRpcClient;
+pub use sdk_overlay::SdkOverlayAdapter;
 
 /// Object-safe boxed future used by [`EngineAdapter`] methods.
 pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -331,6 +333,36 @@ pub trait EngineAdapter: Send {
     // ── 1. Lifecycle (required) ──────────────────────────────────────────────
 
     fn engine_kind(&self) -> GameEngineKind;
+
+    /// Non-engine framework specification `(framework, ui, language)` when backed by a framework adapter.
+    fn framework_spec(&self) -> Option<FrameworkSpec> {
+        None
+    }
+
+    /// Unified target identity for session routing and diagnostics.
+    fn target_kind(&self) -> GameTargetKind {
+        match self.framework_spec() {
+            Some(spec) => GameTargetKind::Framework(spec),
+            None => GameTargetKind::Engine {
+                engine: self.engine_kind(),
+            },
+        }
+    }
+
+    /// Live active process PID when an adapter upgrades or discovers its target PID after launch/attach.
+    fn active_pid(&self) -> Option<u32> {
+        None
+    }
+
+    /// Optional viewport dimensions `(width, height)` observed passively from logs or runtime diagnostics.
+    fn observed_viewport(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// Optional structured runtime metadata (e.g. framework version, renderer, CLR version) for `diag`.
+    fn runtime_metadata(&self) -> Option<Value> {
+        None
+    }
 
     fn capabilities(&self) -> CapabilitySet;
 

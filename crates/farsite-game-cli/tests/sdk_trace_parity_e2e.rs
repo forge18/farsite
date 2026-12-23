@@ -167,11 +167,8 @@ async fn external_plugin_and_degraded_non_a11y_mode_preserve_cli_parity() {
         })
         .register(GameEngineKind::Godot, move || Box::new(degraded.clone()));
     let providers = CoreProviders {
-        accessibility: None,
-        audio: None,
-        os_input: None,
         compositor: Some(Arc::new(StubComp)),
-        telemetry: None,
+        ..CoreProviders::default()
     };
     let state = Arc::new(GameDaemonState::with_registry(providers, registry));
     let _server = GameDaemonServer::start(&sock, state).await.unwrap();
@@ -257,11 +254,8 @@ async fn rust_sdk_conformance_covers_audio_input_debug_draw_buffers_and_new_asse
     let sdk = SdkServer::start("127.0.0.1:0", st).unwrap();
     let endpoint = sdk.endpoint().to_string();
     let providers = CoreProviders {
-        accessibility: None,
-        audio: None,
-        os_input: None,
         compositor: Some(Arc::new(StubComp)),
-        telemetry: None,
+        ..CoreProviders::default()
     };
     let state = Arc::new(GameDaemonState::new(
         providers,

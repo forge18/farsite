@@ -1,6 +1,6 @@
 ---
 name: farsite-game
-description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot 4.0+, Unreal Engine 5, Unity 2022.3+/6, and custom games via engine-agnostic SDK language bindings) purely through the `farsite-game` CLI with zero injection and zero MCP overhead.
+description: Inspect, drive, audit, and verify live dev/PIE game runtimes (Godot 4.0+, Unreal Engine 5, Unity 2022.3+/6, GameMaker, RPG Maker MV/MZ, GDevelop 5, 12 code-only frameworks, and custom games via 14 language SDKs) purely through the `farsite-game` CLI with zero injection and zero MCP overhead.
 ---
 
 # `farsite-game` — Agent-First Game Runtime CLI Skill
@@ -106,3 +106,13 @@ Run with `farsite-game batch --file steps.txt`. Steps fail closed on the first e
 - **Gamepad input:** works natively on Linux (`/dev/uinput`), Windows (built-in WinRT `InputInjector` when elevated, or `ViGEmClient.dll` fallback), Unreal (`Input.+key`), Unity (`InputSystem` over stock Mono SDB), SDKs, and macOS (`IOHIDUserDevice` when entitled, or `FARSITE_MACOS_GAMEPAD_SOCKET` broker).
 - **Unreal Engine 5.6+ Remote Control:** enable `RemoteControl` in `.uproject` and set `bAllowAnyRemoteFunctionCall=True`, `bRestrictServerAccess=True`, `bAllowConsoleCommandRemoteExecution=True` (localhost `AllowlistedClients`) in `Config/DefaultRemoteControl.ini` (`[/Script/RemoteControlCommon.RemoteControlSettings]`).
 - **Clean up sessions** with `farsite-game session close <name>` or `farsite-game daemon stop`.
+
+## Frameworks, UI Modes & Language SDKs
+
+- **Engines (`--engine godot|unity|unreal|gamemaker|rpgmaker|gdevelop|sdk|external|auto`)** cannot be combined with `--framework`, `--ui`, or `--language`.
+- **Frameworks (`--framework sdl3|raylib|monogame|libgdx|love|bevy|phaser|sfml|fna|pygame|cocos2dx|renpy --ui <ui> --language <lang>`)** require all three flags together and run out-of-process with zero injection and zero user-file edits across all third-party bindings. Omitting `--ui` prints the default UI module for the selected framework.
+- **Build first, then `launch` or `attach`:** Farsite is not a build tool. Pass an exact built binary/artifact (`./my_game`, `MyGame.app`, `./MyGame.dll`, `./game.jar`, `./game.py`, or explicit `launch <runtime> -- <args>`) or `attach pid:<pid>` / `attach window:<title>`.
+- **Automatic runtime inspection:** `.NET Diagnostics IPC` activates whenever `--language csharp`, HotSpot JVM `hsperfdata` whenever `--language java`, and Go `.go.buildinfo` whenever `--language go`.
+- **Language SDKs (`sdks/<lang>/`)** are independent of engines and frameworks—add the SDK matching the game's language when exposing custom game state (`entities` / vectors, `camera`, `register_ui`, deterministic `clock`, `invoke`). When the launched/attached game PID also listens on the Language SDK port (`127.0.0.1:9911` or `FARSITE_GAME_PORT`), the session automatically composes it in-session.
+
+When a command returns `UNSUPPORTED`, read its `Fallback:` (what works immediately externally) and exact SDK install command (`farsite-game sdk install --language <lang>`).

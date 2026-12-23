@@ -41,10 +41,11 @@ The command detects the project, shows the proposed `game.project` dependency, a
 
 After approving, use **Project → Fetch Libraries** in Defold. The ZIP makes the SDK and `/farsite_lua/example.script` available, but attaches and runs nothing. To enable the example, explicitly attach it as a script component in a development project. It starts a loopback listener on port 9911 only in debug builds. An agent must ask the user before adding the dependency or wiring in the script. The example accepts only `example ping`; adapt its handler to expose the game commands you want. Those calls do not synthesize native input.
 
-## Optional UI Middleware Modules
+## Non-Engine Frameworks vs. Language SDKs
 
-- **Dear ImGui:** [c/farsite_game_imgui.h](c/farsite_game_imgui.h) (`IMGUI_ENABLE_TEST_ENGINE` hooks — zero per-widget code)
-- **RmlUi:** [c/farsite_game_rmlui.h](c/farsite_game_rmlui.h) (`Rml::Context` DOM traversal + `DispatchEvent`)
+Code-only frameworks (**SDL3**, **Raylib**, **MonoGame**, **LibGDX**, **LÖVE**, **Bevy**, **Phaser**, **SFML**, **FNA**, **Pygame**, **Cocos2d-x**, **Ren'Py**) are driven out-of-process by `farsite-game` via `--framework <fw> --ui <ui> --language <lang>`—zero injection, zero user-file edits, and full parity across all third-party language bindings. Omitting `--ui` prints the default UI module for the selected framework.
+
+The 14 Language SDKs above are **independent of the engine or framework**: opt into the SDK matching your game's language only when you want to expose custom game-internal state (`entities`/vectors, `camera`, `register_ui`/`on_ui_action`, deterministic `clock`, `invoke`, etc.). When the attached game PID also listens on the Language SDK port (`127.0.0.1:9911` or `FARSITE_GAME_PORT`), the session automatically composes it in-session.
 
 ## Optional Audio Telemetry
 

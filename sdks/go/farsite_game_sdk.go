@@ -34,6 +34,7 @@ type RaycastHandler func(x, y float32) []map[string]any
 type CaptureFrameHandler func() map[string]any
 type SendInputHandler func(event map[string]any)
 type AudioCaptureHandler func(durationMs uint64) map[string]any
+type AudioMuteHandler func(muted bool)
 type SetDebugDrawHandler func(mode string)
 type CaptureBuffersHandler func(kinds []string) map[string]any
 
@@ -48,18 +49,23 @@ type Sdk struct {
 	pendingSteps   uint32
 	fps            float32
 	frameTimeMs    float32
-	camera         map[string]any
-	audio          map[string]any
-	entities       []map[string]any
-	ui             []map[string]any
-	logs           []map[string]any
-	onUiAction     UiActionHandler
-	onSetProp      SetPropHandler
-	onInvoke       InvokeHandler
-	onRaycast      RaycastHandler
+	camera           map[string]any
+	audio            map[string]any
+	language         string
+	framework        string
+	uiMiddleware     string
+	hints            map[string]string
+	entities         []map[string]any
+	ui               []map[string]any
+	logs             []map[string]any
+	onUiAction       UiActionHandler
+	onSetProp        SetPropHandler
+	onInvoke         InvokeHandler
+	onRaycast        RaycastHandler
 	onCaptureFrame   CaptureFrameHandler
 	onSendInput      SendInputHandler
 	onAudioCapture   AudioCaptureHandler
+	onAudioMute      AudioMuteHandler
 	onSetDebugDraw   SetDebugDrawHandler
 	onCaptureBuffers CaptureBuffersHandler
 	listener       net.Listener
@@ -79,6 +85,8 @@ func Start(title string, port int) (*Sdk, error) {
 	s := &Sdk{
 		title:       title,
 		scene:       "Main",
+		language:    "go",
+		hints:       make(map[string]string),
 		tick:        1,
 		timeScale:   1.0,
 		fps:         60.0,
@@ -93,6 +101,48 @@ func Start(title string, port int) (*Sdk, error) {
 
 func (s *Sdk) Port() int        { return s.port }
 func (s *Sdk) Endpoint() string { return fmt.Sprintf("sdk://127.0.0.1:%d", s.port) }
+
+func (s *Sdk) SetMetadata(language, framework, ui string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if language != "" {
+		s.language = language
+	}
+	if framework != "" {
+		s.framework = framework
+	}
+	if ui != "" {
+		s.uiMiddleware = ui
+	}
+}
+
+func (s *Sdk) SetHint(capability, hint string) {
+	if capability == "" || hint == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hints[capability] = hint
+}
+
+func (s *Sdk) OnAudioMute(h AudioMuteHandler) {
+	s.mu.Lock()
+	s.onAudioMute = h
+	s.mu.Unlock()
+}
+
+func (s *Sdk) EffectiveDt(rawDt float64) float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.paused {
+		if s.pendingSteps > 0 {
+			s.pendingSteps--
+			return rawDt
+		}
+		return 0
+	}
+	return rawDt * float64(s.timeScale)
+}
 func (s *Sdk) Close() error {
 	err := s.listener.Close()
 	s.mu.Lock()
@@ -515,20 +565,32 @@ func (s *Sdk) dispatchAndMarshal(id uint64, method string, params map[string]any
 		if s.onCaptureFrame != nil {
 			rendererCap = "sdk"
 		}
-		b, err := json.Marshal(map[string]any{
-			"id": id,
-			"result": map[string]any{
-				"title": s.title,
-				"pid":   os.Getpid(),
-				"capabilities": map[string]any{
-					"lifecycle": "sdk", "scene": "sdk", "ui": "sdk",
-					"input": inputCap, "renderer": rendererCap,
-					"clock": "sdk", "telemetry": "sdk",
-					"deep_buffers": s.onCaptureBuffers != nil,
-					"invoke": true, "single_step": true,
-				},
+		hs := map[string]any{
+			"title":    s.title,
+			"pid":      os.Getpid(),
+			"language": s.language,
+			"capabilities": map[string]any{
+				"lifecycle": "sdk", "scene": "sdk", "ui": "sdk",
+				"input": inputCap, "renderer": rendererCap,
+				"clock": "sdk", "telemetry": "sdk",
+				"deep_buffers": s.onCaptureBuffers != nil,
+				"invoke": true, "single_step": true,
 			},
-		})
+		}
+		if s.framework != "" {
+			hs["framework"] = s.framework
+		}
+		if s.uiMiddleware != "" {
+			hs["ui"] = s.uiMiddleware
+		}
+		if len(s.hints) > 0 {
+			hintsCopy := make(map[string]string, len(s.hints))
+			for k, v := range s.hints {
+				hintsCopy[k] = v
+			}
+			hs["hints"] = hintsCopy
+		}
+		b, err := json.Marshal(map[string]any{"id": id, "result": hs})
 		return b, 0, err
 	case "snapshot":
 		logCount := len(s.logs)
@@ -553,6 +615,9 @@ func (s *Sdk) dispatchAndMarshal(id uint64, method string, params map[string]any
 		return b, logCount, err
 	case "audio_set_muted":
 		muted, _ := params["muted"].(bool)
+		if s.onAudioMute != nil {
+			s.onAudioMute(muted)
+		}
 		if s.audio == nil {
 			s.audio = map[string]any{
 				"active_sources": []any{}, "silent": muted, "clipping": false, "muted": muted, "source": "sdk",

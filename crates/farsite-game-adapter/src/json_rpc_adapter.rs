@@ -40,6 +40,10 @@ pub struct JsonRpcEngineAdapter {
     audio: Option<AudioSnapshot>,
     audio_snapshot_rpc: bool,
     gamepad_supported: bool,
+    sdk_language: Option<String>,
+    framework: Option<String>,
+    ui_middleware: Option<String>,
+    sdk_hints: BTreeMap<String, String>,
     pid_resolver: PidResolverFn,
 }
 
@@ -92,6 +96,10 @@ impl JsonRpcEngineAdapter {
             audio: None,
             audio_snapshot_rpc: false,
             gamepad_supported: true,
+            sdk_language: None,
+            framework: None,
+            ui_middleware: None,
+            sdk_hints: BTreeMap::new(),
             pid_resolver: Arc::new(resolve_localhost_peer_pid),
         }
     }
@@ -135,6 +143,32 @@ impl JsonRpcEngineAdapter {
             .get("gamepad_supported")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        self.sdk_language = res
+            .get("language")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_handshake_str(s, 32));
+        self.framework = res
+            .get("framework")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_handshake_str(s, 32));
+        self.ui_middleware = res
+            .get("ui")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_handshake_str(s, 32));
+        self.sdk_hints = res
+            .get("hints")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .take(32)
+                    .filter_map(|(k, v)| {
+                        let key = sanitize_handshake_str(k, 64)?;
+                        let val = v.as_str().and_then(|s| sanitize_handshake_str(s, 256))?;
+                        Some((key, val))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some(c) = res.get("capabilities")
             && let Ok(parsed) = serde_json::from_value::<CapabilitySet>(c.clone())
         {
@@ -184,6 +218,49 @@ impl JsonRpcEngineAdapter {
         };
         self.target = Some(info.clone());
         Ok(info)
+    }
+
+    /// Return the optional `(language, framework, ui)` metadata advertised during `handshake`.
+    pub fn sdk_metadata(&self) -> (Option<&str>, Option<&str>, Option<&str>) {
+        (
+            self.sdk_language.as_deref(),
+            self.framework.as_deref(),
+            self.ui_middleware.as_deref(),
+        )
+    }
+
+    /// Format an actionable `Unsupported` diagnostic using peer-advertised `hints` when present,
+    /// falling back to a generic SDK hint + fallback without hardcoding framework internals here.
+    fn unsupported_message(&self, capability: &str, detail: &str) -> String {
+        if self.kind != GameEngineKind::Sdk {
+            return detail.to_string();
+        }
+        let lang = self.sdk_language.as_deref().unwrap_or("sdk");
+        let ctx = match (self.framework.as_deref(), self.ui_middleware.as_deref()) {
+            (Some(f), Some(u)) => format!(" [language={lang}, framework={f}, ui={u}]"),
+            (Some(f), None) => format!(" [language={lang}, framework={f}]"),
+            (None, Some(u)) => format!(" [language={lang}, ui={u}]"),
+            (None, None) => format!(" [language={lang}]"),
+        };
+        let fallback = match capability {
+            "set_debug_draw" => "Use `farsite-game shot` or `farsite-game entities` to inspect state without debug overlays.",
+            "audio_set_muted" => "Use `farsite-game audio` to inspect live OS per-process audio telemetry without muting.",
+            "scene_load" => "Use `farsite-game invoke <target> <method>` if your game exposes a custom level switcher.",
+            "console" => "Use `farsite-game invoke <target> <method>` for structured dev commands.",
+            "clock_op" | "clock" => "Run real-time verification with `farsite-game wait` instead of deterministic clock stepping.",
+            "perf" => "Process CPU/RAM telemetry remains available via Core OS fallback.",
+            _ => "Check `farsite-game capabilities` to see which capabilities are active natively vs. via OS Core fallback.",
+        };
+        let hint = self
+            .sdk_hints
+            .get(capability)
+            .map(String::as_str)
+            .unwrap_or(match capability {
+                "scene_load" => "Register a `scene_load` RPC handler or expose a level-loading `invoke` command in your SDK.",
+                "console" => "Register a `console` RPC handler or expose commands via `invoke` in your SDK.",
+                _ => "Wire the corresponding callback in your base SDK or framework module (see `sdks/README.md`).",
+            });
+        format!("{detail}{ctx}. Hint: {hint} Fallback: {fallback}")
     }
 
     fn ingest_snapshot(&mut self, val: &Value) {
@@ -724,7 +801,10 @@ impl EngineAdapter for JsonRpcEngineAdapter {
             {
                 Ok(_) => Ok(AdapterDispatch::Handled(())),
                 Err(e) if is_rpc_method_not_found(&e) => Ok(AdapterDispatch::Unsupported(
-                    "SDK/plugin peer does not implement set_debug_draw".into(),
+                    self.unsupported_message(
+                        "set_debug_draw",
+                        "SDK/plugin peer does not implement set_debug_draw",
+                    ),
                 )),
                 Err(e) => Err(e),
             }
@@ -846,7 +926,10 @@ impl EngineAdapter for JsonRpcEngineAdapter {
                     Ok(AdapterDispatch::Handled(()))
                 }
                 Err(e) if is_rpc_method_not_found(&e) => Ok(AdapterDispatch::Unsupported(
-                    "SDK peer does not implement audio_set_muted".into(),
+                    self.unsupported_message(
+                        "audio_set_muted",
+                        "SDK peer does not implement audio_set_muted",
+                    ),
                 )),
                 Err(e) => Err(e),
             }
@@ -886,7 +969,10 @@ impl EngineAdapter for JsonRpcEngineAdapter {
             {
                 Ok(_) => Ok(AdapterDispatch::Handled(())),
                 Err(e) if is_rpc_method_not_found(&e) => Ok(AdapterDispatch::Unsupported(
-                    "SDK peer does not implement scene_load".into(),
+                    self.unsupported_message(
+                        "scene_load",
+                        "SDK peer does not implement scene_load",
+                    ),
                 )),
                 Err(e) => Err(e),
             }
@@ -903,7 +989,7 @@ impl EngineAdapter for JsonRpcEngineAdapter {
             {
                 Ok(val) => Ok(AdapterDispatch::Handled(val)),
                 Err(e) if is_rpc_method_not_found(&e) => Ok(AdapterDispatch::Unsupported(
-                    "SDK peer does not implement console".into(),
+                    self.unsupported_message("console", "SDK peer does not implement console"),
                 )),
                 Err(e) => Err(e),
             }
@@ -915,6 +1001,20 @@ fn is_rpc_method_not_found(e: &GameDiagnostic) -> bool {
     e.message.contains("-32601")
         || e.message.contains("method not found")
         || e.message.contains("unknown SDK method")
+}
+
+fn sanitize_handshake_str(raw: &str, max_len: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| c >= ' ' && c != '\x7f')
+        .take(max_len)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Split optional `?game_endpoint=...` or `?engine_endpoint=...` query parameter from an attach target.
@@ -1446,6 +1546,67 @@ mod tests {
         assert_clock_and_perf_unsupported(&mut adapter).await;
         assert_zero_clock_and_perf(&mut adapter).await;
         assert_clock_and_perf_unsupported(&mut adapter).await;
+        adapter.detach().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sdk_handshake_metadata_and_actionable_unsupported_hints() {
+        let addr = spawn_mock_rpc_peer(
+            json!({
+                "title": "SDL3CustomGame", "language": "c", "framework": "sdl3", "ui": "imgui",
+                "hints": {
+                    "set_debug_draw": "Register via `fg_on_set_debug_draw()`.",
+                    "audio_set_muted": "Pass `audio_device` to `fg_sdl3_init()`."
+                },
+                "capabilities": plugin_capabilities("sdk", "sdk"),
+            }),
+            vec![json!({ "scene": "Main", "entities": [] })],
+        )
+        .await;
+        let mut adapter = SdkAdapter::new_sdk();
+        adapter.attach(&format!("sdk://{addr}")).await.unwrap();
+        assert_eq!(adapter.sdk_metadata(), (Some("c"), Some("sdl3"), Some("imgui")));
+
+        let AdapterDispatch::Unsupported(msg) = adapter.set_debug_draw(DebugDrawMode::Wireframe).await.unwrap() else {
+            panic!("expected Unsupported for set_debug_draw");
+        };
+        assert!(msg.contains("framework=sdl3") && msg.contains("ui=imgui") && msg.contains("fg_on_set_debug_draw") && msg.contains("Fallback:"));
+
+        let AdapterDispatch::Unsupported(mute_msg) = adapter.audio_set_muted(true).await.unwrap() else {
+            panic!("expected Unsupported for audio_set_muted");
+        };
+        assert!(mute_msg.contains("fg_sdl3_init"));
+        adapter.detach().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sdk_handshake_bounds_and_sanitizes_metadata_and_hints() {
+        let mut big_hints = serde_json::Map::new();
+        for i in 0..50 {
+            big_hints.insert(
+                format!("cap_{i}"),
+                json!(format!("line1\nline2\x1b[31m {}", "x".repeat(400))),
+            );
+        }
+        let addr = spawn_mock_rpc_peer(
+            json!({
+                "title": "UntrustedPeer",
+                "language": "c\nINJECT",
+                "framework": "sdl3\r\t",
+                "hints": Value::Object(big_hints),
+                "capabilities": plugin_capabilities("sdk", "sdk"),
+            }),
+            vec![json!({ "scene": "Main", "entities": [] })],
+        )
+        .await;
+        let mut adapter = SdkAdapter::new_sdk();
+        adapter.attach(&format!("sdk://{addr}")).await.unwrap();
+        assert_eq!(adapter.sdk_metadata(), (Some("cINJECT"), Some("sdl3"), None));
+        assert!(adapter.sdk_hints.len() <= 32);
+        for v in adapter.sdk_hints.values() {
+            assert!(v.len() <= 256);
+            assert!(!v.chars().any(|c| c < ' ' || c == '\x7f'));
+        }
         adapter.detach().await.unwrap();
     }
 }

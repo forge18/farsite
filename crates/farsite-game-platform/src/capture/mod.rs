@@ -107,6 +107,105 @@ impl GpuFrameHandle {
     }
 }
 
+/// Read-only metadata for a visible top-level OS window owned by a process.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowInfo {
+    pub pid: u32,
+    pub title: String,
+    pub bounds: Rect,
+}
+
+/// Enumerate visible top-level OS windows without injection.
+pub fn list_windows() -> Vec<WindowInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::list_windows()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::list_windows()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        linux::list_windows()
+    }
+}
+
+/// Find a visible top-level window owned by `root_pid` or any of its descendant processes.
+/// Essential when launching via a runtime/build wrapper (`dotnet`, `java`, `python3`, etc.).
+pub fn find_descendant_window_for_pid(root_pid: u32) -> Option<WindowInfo> {
+    if root_pid == 0 {
+        return None;
+    }
+    let windows = list_windows();
+    if let Some(direct) = windows.iter().find(|w| w.pid == root_pid) {
+        return Some(direct.clone());
+    }
+    let descendants = collect_descendant_pids(root_pid);
+    windows
+        .into_iter()
+        .find(|w| descendants.contains(&w.pid))
+}
+
+/// Return true if `candidate_pid` is a live strict descendant of `root_pid`.
+pub fn is_descendant_pid(root_pid: u32, candidate_pid: u32) -> bool {
+    if root_pid == 0 || candidate_pid == 0 || candidate_pid == root_pid {
+        return false;
+    }
+    collect_descendant_pids(root_pid).contains(&candidate_pid)
+}
+
+fn collect_descendant_pids(root_pid: u32) -> std::collections::HashSet<u32> {
+    let mut children_by_parent: std::collections::HashMap<u32, Vec<u32>> =
+        std::collections::HashMap::new();
+    #[cfg(unix)]
+    {
+        if let Ok(out) = std::process::Command::new("ps")
+            .args(["-eo", "pid=,ppid="])
+            .output()
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.split_whitespace();
+                if let (Some(p_s), Some(pp_s)) = (parts.next(), parts.next())
+                    && let (Ok(pid), Ok(ppid)) = (p_s.parse::<u32>(), pp_s.parse::<u32>())
+                {
+                    children_by_parent.entry(ppid).or_default().push(pid);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(out) = std::process::Command::new("wmic")
+            .args(["process", "get", "ProcessId,ParentProcessId"])
+            .output()
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 2
+                    && let (Ok(ppid), Ok(pid)) = (cols[0].parse::<u32>(), cols[1].parse::<u32>())
+                {
+                    children_by_parent.entry(ppid).or_default().push(pid);
+                }
+            }
+        }
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![root_pid];
+    while let Some(cur) = stack.pop() {
+        if let Some(kids) = children_by_parent.get(&cur) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    stack.push(kid);
+                }
+            }
+        }
+    }
+    visited
+}
+
 /// Zero-injection OS compositor window capture interface.
 pub trait CompositorCaptureProvider: Send + Sync {
     fn capture_window_rgba(&self, pid: u32) -> Result<RenderedFrame, GameDiagnostic>;
@@ -119,6 +218,10 @@ pub trait CompositorCaptureProvider: Send + Sync {
 
     fn window_bounds(&self, _pid: u32) -> Result<Option<Rect>, GameDiagnostic> {
         Ok(None)
+    }
+
+    fn list_windows(&self) -> Vec<WindowInfo> {
+        Vec::new()
     }
 }
 
@@ -170,5 +273,9 @@ impl CompositorCaptureProvider for NativeCompositorCaptureProvider {
         {
             linux::window_bounds(pid)
         }
+    }
+
+    fn list_windows(&self) -> Vec<WindowInfo> {
+        list_windows()
     }
 }

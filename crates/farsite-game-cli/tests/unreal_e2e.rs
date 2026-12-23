@@ -145,10 +145,7 @@ async fn unreal_e2e_covers_auto_infer_uproperty_call_buffers_input_and_nonfatal_
     let registry = AdapterRegistry::new().register(GameEngineKind::Unreal, || Box::new(UnrealAdapter::new()));
     let providers = CoreProviders {
         accessibility: Some(Arc::new(FailingA11y)),
-        audio: None,
-        os_input: None,
-        compositor: None,
-        telemetry: None,
+        ..CoreProviders::default()
     };
     let state = Arc::new(GameDaemonState::with_registry(providers, registry));
     let _server = GameDaemonServer::start(&sock, state).await.unwrap();

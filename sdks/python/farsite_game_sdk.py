@@ -29,6 +29,10 @@ class FarsiteGameSdk:
         self.perf: dict[str, Any] = {"fps": 60.0, "frame_time_ms": 16.6}
         self.camera: dict[str, Any] | None = None
         self.audio: dict[str, Any] | None = None
+        self.language: str = "python"
+        self.framework: str | None = None
+        self.ui_middleware: str | None = None
+        self.hints: dict[str, str] = {}
         self.on_ui_action: Callable[[int, dict[str, Any]], None] | None = None
         self.on_set_prop: Callable[[int, str, Any], None] | None = None
         self.on_invoke: Callable[[str, str, list[Any]], Any] | None = None
@@ -36,6 +40,7 @@ class FarsiteGameSdk:
         self.on_capture_frame: Callable[[], dict[str, Any] | None] | None = None
         self.on_send_input: Callable[[dict[str, Any]], None] | None = None
         self.on_audio_capture: Callable[[int], dict[str, Any] | None] | None = None
+        self.on_audio_mute: Callable[[bool], None] | None = None
         self.on_set_debug_draw: Callable[[str], None] | None = None
         self.on_capture_buffers: Callable[[list[str]], dict[str, Any] | None] | None = None
         self._lock = threading.Lock()
@@ -59,6 +64,29 @@ class FarsiteGameSdk:
                 return False
             self.pending_steps -= 1
             return True
+
+    def effective_dt(self, raw_dt: float) -> float:
+        with self._lock:
+            if self.paused:
+                if self.pending_steps > 0:
+                    self.pending_steps -= 1
+                    return raw_dt
+                return 0.0
+            return raw_dt * self.time_scale
+
+    def set_metadata(self, language: str | None = None, framework: str | None = None, ui: str | None = None) -> None:
+        with self._lock:
+            if language:
+                self.language = language
+            if framework:
+                self.framework = framework
+            if ui:
+                self.ui_middleware = ui
+
+    def set_hint(self, capability: str, hint: str) -> None:
+        if capability and hint:
+            with self._lock:
+                self.hints[capability] = hint
 
     def close(self) -> None:
         self._running = False
@@ -283,25 +311,30 @@ class FarsiteGameSdk:
 
         with self._lock:
             if method == "handshake":
-                return {
-                    "id": req_id,
-                    "result": {
-                        "title": self.title,
-                        "pid": os.getpid(),
-                        "capabilities": {
-                            "lifecycle": "sdk",
-                            "scene": "sdk",
-                            "ui": "sdk",
-                            "input": "sdk" if self.on_send_input else "core_default",
-                            "renderer": "sdk" if self.on_capture_frame else "core_default",
-                            "clock": "sdk",
-                            "telemetry": "sdk",
-                            "deep_buffers": self.on_capture_buffers is not None,
-                            "invoke": True,
-                            "single_step": True,
-                        },
+                hs: dict[str, Any] = {
+                    "title": self.title,
+                    "pid": os.getpid(),
+                    "language": self.language,
+                    "capabilities": {
+                        "lifecycle": "sdk",
+                        "scene": "sdk",
+                        "ui": "sdk",
+                        "input": "sdk" if self.on_send_input else "core_default",
+                        "renderer": "sdk" if self.on_capture_frame else "core_default",
+                        "clock": "sdk",
+                        "telemetry": "sdk",
+                        "deep_buffers": self.on_capture_buffers is not None,
+                        "invoke": True,
+                        "single_step": True,
                     },
-                }, 0
+                }
+                if self.framework:
+                    hs["framework"] = self.framework
+                if self.ui_middleware:
+                    hs["ui"] = self.ui_middleware
+                if self.hints:
+                    hs["hints"] = dict(self.hints)
+                return {"id": req_id, "result": hs}, 0
             if method == "snapshot":
                 logs = list(self.logs)
                 res: dict[str, Any] = {
@@ -324,12 +357,15 @@ class FarsiteGameSdk:
                 return {"id": req_id, "result": res}, len(logs)
             if method == "audio_set_muted":
                 muted = bool(params.get("muted", False))
+                mute_cb = self.on_audio_mute
                 if self.audio is None:
                     self.audio = {"active_sources": [], "silent": muted, "clipping": False, "muted": muted, "source": "sdk"}
                 else:
                     self.audio["muted"] = muted
                     if muted:
                         self.audio["silent"] = True
+                if mute_cb:
+                    mute_cb(muted)
                 return {"id": req_id, "result": {"muted": muted}}, 0
             if method == "get_props":
                 eid = int(params.get("id", 0))

@@ -10,6 +10,7 @@ use farsite_game_proto::{
     PluginRpcError, PluginRpcRequest, PluginRpcResponse, UiActionOp, UiNode, WorldEntity,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,7 @@ pub type RaycastCallback = Arc<dyn Fn(f32, f32) -> Value + Send + Sync>;
 pub type CaptureFrameCallback = Arc<dyn Fn() -> Option<PluginFramePayload> + Send + Sync>;
 pub type SendInputCallback = Arc<dyn Fn(&InputEvent) + Send + Sync>;
 pub type AudioCaptureCallback = Arc<dyn Fn(u64) -> Option<Value> + Send + Sync>;
+pub type AudioMuteCallback = Arc<dyn Fn(bool) + Send + Sync>;
 pub type SetDebugDrawCallback = Arc<dyn Fn(DebugDrawMode) + Send + Sync>;
 pub type CaptureBuffersCallback = Arc<dyn Fn(&[String]) -> Value + Send + Sync>;
 
@@ -39,11 +41,16 @@ pub struct SdkWorldState {
     pub audio: Option<AudioSnapshot>,
     pub logs: Vec<LogEntry>,
     pub ui_actions: Vec<(u64, UiActionOp)>,
+    pub language: String,
+    pub framework: Option<String>,
+    pub ui_middleware: Option<String>,
+    pub hints: BTreeMap<String, String>,
     pub on_invoke: Option<InvokeCallback>,
     pub on_raycast: Option<RaycastCallback>,
     pub on_capture_frame: Option<CaptureFrameCallback>,
     pub on_send_input: Option<SendInputCallback>,
     pub on_audio_capture: Option<AudioCaptureCallback>,
+    pub on_audio_mute: Option<AudioMuteCallback>,
     pub on_set_debug_draw: Option<SetDebugDrawCallback>,
     pub on_capture_buffers: Option<CaptureBuffersCallback>,
 }
@@ -76,13 +83,47 @@ impl SdkWorldState {
             audio: None,
             logs: Vec::new(),
             ui_actions: Vec::new(),
+            language: "rust".into(),
+            framework: None,
+            ui_middleware: None,
+            hints: BTreeMap::new(),
             on_invoke: None,
             on_raycast: None,
             on_capture_frame: None,
             on_send_input: None,
             on_audio_capture: None,
+            on_audio_mute: None,
             on_set_debug_draw: None,
             on_capture_buffers: None,
+        }
+    }
+
+    pub fn set_metadata(
+        &mut self,
+        language: Option<&str>,
+        framework: Option<&str>,
+        ui: Option<&str>,
+    ) {
+        if let Some(l) = language {
+            self.language = l.to_string();
+        }
+        if let Some(f) = framework {
+            self.framework = Some(f.to_string());
+        }
+        if let Some(u) = ui {
+            self.ui_middleware = Some(u.to_string());
+        }
+    }
+
+    pub fn set_hint(&mut self, capability: impl Into<String>, hint: impl Into<String>) {
+        self.hints.insert(capability.into(), hint.into());
+    }
+
+    pub fn effective_dt(&self, raw_dt: f64) -> f64 {
+        if self.clock.paused {
+            0.0
+        } else {
+            raw_dt * (self.clock.time_scale as f64)
         }
     }
 
@@ -357,30 +398,43 @@ fn dispatch_rpc(
         _ => {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             match req.method.as_str() {
-                "handshake" => Ok(json!({
-                    "title": st.title,
-                    "pid": std::process::id(),
-                    "capabilities": CapabilitySet {
-                        lifecycle: CapabilitySource::Sdk,
-                        scene: CapabilitySource::Sdk,
-                        ui: CapabilitySource::Sdk,
-                        input: if st.on_send_input.is_some() {
-                            CapabilitySource::Sdk
-                        } else {
-                            CapabilitySource::CoreDefault
-                        },
-                        renderer: if st.on_capture_frame.is_some() {
-                            CapabilitySource::Sdk
-                        } else {
-                            CapabilitySource::CoreDefault
-                        },
-                        clock: CapabilitySource::Sdk,
-                        telemetry: CapabilitySource::Sdk,
-                        deep_buffers: st.on_capture_buffers.is_some(),
-                        invoke: true,
-                        single_step: true,
+                "handshake" => {
+                    let mut hs = json!({
+                        "title": st.title,
+                        "pid": std::process::id(),
+                        "language": st.language,
+                        "capabilities": CapabilitySet {
+                            lifecycle: CapabilitySource::Sdk,
+                            scene: CapabilitySource::Sdk,
+                            ui: CapabilitySource::Sdk,
+                            input: if st.on_send_input.is_some() {
+                                CapabilitySource::Sdk
+                            } else {
+                                CapabilitySource::CoreDefault
+                            },
+                            renderer: if st.on_capture_frame.is_some() {
+                                CapabilitySource::Sdk
+                            } else {
+                                CapabilitySource::CoreDefault
+                            },
+                            clock: CapabilitySource::Sdk,
+                            telemetry: CapabilitySource::Sdk,
+                            deep_buffers: st.on_capture_buffers.is_some(),
+                            invoke: true,
+                            single_step: true,
+                        }
+                    });
+                    if let Some(ref f) = st.framework {
+                        hs["framework"] = json!(f);
                     }
-                })),
+                    if let Some(ref u) = st.ui_middleware {
+                        hs["ui"] = json!(u);
+                    }
+                    if !st.hints.is_empty() {
+                        hs["hints"] = json!(st.hints);
+                    }
+                    Ok(hs)
+                }
                 "snapshot" => {
                     snapshot_log_count = st.logs.len();
                     let mut obj = json!({
@@ -401,6 +455,7 @@ fn dispatch_rpc(
                 }
                 "audio_set_muted" => {
                     let muted = req.params["muted"].as_bool().unwrap_or(false);
+                    let mute_cb = st.on_audio_mute.clone();
                     if let Some(ref mut a) = st.audio {
                         a.muted = muted;
                         if muted {
@@ -413,6 +468,10 @@ fn dispatch_rpc(
                             source: Some("sdk".into()),
                             ..AudioSnapshot::default()
                         });
+                    }
+                    drop(st);
+                    if let Some(cb) = mute_cb {
+                        cb(muted);
                     }
                     Ok(json!({ "muted": muted }))
                 }

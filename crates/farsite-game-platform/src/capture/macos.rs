@@ -2,7 +2,7 @@
 //! producing GPU-backed `IOSurfaceRef` handles (`GpuFrameHandle::Iosurface`) and RGBA frames.
 #![allow(unsafe_code)]
 
-use crate::capture::GpuFrameHandle;
+use crate::capture::{GpuFrameHandle, WindowInfo};
 use farsite_core::image_ops::RenderedFrame;
 use farsite_game_proto::{DiagnosticCode, GameDiagnostic, Rect};
 use std::ffi::c_void;
@@ -117,6 +117,12 @@ unsafe extern "C" {
         encoding: u32,
         is_external_representation: u8,
     ) -> CFStringRef;
+    fn CFStringGetCString(
+        the_string: CFStringRef,
+        buffer: *mut u8,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> u8;
 }
 
 struct CfGuard(CFTypeRef);
@@ -223,6 +229,99 @@ fn find_window_for_pid(pid: u32) -> Option<(u32, Rect)> {
         }
     }
     None
+}
+
+fn dict_string(dict: CFTypeRef, key: CFTypeRef) -> Option<String> {
+    // SAFETY: `dict` and `key` are valid non-null CF references.
+    let val = unsafe { CFDictionaryGetValue(dict, key) };
+    if val.is_null() {
+        return None;
+    }
+    let mut buf = [0u8; 512];
+    // SAFETY: Writes a NUL-terminated UTF-8 string into `buf` if `val` is a `CFString`.
+    let ok = unsafe {
+        CFStringGetCString(
+            val,
+            buf.as_mut_ptr(),
+            buf.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+pub fn list_windows() -> Vec<WindowInfo> {
+    let mut out = Vec::new();
+    // SAFETY: Copies on-screen window info array owned by `list`.
+    let raw_list = unsafe {
+        CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        )
+    };
+    if raw_list.is_null() {
+        return out;
+    }
+    let list = CfGuard(raw_list);
+    let (Some(key_pid), Some(key_layer), Some(key_bounds), Some(key_name), Some(key_owner)) = (
+        cf_str("kCGWindowOwnerPID"),
+        cf_str("kCGWindowLayer"),
+        cf_str("kCGWindowBounds"),
+        cf_str("kCGWindowName"),
+        cf_str("kCGWindowOwnerName"),
+    ) else {
+        return out;
+    };
+    let count = unsafe { CFArrayGetCount(list.0) }.max(0) as usize;
+    for i in 0..count {
+        let dict = unsafe { CFArrayGetValueAtIndex(list.0, i as isize) };
+        if dict.is_null() {
+            continue;
+        }
+        let layer = dict_i32(dict, key_layer.0).unwrap_or(-1);
+        if layer != 0 {
+            continue;
+        }
+        let Some(pid) = dict_i32(dict, key_pid.0).filter(|&p| p > 0) else {
+            continue;
+        };
+        let bounds_dict = unsafe { CFDictionaryGetValue(dict, key_bounds.0) };
+        let mut cg_rect = CGRect::default();
+        if bounds_dict.is_null()
+            || !unsafe { CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect) }
+        {
+            continue;
+        }
+        let width = cg_rect.size.width.max(0.0) as f32;
+        let height = cg_rect.size.height.max(0.0) as f32;
+        if width <= 0.0 || height <= 0.0 {
+            continue;
+        }
+        let win_name = dict_string(dict, key_name.0).unwrap_or_default();
+        let owner_name = dict_string(dict, key_owner.0).unwrap_or_default();
+        let title = if !win_name.trim().is_empty() {
+            win_name
+        } else if !owner_name.trim().is_empty() {
+            owner_name
+        } else {
+            format!("pid-{pid}")
+        };
+        out.push(WindowInfo {
+            pid: pid as u32,
+            title,
+            bounds: Rect {
+                x: cg_rect.origin.x as f32,
+                y: cg_rect.origin.y as f32,
+                width,
+                height,
+            },
+        });
+    }
+    out
 }
 
 pub fn window_bounds(pid: u32) -> Result<Option<Rect>, GameDiagnostic> {

@@ -38,6 +38,7 @@ export type RaycastHandler = (x: number, y: number) => Record<string, unknown>[]
 export type CaptureFrameHandler = () => Record<string, unknown> | null;
 export type SendInputHandler = (event: Record<string, unknown>) => void;
 export type AudioCaptureHandler = (durationMs: number) => Record<string, unknown> | null;
+export type AudioMuteHandler = (muted: boolean) => void;
 export type SetDebugDrawHandler = (mode: string) => void;
 export type CaptureBuffersHandler = (kinds: string[]) => Record<string, unknown> | null;
 
@@ -60,6 +61,10 @@ export class FarsiteGameSdk {
   private frameTimeMs = 16.6;
   private camera: Record<string, unknown> | null = null;
   private audio: Record<string, unknown> | null = null;
+  private language = "ts";
+  private framework?: string;
+  private uiMiddleware?: string;
+  private hints: Record<string, string> = {};
   private entities: Record<string, unknown>[] = [];
   private ui: Record<string, unknown>[] = [];
   private logs: Record<string, unknown>[] = [];
@@ -70,6 +75,7 @@ export class FarsiteGameSdk {
   private captureFrameHandler?: CaptureFrameHandler;
   private sendInputHandler?: SendInputHandler;
   private audioCaptureHandler?: AudioCaptureHandler;
+  private audioMuteHandler?: AudioMuteHandler;
   private setDebugDrawHandler?: SetDebugDrawHandler;
   private captureBuffersHandler?: CaptureBuffersHandler;
   private sockets = new Set<net.Socket>();
@@ -146,6 +152,31 @@ export class FarsiteGameSdk {
 
   onAudioCapture(handler: AudioCaptureHandler): void {
     this.audioCaptureHandler = handler;
+  }
+
+  onAudioMute(handler: AudioMuteHandler): void {
+    this.audioMuteHandler = handler;
+  }
+
+  setMetadata(language?: string, framework?: string, ui?: string): void {
+    if (language) this.language = language;
+    if (framework) this.framework = framework;
+    if (ui) this.uiMiddleware = ui;
+  }
+
+  setHint(capability: string, hint: string): void {
+    if (capability && hint) this.hints[capability] = hint;
+  }
+
+  effectiveDt(rawDt: number): number {
+    if (this.paused) {
+      if (this.pendingSteps > 0) {
+        this.pendingSteps--;
+        return rawDt;
+      }
+      return 0;
+    }
+    return rawDt * this.timeScale;
   }
 
   onSetDebugDraw(handler: SetDebugDrawHandler): void {
@@ -277,28 +308,27 @@ export class FarsiteGameSdk {
     const params = req.params ?? {};
 
     if (method === "handshake") {
-      return {
-        drainLogs: 0,
-        resp: {
-          id,
-          result: {
-            title: this.title,
-            pid: process.pid,
-            capabilities: {
-              lifecycle: "sdk",
-              scene: "sdk",
-              ui: "sdk",
-              input: this.sendInputHandler ? "sdk" : "core_default",
-              renderer: this.captureFrameHandler ? "sdk" : "core_default",
-              clock: "sdk",
-              telemetry: "sdk",
-              deep_buffers: Boolean(this.captureBuffersHandler),
-              invoke: true,
-              single_step: true,
-            },
-          },
+      const hs: Record<string, unknown> = {
+        title: this.title,
+        pid: process.pid,
+        language: this.language,
+        capabilities: {
+          lifecycle: "sdk",
+          scene: "sdk",
+          ui: "sdk",
+          input: this.sendInputHandler ? "sdk" : "core_default",
+          renderer: this.captureFrameHandler ? "sdk" : "core_default",
+          clock: "sdk",
+          telemetry: "sdk",
+          deep_buffers: Boolean(this.captureBuffersHandler),
+          invoke: true,
+          single_step: true,
         },
       };
+      if (this.framework) hs.framework = this.framework;
+      if (this.uiMiddleware) hs.ui = this.uiMiddleware;
+      if (Object.keys(this.hints).length > 0) hs.hints = { ...this.hints };
+      return { drainLogs: 0, resp: { id, result: hs } };
     }
     if (method === "snapshot") {
       const logSnapshot = this.logs.slice();
@@ -321,6 +351,7 @@ export class FarsiteGameSdk {
     }
     if (method === "audio_set_muted") {
       const muted = Boolean(params.muted);
+      if (this.audioMuteHandler) this.audioMuteHandler(muted);
       if (this.audio === null) {
         this.audio = { active_sources: [], silent: muted, clipping: false, muted, source: "sdk" };
       } else {

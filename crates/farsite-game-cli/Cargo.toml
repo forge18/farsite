@@ -1,6 +1,6 @@
 ﻿[package]
 name = "farsite-game-cli"
-version = "0.1.0-alpha.1"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,11 +16,15 @@ path = "src/main.rs"
 clap.workspace = true
 farsite-core = { workspace = true, features = ["image-ops"] }
 farsite-game-adapter.workspace = true
+farsite-game-bevy.workspace = true
 farsite-game-daemon.workspace = true
+farsite-game-frameworks.workspace = true
 farsite-game-godot.workspace = true
 farsite-game-platform.workspace = true
+farsite-game-runtime.workspace = true
 farsite-game-unreal.workspace = true
 farsite-game-unity.workspace = true
+farsite-game-webengines.workspace = true
 farsite-game-proto.workspace = true
 farsite-game-semantic.workspace = true
 serde.workspace = true
@@ -30,5 +34,9 @@ tokio.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 farsite-game-sdk.workspace = true
 farsite-game-testkit.workspace = true
+futures-util.workspace = true
+png.workspace = true
+tokio-tungstenite.workspace = true

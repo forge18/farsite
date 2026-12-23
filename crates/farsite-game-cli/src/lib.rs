@@ -4,6 +4,7 @@ pub mod commands;
 pub mod convert;
 pub mod format;
 pub mod project_detection;
+pub mod registry;
 mod sdk_install;
 pub mod setup;
 pub mod transport;
@@ -11,6 +12,7 @@ pub mod transport;
 pub use commands::{GameCli, GameCommand};
 pub use convert::cli_to_request;
 pub use format::{exit_code_for_response, extract_first_ref, format_response, response_failed};
+pub use registry::{adapter_registry_with_host, default_adapter_registry};
 pub use transport::{GameDaemonTransport, GameSocketTransport};
 
 use clap::Parser;
@@ -147,6 +149,15 @@ fn run_batch<T: GameDaemonTransport>(
             if req.options.engine.is_none() {
                 req.options.engine = cli.engine.map(Into::into);
             }
+            if req.options.framework.is_none() {
+                req.options.framework = cli.framework.map(Into::into);
+            }
+            if req.options.ui.is_none() {
+                req.options.ui = cli.ui.map(Into::into);
+            }
+            if req.options.language.is_none() {
+                req.options.language = cli.language.map(Into::into);
+            }
             if req.options.timeout_ms.is_none() {
                 req.options.timeout_ms = cli.timeout_ms;
             }
@@ -159,16 +170,24 @@ fn run_batch<T: GameDaemonTransport>(
                 argv.push(s.clone());
             }
             if let Some(eng) = cli.engine {
-                let eng_str = match eng {
-                    commands::CliEngine::Auto => "auto",
-                    commands::CliEngine::Godot => "godot",
-                    commands::CliEngine::Unreal => "unreal",
-                    commands::CliEngine::Unity => "unity",
-                    commands::CliEngine::Sdk => "sdk",
-                    commands::CliEngine::External => "external",
-                };
+                let eng_kind: farsite_game_proto::GameEngineKind = eng.into();
                 argv.push("--engine".into());
-                argv.push(eng_str.into());
+                argv.push(eng_kind.as_str().into());
+            }
+            if let Some(fw) = cli.framework {
+                let fw_kind: farsite_game_proto::GameFrameworkKind = fw.into();
+                argv.push("--framework".into());
+                argv.push(fw_kind.as_str().into());
+            }
+            if let Some(ui) = cli.ui {
+                let ui_kind: farsite_game_proto::GameUiKind = ui.into();
+                argv.push("--ui".into());
+                argv.push(ui_kind.as_str().into());
+            }
+            if let Some(lang) = cli.language {
+                let lang_kind: farsite_game_proto::GameLanguageKind = lang.into();
+                argv.push("--language".into());
+                argv.push(lang_kind.as_str().into());
             }
             if let Some(t) = cli.timeout_ms {
                 argv.push("--timeout-ms".into());
@@ -294,6 +313,82 @@ mod tests {
         assert!(
             matches!(req.command, farsite_game_proto::GameIpcCommand::Find(q) if q.ui_only && q.strict)
         );
+    }
+
+    #[test]
+    fn accepts_valid_framework_ui_language_triplet_and_sdk_install_subcommand() {
+        let ok = GameCli::try_parse_from([
+            "farsite-game", "--framework", "raylib", "--ui", "imgui", "--language", "csharp", "launch", "./game",
+        ])
+        .unwrap();
+        let req = cli_to_request(&ok).unwrap();
+        assert_eq!(req.options.framework, Some(farsite_game_proto::GameFrameworkKind::Raylib));
+        assert_eq!(req.options.ui, Some(farsite_game_proto::GameUiKind::ImGui));
+        assert_eq!(req.options.language, Some(farsite_game_proto::GameLanguageKind::Csharp));
+
+        let sdk = GameCli::try_parse_from(["farsite-game", "sdk", "install", "./my-game", "--language", "rust"]).unwrap();
+        assert!(sdk.language.is_none());
+
+        for (fw, ui, lang) in [
+            ("raylib", "raygui", "c"), ("monogame", "myra", "csharp"),
+            ("libgdx", "scene2d", "java"), ("love2d", "custom", "lua"),
+            ("bevy", "bevy-ui", "rust"), ("bevy", "egui", "rust"),
+            ("phaser", "dom", "ts"), ("sfml", "imgui", "cpp"),
+            ("fna", "myra", "csharp"), ("pygame", "pygame_gui", "python"),
+            ("pygame", "pygame-gui", "python"), ("cocos-2dx", "cocos-ui", "cpp"),
+            ("ren-py", "renpy-screens", "python"),
+        ] {
+            let cli = GameCli::try_parse_from([
+                "farsite-game", "--framework", fw, "--ui", ui, "--language", lang, "targets",
+            ])
+            .unwrap();
+            assert!(cli_to_request(&cli).is_ok());
+        }
+        for eng in ["gamemaker", "rpgmaker", "rpg-maker", "gdevelop"] {
+            let cli = GameCli::try_parse_from(["farsite-game", "--engine", eng, "targets"]).unwrap();
+            assert!(cli_to_request(&cli).is_ok());
+        }
+    }
+
+    #[test]
+    fn rejects_incomplete_or_conflicting_framework_ui_language_flags() {
+        let invalid: &[&[&str]] = &[
+            &["farsite-game", "--framework", "raylib", "--ui", "imgui", "launch", "./game"],
+            &["farsite-game", "--framework", "raylib", "--language", "rust", "launch", "./game"],
+            &["farsite-game", "--ui", "imgui", "--language", "rust", "targets"],
+            &["farsite-game", "--framework", "sdl3", "--ui", "none", "--language", "c", "launch", "./game"],
+            &["farsite-game", "--engine", "godot", "--framework", "sdl3", "--ui", "custom", "--language", "c", "launch", "./game"],
+            &["farsite-game", "--engine", "sdk", "--language", "rust", "targets"],
+        ];
+        for args in invalid {
+            let ok = GameCli::try_parse_from(*args).ok().and_then(|c| cli_to_request(&c).ok());
+            assert!(ok.is_none(), "expected error for {args:?}");
+        }
+    }
+
+    #[test]
+    fn missing_ui_reports_default_ui_module_for_each_framework() {
+        for (fw, lang, expected_ui) in [
+            ("sdl3", "c", "imgui"),
+            ("raylib", "rust", "raygui"),
+            ("monogame", "csharp", "myra"),
+            ("libgdx", "java", "scene2d"),
+            ("love", "lua", "custom"),
+            ("bevy", "rust", "bevy-ui"),
+            ("phaser", "ts", "dom"),
+            ("sfml", "cpp", "imgui"),
+            ("fna", "csharp", "myra"),
+            ("pygame", "python", "pygame_gui"),
+            ("cocos2dx", "cpp", "cocos-ui"),
+            ("renpy", "python", "renpy-screens"),
+        ] {
+            let cli = GameCli::try_parse_from(["farsite-game", "--framework", fw, "--language", lang, "targets"]).unwrap();
+            let err = cli_to_request(&cli).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("default UI module: `{expected_ui}`")),
+                "expected default UI '{expected_ui}' for {fw}, got: {err}"
+            );
+        }
     }
 
     #[test]

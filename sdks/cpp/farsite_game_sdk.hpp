@@ -39,6 +39,7 @@ public:
     using CaptureFrameHandler = std::function<std::string()>;
     using SendInputHandler = std::function<void(std::string_view event_json)>;
     using AudioCaptureHandler = std::function<std::string(uint64_t duration_ms)>;
+    using AudioMuteHandler = std::function<void(bool muted)>;
     using SetDebugDrawHandler = std::function<void(std::string_view mode)>;
     using CaptureBuffersHandler = std::function<std::string(std::string_view kinds_json)>;
 
@@ -47,7 +48,9 @@ public:
         std::string t(title);
         active_ = fg_init(port, t.c_str());
         if (active_) {
-            fg_set_callbacks(&Sdk::ui_trampoline, &Sdk::prop_trampoline, this);
+            fg_set_metadata("cpp", nullptr, nullptr);
+            fg_on_ui_action(&Sdk::ui_trampoline, this);
+            fg_on_set_prop(&Sdk::prop_trampoline, this);
         }
 #else
         (void)port;
@@ -61,6 +64,7 @@ public:
             fg_set_callbacks(nullptr, nullptr, nullptr);
             fg_set_ext_callbacks(nullptr, nullptr, nullptr, nullptr);
             fg_set_input_callback(nullptr, nullptr);
+            fg_on_audio_mute(nullptr, nullptr);
             fg_set_media_callbacks(nullptr, nullptr, nullptr, nullptr);
             fg_shutdown();
         }
@@ -150,6 +154,29 @@ public:
 #endif
     }
 
+    void set_metadata(std::string_view language, std::string_view framework = "", std::string_view ui = "") {
+#ifdef FARSITE_GAME_DEV
+        std::string l(language), f(framework), u(ui);
+        fg_set_metadata(l.empty() ? nullptr : l.c_str(), f.empty() ? nullptr : f.c_str(), u.empty() ? nullptr : u.c_str());
+#else
+        (void)language; (void)framework; (void)ui;
+#endif
+    }
+
+    void set_hint(std::string_view capability, std::string_view hint) {
+#ifdef FARSITE_GAME_DEV
+        std::string c(capability), h(hint);
+        fg_set_hint(c.c_str(), h.c_str());
+#else
+        (void)capability; (void)hint;
+#endif
+    }
+
+    void on_audio_mute(AudioMuteHandler handler) {
+        audio_mute_handler_ = std::move(handler);
+        if (active_) fg_on_audio_mute(audio_mute_handler_ ? &Sdk::audio_mute_trampoline : nullptr, this);
+    }
+
     void on_ui_action(UiActionHandler handler) { ui_handler_ = std::move(handler); }
     void on_set_prop(SetPropHandler handler) { prop_handler_ = std::move(handler); }
 
@@ -194,6 +221,7 @@ public:
     bool is_paused() const noexcept { return fg_is_paused(); }
     bool consume_step() noexcept { return fg_consume_step(); }
     float time_scale() const noexcept { return fg_time_scale(); }
+    double effective_dt(double raw_dt) noexcept { return fg_effective_dt(raw_dt); }
 
 private:
     void sync_ext_callbacks() {
@@ -214,6 +242,14 @@ private:
             capture_buffers_handler_ ? &Sdk::capture_buffers_trampoline : nullptr,
             this
         );
+    }
+
+    static void audio_mute_trampoline(bool muted, void* ud) noexcept {
+        try {
+            auto* self = static_cast<Sdk*>(ud);
+            if (self && self->audio_mute_handler_) self->audio_mute_handler_(muted);
+        } catch (...) {
+        }
     }
 
     static void ui_trampoline(uint64_t ui_id, const char* op, const char* val, void* ud) noexcept {
@@ -343,6 +379,7 @@ private:
     CaptureFrameHandler capture_handler_;
     SendInputHandler input_handler_;
     AudioCaptureHandler audio_capture_handler_;
+    AudioMuteHandler audio_mute_handler_;
     SetDebugDrawHandler debug_draw_handler_;
     CaptureBuffersHandler capture_buffers_handler_;
 };
