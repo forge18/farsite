@@ -4,6 +4,8 @@
 // behind `#if DEBUG` / `FARSITE_GAME_DEV` so release builds carry zero overhead.
 // Attach from CLI: `farsite-game attach sdk://127.0.0.1:9911`
 
+#nullable enable
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -32,6 +34,10 @@ namespace FarsiteGame
         private uint _pendingSteps;
         private float _fps = 60.0f;
         private float _frameTimeMs = 16.6f;
+        private string _language = "csharp";
+        private string? _framework;
+        private string? _uiMiddleware;
+        private readonly Dictionary<string, string> _hints = new();
         private Dictionary<string, object?>? _camera;
         private Dictionary<string, object?>? _audio;
 
@@ -47,6 +53,7 @@ namespace FarsiteGame
         public Func<Dictionary<string, object?>?>? OnCaptureFrame;
         public Action<JsonElement>? OnSendInput;
         public Func<ulong, Dictionary<string, object?>?>? OnAudioCapture;
+        public Action<bool>? OnAudioMute;
         public Action<string>? OnSetDebugDraw;
         public Func<List<string>, Dictionary<string, object?>?>? OnCaptureBuffers;
 
@@ -64,6 +71,36 @@ namespace FarsiteGame
         }
 
         public bool IsPaused { get { lock (_gate) return _paused; } }
+        public float TimeScale { get { lock (_gate) return _timeScale; } }
+
+        public void SetMetadata(string? language = null, string? framework = null, string? ui = null)
+        {
+            lock (_gate)
+            {
+                if (!string.IsNullOrEmpty(language)) _language = language;
+                if (!string.IsNullOrEmpty(framework)) _framework = framework;
+                if (!string.IsNullOrEmpty(ui)) _uiMiddleware = ui;
+            }
+        }
+
+        public void SetHint(string capability, string hint)
+        {
+            if (string.IsNullOrEmpty(capability) || string.IsNullOrEmpty(hint)) return;
+            lock (_gate) _hints[capability] = hint;
+        }
+
+        public TimeSpan EffectiveDelta(TimeSpan rawDelta)
+        {
+            lock (_gate)
+            {
+                if (_paused)
+                {
+                    if (_pendingSteps > 0) { _pendingSteps--; return rawDelta; }
+                    return TimeSpan.Zero;
+                }
+                return TimeSpan.FromSeconds(rawDelta.TotalSeconds * _timeScale);
+            }
+        }
 
         public bool ConsumeStep()
         {
@@ -388,23 +425,28 @@ namespace FarsiteGame
                 switch (method)
                 {
                     case "handshake":
+                        var hsResult = new Dictionary<string, object?>
+                        {
+                            ["title"] = _title,
+                            ["pid"] = Environment.ProcessId,
+                            ["language"] = _language,
+                            ["capabilities"] = new Dictionary<string, object?>
+                            {
+                                ["lifecycle"] = "sdk", ["scene"] = "sdk", ["ui"] = "sdk",
+                                ["input"] = OnSendInput != null ? "sdk" : "core_default",
+                                ["renderer"] = OnCaptureFrame != null ? "sdk" : "core_default",
+                                ["clock"] = "sdk", ["telemetry"] = "sdk",
+                                ["deep_buffers"] = OnCaptureBuffers != null,
+                                ["invoke"] = true, ["single_step"] = true
+                            }
+                        };
+                        if (!string.IsNullOrEmpty(_framework)) hsResult["framework"] = _framework;
+                        if (!string.IsNullOrEmpty(_uiMiddleware)) hsResult["ui"] = _uiMiddleware;
+                        if (_hints.Count > 0) hsResult["hints"] = new Dictionary<string, string>(_hints);
                         return (JsonSerializer.Serialize(new Dictionary<string, object?>
                         {
                             ["id"] = id,
-                            ["result"] = new Dictionary<string, object?>
-                            {
-                                ["title"] = _title,
-                                ["pid"] = Environment.ProcessId,
-                                ["capabilities"] = new Dictionary<string, object?>
-                                {
-                                    ["lifecycle"] = "sdk", ["scene"] = "sdk", ["ui"] = "sdk",
-                                    ["input"] = OnSendInput != null ? "sdk" : "core_default",
-                                    ["renderer"] = OnCaptureFrame != null ? "sdk" : "core_default",
-                                    ["clock"] = "sdk", ["telemetry"] = "sdk",
-                                    ["deep_buffers"] = OnCaptureBuffers != null,
-                                    ["invoke"] = true, ["single_step"] = true
-                                }
-                            }
+                            ["result"] = hsResult
                         }), 0);
                     case "snapshot":
                         var logCount = _logs.Count;
@@ -431,6 +473,7 @@ namespace FarsiteGame
                         return (snapJson, logCount);
                     case "audio_set_muted":
                         var muted = prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("muted", out var mVal) && mVal.ValueKind == JsonValueKind.True;
+                        OnAudioMute?.Invoke(muted);
                         _audio ??= new Dictionary<string, object?>
                         {
                             ["active_sources"] = Array.Empty<object>(), ["silent"] = muted, ["clipping"] = false, ["muted"] = muted, ["source"] = "sdk"

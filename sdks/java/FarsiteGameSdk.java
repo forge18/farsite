@@ -14,6 +14,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -55,6 +56,11 @@ public final class FarsiteGameSdk implements Closeable {
     }
 
     @FunctionalInterface
+    public interface AudioMuteListener {
+        void onAudioMute(boolean muted);
+    }
+
+    @FunctionalInterface
     public interface SetDebugDrawListener {
         void onSetDebugDraw(String mode);
     }
@@ -83,6 +89,38 @@ public final class FarsiteGameSdk implements Closeable {
     private float fps = 60.0f;
     private float frameTimeMs = 16.6f;
     private String cameraJson = null;
+    private String language = "java";
+    private String framework = null;
+    private String uiMiddleware = null;
+    private final Map<String, String> hints = new LinkedHashMap<>();
+    private volatile AudioMuteListener audioMuteListener = null;
+
+    public void setMetadata(String language, String framework, String ui) {
+        synchronized (lock) {
+            if (language != null && !language.isEmpty()) this.language = language;
+            if (framework != null && !framework.isEmpty()) this.framework = framework;
+            if (ui != null && !ui.isEmpty()) this.uiMiddleware = ui;
+        }
+    }
+
+    public void setHint(String capability, String hint) {
+        if (capability == null || capability.isEmpty() || hint == null || hint.isEmpty()) return;
+        synchronized (lock) { hints.put(capability, hint); }
+    }
+
+    public void setAudioMuteListener(AudioMuteListener listener) {
+        this.audioMuteListener = listener;
+    }
+
+    public double effectiveDt(double rawDt) {
+        synchronized (lock) {
+            if (paused) {
+                if (pendingSteps > 0) { pendingSteps--; return rawDt; }
+                return 0.0;
+            }
+            return rawDt * timeScale;
+        }
+    }
     private String audioJson = null;
 
     private final List<String> entities = new ArrayList<>();
@@ -355,10 +393,23 @@ public final class FarsiteGameSdk implements Closeable {
                 String inp = sendInputListener != null ? "sdk" : "core_default";
                 String ren = captureFrameListener != null ? "sdk" : "core_default";
                 boolean deep = captureBuffersListener != null;
+                StringBuilder meta = new StringBuilder();
+                meta.append(",\"language\":").append(q(language));
+                if (framework != null && !framework.isEmpty()) meta.append(",\"framework\":").append(q(framework));
+                if (uiMiddleware != null && !uiMiddleware.isEmpty()) meta.append(",\"ui\":").append(q(uiMiddleware));
+                if (!hints.isEmpty()) {
+                    meta.append(",\"hints\":{");
+                    int idx = 0;
+                    for (Map.Entry<String, String> e : hints.entrySet()) {
+                        if (idx++ > 0) meta.append(',');
+                        meta.append(q(e.getKey())).append(':').append(q(e.getValue()));
+                    }
+                    meta.append('}');
+                }
                 return new DispatchResult(String.format(
                     Locale.ROOT,
-                    "{\"id\":%s,\"result\":{\"title\":%s,\"pid\":%d,\"capabilities\":{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":%s,\"renderer\":%s,\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"deep_buffers\":%b,\"invoke\":true,\"single_step\":true}}}",
-                    reqIdStr, q(title), ProcessHandle.current().pid(), q(inp), q(ren), deep
+                    "{\"id\":%s,\"result\":{\"title\":%s,\"pid\":%d%s,\"capabilities\":{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":%s,\"renderer\":%s,\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"deep_buffers\":%b,\"invoke\":true,\"single_step\":true}}}",
+                    reqIdStr, q(title), ProcessHandle.current().pid(), meta.toString(), q(inp), q(ren), deep
                 ), 0);
             }
             if ("snapshot".equals(method)) {
@@ -377,6 +428,8 @@ public final class FarsiteGameSdk implements Closeable {
             }
             if ("audio_set_muted".equals(method)) {
                 boolean muted = "true".equals(extractTopFieldRaw(params, "muted"));
+                AudioMuteListener ml = this.audioMuteListener;
+                if (ml != null) ml.onAudioMute(muted);
                 this.audioJson = String.format(
                     Locale.ROOT,
                     "{\"active_sources\":[],\"silent\":%b,\"clipping\":false,\"muted\":%b,\"source\":\"sdk\"}",

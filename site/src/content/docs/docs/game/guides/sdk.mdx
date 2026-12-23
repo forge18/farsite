@@ -135,18 +135,29 @@ On the wire, `farsite-game` sends short JSON-RPC lines such as `handshake`, `sna
 ```
 
 ```json title="Result"
-{"id":1,"result":{"title":"Space Prototype","pid":48210,"capabilities":{"scene":"sdk","ui":"sdk","clock":"sdk","deep_buffers":false,"invoke":true,"single_step":true}}}
+{"id":1,"result":{"title":"Space Prototype","pid":48210,"language":"c","framework":"sdl3","ui":"imgui","capabilities":{"scene":"sdk","ui":"sdk","input":"sdk","renderer":"sdk","clock":"sdk","deep_buffers":false,"invoke":true,"single_step":true}}}
 ```
 
 - **Optional callbacks:** Add `on_set_prop`, `on_ui_action`, `on_send_input`, `on_raycast`, `on_capture_frame`, `on_audio_capture`, `on_set_debug_draw`, or `on_capture_buffers` when you need deeper control.
+- **Framework & UI metadata:** Framework and UI modules advertise `language`, `framework`, and `ui` in `handshake`. When an optional callback is unregistered, `farsite-game` falls back to Core OS providers where possible (`UseCoreDefault`) or returns an actionable `UNSUPPORTED` diagnostic naming the exact SDK hook and fallback command.
 - **Custom audio metrics:** Call `set_audio` to report `active_sources`, `rms_db`, `peak_db`, `silent`, `clipping`, `muted`, `latency_ms`, and `source`.
 
-## Optional UI middleware hooks
+## Non-engine frameworks (`--framework` + `--ui` + `--language`)
 
-Drop in a matching header to expose your UI tree with zero per-widget code:
+Built-in out-of-process framework adapters handle **SDL3**, **Raylib**, **MonoGame**, **LibGDX**, **LÖVE**, **Bevy**, **Phaser**, **SFML**, **FNA**, **Pygame**, **Cocos2d-x**, and **Ren'Py** without injection or editing game files, with identical parity across third-party bindings:
 
-- **Dear ImGui:** Include `sdks/c/farsite_game_imgui.h` (`IMGUI_ENABLE_TEST_ENGINE` hooks).
-- **RmlUi:** Include `sdks/c/farsite_game_rmlui.h` (`Rml::Context` DOM traversal and `DispatchEvent`).
+```sh title="Command"
+# Build your game first, then launch the built artifact or attach to the running process:
+farsite-game --framework raylib --ui raygui --language csharp launch ./bin/Debug/net9.0/MyGame.dll
+farsite-game --framework sdl3 --ui imgui --language rust launch ./target/debug/my-sdl3-game
+farsite-game --framework monogame --ui myra --language csharp attach window:MyGame
+farsite-game --framework bevy --ui bevy-ui --language rust launch ./target/debug/my-bevy-game
+```
+
+- `--framework`, `--ui <imgui|rmlui|raygui|myra|pygame_gui|bevy-ui|egui|scene2d|dom|cocos-ui|renpy-screens|custom>`, and `--language <lang>` are always required together and cannot be combined with `--engine`. Omitting `--ui` reports the default UI module for the selected framework.
+- **Build first:** `farsite-game` is not a build tool—pass an already-built binary/artifact (`.app`, executable, `.dll`, `.jar`, `.py`, or explicit `<runtime> -- <args>`) or `attach pid:<pid>` / `attach window:<title>`.
+- **Automatic runtime inspection:** `.NET Diagnostics IPC` activates whenever `--language csharp`, HotSpot JVM `hsperfdata` whenever `--language java`, and Go `.go.buildinfo` whenever `--language go`.
+- **Language SDKs are independent of engines and frameworks:** use any of the 14 language SDKs above when you want to expose custom game-internal state (`entities`/vectors, `camera`, `register_ui`, deterministic `clock`, `invoke`). When the same game PID listens on `127.0.0.1:9911` (or `FARSITE_GAME_PORT`), the session automatically composes the Language SDK into that same session.
 
 ## Keeping the SDK out of shipping builds
 

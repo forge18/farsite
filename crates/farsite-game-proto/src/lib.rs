@@ -14,9 +14,10 @@ pub use diff::{
 pub use farsite_core::{Rect, ShotFormat};
 pub use ops::{
     AudioOp, BufferKind, CapabilitySet, CapabilitySource, ClockOp, DebugDrawMode, FilmstripOptions,
-    FindGameQuery, GameEngineKind, GameIpcCommand, GameIpcRequest, GameIpcResponse,
-    GameRequestOptions, InputEvent, LaunchConfig, PluginFramePayload, PluginRpcError,
-    PluginRpcRequest, PluginRpcResponse, TargetInfo, UiActionOp, ZoomScope,
+    FindGameQuery, FrameworkSpec, GameEngineKind, GameFrameworkKind, GameIpcCommand,
+    GameIpcRequest, GameIpcResponse, GameLanguageKind, GameRequestOptions, GameTargetKind,
+    GameUiKind, InputEvent, LaunchConfig, PluginFramePayload, PluginRpcError, PluginRpcRequest,
+    PluginRpcResponse, TargetInfo, UiActionOp, ZoomScope,
 };
 pub use query::{
     AudioAssertKind, CompareOp, EntityCluster, FindGameHit, GameAssertOp, GameAssertReport,

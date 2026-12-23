@@ -2,6 +2,24 @@
 
 All notable changes to `farsite` are documented in this file.
 
+## [farsite-game 0.2.0] - 2026-12-22
+
+### Added
+- **GUI-editor game engine adapters (`--engine`):** Added zero-injection adapters for **GameMaker** (native runner log parsing + OS capture/input/audio + same-PID C SDK composition), **RPG Maker MV/MZ** (loopback CDP scene/map/player/events/variables/switches + `_windowLayer` canvas UI extraction and `ui click`/`ui focus`), and **GDevelop 5** (loopback CDP `GDJS/Runtime` instances, camera, properties, clock timescale, scene loading, and audio) alongside Godot 4, Unity, Unreal Engine 5, SDK, and External.
+- **Code-only framework adapters (`--framework <fw> --ui <ui> --language <lang>`):** Added out-of-process, zero-injection adapters for **SDL3**, **Raylib**, **MonoGame**, **LibGDX**, **LÖVE**, **Bevy** (native Bevy Remote Protocol `bevy_remote` + `bevy_ui` + `invoke` + tracing fallback), **Phaser** (loopback CDP scene/camera/DOM UI/clock/audio), **SFML**, **FNA**, **Pygame**, **Cocos2d-x**, and **Ren'Py**, with per-framework default UI suggestions (`imgui`, `rmlui`, `raygui`, `myra`, `pygame_gui`, `bevy-ui`, `egui`, `scene2d`, `dom`, `cocos-ui`, `renpy-screens`, `custom`).
+- **Shared runtime inspection service (`farsite-game-runtime`):** Reusable `RuntimeInspectorRegistry` covering `.NET Diagnostics IPC` (`--language csharp`), HotSpot JVM `hsperfdata` v2 (`--language java`), and Go `.go.buildinfo` (`--language go`), plus official zero-injection per-language launch env defaults and hardened project-manifest detection.
+- **Automatic same-PID Language SDK composition (`SdkOverlayAdapter`):** Any engine or framework session automatically composes a matching same-PID Language SDK (`127.0.0.1:9911` / `FARSITE_GAME_PORT`) with capability merging and SDK-to-inner fallback chaining, plus updates across all 14 language SDKs.
+- **Release distribution:** Added `.github/workflows/release-game.yml` and `packaging/homebrew/farsite-game.rb` for `farsite-game-v*` releases across macOS (`arm64`/`x64`), Linux (`x64`/`arm64`), and Windows (`x64`).
+
+### Security
+- Rejected symlinked local `.html`/`.htm` launch targets and encoded `file://` URLs via `url::Url::from_file_path` in `farsite-game-webengines`.
+- Validated finite non-negative `ClockOp::TimeScale` values before JS interpolation in web/CDP adapters.
+- Added RAII `Drop` cleanup (`ManagedBrowser`) for spawned Chromium processes and `0o700` temp profile directories.
+- Enforced loopback-only endpoints across CDP and BRP adapters, symlink rejection on `.NET`/`hsperfdata`/manifest/trace paths, and strict crate isolation between `farsite-game-*` and web/browser crates.
+
+### Changed
+- Folded Phaser into `farsite-game-webengines`, split `web_cdp.rs` into `browser.rs` and `snapshot.rs`, deduplicated `SdkOverlayAdapter` fallback dispatch, unified daemon launch target URL/path normalization (`normalize_launch_target`), and modularized `farsite-game-cli` `commands` and `convert` into domain submodules.
+
 ## [0.9.1] - 2026-12-22
 
 ### Fixed

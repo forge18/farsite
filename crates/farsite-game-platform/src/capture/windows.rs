@@ -2,8 +2,8 @@
 //! with `PrintWindow(..., PW_RENDERFULLCONTENT)` fallback.
 #![allow(unsafe_code)]
 
-use crate::capture::GpuFrameHandle;
-use crate::win_hwnd::find_hwnd_for_pid;
+use crate::capture::{GpuFrameHandle, WindowInfo};
+use crate::win_hwnd::{find_hwnd_for_pid, list_visible_hwnds};
 use farsite_core::image_ops::RenderedFrame;
 use farsite_game_proto::{DiagnosticCode, GameDiagnostic, Rect};
 use std::ffi::c_void;
@@ -49,6 +49,29 @@ fn cap_err(code: DiagnosticCode, message: impl Into<String>) -> GameDiagnostic {
         message: message.into(),
         target: None,
     }
+}
+
+pub fn list_windows() -> Vec<WindowInfo> {
+    list_visible_hwnds()
+        .into_iter()
+        .filter_map(|(hwnd, pid, title)| {
+            let mut r = RECT::default();
+            // SAFETY: `GetWindowRect` writes screen coordinates for a valid `HWND`.
+            unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+            let width = (r.right - r.left).max(0) as f32;
+            let height = (r.bottom - r.top).max(0) as f32;
+            (width > 0.0 && height > 0.0).then_some(WindowInfo {
+                pid,
+                title,
+                bounds: Rect {
+                    x: r.left as f32,
+                    y: r.top as f32,
+                    width,
+                    height,
+                },
+            })
+        })
+        .collect()
 }
 
 pub fn window_bounds(pid: u32) -> Result<Option<Rect>, GameDiagnostic> {

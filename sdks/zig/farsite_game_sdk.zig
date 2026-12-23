@@ -45,6 +45,7 @@ pub const RaycastCallback = *const fn (x: f32, y: f32, ctx: ?*anyopaque) []const
 pub const CaptureFrameCallback = *const fn (ctx: ?*anyopaque) ?[]const u8;
 pub const SendInputCallback = *const fn (event_json: []const u8, ctx: ?*anyopaque) void;
 pub const AudioCaptureCallback = *const fn (duration_ms: u64, ctx: ?*anyopaque) ?[]const u8;
+pub const AudioMuteCallback = *const fn (muted: bool, ctx: ?*anyopaque) void;
 pub const SetDebugDrawCallback = *const fn (mode: []const u8, ctx: ?*anyopaque) void;
 pub const CaptureBuffersCallback = *const fn (kinds_json: []const u8, ctx: ?*anyopaque) ?[]const u8;
 
@@ -63,6 +64,9 @@ pub const Sdk = struct {
     camera_json: ?[]const u8 = null,
     audio_json: ?[]const u8 = null,
     audio_muted: bool = false,
+    language: []const u8 = "zig",
+    framework: ?[]const u8 = null,
+    ui_middleware: ?[]const u8 = null,
     server: ?std.Io.net.Server = null,
     client_fd: ?std.Io.net.Socket.Handle = null,
     rx_buf: std.ArrayListUnmanaged(u8) = .empty,
@@ -76,6 +80,7 @@ pub const Sdk = struct {
     capture_cb: ?CaptureFrameCallback = null,
     input_cb: ?SendInputCallback = null,
     audio_capture_cb: ?AudioCaptureCallback = null,
+    audio_mute_cb: ?AudioMuteCallback = null,
     debug_draw_cb: ?SetDebugDrawCallback = null,
     capture_buffers_cb: ?CaptureBuffersCallback = null,
     cb_ctx: ?*anyopaque = null,
@@ -243,6 +248,16 @@ pub const Sdk = struct {
         if (std.mem.eql(u8, method, "handshake")) {
             try writer.print("{{\"id\":{d},\"result\":{{\"title\":", .{req_id});
             try writeJsonString(writer, self.title);
+            try writer.writeAll(",\"language\":");
+            try writeJsonString(writer, self.language);
+            if (self.framework) |fw| {
+                try writer.writeAll(",\"framework\":");
+                try writeJsonString(writer, fw);
+            }
+            if (self.ui_middleware) |ui_m| {
+                try writer.writeAll(",\"ui\":");
+                try writeJsonString(writer, ui_m);
+            }
             const inp: []const u8 = if (self.input_cb != null) "sdk" else "core_default";
             const ren: []const u8 = if (self.capture_cb != null) "sdk" else "core_default";
             const deep: []const u8 = if (self.capture_buffers_cb != null) "true" else "false";
@@ -339,6 +354,7 @@ pub const Sdk = struct {
                 }
             }
             self.audio_muted = muted;
+            if (self.audio_mute_cb) |cb| cb(muted, self.cb_ctx);
             self.audio_json = if (muted)
                 "{\"active_sources\":[],\"silent\":true,\"clipping\":false,\"muted\":true,\"source\":\"sdk\"}"
             else

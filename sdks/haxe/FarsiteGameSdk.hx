@@ -39,9 +39,14 @@ class FarsiteGameSdk {
     public var onCaptureFrame:() -> Dynamic;
     public var onSendInput:(Dynamic) -> Void;
     public var onAudioCapture:(Int) -> Dynamic;
+    public var onAudioMute:(Bool) -> Void;
     public var onSetDebugDraw:(String) -> Void;
     public var onCaptureBuffers:(Array<String>) -> Dynamic;
 
+    var language:String = "haxe";
+    var framework:Null<String> = null;
+    var uiMiddleware:Null<String> = null;
+    var hints:Map<String, String> = new Map();
     var pendingSteps:Int = 0;
     var entities:Array<Dynamic> = [];
     var uiNodes:Array<Dynamic> = [];
@@ -63,6 +68,26 @@ class FarsiteGameSdk {
         server.listen(4);
         server.setBlocking(false);
         #end
+    }
+
+    public function setMetadata(?language:String, ?framework:String, ?ui:String):Void {
+        if (language != null && language != "") this.language = language;
+        if (framework != null && framework != "") this.framework = framework;
+        if (ui != null && ui != "") this.uiMiddleware = ui;
+    }
+
+    public function setHint(capability:String, hint:String):Void {
+        if (capability != null && capability != "" && hint != null && hint != "") {
+            hints.set(capability, hint);
+        }
+    }
+
+    public function effectiveDt(rawDt:Float):Float {
+        if (paused) {
+            if (pendingSteps > 0) { pendingSteps--; return rawDt; }
+            return 0.0;
+        }
+        return rawDt * timeScale;
     }
 
     public function beginFrame(scene:String, tick:Float, simTimeSecs:Float):Void {
@@ -264,6 +289,7 @@ class FarsiteGameSdk {
         if (method == "handshake") {
             var res:Dynamic = {
                 title: title,
+                language: language,
                 capabilities: {
                     lifecycle: "sdk", scene: "sdk", ui: "sdk",
                     input: onSendInput != null ? "sdk" : "core_default",
@@ -272,6 +298,15 @@ class FarsiteGameSdk {
                 }
             };
             if (pid != null) Reflect.setField(res, "pid", pid);
+            if (framework != null && framework != "") Reflect.setField(res, "framework", framework);
+            if (uiMiddleware != null && uiMiddleware != "") Reflect.setField(res, "ui", uiMiddleware);
+            var hintObj:Dynamic = {};
+            var hasHints = false;
+            for (k in hints.keys()) {
+                Reflect.setField(hintObj, k, hints.get(k));
+                hasHints = true;
+            }
+            if (hasHints) Reflect.setField(res, "hints", hintObj);
             return { drainLogs: 0, resp: { id: id, result: res } };
         }
         if (method == "snapshot") {
@@ -290,6 +325,7 @@ class FarsiteGameSdk {
         }
         if (method == "audio_set_muted") {
             var muted:Bool = params.muted == true;
+            if (onAudioMute != null) onAudioMute(muted);
             if (audio == null) {
                 audio = { active_sources: [], silent: muted, clipping: false, muted: muted, source: "sdk" };
             } else {

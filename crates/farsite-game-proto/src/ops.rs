@@ -8,7 +8,7 @@ use farsite_core::{Rect, ShotFormat, WirePayload};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GameEngineKind {
     #[default]
@@ -16,8 +16,263 @@ pub enum GameEngineKind {
     Godot,
     Unreal,
     Unity,
+    #[serde(rename = "gamemaker")]
+    GameMaker,
+    #[serde(rename = "rpgmaker")]
+    RpgMaker,
+    #[serde(rename = "gdevelop")]
+    GDevelop,
     Sdk,
     External,
+}
+
+impl GameEngineKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Godot => "godot",
+            Self::Unreal => "unreal",
+            Self::Unity => "unity",
+            Self::GameMaker => "gamemaker",
+            Self::RpgMaker => "rpgmaker",
+            Self::GDevelop => "gdevelop",
+            Self::Sdk => "sdk",
+            Self::External => "external",
+        }
+    }
+}
+
+/// Non-engine game frameworks supported by out-of-process, binding-agnostic adapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GameFrameworkKind {
+    #[serde(rename = "sdl3")]
+    Sdl3,
+    #[serde(rename = "raylib")]
+    Raylib,
+    #[serde(rename = "monogame")]
+    MonoGame,
+    #[serde(rename = "libgdx")]
+    LibGdx,
+    #[serde(rename = "love")]
+    Love,
+    #[serde(rename = "bevy")]
+    Bevy,
+    #[serde(rename = "phaser")]
+    Phaser,
+    #[serde(rename = "sfml")]
+    Sfml,
+    #[serde(rename = "fna")]
+    Fna,
+    #[serde(rename = "pygame")]
+    Pygame,
+    #[serde(rename = "cocos2dx")]
+    Cocos2dx,
+    #[serde(rename = "renpy")]
+    RenPy,
+}
+
+impl GameFrameworkKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sdl3 => "sdl3",
+            Self::Raylib => "raylib",
+            Self::MonoGame => "monogame",
+            Self::LibGdx => "libgdx",
+            Self::Love => "love",
+            Self::Bevy => "bevy",
+            Self::Phaser => "phaser",
+            Self::Sfml => "sfml",
+            Self::Fna => "fna",
+            Self::Pygame => "pygame",
+            Self::Cocos2dx => "cocos2dx",
+            Self::RenPy => "renpy",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Sdl3 => "SDL3",
+            Self::Raylib => "Raylib",
+            Self::MonoGame => "MonoGame",
+            Self::LibGdx => "LibGDX",
+            Self::Love => "LÖVE",
+            Self::Bevy => "Bevy",
+            Self::Phaser => "Phaser",
+            Self::Sfml => "SFML",
+            Self::Fna => "FNA",
+            Self::Pygame => "Pygame",
+            Self::Cocos2dx => "Cocos2d-x",
+            Self::RenPy => "Ren'Py",
+        }
+    }
+
+    /// Default UI module suggested when a user selects this framework without `--ui`.
+    pub const fn default_ui(self) -> GameUiKind {
+        match self {
+            Self::Sdl3 | Self::Sfml => GameUiKind::ImGui,
+            Self::Raylib => GameUiKind::Raygui,
+            Self::MonoGame | Self::Fna => GameUiKind::Myra,
+            Self::LibGdx => GameUiKind::Scene2d,
+            Self::Love => GameUiKind::Custom,
+            Self::Pygame => GameUiKind::PygameGui,
+            Self::Bevy => GameUiKind::BevyUi,
+            Self::Phaser => GameUiKind::Dom,
+            Self::Cocos2dx => GameUiKind::CocosUi,
+            Self::RenPy => GameUiKind::RenPyScreens,
+        }
+    }
+
+    /// Common UI modules paired with this framework (default listed first).
+    pub const fn common_uis(self) -> &'static [GameUiKind] {
+        match self {
+            Self::Sdl3 | Self::Sfml => &[GameUiKind::ImGui, GameUiKind::RmlUi, GameUiKind::Custom],
+            Self::Raylib => &[GameUiKind::Raygui, GameUiKind::ImGui, GameUiKind::Custom],
+            Self::MonoGame | Self::Fna => &[GameUiKind::Myra, GameUiKind::ImGui, GameUiKind::Custom],
+            Self::LibGdx => &[GameUiKind::Scene2d, GameUiKind::ImGui, GameUiKind::Custom],
+            Self::Love => &[GameUiKind::Custom, GameUiKind::ImGui],
+            Self::Pygame => &[GameUiKind::PygameGui, GameUiKind::Custom, GameUiKind::ImGui],
+            Self::Cocos2dx => &[GameUiKind::CocosUi, GameUiKind::ImGui, GameUiKind::Custom],
+            Self::RenPy => &[GameUiKind::RenPyScreens, GameUiKind::Custom],
+            Self::Bevy => &[
+                GameUiKind::BevyUi,
+                GameUiKind::Egui,
+                GameUiKind::ImGui,
+                GameUiKind::Custom,
+            ],
+            Self::Phaser => &[GameUiKind::Dom, GameUiKind::Custom],
+        }
+    }
+}
+
+/// UI middleware or custom UI mode paired with a non-engine framework session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GameUiKind {
+    #[serde(rename = "imgui")]
+    ImGui,
+    #[serde(rename = "rmlui")]
+    RmlUi,
+    #[serde(rename = "raygui")]
+    Raygui,
+    #[serde(rename = "myra")]
+    Myra,
+    #[serde(rename = "pygame_gui", alias = "pygame-gui")]
+    PygameGui,
+    #[serde(rename = "bevy-ui")]
+    BevyUi,
+    #[serde(rename = "egui")]
+    Egui,
+    #[serde(rename = "scene2d")]
+    Scene2d,
+    #[serde(rename = "dom")]
+    Dom,
+    #[serde(rename = "cocos-ui")]
+    CocosUi,
+    #[serde(rename = "renpy-screens")]
+    RenPyScreens,
+    #[serde(rename = "custom")]
+    Custom,
+}
+
+impl GameUiKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ImGui => "imgui",
+            Self::RmlUi => "rmlui",
+            Self::Raygui => "raygui",
+            Self::Myra => "myra",
+            Self::PygameGui => "pygame_gui",
+            Self::BevyUi => "bevy-ui",
+            Self::Egui => "egui",
+            Self::Scene2d => "scene2d",
+            Self::Dom => "dom",
+            Self::CocosUi => "cocos-ui",
+            Self::RenPyScreens => "renpy-screens",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::ImGui => "Dear ImGui",
+            Self::RmlUi => "RmlUi",
+            Self::Raygui => "raygui",
+            Self::Myra => "Myra",
+            Self::PygameGui => "pygame_gui",
+            Self::BevyUi => "Bevy UI",
+            Self::Egui => "egui",
+            Self::Scene2d => "Scene2D",
+            Self::Dom => "DOM",
+            Self::CocosUi => "CocosGUI",
+            Self::RenPyScreens => "Ren'Py Screens",
+            Self::Custom => "Custom UI",
+        }
+    }
+}
+
+/// Programming language of a framework-backed game (controls `.NET` IPC and Language SDK hints).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameLanguageKind {
+    C,
+    Cpp,
+    Csharp,
+    Gdscript,
+    Go,
+    Haxe,
+    Java,
+    Js,
+    Lua,
+    Odin,
+    Python,
+    Ruby,
+    Rust,
+    Ts,
+    Zig,
+    Other,
+}
+
+impl GameLanguageKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Csharp => "csharp",
+            Self::Gdscript => "gdscript",
+            Self::Go => "go",
+            Self::Haxe => "haxe",
+            Self::Java => "java",
+            Self::Js => "js",
+            Self::Lua => "lua",
+            Self::Odin => "odin",
+            Self::Python => "python",
+            Self::Ruby => "ruby",
+            Self::Rust => "rust",
+            Self::Ts => "ts",
+            Self::Zig => "zig",
+            Self::Other => "other",
+        }
+    }
+
+    /// Matching `farsite-game sdk install --language <arg>` name when a built-in SDK exists.
+    pub const fn sdk_install_language(self) -> Option<&'static str> {
+        match self {
+            Self::C => Some("c"),
+            Self::Cpp => Some("cpp"),
+            Self::Csharp => Some("csharp"),
+            Self::Gdscript => Some("gdscript"),
+            Self::Go => Some("go"),
+            Self::Haxe => Some("haxe"),
+            Self::Java => Some("java"),
+            Self::Js | Self::Ts => Some("typescript"),
+            Self::Lua => Some("lua"),
+            Self::Odin => Some("odin"),
+            Self::Python => Some("python"),
+            Self::Ruby => Some("ruby"),
+            Self::Rust => Some("rust"),
+            Self::Zig => Some("zig"),
+            Self::Other => None,
+        }
+    }
 }
 
 /// Indicates how each of the 7 static capability areas is satisfied for a session.
@@ -266,6 +521,22 @@ fn default_diff_threshold() -> f64 {
     0.02
 }
 
+/// Validated `(framework, ui, language)` tuple for non-engine framework sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FrameworkSpec {
+    pub framework: GameFrameworkKind,
+    pub ui: GameUiKind,
+    pub language: GameLanguageKind,
+}
+
+/// Mutually exclusive session target: either an engine or a complete framework tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum GameTargetKind {
+    Engine { engine: GameEngineKind },
+    Framework(FrameworkSpec),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameRequestOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,7 +544,62 @@ pub struct GameRequestOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<GameEngineKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framework: Option<GameFrameworkKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<GameUiKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<GameLanguageKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+}
+
+impl GameRequestOptions {
+    /// Enforce the mutual-exclusion invariant between `--engine` and the complete
+    /// `(--framework, --ui, --language)` tuple in one place.
+    pub fn resolve_target(&self) -> Result<GameTargetKind, String> {
+        let fw_any = self.framework.is_some() || self.ui.is_some() || self.language.is_some();
+        if self.engine.is_some() && fw_any {
+            return Err(
+                "--engine cannot be combined with --framework, --ui, or --language".into(),
+            );
+        }
+        match (self.framework, self.ui, self.language) {
+            (Some(framework), Some(ui), Some(language)) => Ok(GameTargetKind::Framework(
+                FrameworkSpec {
+                    framework,
+                    ui,
+                    language,
+                },
+            )),
+            (None, None, None) => Ok(GameTargetKind::Engine {
+                engine: self.engine.unwrap_or_default(),
+            }),
+            (Some(fw), None, lang) => {
+                let default_ui = fw.default_ui().as_str();
+                let uis = fw
+                    .common_uis()
+                    .iter()
+                    .map(|u| u.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let lang_hint = lang.map_or("<lang>", GameLanguageKind::as_str);
+                Err(format!(
+                    "--ui is required for {} (default UI module: `{default_ui}`; options: {uis}). Pass `--framework {} --ui {default_ui} --language {lang_hint}`.",
+                    fw.display_name(),
+                    fw.as_str(),
+                ))
+            }
+            (Some(fw), Some(ui), None) => Err(format!(
+                "--language is required with `--framework {} --ui {}` (e.g. `--language <lang>`).",
+                fw.as_str(),
+                ui.as_str(),
+            )),
+            _ => Err(
+                "--framework, --ui, and --language must be specified together (e.g. --framework raylib --ui imgui --language csharp)"
+                    .into(),
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

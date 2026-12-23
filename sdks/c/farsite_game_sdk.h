@@ -33,6 +33,7 @@ typedef void (*FgRaycastCb)(float x, float y, char* out_hits_json, size_t out_ca
 typedef bool (*FgCaptureFrameCb)(char* out_payload_json, size_t out_cap, void* user_data);
 typedef void (*FgSendInputCb)(const char* event_json, void* user_data);
 typedef bool (*FgAudioCaptureCb)(uint64_t duration_ms, char* out_json, size_t out_cap, void* user_data);
+typedef void (*FgAudioMuteCb)(bool muted, void* user_data);
 typedef void (*FgSetDebugDrawCb)(const char* mode, void* user_data);
 typedef bool (*FgCaptureBuffersCb)(const char* kinds_json, char* out_json, size_t out_cap, void* user_data);
 
@@ -62,6 +63,31 @@ FG_API void fg_log(const char* level, const char* message) { (void)level; (void)
 FG_API void fg_set_perf(float fps, float frame_time_ms) { (void)fps; (void)frame_time_ms; }
 FG_API void fg_set_camera(const char* camera_json) { (void)camera_json; }
 FG_API void fg_set_audio(const char* audio_json) { (void)audio_json; }
+FG_API void fg_set_metadata(const char* language, const char* framework, const char* ui) {
+    (void)language; (void)framework; (void)ui;
+}
+FG_API void fg_set_hint(const char* capability, const char* hint) {
+    (void)capability; (void)hint;
+}
+FG_API void fg_on_ui_action(FgUiActionCb cb, void* user_data) { (void)cb; (void)user_data; }
+FG_API void fg_on_set_prop(FgSetPropCb cb, void* user_data) { (void)cb; (void)user_data; }
+FG_API void fg_on_invoke(FgInvokeCb cb, void* user_data) { (void)cb; (void)user_data; }
+FG_API void fg_on_raycast(FgRaycastCb cb, void* user_data) { (void)cb; (void)user_data; }
+FG_API void fg_on_capture_frame(FgCaptureFrameCb cb, void* user_data) { (void)cb; (void)user_data; }
+FG_API void fg_on_send_input(FgSendInputCb cb, void* user_data) { (void)cb; (void)user_data; }
+FG_API void fg_on_audio_capture(FgAudioCaptureCb cb, void* user_data) { (void)cb; (void)user_data; }
+FG_API void fg_on_audio_mute(FgAudioMuteCb cb, void* user_data) { (void)cb; (void)user_data; }
+FG_API void fg_on_set_debug_draw(FgSetDebugDrawCb cb, void* user_data) { (void)cb; (void)user_data; }
+FG_API void fg_on_capture_buffers(FgCaptureBuffersCb cb, void* user_data) { (void)cb; (void)user_data; }
+FG_API void fg_meter_pcm_f32(const float* samples, size_t count, const char* source, bool muted) {
+    (void)samples; (void)count; (void)source; (void)muted;
+}
+static inline unsigned long fg_current_pid(void);
+
+FG_API bool fg_temp_frame_path(const char* tag, const char* ext, char* out, size_t cap) {
+    (void)tag; (void)ext; (void)out; (void)cap; return false;
+}
+FG_API double fg_effective_dt(double raw_dt) { return raw_dt; }
 FG_API void fg_set_callbacks(FgUiActionCb ui_cb, FgSetPropCb prop_cb, void* user_data) {
     (void)ui_cb; (void)prop_cb; (void)user_data;
 }
@@ -108,6 +134,7 @@ FG_API float fg_time_scale(void) { return 1.0f; }
 #define FG_MAX_ENTITIES 256
 #define FG_MAX_UI 256
 #define FG_MAX_LOGS 64
+#define FG_MAX_HINTS 12
 #define FG_RX_BUF_CAP 16384
 #define FG_MAX_CLIENTS 4
 
@@ -135,6 +162,21 @@ typedef struct {
 } FgLogSlot;
 
 typedef struct {
+    char capability[32];
+    char hint[256];
+} FgHintSlot;
+
+typedef struct {
+    volatile uint32_t seq;
+    float rms_db;
+    float peak_db;
+    bool silent;
+    bool clipping;
+    bool muted;
+    char source[32];
+} FgStagedAudio;
+
+typedef struct {
     fg_socket_t fd;
     char rx_buf[FG_RX_BUF_CAP];
     size_t rx_len;
@@ -146,6 +188,10 @@ typedef struct {
     FgClientSlot clients[FG_MAX_CLIENTS];
     char title[64];
     char scene[64];
+    char language[32];
+    char framework[32];
+    char ui_middleware[32];
+    char temp_dir[256];
     uint64_t tick;
     double sim_time;
     bool paused;
@@ -162,19 +208,30 @@ typedef struct {
     size_t ui_count;
     FgLogSlot logs[FG_MAX_LOGS];
     size_t log_count;
+    FgHintSlot hints[FG_MAX_HINTS];
+    size_t hint_count;
+    FgStagedAudio staged_audio;
+    uint32_t drained_audio_seq;
     FgUiActionCb ui_cb;
+    void* ui_ud;
     FgSetPropCb prop_cb;
+    void* prop_ud;
     FgInvokeCb invoke_cb;
+    void* invoke_ud;
     FgRaycastCb raycast_cb;
+    void* raycast_ud;
     FgCaptureFrameCb capture_cb;
+    void* capture_ud;
     FgSendInputCb input_cb;
+    void* input_ud;
     FgAudioCaptureCb audio_capture_cb;
+    void* audio_capture_ud;
+    FgAudioMuteCb audio_mute_cb;
+    void* audio_mute_ud;
     FgSetDebugDrawCb debug_draw_cb;
+    void* debug_draw_ud;
     FgCaptureBuffersCb capture_buffers_cb;
-    void* user_data;
-    void* ext_user_data;
-    void* input_user_data;
-    void* media_user_data;
+    void* capture_buffers_ud;
 } FgState;
 
 #if (defined(__cplusplus) && __cplusplus >= 201703L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201703L)
@@ -321,29 +378,157 @@ FG_API void fg_set_audio(const char* audio_json) {
     }
 }
 
+FG_API void fg_set_metadata(const char* language, const char* framework, const char* ui) {
+    if (language && language[0]) {
+        snprintf(g_fg.language, sizeof(g_fg.language), "%s", language);
+    }
+    if (framework && framework[0]) {
+        snprintf(g_fg.framework, sizeof(g_fg.framework), "%s", framework);
+    }
+    if (ui && ui[0]) {
+        snprintf(g_fg.ui_middleware, sizeof(g_fg.ui_middleware), "%s", ui);
+    }
+}
+
+FG_API void fg_set_hint(const char* capability, const char* hint) {
+    if (!capability || !capability[0] || !hint || !hint[0]) return;
+    for (size_t i = 0; i < g_fg.hint_count; ++i) {
+        if (strcmp(g_fg.hints[i].capability, capability) == 0) {
+            snprintf(g_fg.hints[i].hint, sizeof(g_fg.hints[i].hint), "%s", hint);
+            return;
+        }
+    }
+    if (g_fg.hint_count < FG_MAX_HINTS) {
+        FgHintSlot* s = &g_fg.hints[g_fg.hint_count++];
+        snprintf(s->capability, sizeof(s->capability), "%s", capability);
+        snprintf(s->hint, sizeof(s->hint), "%s", hint);
+    }
+}
+
+FG_API void fg_on_ui_action(FgUiActionCb cb, void* user_data) { g_fg.ui_cb = cb; g_fg.ui_ud = user_data; }
+FG_API void fg_on_set_prop(FgSetPropCb cb, void* user_data) { g_fg.prop_cb = cb; g_fg.prop_ud = user_data; }
+FG_API void fg_on_invoke(FgInvokeCb cb, void* user_data) { g_fg.invoke_cb = cb; g_fg.invoke_ud = user_data; }
+FG_API void fg_on_raycast(FgRaycastCb cb, void* user_data) { g_fg.raycast_cb = cb; g_fg.raycast_ud = user_data; }
+FG_API void fg_on_capture_frame(FgCaptureFrameCb cb, void* user_data) { g_fg.capture_cb = cb; g_fg.capture_ud = user_data; }
+FG_API void fg_on_send_input(FgSendInputCb cb, void* user_data) { g_fg.input_cb = cb; g_fg.input_ud = user_data; }
+FG_API void fg_on_audio_capture(FgAudioCaptureCb cb, void* user_data) { g_fg.audio_capture_cb = cb; g_fg.audio_capture_ud = user_data; }
+FG_API void fg_on_audio_mute(FgAudioMuteCb cb, void* user_data) { g_fg.audio_mute_cb = cb; g_fg.audio_mute_ud = user_data; }
+FG_API void fg_on_set_debug_draw(FgSetDebugDrawCb cb, void* user_data) { g_fg.debug_draw_cb = cb; g_fg.debug_draw_ud = user_data; }
+FG_API void fg_on_capture_buffers(FgCaptureBuffersCb cb, void* user_data) { g_fg.capture_buffers_cb = cb; g_fg.capture_buffers_ud = user_data; }
+
 FG_API void fg_set_callbacks(FgUiActionCb ui_cb, FgSetPropCb prop_cb, void* user_data) {
-    g_fg.ui_cb = ui_cb;
-    g_fg.prop_cb = prop_cb;
-    g_fg.user_data = user_data;
+    fg_on_ui_action(ui_cb, user_data);
+    fg_on_set_prop(prop_cb, user_data);
 }
 
 FG_API void fg_set_ext_callbacks(FgInvokeCb invoke_cb, FgRaycastCb raycast_cb, FgCaptureFrameCb capture_cb, void* user_data) {
-    g_fg.invoke_cb = invoke_cb;
-    g_fg.raycast_cb = raycast_cb;
-    g_fg.capture_cb = capture_cb;
-    g_fg.ext_user_data = user_data;
+    fg_on_invoke(invoke_cb, user_data);
+    fg_on_raycast(raycast_cb, user_data);
+    fg_on_capture_frame(capture_cb, user_data);
 }
 
 FG_API void fg_set_input_callback(FgSendInputCb input_cb, void* user_data) {
-    g_fg.input_cb = input_cb;
-    g_fg.input_user_data = user_data;
+    fg_on_send_input(input_cb, user_data);
 }
 
 FG_API void fg_set_media_callbacks(FgAudioCaptureCb audio_cb, FgSetDebugDrawCb debug_draw_cb, FgCaptureBuffersCb buffers_cb, void* user_data) {
-    g_fg.audio_capture_cb = audio_cb;
-    g_fg.debug_draw_cb = debug_draw_cb;
-    g_fg.capture_buffers_cb = buffers_cb;
-    g_fg.media_user_data = user_data;
+    fg_on_audio_capture(audio_cb, user_data);
+    fg_on_set_debug_draw(debug_draw_cb, user_data);
+    fg_on_capture_buffers(buffers_cb, user_data);
+}
+
+/* Safe to call from an OS audio thread: stages scalars under a seqlock; drained on main thread in fg_poll(). */
+FG_API void fg_meter_pcm_f32(const float* samples, size_t count, const char* source, bool muted) {
+    if (!samples || count == 0) return;
+    double sum_sq = 0.0;
+    float peak = 0.0f;
+    for (size_t i = 0; i < count; ++i) {
+        float s = samples[i];
+        float a = fabsf(s);
+        if (a > peak) peak = a;
+        sum_sq += (double)s * (double)s;
+    }
+    float rms = (float)sqrt(sum_sq / (double)count);
+    float rms_db = (rms > 1e-6f) ? (20.0f * log10f(rms)) : -120.0f;
+    float peak_db = (peak > 1e-6f) ? (20.0f * log10f(peak)) : -120.0f;
+    uint32_t s = g_fg.staged_audio.seq;
+    g_fg.staged_audio.seq = s + 1; /* odd = write in progress */
+    g_fg.staged_audio.rms_db = rms_db;
+    g_fg.staged_audio.peak_db = peak_db;
+    g_fg.staged_audio.silent = rms_db < -60.0f;
+    g_fg.staged_audio.clipping = peak >= 0.999f;
+    g_fg.staged_audio.muted = muted;
+    snprintf(g_fg.staged_audio.source, sizeof(g_fg.staged_audio.source), "%s", source ? source : "sdk");
+    g_fg.staged_audio.seq = s + 2; /* even = stable */
+}
+
+static inline void fg_drain_staged_audio(void) {
+    uint32_t s1 = g_fg.staged_audio.seq;
+    if ((s1 & 1u) != 0 || s1 == 0 || s1 == g_fg.drained_audio_seq) return;
+    float rms_db = g_fg.staged_audio.rms_db;
+    float peak_db = g_fg.staged_audio.peak_db;
+    bool silent = g_fg.staged_audio.silent;
+    bool clipping = g_fg.staged_audio.clipping;
+    bool muted = g_fg.staged_audio.muted;
+    char src[32];
+    memcpy(src, g_fg.staged_audio.source, sizeof(src));
+    src[sizeof(src) - 1] = '\0';
+    if (g_fg.staged_audio.seq != s1) return; /* writer overlapped; retry next frame */
+    g_fg.drained_audio_seq = s1;
+    char json[256];
+    snprintf(json, sizeof(json),
+        "{\"active_sources\":%d,\"rms_db\":%.2f,\"peak_db\":%.2f,\"silent\":%s,\"clipping\":%s,\"muted\":%s,\"source\":\"%s\"}",
+        silent ? 0 : 1, rms_db, peak_db,
+        silent ? "true" : "false", clipping ? "true" : "false", muted ? "true" : "false", src);
+    fg_set_audio(json);
+}
+
+static inline unsigned long fg_current_pid(void);
+
+FG_API bool fg_temp_frame_path(const char* tag, const char* ext, char* out, size_t cap) {
+    if (!out || cap < 32) return false;
+#ifdef _WIN32
+    const char* base = getenv("TEMP");
+    if (!base || !base[0]) base = getenv("TMP");
+    if (!base || !base[0]) base = ".";
+    size_t blen = strlen(base);
+    bool has_sep = (blen > 0 && (base[blen - 1] == '/' || base[blen - 1] == '\\'));
+    int n = snprintf(out, cap, "%s%s" "farsite_%s_%lu.%s",
+        base, has_sep ? "" : "\\",
+        (tag && tag[0]) ? tag : "frame",
+        (unsigned long)fg_current_pid(),
+        (ext && ext[0]) ? ext : "png");
+    return n > 0 && (size_t)n < cap;
+#else
+    /* Create a private 0700 per-process directory once via mkdtemp() to prevent shared /tmp symlink races. */
+    if (!g_fg.temp_dir[0]) {
+        const char* base = getenv("TMPDIR");
+        if (!base || !base[0]) base = "/tmp";
+        size_t blen = strlen(base);
+        bool has_sep = (blen > 0 && base[blen - 1] == '/');
+        char tmpl[256];
+        int tn = snprintf(tmpl, sizeof(tmpl), "%s%sfarsite_XXXXXX", base, has_sep ? "" : "/");
+        if (tn <= 0 || (size_t)tn >= sizeof(tmpl)) return false;
+        if (!mkdtemp(tmpl)) return false;
+        snprintf(g_fg.temp_dir, sizeof(g_fg.temp_dir), "%s", tmpl);
+    }
+    int n = snprintf(out, cap, "%s/%s.%s",
+        g_fg.temp_dir,
+        (tag && tag[0]) ? tag : "frame",
+        (ext && ext[0]) ? ext : "png");
+    return n > 0 && (size_t)n < cap;
+#endif
+}
+
+FG_API double fg_effective_dt(double raw_dt) {
+    if (g_fg.paused) {
+        if (g_fg.pending_steps > 0) {
+            g_fg.pending_steps--;
+            return raw_dt;
+        }
+        return 0.0;
+    }
+    return raw_dt * (double)g_fg.time_scale;
 }
 
 static inline unsigned long fg_current_pid(void) {
@@ -610,12 +795,47 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
     fg_extract_obj_str(line, "method", method, sizeof(method));
 
     if (strcmp(method, "handshake") == 0) {
-        char esc_title[160];
+        char esc_title[160], esc_lang[64], esc_fw[64], esc_ui[64];
         fg_escape_json(g_fg.title, esc_title, sizeof(esc_title));
-        char buf[640];
+        fg_escape_json(g_fg.language[0] ? g_fg.language : "c", esc_lang, sizeof(esc_lang));
+        fg_escape_json(g_fg.framework, esc_fw, sizeof(esc_fw));
+        fg_escape_json(g_fg.ui_middleware, esc_ui, sizeof(esc_ui));
+        char meta[256];
+        snprintf(meta, sizeof(meta), ",\"language\":\"%s\"%s%s%s%s%s%s",
+            esc_lang,
+            esc_fw[0] ? ",\"framework\":\"" : "", esc_fw[0] ? esc_fw : "", esc_fw[0] ? "\"" : "",
+            esc_ui[0] ? ",\"ui\":\"" : "", esc_ui[0] ? esc_ui : "", esc_ui[0] ? "\"" : "");
+        char hints_buf[2048];
+        size_t hpos = 0;
+        hints_buf[0] = '\0';
+        if (g_fg.hint_count > 0) {
+            int w = snprintf(hints_buf, sizeof(hints_buf), ",\"hints\":{");
+            if (w > 0 && (size_t)w < sizeof(hints_buf) - 2) {
+                hpos = (size_t)w;
+                size_t emitted = 0;
+                for (size_t i = 0; i < g_fg.hint_count; ++i) {
+                    char ek[64], ev[384];
+                    fg_escape_json(g_fg.hints[i].capability, ek, sizeof(ek));
+                    fg_escape_json(g_fg.hints[i].hint, ev, sizeof(ev));
+                    size_t rem = sizeof(hints_buf) - hpos;
+                    if (rem <= 2) break;
+                    int nw = snprintf(hints_buf + hpos, rem - 1,
+                        "%s\"%s\":\"%s\"", emitted > 0 ? "," : "", ek, ev);
+                    if (nw < 0 || (size_t)nw >= rem - 1) {
+                        hints_buf[hpos] = '\0';
+                        break;
+                    }
+                    hpos += (size_t)nw;
+                    emitted++;
+                }
+                hints_buf[hpos++] = '}';
+                hints_buf[hpos] = '\0';
+            }
+        }
+        char buf[3072];
         snprintf(buf, sizeof(buf),
-            "{\"id\":%llu,\"result\":{\"title\":\"%s\",\"pid\":%lu,\"capabilities\":{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"%s\",\"renderer\":\"%s\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"deep_buffers\":%s,\"invoke\":true,\"single_step\":true}}}\n",
-            req_id, esc_title, fg_current_pid(), g_fg.input_cb ? "sdk" : "core_default",
+            "{\"id\":%llu,\"result\":{\"title\":\"%s\",\"pid\":%lu%s%s,\"capabilities\":{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"%s\",\"renderer\":\"%s\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"deep_buffers\":%s,\"invoke\":true,\"single_step\":true}}}\n",
+            req_id, esc_title, fg_current_pid(), meta, hints_buf, g_fg.input_cb ? "sdk" : "core_default",
             g_fg.capture_cb ? "sdk" : "core_default",
             g_fg.capture_buffers_cb ? "true" : "false");
         return fg_send_str(slot, buf);
@@ -680,6 +900,7 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
         const char* mp = fg_find_obj_field(params, "muted");
         bool muted = mp && strncmp(mp, "true", 4) == 0;
         g_fg.audio_muted = muted;
+        if (g_fg.audio_mute_cb) g_fg.audio_mute_cb(muted, g_fg.audio_mute_ud);
         snprintf(g_fg.audio_json, sizeof(g_fg.audio_json),
             "{\"active_sources\":[],\"silent\":%s,\"clipping\":false,\"muted\":%s,\"source\":\"sdk\"}",
             muted ? "true" : "false", muted ? "true" : "false");
@@ -696,7 +917,7 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
         if (!fg_extract_obj_raw(params, "event", ev_raw, sizeof(ev_raw))) {
             snprintf(ev_raw, sizeof(ev_raw), "{}");
         }
-        g_fg.input_cb(ev_raw, g_fg.input_user_data);
+        g_fg.input_cb(ev_raw, g_fg.input_ud);
         char buf[128];
         snprintf(buf, sizeof(buf), "{\"id\":%llu,\"result\":{\"ok\":true}}\n", req_id);
         return fg_send_str(slot, buf);
@@ -708,7 +929,7 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
         }
         uint64_t dur = fg_extract_obj_u64(params, "duration_ms", 500);
         char out_json[8192] = "";
-        if (g_fg.audio_capture_cb(dur, out_json, sizeof(out_json), g_fg.media_user_data) && out_json[0]) {
+        if (g_fg.audio_capture_cb(dur, out_json, sizeof(out_json), g_fg.audio_capture_ud) && out_json[0]) {
             char hdr[64];
             snprintf(hdr, sizeof(hdr), "{\"id\":%llu,\"result\":", req_id);
             return fg_send_str(slot, hdr) && fg_send_str(slot, out_json) && fg_send_str(slot, "}\n");
@@ -724,7 +945,7 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
         }
         char mode[64] = "normal";
         fg_extract_obj_str(params, "mode", mode, sizeof(mode));
-        g_fg.debug_draw_cb(mode, g_fg.media_user_data);
+        g_fg.debug_draw_cb(mode, g_fg.debug_draw_ud);
         char buf[128];
         snprintf(buf, sizeof(buf), "{\"id\":%llu,\"result\":{\"ok\":true}}\n", req_id);
         return fg_send_str(slot, buf);
@@ -739,7 +960,7 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
             snprintf(kinds_raw, sizeof(kinds_raw), "[]");
         }
         char out_json[8192] = "";
-        if (g_fg.capture_buffers_cb(kinds_raw, out_json, sizeof(out_json), g_fg.media_user_data) && out_json[0]) {
+        if (g_fg.capture_buffers_cb(kinds_raw, out_json, sizeof(out_json), g_fg.capture_buffers_ud) && out_json[0]) {
             char hdr[64];
             snprintf(hdr, sizeof(hdr), "{\"id\":%llu,\"result\":", req_id);
             return fg_send_str(slot, hdr) && fg_send_str(slot, out_json) && fg_send_str(slot, "}\n");
@@ -767,7 +988,7 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
             return fg_send_str(slot, err);
         }
         if (g_fg.prop_cb) {
-            g_fg.prop_cb(eid, key, val_raw, g_fg.user_data);
+            g_fg.prop_cb(eid, key, val_raw, g_fg.prop_ud);
         }
         char buf[128];
         snprintf(buf, sizeof(buf), "{\"id\":%llu,\"result\":{\"ok\":true}}\n", req_id);
@@ -789,7 +1010,7 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
                 }
             }
         }
-        if (g_fg.ui_cb) g_fg.ui_cb(target_id, op_name, val_str, g_fg.user_data);
+        if (g_fg.ui_cb) g_fg.ui_cb(target_id, op_name, val_str, g_fg.ui_ud);
         char buf[128];
         snprintf(buf, sizeof(buf), "{\"id\":%llu,\"result\":{\"ok\":true}}\n", req_id);
         return fg_send_str(slot, buf);
@@ -825,7 +1046,7 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
         }
         if (g_fg.invoke_cb) {
             char out_json[1024] = "{\"ok\":true}";
-            g_fg.invoke_cb(target, imethod, args_raw, out_json, sizeof(out_json), g_fg.ext_user_data);
+            g_fg.invoke_cb(target, imethod, args_raw, out_json, sizeof(out_json), g_fg.invoke_ud);
             char head[64];
             snprintf(head, sizeof(head), "{\"id\":%llu,\"result\":", req_id);
             return fg_send_str(slot, head) && fg_send_str(slot, out_json) && fg_send_str(slot, "}\n");
@@ -841,14 +1062,14 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
         if (g_fg.raycast_cb) {
             float x = fg_finite_f(fg_extract_obj_f32(params, "x", 0.0f), 0.0f);
             float y = fg_finite_f(fg_extract_obj_f32(params, "y", 0.0f), 0.0f);
-            g_fg.raycast_cb(x, y, hits_json, sizeof(hits_json), g_fg.ext_user_data);
+            g_fg.raycast_cb(x, y, hits_json, sizeof(hits_json), g_fg.raycast_ud);
         }
         char head[64];
         snprintf(head, sizeof(head), "{\"id\":%llu,\"result\":", req_id);
         return fg_send_str(slot, head) && fg_send_str(slot, hits_json) && fg_send_str(slot, "}\n");
     } else if (strcmp(method, "capture_frame") == 0) {
         char payload_json[1024] = {0};
-        if (g_fg.capture_cb && g_fg.capture_cb(payload_json, sizeof(payload_json), g_fg.ext_user_data)) {
+        if (g_fg.capture_cb && g_fg.capture_cb(payload_json, sizeof(payload_json), g_fg.capture_ud)) {
             char head[64];
             snprintf(head, sizeof(head), "{\"id\":%llu,\"result\":", req_id);
             return fg_send_str(slot, head) && fg_send_str(slot, payload_json) && fg_send_str(slot, "}\n");
@@ -866,6 +1087,7 @@ static inline bool fg_handle_rpc_line(FgClientSlot* slot, const char* line) {
 
 FG_API void fg_poll(void) {
     if (!g_fg.initialized || g_fg.listen_fd == FG_INVALID_SOCK) return;
+    fg_drain_staged_audio();
     /* Accept pending clients into free slots (allows targets() probes alongside live sessions). */
     for (;;) {
         size_t free_idx = FG_MAX_CLIENTS;

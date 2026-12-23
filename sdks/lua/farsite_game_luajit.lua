@@ -14,6 +14,7 @@ typedef void (*FgRaycastCb)(float x, float y, char* out_hits_json, size_t out_ca
 typedef bool (*FgCaptureFrameCb)(char* out_payload_json, size_t out_cap, void* user_data);
 typedef void (*FgSendInputCb)(const char* event_json, void* user_data);
 typedef bool (*FgAudioCaptureCb)(uint64_t duration_ms, char* out_json, size_t out_cap, void* user_data);
+typedef void (*FgAudioMuteCb)(bool muted, void* user_data);
 typedef void (*FgSetDebugDrawCb)(const char* mode, void* user_data);
 typedef bool (*FgCaptureBuffersCb)(const char* kinds_json, char* out_json, size_t out_cap, void* user_data);
 bool fg_init(uint16_t port, const char* title);
@@ -26,6 +27,9 @@ void fg_log(const char* level, const char* message);
 void fg_set_perf(float fps, float frame_time_ms);
 void fg_set_camera(const char* camera_json);
 void fg_set_audio(const char* audio_json);
+void fg_set_metadata(const char* language, const char* framework, const char* ui);
+void fg_set_hint(const char* capability, const char* hint);
+void fg_on_audio_mute(FgAudioMuteCb cb, void* user_data);
 void fg_set_callbacks(FgUiActionCb ui_cb, FgSetPropCb prop_cb, void* user_data);
 void fg_set_ext_callbacks(FgInvokeCb invoke_cb, FgRaycastCb raycast_cb, FgCaptureFrameCb capture_cb, void* user_data);
 void fg_set_input_callback(FgSendInputCb input_cb, void* user_data);
@@ -34,6 +38,7 @@ void fg_poll(void);
 bool fg_is_paused(void);
 bool fg_consume_step(void);
 float fg_time_scale(void);
+double fg_effective_dt(double raw_dt);
 ]]
 
 local M = {}

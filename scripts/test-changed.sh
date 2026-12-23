@@ -23,6 +23,8 @@ fi
 full_fallback=0
 defold=0
 defold_contract=0
+frameworks_e2e=0
+game_isolation=0
 crates=""
 
 for file in $changed_files; do
@@ -32,6 +34,13 @@ for file in $changed_files; do
   case "$file" in
     crates/farsite-game-adapter/*|crates/farsite-game-cli/*|crates/farsite-game-daemon/*|crates/farsite-game-platform/*|crates/farsite-game-proto/*|crates/farsite-game-testkit/*)
       defold_contract=1 ;;
+  esac
+  case "$file" in
+    crates/farsite-game-frameworks/*|crates/farsite-game-runtime/*|crates/farsite-game-bevy/*|crates/farsite-game-webengines/*|crates/farsite-game-adapter/*|crates/farsite-game-daemon/*|crates/farsite-game-cli/*)
+      frameworks_e2e=1 ;;
+  esac
+  case "$file" in
+    crates/farsite-game-*/*) game_isolation=1 ;;
   esac
   case "$file" in
     Cargo.toml|Cargo.lock|deny.toml|crates/farsite-core/*|crates/farsite-proto/*|crates/farsite-runtime/*|crates/farsite-testkit/*)
@@ -49,6 +58,8 @@ done
 
 if [ "$full_fallback" -eq 1 ]; then
   defold_contract=1
+  frameworks_e2e=1
+  game_isolation=1
 fi
 
 run_test() {
@@ -59,11 +70,17 @@ run_test() {
   fi
 }
 
+if [ "$game_isolation" -eq 1 ]; then
+  run_test --locked -p farsite-game-testkit
+fi
 if [ "$defold" -eq 1 ]; then
   run_test --locked --manifest-path sdks/plugins/defold/Cargo.toml
 fi
 if [ "$defold_contract" -eq 1 ]; then
   run_test --locked -p farsite-game-cli --test defold_contract_e2e
+fi
+if [ "$frameworks_e2e" -eq 1 ]; then
+  run_test --locked -p farsite-game-cli --test frameworks_e2e --test frameworks_sdk_e2e --test bevy_e2e --test phaser_e2e --test webengines_e2e
 fi
 
 if [ "$full_fallback" -eq 1 ] || { [ -z "$crates" ] && [ "$defold" -eq 0 ]; }; then

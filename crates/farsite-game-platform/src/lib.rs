@@ -17,7 +17,10 @@ mod win_hwnd;
 
 pub use accessibility::{AccessibilityProvider, NativeAccessibilityProvider};
 pub use audio::{AudioCaptureProvider, NativeAudioCaptureProvider};
-pub use capture::{CompositorCaptureProvider, GpuFrameHandle, NativeCompositorCaptureProvider};
+pub use capture::{
+    CompositorCaptureProvider, GpuFrameHandle, NativeCompositorCaptureProvider, WindowInfo,
+    find_descendant_window_for_pid, is_descendant_pid, list_windows,
+};
 pub use input::{NativeOsInputProvider, OsInputProvider};
 pub use permissions::{
     OsEnvironment, PermissionCheck, PermissionStatus, check_os_permissions, detect_os_environment,

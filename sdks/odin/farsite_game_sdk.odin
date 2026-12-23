@@ -47,6 +47,7 @@ Raycast_Proc       :: #type proc(x, y: f32, user_data: rawptr) -> string
 Capture_Frame_Proc   :: #type proc(user_data: rawptr) -> (string, bool)
 Send_Input_Proc      :: #type proc(event_json: string, user_data: rawptr)
 Audio_Capture_Proc   :: #type proc(duration_ms: u64, user_data: rawptr) -> (string, bool)
+Audio_Mute_Proc      :: #type proc(muted: bool, user_data: rawptr)
 Set_Debug_Draw_Proc  :: #type proc(mode: string, user_data: rawptr)
 Capture_Buffers_Proc :: #type proc(kinds_json: string, user_data: rawptr) -> (string, bool)
 
@@ -62,6 +63,10 @@ Sdk :: struct {
 	frame_time_ms:    f32,
 	camera_json:      string,
 	audio_json:       string,
+	language:         string,
+	framework:        string,
+	ui_middleware:    string,
+	hints:            map[string]string,
 	owned_audio_json: bool,
 	listen_sock:      net.TCP_Socket,
 	client_sock:      net.TCP_Socket,
@@ -79,6 +84,7 @@ Sdk :: struct {
 	on_capture_frame:   Capture_Frame_Proc,
 	on_send_input:      Send_Input_Proc,
 	on_audio_capture:   Audio_Capture_Proc,
+	on_audio_mute:      Audio_Mute_Proc,
 	on_set_debug_draw:  Set_Debug_Draw_Proc,
 	on_capture_buffers: Capture_Buffers_Proc,
 	user_data:        rawptr,
@@ -87,6 +93,7 @@ Sdk :: struct {
 init :: proc(sdk: ^Sdk, title: string = "OdinGame", port: int = 9911) -> bool {
 	sdk.title = title
 	sdk.scene = "Main"
+	sdk.language = "odin"
 	sdk.tick = 1
 	sdk.time_scale = 1.0
 	sdk.fps = 60.0
@@ -382,6 +389,29 @@ handle_rpc_line :: proc(sdk: ^Sdk, line: string) -> (string, bool) {
 		deep := sdk.on_capture_buffers != nil ? "true" : "false"
 		fmt.sbprintf(&b, "{{\"id\":%d,\"result\":{{\"title\":", req_id)
 		write_json_quoted(&b, sdk.title)
+		lang := len(sdk.language) > 0 ? sdk.language : "odin"
+		strings.write_string(&b, ",\"language\":")
+		write_json_quoted(&b, lang)
+		if len(sdk.framework) > 0 {
+			strings.write_string(&b, ",\"framework\":")
+			write_json_quoted(&b, sdk.framework)
+		}
+		if len(sdk.ui_middleware) > 0 {
+			strings.write_string(&b, ",\"ui\":")
+			write_json_quoted(&b, sdk.ui_middleware)
+		}
+		if len(sdk.hints) > 0 {
+			strings.write_string(&b, ",\"hints\":{")
+			hi := 0
+			for k, v in sdk.hints {
+				if hi > 0 { strings.write_byte(&b, ',') }
+				write_json_quoted(&b, k)
+				strings.write_byte(&b, ':')
+				write_json_quoted(&b, v)
+				hi += 1
+			}
+			strings.write_byte(&b, '}')
+		}
 		fmt.sbprintf(
 			&b,
 			",\"pid\":%d,\"capabilities\":{{\"lifecycle\":\"sdk\",\"scene\":\"sdk\",\"ui\":\"sdk\",\"input\":\"%s\",\"renderer\":\"%s\",\"clock\":\"sdk\",\"telemetry\":\"sdk\",\"deep_buffers\":%s,\"invoke\":true,\"single_step\":true}}}}}}\n",
@@ -456,6 +486,7 @@ handle_rpc_line :: proc(sdk: ^Sdk, line: string) -> (string, bool) {
 				if mb, okb := mv.(json.Boolean); okb { muted = bool(mb) }
 			}
 		}
+		if sdk.on_audio_mute != nil { sdk.on_audio_mute(muted, sdk.user_data) }
 		if sdk.owned_audio_json {
 			delete(sdk.audio_json)
 		}

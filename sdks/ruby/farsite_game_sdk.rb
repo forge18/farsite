@@ -26,6 +26,11 @@ module FarsiteGame
       @frame_time_ms = 16.6
       @camera = nil
       @audio = nil
+      @language = "ruby"
+      @framework = nil
+      @ui_middleware = nil
+      @hints = {}
+      @on_audio_mute = nil
       @entities = []
       @ui = []
       @logs = []
@@ -50,6 +55,36 @@ module FarsiteGame
         @pending_steps -= 1
         true
       end
+    end
+
+    def effective_dt(raw_dt)
+      @mutex.synchronize do
+        if @paused
+          if @pending_steps > 0
+            @pending_steps -= 1
+            return raw_dt
+          end
+          return 0.0
+        end
+        raw_dt * @time_scale
+      end
+    end
+
+    def set_metadata(language: nil, framework: nil, ui: nil)
+      @mutex.synchronize do
+        @language = language if language && !language.empty?
+        @framework = framework if framework && !framework.empty?
+        @ui_middleware = ui if ui && !ui.empty?
+      end
+    end
+
+    def set_hint(capability, hint)
+      return if capability.nil? || capability.empty? || hint.nil? || hint.empty?
+      @mutex.synchronize { @hints[capability.to_s] = hint.to_s }
+    end
+
+    def on_audio_mute(&block)
+      @mutex.synchronize { @on_audio_mute = block }
     end
 
     def begin_frame(scene, tick, sim_time_secs = tick.to_f / 60.0)
@@ -244,19 +279,21 @@ module FarsiteGame
         drain_logs = 0
         resp = case method
         when "handshake"
-          {
-            id: req_id,
-            result: {
-              title: @title,
-              pid: Process.pid,
-              capabilities: {
-                lifecycle: "sdk", scene: "sdk", ui: "sdk",
-                input: @on_send_input ? "sdk" : "core_default",
-                renderer: @on_capture_frame ? "sdk" : "core_default",
-                clock: "sdk", telemetry: "sdk", deep_buffers: !@on_capture_buffers.nil?, invoke: true, single_step: true
-              }
+          hs = {
+            title: @title,
+            pid: Process.pid,
+            language: @language,
+            capabilities: {
+              lifecycle: "sdk", scene: "sdk", ui: "sdk",
+              input: @on_send_input ? "sdk" : "core_default",
+              renderer: @on_capture_frame ? "sdk" : "core_default",
+              clock: "sdk", telemetry: "sdk", deep_buffers: !@on_capture_buffers.nil?, invoke: true, single_step: true
             }
           }
+          hs[:framework] = @framework if @framework
+          hs[:ui] = @ui_middleware if @ui_middleware
+          hs[:hints] = @hints.dup unless @hints.empty?
+          { id: req_id, result: hs }
         when "snapshot"
           drain_logs = @logs.length
           res = {
@@ -272,6 +309,7 @@ module FarsiteGame
           { id: req_id, result: res }
         when "audio_set_muted"
           muted = !!params["muted"]
+          @on_audio_mute.call(muted) if @on_audio_mute
           @audio ||= { "active_sources" => [], "silent" => muted, "clipping" => false, "muted" => muted, "source" => "sdk" }
           @audio["muted"] = muted
           @audio["silent"] = true if muted
