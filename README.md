@@ -43,7 +43,7 @@ One shared foundation across every surface. Three focused CLI tools, written in 
 | Tool | Status | Surface | Docs |
 | :--- | :--- | :--- | :--- |
 | **`farsite-web`** | Available | Chrome, Firefox, WebKit, Edge, Electron, and WebView2 | [Web CLI Docs →](https://forge18.github.io/farsite/docs/web/installation/) |
-| **`farsite-game`** | Alpha | Defold, Godot 4, Unity, Unreal Engine 5, and 14 language SDKs | [Game CLI Docs →](https://forge18.github.io/farsite/docs/game/installation/) |
+| **`farsite-game`** | Beta (`v0.2`) | Defold, Godot 4, Unity, Unreal Engine 5, GameMaker, RPG Maker MV/MZ, GDevelop 5, 12 frameworks (SDL3, Raylib, MonoGame, Bevy, Phaser, LibGDX, LÖVE, SFML, FNA, Pygame, Cocos2d-x, Ren'Py), and 14 language SDKs | [Game CLI Docs →](https://forge18.github.io/farsite/docs/game/installation/) |
 | **`farsite-app`** | Roadmap | Native desktop apps — Qt, WinUI, AppKit, and GTK | [App Roadmap →](https://forge18.github.io/farsite/docs/app/roadmap/) |
 
 ## Install
@@ -68,15 +68,17 @@ brew install forge18/tap/farsite-web
 cargo install --git https://github.com/forge18/farsite farsite-web
 ```
 
-**Trying `farsite-game` (Alpha — build from source):**
+**Install `farsite-game` (Beta — `v0.2`):**
 
 ```sh
+# Homebrew (macOS / Linux):
+brew install forge18/tap/farsite-game
+
+# Or build from source with Cargo:
 cargo install --git https://github.com/forge18/farsite farsite-game-cli
-# or from a local clone:
-cargo build --release -p farsite-game-cli
 ```
 
-See [Game CLI Installation](https://forge18.github.io/farsite/docs/game/installation/) for host permissions and engine setup.
+Prebuilt archives for macOS (`arm64`/`x64`), Linux (`x64`/`arm64`), and Windows (`x64`) are also attached to [`farsite-game-v0.2.0` releases](https://github.com/forge18/farsite/releases). See [Game CLI Installation](https://forge18.github.io/farsite/docs/game/installation/) for host permissions and engine/framework setup.
 
 ## Web Benchmarks
 

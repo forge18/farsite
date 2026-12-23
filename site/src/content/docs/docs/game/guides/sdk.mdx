@@ -53,7 +53,7 @@ rust SDK: https://github.com/forge18/farsite/tree/main/sdks/rust
 No automatic install recipe for this project. No files changed.
 ```
 
-- **Defold projects:** `sdk install` previews the `game.project` dependency line and waits for `y` in an interactive terminal. During Alpha (before packaged `farsite-game` GitHub releases are published), package the zip locally with `sh sdks/lua/defold/package.sh` and pass `--library-url`.
+- **Defold projects:** `sdk install` previews the `game.project` dependency line and waits for `y` in an interactive terminal. While the Defold library zip is packaged separately during Beta, build it locally with `sh sdks/lua/defold/package.sh` and pass `--library-url`.
 - **CI and `--json` runs:** Non-interactive runs only print the preview and change zero files.
 - **After approving Defold:** Run **Project → Fetch Libraries** in Defold, then attach the listener script in dev scenes.
 - **Other languages:** Pass `--language <name>` to print the exact repo URL for that binding.

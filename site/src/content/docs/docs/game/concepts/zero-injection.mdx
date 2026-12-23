@@ -16,26 +16,29 @@ Many game test tools inject DLLs, hook graphics drivers, or patch game memory. T
 
 ## Three clean connection layers
 
-Every supported engine — **Defold**, **Godot 4**, **Unity**, and **Unreal Engine 5** — plus custom games connects through three clean layers.
+Every supported engine (**Defold**, **Godot 4**, **Unity**, **Unreal Engine 5**, **GameMaker**, **RPG Maker MV/MZ**, **GDevelop 5**) and all 12 code-only frameworks (**SDL3**, **Raylib**, **MonoGame**, **LibGDX**, **LÖVE**, **Bevy**, **Phaser**, **SFML**, **FNA**, **Pygame**, **Cocos2d-x**, **Ren'Py**) connect through three clean layers.
 
-### 1. Built-in engine dev ports
+### 1. Built-in engine dev ports & runtime inspectors
 
-When an engine ships a local debug port, `farsite-game` talks to it straight out of the box. You install zero plugins and patch zero binaries:
+When an engine or language runtime ships an official local debug protocol, `farsite-game` talks to it straight out of the box. You install zero plugins and patch zero binaries:
 
 - **Godot 4:** Connects over Godot's built-in `--remote-debug` TCP port (`EngineDebugger` and `SceneDebugger`). Works across Godot 4.0+.
-- **Unity:** Uses Unity's built-in Soft Debugger (`SDB`) over local TCP. It pauses the game for a split second, reads the scene, and resumes. It also uses `PlayerConnection` for logs and frame data.
+- **Unity:** Uses Unity's built-in Soft Debugger (`SDB`) over local TCP and `PlayerConnection` for logs and frame data.
 - **Unreal Engine 5:** Talks to Unreal's built-in `RemoteControl` HTTP API (`-RCWebControlEnable` on `127.0.0.1:30010`) and `MessageBus` telemetry.
+- **RPG Maker MV/MZ, GDevelop 5 & Phaser:** Connect over loopback-only Chromium DevTools Protocol (CDP) to inspect scenes, entities, variables, canvas/DOM UI, audio, and clock state.
+- **Bevy:** Connects to Bevy's official `bevy_remote` JSON-RPC endpoint (`brp://127.0.0.1:15702`) for ECS entities, `bevy_ui`, camera, property mutation, and `invoke`, with automatic tracing/OS fallback on stock builds.
+- **GameMaker & native frameworks (SDL3, Raylib, MonoGame, FNA, LibGDX, LÖVE, SFML, Pygame, Cocos2d-x, Ren'Py):** Run out-of-process with single-pass log/error parsing plus automatic `.NET Diagnostics IPC` (`--language csharp`), HotSpot JVM `hsperfdata` v2 (`--language java`), and Go `.go.buildinfo` (`--language go`) runtime inspection.
 
-### 2. Optional debug-only SDKs
+### 2. Optional debug-only SDKs & automatic same-PID overlay
 
-Some engines (like **Defold**) and custom C, C++, or Rust engines do not ship a remote scene port. For those, `farsite-game` includes 14 small language SDKs with zero external dependencies.
+Some engines (like **Defold**) and custom/framework games do not ship a remote scene port. For those, `farsite-game` includes 14 small language SDKs with zero external dependencies.
 
-Each SDK speaks the same simple JSON-RPC format over local TCP (`sdk://127.0.0.1:9911`):
+Each SDK speaks the same simple JSON-RPC format over local TCP (`sdk://127.0.0.1:9911`), and `SdkOverlayAdapter` automatically composes any same-PID SDK into an active engine or framework session:
 
 - **Off in release builds:** Every SDK wraps itself in a debug guard (like `-DFARSITE_GAME_DEV`, `#[cfg(debug_assertions)]`, `OS.is_debug_build()`, or `sys.get_engine_info().is_debug`).
 - **Preview before editing:** `farsite-game sdk install` detects your project and shows the exact change first. It refuses symlinked config files and waits for you to type `y`.
 
-See all 14 languages plus Dear ImGui and RmlUi helpers in the [Dev SDK Guide](/farsite/docs/game/guides/sdk/).
+See all 14 languages in the [Dev SDK Guide](/farsite/docs/game/guides/sdk/).
 
 ### 3. Automatic OS fallbacks
 
@@ -75,5 +78,5 @@ Project Check (unreal — ./MyUnrealProject/MyGame.uproject):
 ## Next steps
 
 - **Set up your machine:** Check permissions in [Installation & Host Setup](/farsite/docs/game/installation/).
-- **Pick your engine:** Open the guide for [Defold](/farsite/docs/game/engines/defold/), [Godot 4](/farsite/docs/game/engines/godot/), [Unity](/farsite/docs/game/engines/unity/), or [Unreal Engine 5](/farsite/docs/game/engines/unreal/).
+- **Pick your engine or framework:** Open the guide for [Defold](/farsite/docs/game/engines/defold/), [Godot 4](/farsite/docs/game/engines/godot/), [Unity](/farsite/docs/game/engines/unity/), [Unreal Engine 5](/farsite/docs/game/engines/unreal/), [GameMaker](/farsite/docs/game/engines/gamemaker/), [RPG Maker & GDevelop](/farsite/docs/game/engines/web-engines/), or [Code-Only Frameworks (12)](/farsite/docs/game/engines/frameworks/).
 - **Review suite-wide security:** Read [Architecture & Security](/farsite/docs/architecture-and-security/).

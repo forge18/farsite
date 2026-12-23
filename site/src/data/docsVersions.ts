@@ -20,7 +20,7 @@ export interface DocVersion {
  *
  * Pinned to each product's current release until manually bumped:
  * - Web CLI:  v0.9
- * - Game CLI: Alpha
+ * - Game CLI: v0.2 Beta
  * - App CLI:  Roadmap
  * - Overview: unversioned (no selector shown)
  *
@@ -43,8 +43,8 @@ export const PRODUCT_VERSIONS: Record<VersionProductKey, DocVersion[]> = {
   ],
   game: [
     {
-      id: 'alpha',
-      label: 'Alpha',
+      id: 'v0.2-beta',
+      label: 'v0.2 Beta',
       status: 'Pre-release',
       summary: 'Game CLI (farsite-game)',
       slugPrefix: '',

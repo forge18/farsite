@@ -110,6 +110,9 @@ export const PRODUCTS: ProductNav[] = [
           { label: 'Godot 4', slug: 'docs/game/engines/godot' },
           { label: 'Unity', slug: 'docs/game/engines/unity' },
           { label: 'Unreal Engine 5', slug: 'docs/game/engines/unreal' },
+          { label: 'GameMaker', slug: 'docs/game/engines/gamemaker' },
+          { label: 'RPG Maker & GDevelop', slug: 'docs/game/engines/web-engines' },
+          { label: 'Code-Only Frameworks (12)', slug: 'docs/game/engines/frameworks' },
         ],
       },
       {
