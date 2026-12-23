@@ -1,0 +1,62 @@
+---
+title: Phaser
+description: Inspect and drive Phaser HTML5/JS/TS games over loopback Chromium DevTools Protocol with zero injection.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` supports **Phaser** via `--framework phaser --ui dom --language ts` (or `--language js`, `--ui custom`).
+
+It connects over loopback-only Chromium DevTools Protocol (CDP) to a built `index.html`, a local dev server (`http://127.0.0.1:...`), or an existing Chromium/Electron `--remote-debugging-port`, exposing live `Phaser.Game` scenes, sprites/entities, cameras, DOM HUD controls, input, clock timescale, and audio. Non-CDP PIDs automatically fall back to OS capture, input, and audio.
+
+## Supported capabilities
+
+| Capability | Details |
+| :--- | :--- |
+| **Scene & Entities** | Inspects active `Phaser.Scene` instances, camera bounds/scroll/zoom, and display list sprites/game objects |
+| **Semantic UI** | Extracts interactive DOM overlays/HUD elements (`map`, `zoom ui`, `find --ui`, `ui click`, `ui focus`, `ui set`) |
+| **State & Scene Control** | `inspect`, `set` object properties, and `scene load <sceneKey>` |
+| **Input** | Focused CDP keyboard/mouse input with `duration_ms` holds |
+| **Clock & Audio** | `clock pause`/`resume`/`step`/`timescale` (finite, `>= 0`) and WebAudio `audio` / `audio mute` / `audio unmute` |
+| **Visuals & Raycast** | CDP viewport `shot`, `diff-shot`, `filmstrip`, and `probe --at` hit-testing |
+
+## Launch or attach
+
+<Steps>
+
+1. **Launch a Phaser build or attach to a local dev server / CDP port**
+
+   ```sh title="Command"
+   # Launch a built HTML5 bundle in managed Chromium:
+   farsite-game --framework phaser --ui dom --language ts launch ./dist/index.html --session phaser
+
+   # Or launch against a local Vite / dev server:
+   farsite-game --framework phaser --ui dom --language ts launch http://127.0.0.1:5173 --session phaser
+
+   # Or attach to a running Chromium debug port:
+   farsite-game --framework phaser --ui dom --language ts attach http://127.0.0.1:9222 --session phaser
+   ```
+
+2. **Inspect scenes, drive input, and verify**
+
+   ```sh title="Command"
+   farsite-game --session phaser map
+   farsite-game --session phaser find "Player" --world --strict
+   farsite-game --session phaser input key ArrowRight --for-ms 300
+   farsite-game --session phaser shot --out phaser-frame.png
+   farsite-game --session phaser session close phaser
+   ```
+
+</Steps>
+
+## Security defaults
+
+- Loopback-only CDP and HTTP origins (remote hosts and URL credentials are rejected by default).
+- Local `.html`/`.htm` launch targets reject symlinks before resolving `file://` URLs.
+- Managed Chromium profiles use ephemeral `0o700` temp directories cleaned up automatically on `detach` or drop.
+
+## Related pages
+
+- [GDevelop 5](/farsite/docs/game/engines/gdevelop/) — HTML5 game engine CDP guide.
+- [RPG Maker MV/MZ](/farsite/docs/game/engines/rpgmaker/) — RPG Maker CDP guide.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.

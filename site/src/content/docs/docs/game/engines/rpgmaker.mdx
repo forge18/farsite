@@ -1,0 +1,68 @@
+---
+title: RPG Maker MV/MZ
+description: Inspect and drive RPG Maker MV and MZ games over loopback Chromium DevTools Protocol with native canvas menu extraction and zero injection.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` includes a native zero-injection adapter for **RPG Maker MV and MZ** via `--engine rpgmaker` (alias `--engine rpg-maker`).
+
+It connects over loopback-only Chromium DevTools Protocol (CDP) to an exported HTML5 project (`index.html`), a local dev server (`http://127.0.0.1:...`), or an NW.js/Chromium debug port, reading `SceneManager`, `$gameMap`, `$gamePlayer`, `$gameVariables`, `$gameSwitches`, and canvas `_windowLayer` / `Window_Command` menus directly with zero plugins or project edits.
+
+## Supported capabilities
+
+| Capability | Details |
+| :--- | :--- |
+| **Scene & Entities** | Active `SceneManager._scene`, `$gameMap` ID/dimensions, `$gamePlayer` tile & pixel coordinates, and `$gameMap.events()` |
+| **Semantic Canvas UI** | Extracts `_windowLayer` / `Window_Command` choices (`New Game`, `Continue`, `Options`, dialogue/menu commands) and drives `ui click` / `ui focus` |
+| **State Inspection & Mutation** | `inspect` and `set` `$gameVariables`, `$gameSwitches`, and `$gamePlayer` properties |
+| **Scene Loading** | `scene load <mapId>` (`$gamePlayer.reserveTransfer`) |
+| **Input** | Focused CDP keyboard/mouse input with `duration_ms` holds (50 ms default) for reliable tile movement |
+| **Clock & Audio** | `clock pause`/`resume`/`step`/`timescale` (finite, `>= 0`) and WebAudio/Howler `audio` / `audio mute` / `audio unmute` |
+| **Visuals & Raycast** | CDP viewport `shot`, `diff-shot`, `filmstrip`, and `probe --at` hit-testing |
+
+## Launch or attach
+
+<Steps>
+
+1. **Launch an RPG Maker MV/MZ project or attach to a CDP port**
+
+   ```sh title="Command"
+   # Launch a local RPG Maker MV/MZ project's index.html in managed Chromium:
+   farsite-game --engine rpgmaker launch ./my-rpg/index.html --session rpg
+
+   # Or attach to a running NW.js / Chromium debug port:
+   farsite-game --engine rpgmaker attach http://127.0.0.1:9222 --session rpg
+   ```
+
+2. **Click `New Game` semantically and walk on the map**
+
+   ```sh title="Command"
+   farsite-game --session rpg map
+   farsite-game --session rpg find "New Game" --ui --strict
+   farsite-game --session rpg ui click @s1:t1:e1
+   farsite-game --session rpg input key ArrowRight --for-ms 350
+   farsite-game --session rpg map
+   ```
+
+3. **Inspect variables, capture screenshots, and close**
+
+   ```sh title="Command"
+   farsite-game --session rpg shot --out rpg-map.png
+   farsite-game --session rpg audio
+   farsite-game --session rpg session close rpg
+   ```
+
+</Steps>
+
+## Security defaults
+
+- Loopback-only CDP and HTTP origins (remote hosts and URL credentials are rejected by default).
+- Local `.html`/`.htm` launch targets reject symlinks before resolving `file://` URLs.
+- Managed Chromium profiles use ephemeral `0o700` temp directories cleaned up automatically on `detach` or drop.
+
+## Related pages
+
+- [GDevelop 5](/farsite/docs/game/engines/gdevelop/) — sibling HTML5/CDP engine guide.
+- [Phaser](/farsite/docs/game/engines/phaser/) — HTML5 framework CDP guide.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.

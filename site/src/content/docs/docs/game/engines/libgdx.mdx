@@ -1,0 +1,57 @@
+---
+title: LibGDX
+description: Drive and verify LibGDX Java games with zero injection, automatic HotSpot JVM hsperfdata inspection, OS input/audio, and optional Java SDK composition.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` supports **LibGDX** out-of-process via `--framework libgdx --ui scene2d --language java` (also supports `--ui imgui`, `--ui custom`).
+
+With `--language java`, `farsite-game` automatically reads HotSpot JVM **`hsperfdata` v2** counters (JVM version, GC/heap/thread telemetry) without injecting agents or bytecode, alongside LibGDX log parsing, OS input, window capture, and per-process audio loopback.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Java SDK |
+| :--- | :--- | :--- |
+| **Runtime Inspection** | Automatic HotSpot JVM `hsperfdata` v2 counters (symlink-checked) | Same + merged SDK diagnostics |
+| **Logs & Errors** | LibGDX / LWJGL stdout/stderr logs and Java stack traces | Merged runner + SDK logs |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Java SDK | Full `map`, `find`, `inspect`, `set`, `ui` (Scene2D), `clock` |
+
+## Connect to a LibGDX build
+
+<Steps>
+
+1. **Build your desktop JAR first**
+
+   ```sh title="Command"
+   ./gradlew desktop:dist
+   ```
+
+2. **Launch the `.jar` (or explicit `java` command) or attach**
+
+   ```sh title="Command"
+   farsite-game --framework libgdx --ui scene2d --language java launch ./desktop/build/libs/desktop.jar --session gdx
+   # On macOS when LWJGL requires -XstartOnFirstThread:
+   farsite-game --framework libgdx --ui scene2d --language java launch java -- -XstartOnFirstThread -jar ./desktop/build/libs/desktop.jar --session gdx
+   ```
+
+3. **Inspect JVM telemetry, send input, and capture frames**
+
+   ```sh title="Command"
+   farsite-game --session gdx diag
+   farsite-game --session gdx input --filmstrip key D --for-ms 300
+   farsite-game --session gdx shot --out gdx-frame.png
+   farsite-game --session gdx session close gdx
+   ```
+
+</Steps>
+
+## Optional: same-PID Java Dev SDK composition
+
+Add [`sdks/java/FarsiteGameSdk.java`](https://github.com/forge18/farsite/blob/main/sdks/java/FarsiteGameSdk.java) (`farsite-game sdk install --language java`) to expose Scene2D actors, game entities, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — Java SDK setup and wire protocol.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.

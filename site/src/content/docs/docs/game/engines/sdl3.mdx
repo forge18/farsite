@@ -1,0 +1,58 @@
+---
+title: SDL3
+description: Launch, drive, and verify SDL3 games across C, C++, Rust, C#, Go, Zig, Odin, and Python bindings with zero injection.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` supports **SDL3** across every language binding out-of-process via `--framework sdl3 --ui imgui --language <lang>` (also supports `--ui rmlui`, `--ui custom`).
+
+It launches your already-built binary/artifact (or attaches by PID/window title), enables official non-invasive SDL logging env defaults on launch, parses SDL3 log levels and renderer/GPU metadata, activates `.NET Diagnostics IPC` (`--language csharp`) or Go `.go.buildinfo` (`--language go`) automatically, drives OS input, captures screenshots/filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Language SDK |
+| :--- | :--- | :--- |
+| **Logs & Metadata** | SDL3 log levels (`INFO`/`WARN`/`ERROR`), SDL version, GPU backend (Metal/Vulkan/D3D12) | Merged runner + SDK logs |
+| **Runtime Inspection** | Automatic `.NET Diagnostics IPC` (`csharp`), `.go.buildinfo` (`go`), JVM `hsperfdata` (`java`) | Same + merged SDK diagnostics |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` (`SDL_DownloadFromGPUTexture`) |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Language SDK | Full `map`, `find`, `inspect`, `set`, `ui` (`imgui`/`rmlui`), `clock` |
+
+## Connect to an SDL3 build
+
+<Steps>
+
+1. **Build your SDL3 game first**
+
+   Compile with your language toolchain (`cc`, `cmake`, `cargo build`, `dotnet build`, `go build`, `zig build`).
+
+2. **Launch the built binary or attach**
+
+   ```sh title="Command"
+   # C / C++ / Rust / Go / Zig binary:
+   farsite-game --framework sdl3 --ui imgui --language rust launch ./target/debug/my-sdl3-game --session sdl
+
+   # SDL3-CS (.NET):
+   farsite-game --framework sdl3 --ui imgui --language csharp launch ./bin/Debug/net9.0/MySdl3.dll --session sdl
+   ```
+
+3. **Inspect logs, drive input, and verify**
+
+   ```sh title="Command"
+   farsite-game --session sdl diag
+   farsite-game --session sdl input --filmstrip key W --for-ms 300
+   farsite-game --session sdl shot --out sdl-frame.png
+   farsite-game --session sdl session close sdl
+   ```
+
+</Steps>
+
+## Optional: same-PID Language SDK composition
+
+Add the SDK matching your language (`farsite-game sdk install --language <lang>`) to expose entity positions, Dear ImGui / RmlUi widgets, `capture_buffers`, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [Raylib](/farsite/docs/game/engines/raylib/) — sibling cross-language native framework guide.
+- [SFML](/farsite/docs/game/engines/sfml/) — sibling C++/.NET/Rust native framework guide.
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — all 14 language SDKs.

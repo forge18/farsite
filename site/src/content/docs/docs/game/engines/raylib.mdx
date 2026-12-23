@@ -1,0 +1,57 @@
+---
+title: Raylib
+description: Launch, drive, and verify Raylib games across C, C++, C#, Rust, Go, Odin, Zig, and Python bindings with zero injection.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` supports **Raylib** across every language binding out-of-process via `--framework raylib --ui raygui --language <lang>` (also supports `--ui imgui`, `--ui rmlui`, `--ui custom`).
+
+It launches your already-built binary/artifact (or attaches by PID/window title), parses Raylib `TraceLog` lines (version, renderer, display/render viewport dimensions, audio device, warnings, and errors), automatically activates `.NET Diagnostics IPC` (`--language csharp`) or Go `.go.buildinfo` (`--language go`), drives OS input, captures screenshots/filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Language SDK |
+| :--- | :--- | :--- |
+| **Logs & Metadata** | `TraceLog` levels, Raylib version, GPU renderer, render size, audio device | Merged runner + SDK logs |
+| **Runtime Inspection** | Automatic `.NET Diagnostics IPC` (`csharp`), `.go.buildinfo` (`go`), JVM `hsperfdata` (`java`) | Same + merged SDK diagnostics |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Language SDK | Full `map`, `find`, `inspect`, `set`, `ui` (`raygui`), `clock` |
+
+## Connect to a Raylib build
+
+<Steps>
+
+1. **Build your Raylib game first**
+
+   Compile with your language toolchain (`cc`, `cmake`, `cargo build`, `dotnet build`, `go build`, `odin build`, `zig build`).
+
+2. **Launch the built artifact or attach**
+
+   ```sh title="Command"
+   # C / C++ / Rust / Go / Odin / Zig executable:
+   farsite-game --framework raylib --ui raygui --language c launch ./build/my_raylib_game --session rl
+
+   # Raylib-cs (.NET):
+   farsite-game --framework raylib --ui raygui --language csharp launch ./bin/Debug/net9.0/MyRaylib.dll --session rl
+   ```
+
+3. **Inspect logs, drive input, and verify**
+
+   ```sh title="Command"
+   farsite-game --session rl diag
+   farsite-game --session rl input --filmstrip key D --for-ms 300
+   farsite-game --session rl shot --out rl-frame.png
+   farsite-game --session rl session close rl
+   ```
+
+</Steps>
+
+## Optional: same-PID Language SDK composition
+
+Add the SDK matching your language (`farsite-game sdk install --language <lang>`) to expose entity positions, `raygui` controls, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [SDL3](/farsite/docs/game/engines/sdl3/) — sibling cross-language native framework guide.
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — all 14 language SDKs.

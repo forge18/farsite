@@ -1,0 +1,51 @@
+---
+title: LÖVE
+description: Launch, drive, and test LÖVE (Love2D) Lua games out-of-process with zero injection, Lua traceback parsing, and optional Lua/LuaJIT SDK composition.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` supports **LÖVE (Love2D)** out-of-process via `--framework love --ui imgui --language lua` (alias `--framework love2d`; also supports `--ui custom`).
+
+It launches your LÖVE game directory or `.love` bundle (or attaches to a running window), parses LÖVE stdout/stderr logs and Lua stack tracebacks, drives native OS input, captures screenshots and `wgpu` filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Lua / LuaJIT SDK |
+| :--- | :--- | :--- |
+| **Launch / Attach** | `launch love -- ./my-game` or `attach window:<title>` | Same session (auto-composed on matching PID) |
+| **Logs & Errors** | LÖVE runtime logs and Lua traceback extraction | Merged runner + SDK logs |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Lua SDK | Full `map`, `find`, `inspect`, `set`, `ui`, `clock` |
+
+## Connect to a LÖVE game
+
+<Steps>
+
+1. **Launch your LÖVE game directory or `.love` archive**
+
+   ```sh title="Command"
+   farsite-game --framework love --ui imgui --language lua launch love -- ./my-love-game --session love
+   # Or on macOS with love.app:
+   farsite-game --framework love --ui imgui --language lua launch /Applications/love.app/Contents/MacOS/love -- ./my-love-game --session love
+   ```
+
+2. **Drive input, check diagnostics, and capture frames**
+
+   ```sh title="Command"
+   farsite-game --session love diag
+   farsite-game --session love input --filmstrip key Right --for-ms 300
+   farsite-game --session love shot --out love-frame.png
+   farsite-game --session love session close love
+   ```
+
+</Steps>
+
+## Optional: same-PID Lua / LuaJIT Dev SDK composition
+
+Drop in [`sdks/lua/farsite_game_luajit.lua`](https://github.com/forge18/farsite/blob/main/sdks/lua/farsite_game_luajit.lua) (`farsite-game sdk install --language lua`) in dev builds to expose Lua entities, UI controls, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — Lua and LuaJIT SDK setup.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.

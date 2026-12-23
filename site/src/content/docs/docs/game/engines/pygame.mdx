@@ -1,0 +1,51 @@
+---
+title: Pygame
+description: Launch, drive, and verify Pygame and Pygame-CE Python games out-of-process with zero injection and optional Python SDK composition.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` supports **Pygame** (and **Pygame-CE**) out-of-process via `--framework pygame --ui pygame_gui --language python` (also supports `--ui imgui`, `--ui custom`).
+
+It launches your Python entrypoint (or attaches to a running window), parses Pygame/SDL stdout/stderr logs and Python tracebacks, synthesizes native OS input, captures screenshots and `wgpu` filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Python SDK |
+| :--- | :--- | :--- |
+| **Launch / Attach** | `launch ./main.py` or `launch python3 -- ./main.py` or `attach window:<title>` | Same session (auto-composed on matching PID) |
+| **Logs & Errors** | Pygame/SDL banner, renderer metadata, and Python exception tracebacks | Merged runner + SDK logs |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Python SDK | Full `map`, `find`, `inspect`, `set`, `ui` (`pygame_gui`), `clock` |
+
+## Connect to a Pygame project
+
+<Steps>
+
+1. **Launch your Python game script or attach**
+
+   ```sh title="Command"
+   farsite-game --framework pygame --ui pygame_gui --language python launch ./main.py --session pg
+   # Or specify a virtualenv interpreter explicitly:
+   farsite-game --framework pygame --ui pygame_gui --language python launch ./.venv/bin/python -- ./main.py --session pg
+   ```
+
+2. **Drive input, inspect diagnostics, and capture frames**
+
+   ```sh title="Command"
+   farsite-game --session pg diag
+   farsite-game --session pg input --filmstrip key Right --for-ms 300
+   farsite-game --session pg shot --out pg-frame.png
+   farsite-game --session pg session close pg
+   ```
+
+</Steps>
+
+## Optional: same-PID Python Dev SDK composition
+
+Add [`sdks/python/farsite_game_sdk.py`](https://github.com/forge18/farsite/blob/main/sdks/python/farsite_game_sdk.py) (`farsite-game sdk install --language python`) in dev runs to expose sprites, `pygame_gui` elements, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [Ren'Py](/farsite/docs/game/engines/renpy/) — sibling Python game framework guide.
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — Python SDK setup and wire protocol.
