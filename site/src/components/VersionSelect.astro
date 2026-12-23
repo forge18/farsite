@@ -164,8 +164,12 @@ const productHeading =
     font-family: 'JetBrains Mono', ui-monospace, monospace;
     font-size: 12px;
     font-weight: 500;
+    white-space: nowrap;
     cursor: pointer;
     transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
+  }
+  .fs-ver-label {
+    white-space: nowrap;
   }
   .fs-ver-dot {
     width: 6px;
@@ -186,6 +190,7 @@ const productHeading =
   }
   .fs-ver-caret {
     color: #94a3b8;
+    flex-shrink: 0;
     transition: transform 140ms ease;
   }
   .fs-ver-btn[aria-expanded='true'] .fs-ver-caret {

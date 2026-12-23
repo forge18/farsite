@@ -801,31 +801,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "farsite-game-adapter"
-version = "0.2.0"
-dependencies = [
- "farsite-core",
- "farsite-game-proto",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "farsite-game-bevy"
-version = "0.2.0"
-dependencies = [
- "farsite-game-adapter",
- "farsite-game-frameworks",
- "farsite-game-proto",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "farsite-game-cli"
+name = "farsite-game"
 version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
@@ -853,6 +829,30 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
+]
+
+[[package]]
+name = "farsite-game-adapter"
+version = "0.2.0"
+dependencies = [
+ "farsite-core",
+ "farsite-game-proto",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "farsite-game-bevy"
+version = "0.2.0"
+dependencies = [
+ "farsite-game-adapter",
+ "farsite-game-frameworks",
+ "farsite-game-proto",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

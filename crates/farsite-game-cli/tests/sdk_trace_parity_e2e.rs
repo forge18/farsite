@@ -5,7 +5,7 @@
 use clap::Parser;
 use farsite_core::image_ops::RenderedFrame;
 use farsite_game_adapter::{ExternalPluginAdapter, SdkAdapter};
-use farsite_game_cli::{GameCli, GameSocketTransport, run_with_transport};
+use farsite_game::{GameCli, GameSocketTransport, run_with_transport};
 use farsite_game_daemon::{AdapterRegistry, CoreProviders, GameDaemonServer, GameDaemonState};
 use farsite_game_platform::CompositorCaptureProvider;
 use farsite_game_proto::{

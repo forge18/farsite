@@ -5,7 +5,7 @@ mod common;
 use common::{FastHost, InProcessTransport, StubComp, run_cli};
 use farsite_game_adapter::SdkOverlayAdapter;
 use farsite_game_bevy::BevyAdapter;
-use farsite_game_cli::adapter_registry_with_host;
+use farsite_game::adapter_registry_with_host;
 use farsite_game_daemon::{AdapterRegistry, CoreProviders};
 use farsite_game_testkit::GameSandbox;
 use serde_json::{Value, json};

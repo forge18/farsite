@@ -134,7 +134,7 @@ else skip "C++17 (c++ not installed)"; fi
 
 # 3. Rust SDK (unit/E2E conformance)
 if command -v cargo >/dev/null 2>&1; then
-  if cargo test --manifest-path "$ROOT/Cargo.toml" -p farsite-game-cli --test sdk_trace_parity_e2e --quiet; then
+  if cargo test --manifest-path "$ROOT/Cargo.toml" -p farsite-game --test sdk_trace_parity_e2e --quiet; then
     ok "Rust SDK (compile + E2E conformance)"
   else fail "Rust SDK"; fi
 else skip "Rust (cargo not installed)"; fi

@@ -3,7 +3,7 @@
 
 use clap::Parser;
 use farsite_core::image_ops::RenderedFrame;
-use farsite_game_cli::{GameCli, GameSocketTransport, run_with_transport};
+use farsite_game::{GameCli, GameSocketTransport, run_with_transport};
 use farsite_game_daemon::{CoreProviders, GameDaemonServer, GameDaemonState};
 use farsite_game_godot::protocol::{read_debugger_message, write_debugger_message};
 use farsite_game_godot::{EnvelopeFormat, GodotAdapter, GodotVariant, GodotVersion};

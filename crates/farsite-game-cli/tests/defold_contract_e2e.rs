@@ -2,7 +2,7 @@
 use clap::Parser;
 use farsite_core::image_ops::RenderedFrame;
 use farsite_game_adapter::ExternalPluginAdapter;
-use farsite_game_cli::{GameCli, GameSocketTransport, run_with_transport};
+use farsite_game::{GameCli, GameSocketTransport, run_with_transport};
 use farsite_game_daemon::{AdapterRegistry, CoreProviders, GameDaemonServer, GameDaemonState};
 use farsite_game_platform::{CompositorCaptureProvider, OsInputProvider};
 use farsite_game_proto::{GameDiagnostic, GameEngineKind, InputEvent};
@@ -44,7 +44,7 @@ impl CompositorCaptureProvider for CaptureLog {
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-type Run<'a> = dyn Fn(&[&str]) -> std::io::Result<farsite_game_cli::CliOutcome> + 'a;
+type Run<'a> = dyn Fn(&[&str]) -> std::io::Result<farsite_game::CliOutcome> + 'a;
 
 async fn with_defold(
     native: bool,

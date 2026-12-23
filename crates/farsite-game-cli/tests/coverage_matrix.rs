@@ -6,7 +6,7 @@
 //! coverage fails compilation immediately.
 
 use clap::Parser;
-use farsite_game_cli::{GameCli, cli_to_request};
+use farsite_game::{GameCli, cli_to_request};
 use farsite_game_proto::{
     AudioAssertKind, AudioOp, ClockOp, GameAssertOp, GameIpcCommand, GameProbeOp, InputEvent,
     WaitCondition,

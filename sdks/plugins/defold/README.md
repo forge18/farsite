@@ -5,7 +5,7 @@ This Rust stdio plugin launches or attaches to a native Defold debug build. The 
 From the repository root:
 
 ```sh
-cargo build --locked -p farsite-game-cli
+cargo build --locked -p farsite-game
 cargo build --locked --manifest-path sdks/plugins/defold/Cargo.toml
 farsite-game --engine external --session defold attach "plugin://stdio://sdks/plugins/defold/target/debug/farsite-game-defold-plugin <port> <pid>"
 farsite-game --session defold map
@@ -73,7 +73,7 @@ Run these fixture-based regressions from the repository root; they do not requir
 
 ```sh
 cargo test --locked --manifest-path sdks/plugins/defold/Cargo.toml
-cargo test --locked -p farsite-game-cli --test defold_contract_e2e
+cargo test --locked -p farsite-game --test defold_contract_e2e
 cargo test --locked -p farsite-game-platform gamepad_read
 ```
 

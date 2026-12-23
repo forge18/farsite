@@ -5,7 +5,7 @@ mod common;
 use clap::Parser;
 use common::InProcessTransport;
 use farsite_game_adapter::FrameCapture;
-use farsite_game_cli::{GameCli, GameDaemonTransport, GameSocketTransport, run_with_transport};
+use farsite_game::{GameCli, GameDaemonTransport, GameSocketTransport, run_with_transport};
 use farsite_game_daemon::{CoreProviders, GameDaemonServer, GameDaemonState};
 use farsite_game_platform::{
     AccessibilityProvider, AudioCaptureProvider, CompositorCaptureProvider, OsInputProvider,

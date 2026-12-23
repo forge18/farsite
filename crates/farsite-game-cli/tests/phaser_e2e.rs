@@ -3,7 +3,7 @@
 mod common;
 
 use common::{FastHost, InProcessTransport, encode_solid_png_b64, run_cli};
-use farsite_game_cli::adapter_registry_with_host;
+use farsite_game::adapter_registry_with_host;
 use farsite_game_daemon::CoreProviders;
 use farsite_game_testkit::GameSandbox;
 use futures_util::{SinkExt, StreamExt};

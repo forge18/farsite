@@ -4,7 +4,7 @@
 
 use base64::Engine as _;
 use clap::Parser;
-use farsite_game_cli::{
+use farsite_game::{
     GameCli, GameDaemonTransport, adapter_registry_with_host, run_with_transport,
 };
 use farsite_game_daemon::{AdapterRegistry, CoreProviders, GameDaemonState};
@@ -103,7 +103,7 @@ impl InProcessTransport {
 }
 
 impl GameDaemonTransport for InProcessTransport {
-    fn send(&self, req: &GameIpcRequest) -> Result<GameIpcResponse, farsite_game_cli::CliError> {
+    fn send(&self, req: &GameIpcRequest) -> Result<GameIpcResponse, farsite_game::CliError> {
         Ok(self.rt.block_on(self.state.dispatch(req.clone())))
     }
 }

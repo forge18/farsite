@@ -1,6 +1,6 @@
 use clap::Parser;
-use farsite_game_cli::commands::{GameCli, GameCommand};
-use farsite_game_cli::{
+use farsite_game::commands::{GameCli, GameCommand};
+use farsite_game::{
     GameSocketTransport, default_adapter_registry, run_with_transport,
 };
 use farsite_game_daemon::{
@@ -41,8 +41,8 @@ fn main() {
         cli.command,
         GameCommand::Daemon {
             op: Some(
-                farsite_game_cli::commands::DaemonSubcommand::Stop
-                    | farsite_game_cli::commands::DaemonSubcommand::Status
+                farsite_game::commands::DaemonSubcommand::Stop
+                    | farsite_game::commands::DaemonSubcommand::Status
             )
         }
     );
