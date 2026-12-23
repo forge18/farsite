@@ -172,17 +172,7 @@ pub(crate) fn create_private_profile_dir(slug: &str) -> std::io::Result<PathBuf>
         &farsite_core::random_bytes::<16>().map_err(std::io::Error::other)?,
     );
     let dir = std::env::temp_dir().join(format!("fg-{slug}-{}-{nonce}", std::process::id()));
-    farsite_core::reject_symlink_path(&dir)?;
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&dir)?;
-    #[cfg(windows)]
-    farsite_core::restrict_windows_owner_acl(&dir)?;
+    farsite_core::create_owner_only_dir(&dir)?;
     Ok(dir)
 }
 

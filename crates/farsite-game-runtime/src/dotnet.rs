@@ -9,7 +9,9 @@ use crate::{MAX_RUNTIME_STRING_CHARS, RuntimeInspector, RuntimeProcessInfo, sani
 use farsite_game_proto::GameLanguageKind;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+#[cfg(any(unix, test))]
 use std::path::PathBuf;
+#[cfg(any(unix, test))]
 use std::time::Duration;
 
 const IPC_MAGIC: &[u8; 14] = b"DOTNET_IPC_V1\0";
