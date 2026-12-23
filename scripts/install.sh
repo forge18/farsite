@@ -5,6 +5,16 @@ REPO="${FARSITE_REPO:-forge18/farsite}"
 VERSION="${FARSITE_VERSION:-latest}"
 INSTALL_DIR="${FARSITE_INSTALL_DIR:-$HOME/.local/bin}"
 
+raw_tool="${1:-${FARSITE_TOOL:-farsite-web}}"
+case "$raw_tool" in
+  web|farsite-web) TOOL="farsite-web" ;;
+  game|farsite-game) TOOL="farsite-game" ;;
+  *)
+    printf 'Unsupported tool: %s (expected web/farsite-web or game/farsite-game)\n' "$raw_tool" >&2
+    exit 1
+    ;;
+esac
+
 detect_target() {
   os="$(uname -s)"
   arch="$(uname -m)"
@@ -38,16 +48,42 @@ sha256_file() {
   fi
 }
 
-target="$(detect_target)"
-archive="farsite-web-${target}.tar.gz"
+resolve_latest_tag() {
+  curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=30" \
+    | tr ',' '\n' \
+    | awk -v prefix="${TOOL}-v" '
+        /"tag_name"[[:space:]]*:/ {
+          line = $0
+          sub(/.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", line)
+          sub(/".*/, "", line)
+          tag = line
+        }
+        /"draft"[[:space:]]*:[[:space:]]*false/ {
+          if (index(tag, prefix) == 1) {
+            print tag
+            exit
+          }
+        }
+      '
+}
 
-if [ "$VERSION" = "latest" ]; then
-  base_url="https://github.com/${REPO}/releases/latest/download"
+target="$(detect_target)"
+archive="${TOOL}-${target}.tar.gz"
+
+if [ -n "${FARSITE_BASE_URL:-}" ]; then
+  base_url="${FARSITE_BASE_URL%/}"
+elif [ "$VERSION" = "latest" ]; then
+  tag="$(resolve_latest_tag)"
+  if [ -z "$tag" ]; then
+    printf 'Could not find a published %s release in %s\n' "$TOOL" "$REPO" >&2
+    exit 1
+  fi
+  base_url="https://github.com/${REPO}/releases/download/${tag}"
 else
   case "$VERSION" in
-    farsite-web-*) tag="$VERSION" ;;
-    v*) tag="farsite-web-${VERSION}" ;;
-    *) tag="farsite-web-v${VERSION}" ;;
+    "${TOOL}-"*) tag="$VERSION" ;;
+    v*) tag="${TOOL}-${VERSION}" ;;
+    *) tag="${TOOL}-v${VERSION}" ;;
   esac
   base_url="https://github.com/${REPO}/releases/download/${tag}"
 fi
@@ -72,16 +108,16 @@ if [ "$actual" != "$expected" ]; then
 fi
 
 tar -xzf "${tmpdir}/${archive}" -C "$tmpdir"
-if [ ! -f "${tmpdir}/farsite-web" ]; then
-  printf 'Expected farsite-web binary not found in archive %s\n' "$archive" >&2
+if [ ! -f "${tmpdir}/${TOOL}" ]; then
+  printf 'Expected %s binary not found in archive %s\n' "$TOOL" "$archive" >&2
   exit 1
 fi
 
 mkdir -p "$INSTALL_DIR"
-install -m 0755 "${tmpdir}/farsite-web" "${INSTALL_DIR}/farsite-web"
+install -m 0755 "${tmpdir}/${TOOL}" "${INSTALL_DIR}/${TOOL}"
 
-printf 'Installed farsite-web to %s/farsite-web\n' "$INSTALL_DIR"
+printf 'Installed %s to %s/%s\n' "$TOOL" "$INSTALL_DIR" "$TOOL"
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
-  *) printf 'Add %s to your PATH to run farsite-web directly.\n' "$INSTALL_DIR" ;;
+  *) printf 'Add %s to your PATH to run %s directly.\n' "$INSTALL_DIR" "$TOOL" ;;
 esac

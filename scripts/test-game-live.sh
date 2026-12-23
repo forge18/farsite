@@ -45,7 +45,7 @@ fi
 
 if [[ ! -x "$BIN" ]]; then
   echo "Building release farsite-game binary..."
-  cargo build --release --manifest-path "$ROOT/Cargo.toml" -p farsite-game-cli
+  cargo build --release --manifest-path "$ROOT/Cargo.toml" -p farsite-game
 fi
 
 OUT="$(mktemp -d)"

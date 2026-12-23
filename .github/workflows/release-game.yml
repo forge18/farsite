@@ -63,7 +63,7 @@ jobs:
 
       - name: Build farsite-game release binary
         shell: bash
-        run: cargo build --release --locked -p farsite-game-cli --bin farsite-game --target ${{ matrix.target }}
+        run: cargo build --release --locked -p farsite-game --target ${{ matrix.target }}
 
       - name: Package Unix tarball
         if: matrix.ext == 'tar.gz'
@@ -220,31 +220,16 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15]
     steps:
-      - name: Verify release archive + SHA-256 + --version
+      - name: Verify curl installer + SHA-256 + --version
         shell: bash
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#farsite-game-v}"
-          if [ "$(uname -s)" = "Darwin" ]; then
-            TARGET="$(uname -m | sed 's/arm64/aarch64/')-apple-darwin"
-          else
-            TARGET="$(uname -m)-unknown-linux-gnu"
-          fi
-          ARCHIVE="farsite-game-${TARGET}.tar.gz"
-          BASE="https://github.com/forge18/farsite/releases/download/${GITHUB_REF_NAME}"
-          TMP="$(mktemp -d)"
-          curl -fsSL "${BASE}/${ARCHIVE}" -o "${TMP}/${ARCHIVE}"
-          curl -fsSL "${BASE}/SHA256SUMS.txt" -o "${TMP}/SHA256SUMS.txt"
-          EXPECTED="$(awk -v f="${ARCHIVE}" '$2 == f || $2 == "*" f { print $1; exit }' "${TMP}/SHA256SUMS.txt")"
-          if command -v sha256sum >/dev/null 2>&1; then
-            ACTUAL="$(sha256sum "${TMP}/${ARCHIVE}" | awk '{print $1}')"
-          else
-            ACTUAL="$(shasum -a 256 "${TMP}/${ARCHIVE}" | awk '{print $1}')"
-          fi
-          test -n "${EXPECTED}" && test "${ACTUAL}" = "${EXPECTED}"
-          tar -xzf "${TMP}/${ARCHIVE}" -C "${TMP}"
-          OUT="$("${TMP}/farsite-game" --version)"
-          echo "archive output: ${OUT}"
+          INSTALL_DIR="$(mktemp -d)"
+          FARSITE_VERSION="${GITHUB_REF_NAME}" FARSITE_INSTALL_DIR="${INSTALL_DIR}" \
+            sh -c 'curl -fsSL https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.sh | sh -s -- game'
+          OUT="$("${INSTALL_DIR}/farsite-game" --version)"
+          echo "curl install output: ${OUT}"
           echo "${OUT}" | grep -Fq "${VERSION}"
 
       - name: Verify Homebrew tap install & formula test

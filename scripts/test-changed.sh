@@ -77,10 +77,10 @@ if [ "$defold" -eq 1 ]; then
   run_test --locked --manifest-path sdks/plugins/defold/Cargo.toml
 fi
 if [ "$defold_contract" -eq 1 ]; then
-  run_test --locked -p farsite-game-cli --test defold_contract_e2e
+  run_test --locked -p farsite-game --test defold_contract_e2e
 fi
 if [ "$frameworks_e2e" -eq 1 ]; then
-  run_test --locked -p farsite-game-cli --test frameworks_e2e --test frameworks_sdk_e2e --test bevy_e2e --test phaser_e2e --test webengines_e2e
+  run_test --locked -p farsite-game --test frameworks_e2e --test frameworks_sdk_e2e --test bevy_e2e --test phaser_e2e --test webengines_e2e
 fi
 
 if [ "$full_fallback" -eq 1 ] || { [ -z "$crates" ] && [ "$defold" -eq 0 ]; }; then

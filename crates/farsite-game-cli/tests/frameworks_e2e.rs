@@ -4,7 +4,7 @@ mod common;
 
 use clap::Parser;
 use common::{InProcessTransport, StubComp, run_cli};
-use farsite_game_cli::{GameCli, GameDaemonTransport, cli_to_request};
+use farsite_game::{GameCli, GameDaemonTransport, cli_to_request};
 use farsite_game_daemon::CoreProviders;
 use farsite_game_platform::{AudioCaptureProvider, OsInputProvider};
 use farsite_game_proto::{

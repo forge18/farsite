@@ -1,45 +1,61 @@
 #!/usr/bin/env pwsh
-# SHA-256 verified Windows installer for farsite-web.
+# SHA-256 verified Windows installer for farsite-web and farsite-game.
 # Usage:
 #   irm https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.ps1 | iex
+#   $env:FARSITE_TOOL = "game"; irm https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.ps1 | iex
 # Optional environment variables:
+#   FARSITE_TOOL        (default: farsite-web; accepts web, farsite-web, game, farsite-game)
 #   FARSITE_REPO        (default: forge18/farsite)
-#   FARSITE_VERSION     (default: latest, or e.g. 0.9.1 / farsite-web-v0.9.1)
-#   FARSITE_INSTALL_DIR (default: $env:LOCALAPPDATA\farsite-web\bin)
+#   FARSITE_VERSION     (default: latest, or e.g. 0.9.1 / 0.2.0 / farsite-game-v0.2.0)
+#   FARSITE_INSTALL_DIR (default: $env:LOCALAPPDATA\<tool>\bin)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+$rawTool = if ($env:FARSITE_TOOL) { $env:FARSITE_TOOL } else { "farsite-web" }
+$tool = switch ($rawTool) {
+    "web" { "farsite-web" }
+    "farsite-web" { "farsite-web" }
+    "game" { "farsite-game" }
+    "farsite-game" { "farsite-game" }
+    default { throw "Unsupported FARSITE_TOOL: $rawTool (expected web/farsite-web or game/farsite-game)" }
+}
 
 $repo = if ($env:FARSITE_REPO) { $env:FARSITE_REPO } else { "forge18/farsite" }
 $version = if ($env:FARSITE_VERSION) { $env:FARSITE_VERSION } else { "latest" }
 $installDir = if ($env:FARSITE_INSTALL_DIR) {
     $env:FARSITE_INSTALL_DIR
 } else {
-    Join-Path $env:LOCALAPPDATA "farsite-web\bin"
+    Join-Path $env:LOCALAPPDATA "$tool\bin"
 }
 
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
 $target = switch ($arch.ToString()) {
     "X64" { "x86_64-pc-windows-msvc" }
-    default { throw "Unsupported Windows architecture: $arch (prebuilt binaries currently target x86_64-pc-windows-msvc; use cargo install --git https://github.com/$repo farsite-web)" }
+    default { throw "Unsupported Windows architecture: $arch (prebuilt binaries currently target x86_64-pc-windows-msvc; use cargo install --git https://github.com/$repo $tool)" }
 }
-$archive = "farsite-web-$target.zip"
+$archive = "$tool-$target.zip"
 
 $baseUrl = if ($env:FARSITE_BASE_URL) {
     $env:FARSITE_BASE_URL.TrimEnd("/")
 } elseif ($version -eq "latest") {
-    "https://github.com/$repo/releases/latest/download"
+    $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases?per_page=30"
+    $match = $releases | Where-Object { -not $_.draft -and $_.tag_name -like "$tool-v*" } | Select-Object -First 1
+    if (-not $match) {
+        throw "Could not find a published $tool release in $repo"
+    }
+    "https://github.com/$repo/releases/download/$($match.tag_name)"
 } else {
-    $tag = if ($version -like "farsite-web-*") {
+    $tag = if ($version -like "$tool-*") {
         $version
     } elseif ($version -like "v*") {
-        "farsite-web-$version"
+        "$tool-$version"
     } else {
-        "farsite-web-v$version"
+        "$tool-v$version"
     }
     "https://github.com/$repo/releases/download/$tag"
 }
 
-$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("farsite-web-install-" + [guid]::NewGuid().ToString("N"))
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("$tool-install-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 
 try {
@@ -70,13 +86,13 @@ try {
 
     $extractDir = Join-Path $tmpDir "extracted"
     Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
-    $exePath = Join-Path $extractDir "farsite-web.exe"
+    $exePath = Join-Path $extractDir "$tool.exe"
     if (-not (Test-Path $exePath)) {
-        throw "Expected farsite-web.exe not found in archive $archive"
+        throw "Expected $tool.exe not found in archive $archive"
     }
 
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-    Copy-Item -Path $exePath -Destination (Join-Path $installDir "farsite-web.exe") -Force
+    Copy-Item -Path $exePath -Destination (Join-Path $installDir "$tool.exe") -Force
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $segments = @()
@@ -89,7 +105,7 @@ try {
         Write-Host "Added $installDir to your user PATH (restart your terminal to pick it up)."
     }
 
-    Write-Host "Installed farsite-web to $(Join-Path $installDir 'farsite-web.exe')"
+    Write-Host "Installed $tool to $(Join-Path $installDir "$tool.exe")"
 }
 finally {
     if (Test-Path $tmpDir) {

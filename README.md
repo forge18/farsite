@@ -50,6 +50,13 @@ One shared foundation across every surface. Three focused CLI tools, written in 
 
 Single native Rust binaries — no Node.js, Python, or MCP server required.
 
+### curl (macOS / Linux)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.sh | sh -s -- game
+```
+
 ### Homebrew (macOS / Linux)
 
 ```sh
@@ -57,17 +64,11 @@ brew install forge18/tap/farsite-web
 brew install forge18/tap/farsite-game
 ```
 
-### curl (macOS / Linux — `farsite-web`)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.sh | sh
-```
-
 ### Cargo (macOS / Linux / Windows)
 
 ```sh
 cargo install --git https://github.com/forge18/farsite farsite-web
-cargo install --git https://github.com/forge18/farsite farsite-game-cli
+cargo install --git https://github.com/forge18/farsite farsite-game
 ```
 
 Prebuilt binaries for macOS, Linux, and Windows are on [GitHub Releases](https://github.com/forge18/farsite/releases). See [Web Installation](https://forge18.github.io/farsite/docs/web/installation/) or [Game Installation](https://forge18.github.io/farsite/docs/game/installation/) for platform setup.

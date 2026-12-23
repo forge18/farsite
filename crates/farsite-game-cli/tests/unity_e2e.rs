@@ -3,7 +3,7 @@
 
 use clap::Parser;
 use farsite_core::image_ops::encode_png;
-use farsite_game_cli::{GameCli, GameSocketTransport, run_with_transport};
+use farsite_game::{GameCli, GameSocketTransport, run_with_transport};
 use farsite_game_daemon::{AdapterRegistry, CoreProviders, GameDaemonServer, GameDaemonState};
 use farsite_game_proto::GameEngineKind;
 use farsite_game_testkit::{GameSandbox, solid_frame};

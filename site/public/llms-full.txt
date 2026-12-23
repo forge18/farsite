@@ -3038,9 +3038,17 @@ _Diagram: farsite-game connects through built-in engine dev ports, optional debu
 
 1. **Install `farsite-game`**
 
-   Install via Homebrew, download a prebuilt archive from [GitHub Releases](https://github.com/forge18/farsite/releases), or build from source with Cargo.
+   Install via curl, Homebrew, PowerShell, or Cargo (or download a prebuilt archive from [GitHub Releases](https://github.com/forge18/farsite/releases)).
 
    <Tabs>
+     <TabItem label="curl (macOS / Linux)">
+       ```sh title="Command"
+       curl -fsSL https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.sh | sh -s -- game
+       ```
+       ```text title="Result"
+       Installed farsite-game to ~/.local/bin/farsite-game
+       ```
+     </TabItem>
      <TabItem label="Homebrew">
        ```sh title="Command"
        brew install forge18/tap/farsite-game
@@ -3050,26 +3058,22 @@ _Diagram: farsite-game connects through built-in engine dev ports, optional debu
        🍺  /opt/homebrew/Cellar/farsite-game/0.2.0
        ```
      </TabItem>
-     <TabItem label="Cargo (GitHub)">
+     <TabItem label="PowerShell (Windows)">
+       ```powershell title="Command"
+       $env:FARSITE_TOOL = "game"; irm https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.ps1 | iex
+       ```
+       ```text title="Result"
+       Installed farsite-game to %LOCALAPPDATA%\farsite-game\bin\farsite-game.exe
+       ```
+     </TabItem>
+     <TabItem label="Cargo">
        ```sh title="Command"
-       cargo install --git https://github.com/forge18/farsite farsite-game-cli
+       cargo install --git https://github.com/forge18/farsite farsite-game
        ```
        ```text title="Result"
        Updating git repository `https://github.com/forge18/farsite`
-       Compiling farsite-game-cli
-       Installed package `farsite-game-cli` (executable `farsite-game`)
-       ```
-     </TabItem>
-     <TabItem label="Local checkout">
-       ```sh title="Command"
-       git clone https://github.com/forge18/farsite.git
-       cd farsite
-       cargo build --release -p farsite-game-cli
-       ```
-       ```text title="Result"
-       Compiling farsite-game-cli
-       Finished `release` profile [optimized]
-       # Binary created at ./target/release/farsite-game
+       Compiling farsite-game
+       Installed package `farsite-game` (executable `farsite-game`)
        ```
      </TabItem>
    </Tabs>
