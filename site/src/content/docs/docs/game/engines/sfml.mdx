@@ -1,0 +1,55 @@
+---
+title: SFML
+description: Launch, drive, and verify SFML games across C++, C#, Rust, and Python bindings with zero injection and optional Language SDK composition.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` supports **SFML** (2.x and 3.x) out-of-process via `--framework sfml --ui imgui --language cpp` (also supports `--language csharp`, `--language rust`, `--language python`, and `--ui rmlui` / `--ui custom`).
+
+It launches your already-built binary/artifact (or attaches by PID/window title), parses SFML stdout/stderr logs, automatically activates `.NET Diagnostics IPC` when `--language csharp` (SFML.Net), drives OS input, captures screenshots/filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Language SDK |
+| :--- | :--- | :--- |
+| **Logs & Metadata** | SFML runtime logs, OpenGL/window warnings, errors | Merged runner + SDK logs |
+| **Runtime Inspection** | Automatic `.NET Diagnostics IPC` (`csharp`) when using SFML.Net | Same + merged SDK diagnostics |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Language SDK | Full `map`, `find`, `inspect`, `set`, `ui`, `clock` |
+
+## Connect to an SFML build
+
+<Steps>
+
+1. **Build your SFML game first**
+
+   Compile your SFML executable with CMake/C++, Cargo, or `dotnet build`.
+
+2. **Launch the built binary or attach**
+
+   ```sh title="Command"
+   farsite-game --framework sfml --ui imgui --language cpp launch ./build/my_sfml_game --session sfml
+   # Or attach to a running SFML window:
+   farsite-game --framework sfml --ui imgui --language cpp attach window:"MySfmlGame" --session sfml
+   ```
+
+3. **Inspect diagnostics, drive input, and verify**
+
+   ```sh title="Command"
+   farsite-game --session sfml diag
+   farsite-game --session sfml input --filmstrip key Right --for-ms 300
+   farsite-game --session sfml shot --out sfml-frame.png
+   farsite-game --session sfml session close sfml
+   ```
+
+</Steps>
+
+## Optional: same-PID Language SDK composition
+
+Add the SDK matching your language (`farsite-game sdk install --language cpp`) to expose game entities, ImGui/custom UI widgets, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [SDL3](/farsite/docs/game/engines/sdl3/) — sibling cross-language native framework guide.
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — all 14 language SDKs.

@@ -1,0 +1,57 @@
+---
+title: FNA
+description: Drive and test FNA C# games with zero injection, automatic .NET Diagnostics IPC inspection, OS input/audio, and optional C# SDK composition.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` supports **FNA** out-of-process via `--framework fna --ui myra --language csharp` (also supports `--ui imgui`, `--ui custom`).
+
+Because `--language csharp` is selected, `farsite-game` automatically connects to CoreCLR's built-in **`.NET Diagnostics IPC`** (`DOTNET_IPC_V1`) for runtime version and process telemetry alongside FNA3D/SDL log parsing, OS input, window capture, and per-process audio loopback.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID C# SDK |
+| :--- | :--- | :--- |
+| **Runtime Inspection** | Automatic `.NET Diagnostics IPC` (`DOTNET_IPC_V1`) metadata | Same + merged SDK diagnostics |
+| **Logs & Errors** | FNA3D / SDL renderer logs, viewport size, managed stack traces | Merged runner + SDK logs |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to C# SDK | Full `map`, `find`, `inspect`, `set`, `ui`, `clock` |
+
+## Connect to an FNA build
+
+<Steps>
+
+1. **Build your FNA project first**
+
+   ```sh title="Command"
+   dotnet build
+   ```
+
+2. **Launch the built `.dll` or executable (or attach)**
+
+   ```sh title="Command"
+   farsite-game --framework fna --ui myra --language csharp launch ./bin/Debug/net9.0/MyFnaGame.dll --session fna
+   # Or attach to a running window:
+   farsite-game --framework fna --ui myra --language csharp attach window:"MyFnaGame" --session fna
+   ```
+
+3. **Inspect `.NET` diagnostics, send input, and verify**
+
+   ```sh title="Command"
+   farsite-game --session fna diag
+   farsite-game --session fna input --filmstrip key D --for-ms 300
+   farsite-game --session fna shot --out fna-frame.png
+   farsite-game --session fna session close fna
+   ```
+
+</Steps>
+
+## Optional: same-PID C# Dev SDK composition
+
+Add [`sdks/csharp/FarsiteGameSdk.cs`](https://github.com/forge18/farsite/blob/main/sdks/csharp/FarsiteGameSdk.cs) (`farsite-game sdk install --language csharp`) to expose game entities, Myra UI widgets, and deterministic `clock step`—automatically composed on the same PID.
+
+## Related pages
+
+- [MonoGame](/farsite/docs/game/engines/monogame/) — sibling XNA/C# framework guide.
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — C# SDK setup and wire protocol.

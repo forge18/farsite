@@ -43,7 +43,7 @@ One shared foundation across every surface. Three focused CLI tools, written in 
 | Tool | Status | Surface | Docs |
 | :--- | :--- | :--- | :--- |
 | **`farsite-web`** | Available | Chrome, Firefox, WebKit, Edge, Electron, and WebView2 | [Web CLI Docs →](https://forge18.github.io/farsite/docs/web/installation/) |
-| **`farsite-game`** | Beta (`v0.2`) | Defold, Godot 4, Unity, Unreal Engine 5, GameMaker, RPG Maker MV/MZ, GDevelop 5, 12 frameworks (SDL3, Raylib, MonoGame, Bevy, Phaser, LibGDX, LÖVE, SFML, FNA, Pygame, Cocos2d-x, Ren'Py), and 14 language SDKs | [Game CLI Docs →](https://forge18.github.io/farsite/docs/game/installation/) |
+| **`farsite-game`** | Beta (`v0.2`) | 19 engines and frameworks including Godot, Unity, and Unreal | [Game CLI Docs →](https://forge18.github.io/farsite/docs/game/installation/) |
 | **`farsite-app`** | Roadmap | Native desktop apps — Qt, WinUI, AppKit, and GTK | [App Roadmap →](https://forge18.github.io/farsite/docs/app/roadmap/) |
 
 ## Install

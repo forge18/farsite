@@ -1,0 +1,62 @@
+---
+title: GDevelop 5
+description: Inspect and drive GDevelop 5 HTML5 and preview games over loopback Chromium DevTools Protocol with zero injection.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` includes a native zero-injection adapter for **GDevelop 5** via `--engine gdevelop`. It connects over loopback-only Chromium DevTools Protocol (CDP) to an exported HTML5 build (`index.html`), a local dev server (`http://127.0.0.1:...`), or a running GDevelop preview/Electron debug port, with OS fallback for non-CDP native processes.
+
+## Supported capabilities
+
+| Capability | Details |
+| :--- | :--- |
+| **Scene & Instances** | Inspects active `gdjs.RuntimeScene`, `runtimeGame`, and live `GDJS` object instances (position, angle, visibility, layer) |
+| **State Inspection & Mutation** | `inspect` and `set` object properties and variables directly via `GDJS/Runtime` |
+| **Scene Loading** | `scene load <sceneName>` (`replaceScene`) |
+| **Semantic UI & Input** | DOM HUD/overlay extraction, `ui click`/`ui focus`, and focused CDP keyboard/mouse input with `duration_ms` holds |
+| **Clock & Audio** | `clock pause`/`resume`/`step`/`timescale` (finite, `>= 0`) and WebAudio `audio` / `audio mute` / `audio unmute` |
+| **Visuals & Raycast** | CDP viewport `shot`, `diff-shot`, `filmstrip`, and `probe --at` hit-testing |
+
+## Launch or attach
+
+<Steps>
+
+1. **Launch an HTML5 export or attach to a local CDP port**
+
+   ```sh title="Command"
+   # Launch a GDevelop 5 HTML5 export in managed Chromium:
+   farsite-game --engine gdevelop launch ./my-gd5-export/index.html --session gd
+
+   # Or launch against a local dev server:
+   farsite-game --engine gdevelop launch http://127.0.0.1:8080 --session gd
+
+   # Or attach to a running GDevelop preview / Electron debug port:
+   farsite-game --engine gdevelop attach http://127.0.0.1:9222 --session gd
+   ```
+
+2. **Inspect instances, move characters, and adjust timescale**
+
+   ```sh title="Command"
+   farsite-game --session gd map
+   farsite-game --session gd find "Player" --world --strict
+   farsite-game --session gd input key ArrowRight --for-ms 300
+   farsite-game --session gd set @s1:t5:e2 x=320
+   farsite-game --session gd clock timescale 0.5
+   farsite-game --session gd shot --out gd-frame.png
+   farsite-game --session gd session close gd
+   ```
+
+</Steps>
+
+## Security defaults
+
+- Loopback-only CDP and HTTP origins (remote hosts and URL credentials are rejected by default).
+- Local `.html`/`.htm` launch targets reject symlinks before resolving `file://` URLs.
+- Managed Chromium profiles use ephemeral `0o700` temp directories cleaned up automatically on `detach` or drop.
+
+## Related pages
+
+- [RPG Maker MV/MZ](/farsite/docs/game/engines/rpgmaker/) — sibling web/CDP engine guide.
+- [Phaser](/farsite/docs/game/engines/phaser/) — HTML5 framework CDP guide.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.

@@ -3028,7 +3028,7 @@ _Diagram: farsite-game connects through built-in engine dev ports, optional debu
 
 ## Prerequisites
 
-- **Supported engine, framework, or SDK project:** Use **Defold**, **Godot 4** (4.0+), **Unity** (2022.3 LTS or Unity 6), **Unreal Engine 5** (5.0+), **GameMaker**, **RPG Maker MV/MZ**, **GDevelop 5**, any of the [12 code-only frameworks](/farsite/docs/game/engines/frameworks/), or the [Dev SDK](/farsite/docs/game/guides/sdk/).
+- **Supported engine, framework, or SDK project:** Use any of the 19 engines and frameworks listed in the sidebar (including [Godot 4](/farsite/docs/game/engines/godot/), [Unity](/farsite/docs/game/engines/unity/), [Unreal Engine 5](/farsite/docs/game/engines/unreal/), [Bevy](/farsite/docs/game/engines/bevy/), [GameMaker](/farsite/docs/game/engines/gamemaker/), [Raylib](/farsite/docs/game/engines/raylib/), and [SDL3](/farsite/docs/game/engines/sdl3/)) or the [Dev SDK](/farsite/docs/game/guides/sdk/).
 - **Rust 1.96+ (only if building from source):** Not required when installing via Homebrew or GitHub Releases.
 - **OS permissions (optional):** Built-in engine inspection works right away; OS permissions unlock fallback input, window capture, and per-process audio recording.
 
@@ -3191,7 +3191,7 @@ If `doctor` marks an engine as `[MISSING]` because it sits in a custom folder, s
 ## Next steps
 
 - **Run your first playtest:** Walk through a full test loop in the [Quickstart](/farsite/docs/game/quickstart/).
-- **Pick your engine or framework guide:** Read setup steps for [Defold](/farsite/docs/game/engines/defold/), [Godot 4](/farsite/docs/game/engines/godot/), [Unity](/farsite/docs/game/engines/unity/), [Unreal Engine 5](/farsite/docs/game/engines/unreal/), [GameMaker](/farsite/docs/game/engines/gamemaker/), [RPG Maker & GDevelop](/farsite/docs/game/engines/web-engines/), or [Code-Only Frameworks (12)](/farsite/docs/game/engines/frameworks/).
+- **Pick your engine or framework guide:** Open any of the 19 engine and framework guides in the sidebar (alphabetical from [Bevy](/farsite/docs/game/engines/bevy/) through [Unreal Engine 5](/farsite/docs/game/engines/unreal/)).
 - **Learn how it stays safe:** See why nothing is injected in [Zero-Injection Architecture](/farsite/docs/game/concepts/zero-injection/).
 
 ---
@@ -3202,7 +3202,7 @@ URL: https://forge18.github.io/farsite/docs/game/quickstart/
 
 Follow this guide to run a full, repeatable automated playtest in about five minutes.
 
-Once connected, the exact same commands work for **Defold**, **Godot 4**, **Unity**, **Unreal Engine 5**, **GameMaker**, **RPG Maker MV/MZ**, **GDevelop 5**, all [12 code-only frameworks](/farsite/docs/game/engines/frameworks/), and [Dev SDK](/farsite/docs/game/guides/sdk/) games. The examples below use a Godot 4 project.
+Once connected, the exact same commands work across all 19 supported engines and frameworks (from [Bevy](/farsite/docs/game/engines/bevy/) through [Unreal Engine 5](/farsite/docs/game/engines/unreal/)) plus [Dev SDK](/farsite/docs/game/guides/sdk/) games. The examples below use a Godot 4 project.
 
 _Diagram: WorldMap groups UI controls and world objects into one short summary with safe snapshot refs._
 
@@ -3362,7 +3362,7 @@ farsite-game --session playtest batch --file smoke-test.txt
 ## Next steps
 
 - **Understand safe refs:** Learn how scene and tick counters work in [WorldMap & Refs](/farsite/docs/game/concepts/worldmap-and-refs/).
-- **Read your engine or framework guide:** Check setup steps for [Defold](/farsite/docs/game/engines/defold/), [Godot 4](/farsite/docs/game/engines/godot/), [Unity](/farsite/docs/game/engines/unity/), [Unreal Engine 5](/farsite/docs/game/engines/unreal/), [GameMaker](/farsite/docs/game/engines/gamemaker/), [RPG Maker & GDevelop](/farsite/docs/game/engines/web-engines/), and [Code-Only Frameworks (12)](/farsite/docs/game/engines/frameworks/).
+- **Read your engine or framework guide:** Pick any of the 19 engine and framework guides in the sidebar (from [Bevy](/farsite/docs/game/engines/bevy/) through [Unreal Engine 5](/farsite/docs/game/engines/unreal/)).
 - **Go deeper:** Explore [Input & Simulation Clock](/farsite/docs/game/guides/input-and-clock/) and [Perf, Audio & Visual Audits](/farsite/docs/game/guides/audits-and-assertions/).
 
 ---
@@ -3568,8 +3568,124 @@ Project Check (unreal — ./MyUnrealProject/MyGame.uproject):
 ## Next steps
 
 - **Set up your machine:** Check permissions in [Installation & Host Setup](/farsite/docs/game/installation/).
-- **Pick your engine or framework:** Open the guide for [Defold](/farsite/docs/game/engines/defold/), [Godot 4](/farsite/docs/game/engines/godot/), [Unity](/farsite/docs/game/engines/unity/), [Unreal Engine 5](/farsite/docs/game/engines/unreal/), [GameMaker](/farsite/docs/game/engines/gamemaker/), [RPG Maker & GDevelop](/farsite/docs/game/engines/web-engines/), or [Code-Only Frameworks (12)](/farsite/docs/game/engines/frameworks/).
+- **Pick your engine or framework:** Open any of the 19 individual guides in the sidebar (alphabetical from [Bevy](/farsite/docs/game/engines/bevy/) through [Unreal Engine 5](/farsite/docs/game/engines/unreal/)).
 - **Review suite-wide security:** Read [Architecture & Security](/farsite/docs/architecture-and-security/).
+
+---
+
+# Game CLI: Bevy
+
+URL: https://forge18.github.io/farsite/docs/game/engines/bevy/
+
+`farsite-game` supports **Bevy** via `--framework bevy --ui bevy-ui --language rust` (or `--ui egui` / `--ui custom`).
+
+When your dev build enables Bevy's official `RemotePlugin` (`bevy_remote`), `farsite-game` connects over loopback JSON-RPC (`brp://127.0.0.1:15702`) for native ECS entities, transforms, cameras, `bevy_ui` nodes, property mutation, and `invoke`. On stock builds without `RemotePlugin`, it automatically falls back to tracing log parsing plus OS capture, input, and audio—and automatically composes the Rust Dev SDK if listening on the same PID.
+
+## Supported capabilities
+
+| Capability | With `bevy_remote` (`RemotePlugin`) | Stock build (no `RemotePlugin`) |
+| :--- | :--- | :--- |
+| **Scene & Entities** | Native ECS entities, `Transform`, `Camera` (Bevy 0.15–0.17+) | `UNSUPPORTED` (or auto-composed Rust SDK) |
+| **Semantic UI** | Native `bevy_ui` node extraction (`map`, `zoom ui`, `find --ui`) | OS accessibility tree / auto-composed Rust SDK |
+| **State & RPC** | `inspect`, `set`, and `call` (`invoke`) over BRP | Auto-composed Rust SDK |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same |
+| **Logs & Diagnostics** | Captured `tracing` stdout/stderr logs + BRP health | Captured `tracing` stdout/stderr logs |
+
+## Connect to a Bevy build
+
+<Steps>
+
+1. **Build your Bevy binary**
+
+   ```sh title="Command"
+   cargo build
+   ```
+
+2. **Launch the built binary or attach to a running BRP endpoint**
+
+   ```sh title="Command"
+   # Launch a compiled Bevy binary (auto-probes loopback BRP on 127.0.0.1:15702):
+   farsite-game --framework bevy --ui bevy-ui --language rust launch ./target/debug/my-bevy-game --session bevy
+
+   # Or attach directly to an already-running Bevy Remote Protocol endpoint:
+   farsite-game --framework bevy --ui bevy-ui --language rust attach brp://127.0.0.1:15702 --session bevy
+   ```
+
+3. **Inspect ECS entities, drive input, and verify**
+
+   ```sh title="Command"
+   farsite-game --session bevy map
+   farsite-game --session bevy find "Player" --world --strict
+   farsite-game --session bevy input --filmstrip key D --for-ms 300
+   farsite-game --session bevy shot --out bevy-frame.png
+   farsite-game --session bevy session close bevy
+   ```
+
+</Steps>
+
+## Optional: Rust Dev SDK overlay
+
+If you want deterministic `clock step`, custom `ui click` actions, or deep hooks without enabling BRP, add the Rust SDK (`farsite-game sdk install --language rust`). When listening on `127.0.0.1:9911` on the same PID, `farsite-game` composes it automatically.
+
+## Related pages
+
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — Rust SDK setup and wire protocol.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.
+
+---
+
+# Game CLI: Cocos2d-x
+
+URL: https://forge18.github.io/farsite/docs/game/engines/cocos2dx/
+
+`farsite-game` supports **Cocos2d-x** (and Axmol) out-of-process via `--framework cocos2dx --ui cocos-ui --language cpp` (alias `--framework cocos-2dx`; also supports `--language lua` or `--language js`, and `--ui imgui` / `--ui custom`).
+
+It launches your already-built binary/app bundle or attaches by PID/window title with zero injection, parses Cocos2d-x/Axmol runtime logs, drives native OS input, captures screenshots and `wgpu` filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Language SDK |
+| :--- | :--- | :--- |
+| **Launch / Attach** | `launch <binary-or-app>` or `attach pid:<pid>` / `window:<title>` | Same session (auto-composed on matching PID) |
+| **Logs & Diagnostics** | Cocos2d-x / Axmol stdout/stderr log parsing, renderer & viewport metadata | Merged runner + SDK logs |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, `probe --pixel`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to SDK | Full `map`, `find`, `inspect`, `set`, `ui`, `clock` |
+
+## Connect to a Cocos2d-x build
+
+<Steps>
+
+1. **Build your Cocos2d-x / Axmol project first**
+
+   Compile your desktop target (`.app` on macOS, executable on Linux/Windows) using CMake or `axmol build`.
+
+2. **Launch or attach with `--framework cocos2dx`**
+
+   ```sh title="Command"
+   farsite-game --framework cocos2dx --ui cocos-ui --language cpp launch ./build/bin/MyGame.app --session cocos
+   # Or attach to a running window:
+   farsite-game --framework cocos2dx --ui cocos-ui --language cpp attach window:"MyGame" --session cocos
+   ```
+
+3. **Send input, capture frames, and inspect diagnostics**
+
+   ```sh title="Command"
+   farsite-game --session cocos diag
+   farsite-game --session cocos input --filmstrip key Right --for-ms 300
+   farsite-game --session cocos shot --out cocos-frame.png
+   farsite-game --session cocos session close cocos
+   ```
+
+</Steps>
+
+## Optional: same-PID Language SDK composition
+
+Add the C++ (or Lua/TypeScript) SDK via `farsite-game sdk install --language cpp` to expose scene nodes, `cocos-ui` widgets, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — C++, Lua, and TypeScript SDK setup.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.
 
 ---
 
@@ -3738,6 +3854,190 @@ farsite-game assert audio no-clipping
 - **Explore Lua SDK callbacks:** Check every callback and schema in the [Dev SDK Guide](/farsite/docs/game/guides/sdk/).
 - **Drive input and frames:** Learn `input` and `clock step` in [Input & Simulation Clock](/farsite/docs/game/guides/input-and-clock/).
 - **Fix common errors:** Check [Troubleshooting](/farsite/docs/game/guides/troubleshooting/).
+
+---
+
+# Game CLI: FNA
+
+URL: https://forge18.github.io/farsite/docs/game/engines/fna/
+
+`farsite-game` supports **FNA** out-of-process via `--framework fna --ui myra --language csharp` (also supports `--ui imgui`, `--ui custom`).
+
+Because `--language csharp` is selected, `farsite-game` automatically connects to CoreCLR's built-in **`.NET Diagnostics IPC`** (`DOTNET_IPC_V1`) for runtime version and process telemetry alongside FNA3D/SDL log parsing, OS input, window capture, and per-process audio loopback.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID C# SDK |
+| :--- | :--- | :--- |
+| **Runtime Inspection** | Automatic `.NET Diagnostics IPC` (`DOTNET_IPC_V1`) metadata | Same + merged SDK diagnostics |
+| **Logs & Errors** | FNA3D / SDL renderer logs, viewport size, managed stack traces | Merged runner + SDK logs |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to C# SDK | Full `map`, `find`, `inspect`, `set`, `ui`, `clock` |
+
+## Connect to an FNA build
+
+<Steps>
+
+1. **Build your FNA project first**
+
+   ```sh title="Command"
+   dotnet build
+   ```
+
+2. **Launch the built `.dll` or executable (or attach)**
+
+   ```sh title="Command"
+   farsite-game --framework fna --ui myra --language csharp launch ./bin/Debug/net9.0/MyFnaGame.dll --session fna
+   # Or attach to a running window:
+   farsite-game --framework fna --ui myra --language csharp attach window:"MyFnaGame" --session fna
+   ```
+
+3. **Inspect `.NET` diagnostics, send input, and verify**
+
+   ```sh title="Command"
+   farsite-game --session fna diag
+   farsite-game --session fna input --filmstrip key D --for-ms 300
+   farsite-game --session fna shot --out fna-frame.png
+   farsite-game --session fna session close fna
+   ```
+
+</Steps>
+
+## Optional: same-PID C# Dev SDK composition
+
+Add [`sdks/csharp/FarsiteGameSdk.cs`](https://github.com/forge18/farsite/blob/main/sdks/csharp/FarsiteGameSdk.cs) (`farsite-game sdk install --language csharp`) to expose game entities, Myra UI widgets, and deterministic `clock step`—automatically composed on the same PID.
+
+## Related pages
+
+- [MonoGame](/farsite/docs/game/engines/monogame/) — sibling XNA/C# framework guide.
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — C# SDK setup and wire protocol.
+
+---
+
+# Game CLI: GameMaker
+
+URL: https://forge18.github.io/farsite/docs/game/engines/gamemaker/
+
+`farsite-game` supports **GameMaker** (LTS and modern runtimes using `GMAssetCompiler` / `Mac_Runner` / Windows & Linux runners) out-of-process via `--engine gamemaker`.
+
+It never modifies `.yy` / `.yyp` files or injects into the runner. Out of the box it launches or attaches to your built runner, parses GameMaker runtime logs (version, renderer, viewport dimensions, and GML runtime errors), synthesizes OS input, captures screenshots/filmstrips, and records per-process audio. When your project also enables the optional C Dev SDK extension on the same PID, `farsite-game` automatically composes it into the same session for semantic entities, UI, and deterministic clock stepping.
+
+## What works out of the box
+
+| Capability | Without SDK (zero game changes) | With same-PID C SDK extension |
+| :--- | :--- | :--- |
+| **Launch / Attach** | `launch <runner-or-app> -- <args>` or `attach pid:<pid>` / `window:<title>` | Same session (auto-composed on matching PID) |
+| **Logs & Diagnostics** | GameMaker version, OpenGL/Metal/D3D renderer, viewport size, GML errors | Merged runner + SDK logs |
+| **Input** | Native OS keyboard, mouse, and gamepad | Native OS + optional SDK input handler |
+| **Visuals & Audio** | OS window capture, `wgpu` filmstrips, `diff-shot`, `probe --pixel`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility tree where available; `UNSUPPORTED` points to SDK | Full `map`, `find`, `inspect`, `set`, `ui click`, `clock` |
+
+## Connect to a GameMaker build
+
+<Steps>
+
+1. **Build or run your GameMaker project**
+
+   Compile a debug/test build from the GameMaker IDE or `Igor` / `GMAssetCompiler` so you have either a runnable game binary (`.app` / executable) or a live runner process.
+
+2. **Launch or attach with `--engine gamemaker`**
+
+   ```sh title="Command"
+   # Launch a built macOS / Linux / Windows GameMaker runner:
+   farsite-game --engine gamemaker launch ./build/MyGame.app --session gm
+
+   # Or attach to an already-running GameMaker test window:
+   farsite-game --engine gamemaker attach window:"MyGame" --session gm
+   ```
+   ```text title="Result"
+   scene: main (s1:t1, running, 1280x720) ui=0 entities=0
+   ```
+
+3. **Drive input, inspect diagnostics, and verify visuals/audio**
+
+   ```sh title="Command"
+   farsite-game --session gm diag
+   farsite-game --session gm input --filmstrip key Right --for-ms 300
+   farsite-game --session gm shot --out gm-frame.png
+   farsite-game --session gm audio
+   farsite-game --session gm session close gm
+   ```
+
+</Steps>
+
+## Optional: same-PID C Dev SDK composition
+
+If you want `map`, `find`, `inspect`, `set`, `ui`, or `clock step` inside GameMaker rooms, compile a tiny native debug extension wrapping [`sdks/c/farsite_game_sdk.h`](https://github.com/forge18/farsite/blob/main/sdks/c/farsite_game_sdk.h) (guarded so it is omitted from shipping builds) and start it on `127.0.0.1:9911` (or `FARSITE_GAME_PORT`).
+
+Because `farsite-game` checks the listening PID on localhost, the GameMaker session automatically upgrades in place when the same PID exposes the SDK—keeping runner logs and OS capture/audio alongside full game-internal state.
+
+## Related pages
+
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — wire protocol and C SDK setup.
+- [Input & Simulation Clock](/farsite/docs/game/guides/input-and-clock/) — key holds, filmstrips, and gamepads.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — full flag reference.
+
+---
+
+# Game CLI: GDevelop 5
+
+URL: https://forge18.github.io/farsite/docs/game/engines/gdevelop/
+
+`farsite-game` includes a native zero-injection adapter for **GDevelop 5** via `--engine gdevelop`. It connects over loopback-only Chromium DevTools Protocol (CDP) to an exported HTML5 build (`index.html`), a local dev server (`http://127.0.0.1:...`), or a running GDevelop preview/Electron debug port, with OS fallback for non-CDP native processes.
+
+## Supported capabilities
+
+| Capability | Details |
+| :--- | :--- |
+| **Scene & Instances** | Inspects active `gdjs.RuntimeScene`, `runtimeGame`, and live `GDJS` object instances (position, angle, visibility, layer) |
+| **State Inspection & Mutation** | `inspect` and `set` object properties and variables directly via `GDJS/Runtime` |
+| **Scene Loading** | `scene load <sceneName>` (`replaceScene`) |
+| **Semantic UI & Input** | DOM HUD/overlay extraction, `ui click`/`ui focus`, and focused CDP keyboard/mouse input with `duration_ms` holds |
+| **Clock & Audio** | `clock pause`/`resume`/`step`/`timescale` (finite, `>= 0`) and WebAudio `audio` / `audio mute` / `audio unmute` |
+| **Visuals & Raycast** | CDP viewport `shot`, `diff-shot`, `filmstrip`, and `probe --at` hit-testing |
+
+## Launch or attach
+
+<Steps>
+
+1. **Launch an HTML5 export or attach to a local CDP port**
+
+   ```sh title="Command"
+   # Launch a GDevelop 5 HTML5 export in managed Chromium:
+   farsite-game --engine gdevelop launch ./my-gd5-export/index.html --session gd
+
+   # Or launch against a local dev server:
+   farsite-game --engine gdevelop launch http://127.0.0.1:8080 --session gd
+
+   # Or attach to a running GDevelop preview / Electron debug port:
+   farsite-game --engine gdevelop attach http://127.0.0.1:9222 --session gd
+   ```
+
+2. **Inspect instances, move characters, and adjust timescale**
+
+   ```sh title="Command"
+   farsite-game --session gd map
+   farsite-game --session gd find "Player" --world --strict
+   farsite-game --session gd input key ArrowRight --for-ms 300
+   farsite-game --session gd set @s1:t5:e2 x=320
+   farsite-game --session gd clock timescale 0.5
+   farsite-game --session gd shot --out gd-frame.png
+   farsite-game --session gd session close gd
+   ```
+
+</Steps>
+
+## Security defaults
+
+- Loopback-only CDP and HTTP origins (remote hosts and URL credentials are rejected by default).
+- Local `.html`/`.htm` launch targets reject symlinks before resolving `file://` URLs.
+- Managed Chromium profiles use ephemeral `0o700` temp directories cleaned up automatically on `detach` or drop.
+
+## Related pages
+
+- [RPG Maker MV/MZ](/farsite/docs/game/engines/rpgmaker/) — sibling web/CDP engine guide.
+- [Phaser](/farsite/docs/game/engines/phaser/) — HTML5 framework CDP guide.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.
 
 ---
 
@@ -3923,6 +4223,575 @@ To wire it up after reviewing `sdks/gdscript/farsite_game_sdk.gd`:
 - **Understand refs and diffs:** Read [WorldMap & Refs](/farsite/docs/game/concepts/worldmap-and-refs/).
 - **Explore the GDScript SDK:** See every callback in the [Dev SDK Guide](/farsite/docs/game/guides/sdk/).
 - **Step frames cleanly:** Read [Input & Simulation Clock](/farsite/docs/game/guides/input-and-clock/).
+
+---
+
+# Game CLI: LibGDX
+
+URL: https://forge18.github.io/farsite/docs/game/engines/libgdx/
+
+`farsite-game` supports **LibGDX** out-of-process via `--framework libgdx --ui scene2d --language java` (also supports `--ui imgui`, `--ui custom`).
+
+With `--language java`, `farsite-game` automatically reads HotSpot JVM **`hsperfdata` v2** counters (JVM version, GC/heap/thread telemetry) without injecting agents or bytecode, alongside LibGDX log parsing, OS input, window capture, and per-process audio loopback.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Java SDK |
+| :--- | :--- | :--- |
+| **Runtime Inspection** | Automatic HotSpot JVM `hsperfdata` v2 counters (symlink-checked) | Same + merged SDK diagnostics |
+| **Logs & Errors** | LibGDX / LWJGL stdout/stderr logs and Java stack traces | Merged runner + SDK logs |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Java SDK | Full `map`, `find`, `inspect`, `set`, `ui` (Scene2D), `clock` |
+
+## Connect to a LibGDX build
+
+<Steps>
+
+1. **Build your desktop JAR first**
+
+   ```sh title="Command"
+   ./gradlew desktop:dist
+   ```
+
+2. **Launch the `.jar` (or explicit `java` command) or attach**
+
+   ```sh title="Command"
+   farsite-game --framework libgdx --ui scene2d --language java launch ./desktop/build/libs/desktop.jar --session gdx
+   # On macOS when LWJGL requires -XstartOnFirstThread:
+   farsite-game --framework libgdx --ui scene2d --language java launch java -- -XstartOnFirstThread -jar ./desktop/build/libs/desktop.jar --session gdx
+   ```
+
+3. **Inspect JVM telemetry, send input, and capture frames**
+
+   ```sh title="Command"
+   farsite-game --session gdx diag
+   farsite-game --session gdx input --filmstrip key D --for-ms 300
+   farsite-game --session gdx shot --out gdx-frame.png
+   farsite-game --session gdx session close gdx
+   ```
+
+</Steps>
+
+## Optional: same-PID Java Dev SDK composition
+
+Add [`sdks/java/FarsiteGameSdk.java`](https://github.com/forge18/farsite/blob/main/sdks/java/FarsiteGameSdk.java) (`farsite-game sdk install --language java`) to expose Scene2D actors, game entities, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — Java SDK setup and wire protocol.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.
+
+---
+
+# Game CLI: LÖVE
+
+URL: https://forge18.github.io/farsite/docs/game/engines/love/
+
+`farsite-game` supports **LÖVE (Love2D)** out-of-process via `--framework love --ui imgui --language lua` (alias `--framework love2d`; also supports `--ui custom`).
+
+It launches your LÖVE game directory or `.love` bundle (or attaches to a running window), parses LÖVE stdout/stderr logs and Lua stack tracebacks, drives native OS input, captures screenshots and `wgpu` filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Lua / LuaJIT SDK |
+| :--- | :--- | :--- |
+| **Launch / Attach** | `launch love -- ./my-game` or `attach window:<title>` | Same session (auto-composed on matching PID) |
+| **Logs & Errors** | LÖVE runtime logs and Lua traceback extraction | Merged runner + SDK logs |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Lua SDK | Full `map`, `find`, `inspect`, `set`, `ui`, `clock` |
+
+## Connect to a LÖVE game
+
+<Steps>
+
+1. **Launch your LÖVE game directory or `.love` archive**
+
+   ```sh title="Command"
+   farsite-game --framework love --ui imgui --language lua launch love -- ./my-love-game --session love
+   # Or on macOS with love.app:
+   farsite-game --framework love --ui imgui --language lua launch /Applications/love.app/Contents/MacOS/love -- ./my-love-game --session love
+   ```
+
+2. **Drive input, check diagnostics, and capture frames**
+
+   ```sh title="Command"
+   farsite-game --session love diag
+   farsite-game --session love input --filmstrip key Right --for-ms 300
+   farsite-game --session love shot --out love-frame.png
+   farsite-game --session love session close love
+   ```
+
+</Steps>
+
+## Optional: same-PID Lua / LuaJIT Dev SDK composition
+
+Drop in [`sdks/lua/farsite_game_luajit.lua`](https://github.com/forge18/farsite/blob/main/sdks/lua/farsite_game_luajit.lua) (`farsite-game sdk install --language lua`) in dev builds to expose Lua entities, UI controls, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — Lua and LuaJIT SDK setup.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.
+
+---
+
+# Game CLI: MonoGame
+
+URL: https://forge18.github.io/farsite/docs/game/engines/monogame/
+
+`farsite-game` supports **MonoGame** out-of-process via `--framework monogame --ui myra --language csharp` (also supports `--ui imgui`, `--ui custom`).
+
+With `--language csharp`, `farsite-game` automatically connects to CoreCLR's built-in **`.NET Diagnostics IPC`** (`DOTNET_IPC_V1`) for runtime metadata, parses MonoGame/SDL renderer logs and managed exception stack traces, drives OS input, captures screenshots/filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID C# SDK |
+| :--- | :--- | :--- |
+| **Runtime Inspection** | Automatic `.NET Diagnostics IPC` (`DOTNET_IPC_V1`) metadata | Same + merged SDK diagnostics |
+| **Logs & Errors** | MonoGame / SDL renderer logs, viewport size, managed stack traces | Merged runner + SDK logs |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to C# SDK | Full `map`, `find`, `inspect`, `set`, `ui` (Myra), `clock` |
+
+## Connect to a MonoGame build
+
+<Steps>
+
+1. **Build your MonoGame project first**
+
+   ```sh title="Command"
+   dotnet build
+   ```
+
+2. **Launch the built `.dll` or executable (or attach)**
+
+   ```sh title="Command"
+   farsite-game --framework monogame --ui myra --language csharp launch ./bin/Debug/net9.0/MyGame.dll --session mg
+   # Or attach to an already-running MonoGame window:
+   farsite-game --framework monogame --ui myra --language csharp attach window:"MyGame" --session mg
+   ```
+
+3. **Inspect `.NET` diagnostics, send input, and capture frames**
+
+   ```sh title="Command"
+   farsite-game --session mg diag
+   farsite-game --session mg input --filmstrip key D --for-ms 300
+   farsite-game --session mg shot --out mg-frame.png
+   farsite-game --session mg session close mg
+   ```
+
+</Steps>
+
+## Optional: same-PID C# Dev SDK composition
+
+Add [`sdks/csharp/FarsiteGameSdk.cs`](https://github.com/forge18/farsite/blob/main/sdks/csharp/FarsiteGameSdk.cs) (`farsite-game sdk install --language csharp`) in debug builds to expose game entities, Myra UI widgets, and deterministic `clock step`—automatically composed on the same PID.
+
+## Related pages
+
+- [FNA](/farsite/docs/game/engines/fna/) — sibling XNA/C# framework guide.
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — C# SDK setup and wire protocol.
+
+---
+
+# Game CLI: Phaser
+
+URL: https://forge18.github.io/farsite/docs/game/engines/phaser/
+
+`farsite-game` supports **Phaser** via `--framework phaser --ui dom --language ts` (or `--language js`, `--ui custom`).
+
+It connects over loopback-only Chromium DevTools Protocol (CDP) to a built `index.html`, a local dev server (`http://127.0.0.1:...`), or an existing Chromium/Electron `--remote-debugging-port`, exposing live `Phaser.Game` scenes, sprites/entities, cameras, DOM HUD controls, input, clock timescale, and audio. Non-CDP PIDs automatically fall back to OS capture, input, and audio.
+
+## Supported capabilities
+
+| Capability | Details |
+| :--- | :--- |
+| **Scene & Entities** | Inspects active `Phaser.Scene` instances, camera bounds/scroll/zoom, and display list sprites/game objects |
+| **Semantic UI** | Extracts interactive DOM overlays/HUD elements (`map`, `zoom ui`, `find --ui`, `ui click`, `ui focus`, `ui set`) |
+| **State & Scene Control** | `inspect`, `set` object properties, and `scene load <sceneKey>` |
+| **Input** | Focused CDP keyboard/mouse input with `duration_ms` holds |
+| **Clock & Audio** | `clock pause`/`resume`/`step`/`timescale` (finite, `>= 0`) and WebAudio `audio` / `audio mute` / `audio unmute` |
+| **Visuals & Raycast** | CDP viewport `shot`, `diff-shot`, `filmstrip`, and `probe --at` hit-testing |
+
+## Launch or attach
+
+<Steps>
+
+1. **Launch a Phaser build or attach to a local dev server / CDP port**
+
+   ```sh title="Command"
+   # Launch a built HTML5 bundle in managed Chromium:
+   farsite-game --framework phaser --ui dom --language ts launch ./dist/index.html --session phaser
+
+   # Or launch against a local Vite / dev server:
+   farsite-game --framework phaser --ui dom --language ts launch http://127.0.0.1:5173 --session phaser
+
+   # Or attach to a running Chromium debug port:
+   farsite-game --framework phaser --ui dom --language ts attach http://127.0.0.1:9222 --session phaser
+   ```
+
+2. **Inspect scenes, drive input, and verify**
+
+   ```sh title="Command"
+   farsite-game --session phaser map
+   farsite-game --session phaser find "Player" --world --strict
+   farsite-game --session phaser input key ArrowRight --for-ms 300
+   farsite-game --session phaser shot --out phaser-frame.png
+   farsite-game --session phaser session close phaser
+   ```
+
+</Steps>
+
+## Security defaults
+
+- Loopback-only CDP and HTTP origins (remote hosts and URL credentials are rejected by default).
+- Local `.html`/`.htm` launch targets reject symlinks before resolving `file://` URLs.
+- Managed Chromium profiles use ephemeral `0o700` temp directories cleaned up automatically on `detach` or drop.
+
+## Related pages
+
+- [GDevelop 5](/farsite/docs/game/engines/gdevelop/) — HTML5 game engine CDP guide.
+- [RPG Maker MV/MZ](/farsite/docs/game/engines/rpgmaker/) — RPG Maker CDP guide.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.
+
+---
+
+# Game CLI: Pygame
+
+URL: https://forge18.github.io/farsite/docs/game/engines/pygame/
+
+`farsite-game` supports **Pygame** (and **Pygame-CE**) out-of-process via `--framework pygame --ui pygame_gui --language python` (also supports `--ui imgui`, `--ui custom`).
+
+It launches your Python entrypoint (or attaches to a running window), parses Pygame/SDL stdout/stderr logs and Python tracebacks, synthesizes native OS input, captures screenshots and `wgpu` filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Python SDK |
+| :--- | :--- | :--- |
+| **Launch / Attach** | `launch ./main.py` or `launch python3 -- ./main.py` or `attach window:<title>` | Same session (auto-composed on matching PID) |
+| **Logs & Errors** | Pygame/SDL banner, renderer metadata, and Python exception tracebacks | Merged runner + SDK logs |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Python SDK | Full `map`, `find`, `inspect`, `set`, `ui` (`pygame_gui`), `clock` |
+
+## Connect to a Pygame project
+
+<Steps>
+
+1. **Launch your Python game script or attach**
+
+   ```sh title="Command"
+   farsite-game --framework pygame --ui pygame_gui --language python launch ./main.py --session pg
+   # Or specify a virtualenv interpreter explicitly:
+   farsite-game --framework pygame --ui pygame_gui --language python launch ./.venv/bin/python -- ./main.py --session pg
+   ```
+
+2. **Drive input, inspect diagnostics, and capture frames**
+
+   ```sh title="Command"
+   farsite-game --session pg diag
+   farsite-game --session pg input --filmstrip key Right --for-ms 300
+   farsite-game --session pg shot --out pg-frame.png
+   farsite-game --session pg session close pg
+   ```
+
+</Steps>
+
+## Optional: same-PID Python Dev SDK composition
+
+Add [`sdks/python/farsite_game_sdk.py`](https://github.com/forge18/farsite/blob/main/sdks/python/farsite_game_sdk.py) (`farsite-game sdk install --language python`) in dev runs to expose sprites, `pygame_gui` elements, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [Ren'Py](/farsite/docs/game/engines/renpy/) — sibling Python game framework guide.
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — Python SDK setup and wire protocol.
+
+---
+
+# Game CLI: Raylib
+
+URL: https://forge18.github.io/farsite/docs/game/engines/raylib/
+
+`farsite-game` supports **Raylib** across every language binding out-of-process via `--framework raylib --ui raygui --language <lang>` (also supports `--ui imgui`, `--ui rmlui`, `--ui custom`).
+
+It launches your already-built binary/artifact (or attaches by PID/window title), parses Raylib `TraceLog` lines (version, renderer, display/render viewport dimensions, audio device, warnings, and errors), automatically activates `.NET Diagnostics IPC` (`--language csharp`) or Go `.go.buildinfo` (`--language go`), drives OS input, captures screenshots/filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Language SDK |
+| :--- | :--- | :--- |
+| **Logs & Metadata** | `TraceLog` levels, Raylib version, GPU renderer, render size, audio device | Merged runner + SDK logs |
+| **Runtime Inspection** | Automatic `.NET Diagnostics IPC` (`csharp`), `.go.buildinfo` (`go`), JVM `hsperfdata` (`java`) | Same + merged SDK diagnostics |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Language SDK | Full `map`, `find`, `inspect`, `set`, `ui` (`raygui`), `clock` |
+
+## Connect to a Raylib build
+
+<Steps>
+
+1. **Build your Raylib game first**
+
+   Compile with your language toolchain (`cc`, `cmake`, `cargo build`, `dotnet build`, `go build`, `odin build`, `zig build`).
+
+2. **Launch the built artifact or attach**
+
+   ```sh title="Command"
+   # C / C++ / Rust / Go / Odin / Zig executable:
+   farsite-game --framework raylib --ui raygui --language c launch ./build/my_raylib_game --session rl
+
+   # Raylib-cs (.NET):
+   farsite-game --framework raylib --ui raygui --language csharp launch ./bin/Debug/net9.0/MyRaylib.dll --session rl
+   ```
+
+3. **Inspect logs, drive input, and verify**
+
+   ```sh title="Command"
+   farsite-game --session rl diag
+   farsite-game --session rl input --filmstrip key D --for-ms 300
+   farsite-game --session rl shot --out rl-frame.png
+   farsite-game --session rl session close rl
+   ```
+
+</Steps>
+
+## Optional: same-PID Language SDK composition
+
+Add the SDK matching your language (`farsite-game sdk install --language <lang>`) to expose entity positions, `raygui` controls, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [SDL3](/farsite/docs/game/engines/sdl3/) — sibling cross-language native framework guide.
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — all 14 language SDKs.
+
+---
+
+# Game CLI: Ren'Py
+
+URL: https://forge18.github.io/farsite/docs/game/engines/renpy/
+
+`farsite-game` supports **Ren'Py** out-of-process via `--framework renpy --ui renpy-screens --language python` (alias `--framework ren-py`; also supports `--ui custom`).
+
+It launches your Ren'Py project via the Ren'Py SDK launcher or built distribution (or attaches to a running window), parses Ren'Py runtime logs and Python tracebacks, drives native OS input (click, Enter/Space advance, keyboard/gamepad), captures screenshots and `wgpu` filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Python SDK |
+| :--- | :--- | :--- |
+| **Launch / Attach** | `launch <renpy.sh-or-app> -- <project-dir>` or `attach window:<title>` | Same session (auto-composed on matching PID) |
+| **Logs & Errors** | Ren'Py runtime logs, renderer metadata, and script/Python tracebacks | Merged runner + SDK logs |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Screens / Variables / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Python SDK | Full `map`, `find`, `inspect`, `set`, `ui` (`renpy-screens`), `clock` |
+
+## Connect to a Ren'Py project
+
+<Steps>
+
+1. **Launch your Ren'Py project or built app**
+
+   ```sh title="Command"
+   # Via the Ren'Py SDK launcher:
+   farsite-game --framework renpy --ui renpy-screens --language python launch ./renpy-sdk/renpy.sh -- ./my-vn-project --session renpy
+
+   # Or launch a built Ren'Py distribution (.app / executable):
+   farsite-game --framework renpy --ui renpy-screens --language python launch ./dist/MyVN.app --session renpy
+   ```
+
+2. **Advance dialogue, capture frames, and verify**
+
+   ```sh title="Command"
+   farsite-game --session renpy diag
+   farsite-game --session renpy input key Return --for-ms 100
+   farsite-game --session renpy shot --out vn-scene.png
+   farsite-game --session renpy session close renpy
+   ```
+
+</Steps>
+
+## Optional: same-PID Python Dev SDK composition
+
+Include [`sdks/python/farsite_game_sdk.py`](https://github.com/forge18/farsite/blob/main/sdks/python/farsite_game_sdk.py) (`farsite-game sdk install --language python`) behind a dev flag to expose Ren'Py screens, choice buttons, story flags, and variables inside the same session.
+
+## Related pages
+
+- [Pygame](/farsite/docs/game/engines/pygame/) — sibling Python framework guide.
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — Python SDK setup and wire protocol.
+
+---
+
+# Game CLI: RPG Maker MV/MZ
+
+URL: https://forge18.github.io/farsite/docs/game/engines/rpgmaker/
+
+`farsite-game` includes a native zero-injection adapter for **RPG Maker MV and MZ** via `--engine rpgmaker` (alias `--engine rpg-maker`).
+
+It connects over loopback-only Chromium DevTools Protocol (CDP) to an exported HTML5 project (`index.html`), a local dev server (`http://127.0.0.1:...`), or an NW.js/Chromium debug port, reading `SceneManager`, `$gameMap`, `$gamePlayer`, `$gameVariables`, `$gameSwitches`, and canvas `_windowLayer` / `Window_Command` menus directly with zero plugins or project edits.
+
+## Supported capabilities
+
+| Capability | Details |
+| :--- | :--- |
+| **Scene & Entities** | Active `SceneManager._scene`, `$gameMap` ID/dimensions, `$gamePlayer` tile & pixel coordinates, and `$gameMap.events()` |
+| **Semantic Canvas UI** | Extracts `_windowLayer` / `Window_Command` choices (`New Game`, `Continue`, `Options`, dialogue/menu commands) and drives `ui click` / `ui focus` |
+| **State Inspection & Mutation** | `inspect` and `set` `$gameVariables`, `$gameSwitches`, and `$gamePlayer` properties |
+| **Scene Loading** | `scene load <mapId>` (`$gamePlayer.reserveTransfer`) |
+| **Input** | Focused CDP keyboard/mouse input with `duration_ms` holds (50 ms default) for reliable tile movement |
+| **Clock & Audio** | `clock pause`/`resume`/`step`/`timescale` (finite, `>= 0`) and WebAudio/Howler `audio` / `audio mute` / `audio unmute` |
+| **Visuals & Raycast** | CDP viewport `shot`, `diff-shot`, `filmstrip`, and `probe --at` hit-testing |
+
+## Launch or attach
+
+<Steps>
+
+1. **Launch an RPG Maker MV/MZ project or attach to a CDP port**
+
+   ```sh title="Command"
+   # Launch a local RPG Maker MV/MZ project's index.html in managed Chromium:
+   farsite-game --engine rpgmaker launch ./my-rpg/index.html --session rpg
+
+   # Or attach to a running NW.js / Chromium debug port:
+   farsite-game --engine rpgmaker attach http://127.0.0.1:9222 --session rpg
+   ```
+
+2. **Click `New Game` semantically and walk on the map**
+
+   ```sh title="Command"
+   farsite-game --session rpg map
+   farsite-game --session rpg find "New Game" --ui --strict
+   farsite-game --session rpg ui click @s1:t1:e1
+   farsite-game --session rpg input key ArrowRight --for-ms 350
+   farsite-game --session rpg map
+   ```
+
+3. **Inspect variables, capture screenshots, and close**
+
+   ```sh title="Command"
+   farsite-game --session rpg shot --out rpg-map.png
+   farsite-game --session rpg audio
+   farsite-game --session rpg session close rpg
+   ```
+
+</Steps>
+
+## Security defaults
+
+- Loopback-only CDP and HTTP origins (remote hosts and URL credentials are rejected by default).
+- Local `.html`/`.htm` launch targets reject symlinks before resolving `file://` URLs.
+- Managed Chromium profiles use ephemeral `0o700` temp directories cleaned up automatically on `detach` or drop.
+
+## Related pages
+
+- [GDevelop 5](/farsite/docs/game/engines/gdevelop/) — sibling HTML5/CDP engine guide.
+- [Phaser](/farsite/docs/game/engines/phaser/) — HTML5 framework CDP guide.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.
+
+---
+
+# Game CLI: SDL3
+
+URL: https://forge18.github.io/farsite/docs/game/engines/sdl3/
+
+`farsite-game` supports **SDL3** across every language binding out-of-process via `--framework sdl3 --ui imgui --language <lang>` (also supports `--ui rmlui`, `--ui custom`).
+
+It launches your already-built binary/artifact (or attaches by PID/window title), enables official non-invasive SDL logging env defaults on launch, parses SDL3 log levels and renderer/GPU metadata, activates `.NET Diagnostics IPC` (`--language csharp`) or Go `.go.buildinfo` (`--language go`) automatically, drives OS input, captures screenshots/filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Language SDK |
+| :--- | :--- | :--- |
+| **Logs & Metadata** | SDL3 log levels (`INFO`/`WARN`/`ERROR`), SDL version, GPU backend (Metal/Vulkan/D3D12) | Merged runner + SDK logs |
+| **Runtime Inspection** | Automatic `.NET Diagnostics IPC` (`csharp`), `.go.buildinfo` (`go`), JVM `hsperfdata` (`java`) | Same + merged SDK diagnostics |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` (`SDL_DownloadFromGPUTexture`) |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Language SDK | Full `map`, `find`, `inspect`, `set`, `ui` (`imgui`/`rmlui`), `clock` |
+
+## Connect to an SDL3 build
+
+<Steps>
+
+1. **Build your SDL3 game first**
+
+   Compile with your language toolchain (`cc`, `cmake`, `cargo build`, `dotnet build`, `go build`, `zig build`).
+
+2. **Launch the built binary or attach**
+
+   ```sh title="Command"
+   # C / C++ / Rust / Go / Zig binary:
+   farsite-game --framework sdl3 --ui imgui --language rust launch ./target/debug/my-sdl3-game --session sdl
+
+   # SDL3-CS (.NET):
+   farsite-game --framework sdl3 --ui imgui --language csharp launch ./bin/Debug/net9.0/MySdl3.dll --session sdl
+   ```
+
+3. **Inspect logs, drive input, and verify**
+
+   ```sh title="Command"
+   farsite-game --session sdl diag
+   farsite-game --session sdl input --filmstrip key W --for-ms 300
+   farsite-game --session sdl shot --out sdl-frame.png
+   farsite-game --session sdl session close sdl
+   ```
+
+</Steps>
+
+## Optional: same-PID Language SDK composition
+
+Add the SDK matching your language (`farsite-game sdk install --language <lang>`) to expose entity positions, Dear ImGui / RmlUi widgets, `capture_buffers`, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [Raylib](/farsite/docs/game/engines/raylib/) — sibling cross-language native framework guide.
+- [SFML](/farsite/docs/game/engines/sfml/) — sibling C++/.NET/Rust native framework guide.
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — all 14 language SDKs.
+
+---
+
+# Game CLI: SFML
+
+URL: https://forge18.github.io/farsite/docs/game/engines/sfml/
+
+`farsite-game` supports **SFML** (2.x and 3.x) out-of-process via `--framework sfml --ui imgui --language cpp` (also supports `--language csharp`, `--language rust`, `--language python`, and `--ui rmlui` / `--ui custom`).
+
+It launches your already-built binary/artifact (or attaches by PID/window title), parses SFML stdout/stderr logs, automatically activates `.NET Diagnostics IPC` when `--language csharp` (SFML.Net), drives OS input, captures screenshots/filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Language SDK |
+| :--- | :--- | :--- |
+| **Logs & Metadata** | SFML runtime logs, OpenGL/window warnings, errors | Merged runner + SDK logs |
+| **Runtime Inspection** | Automatic `.NET Diagnostics IPC` (`csharp`) when using SFML.Net | Same + merged SDK diagnostics |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Language SDK | Full `map`, `find`, `inspect`, `set`, `ui`, `clock` |
+
+## Connect to an SFML build
+
+<Steps>
+
+1. **Build your SFML game first**
+
+   Compile your SFML executable with CMake/C++, Cargo, or `dotnet build`.
+
+2. **Launch the built binary or attach**
+
+   ```sh title="Command"
+   farsite-game --framework sfml --ui imgui --language cpp launch ./build/my_sfml_game --session sfml
+   # Or attach to a running SFML window:
+   farsite-game --framework sfml --ui imgui --language cpp attach window:"MySfmlGame" --session sfml
+   ```
+
+3. **Inspect diagnostics, drive input, and verify**
+
+   ```sh title="Command"
+   farsite-game --session sfml diag
+   farsite-game --session sfml input --filmstrip key Right --for-ms 300
+   farsite-game --session sfml shot --out sfml-frame.png
+   farsite-game --session sfml session close sfml
+   ```
+
+</Steps>
+
+## Optional: same-PID Language SDK composition
+
+Add the SDK matching your language (`farsite-game sdk install --language cpp`) to expose game entities, ImGui/custom UI widgets, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [SDL3](/farsite/docs/game/engines/sdl3/) — sibling cross-language native framework guide.
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — all 14 language SDKs.
 
 ---
 
@@ -4268,263 +5137,6 @@ See all callback details in the [Dev SDK Guide](/farsite/docs/game/guides/sdk/).
 - **Inspect render passes:** Read [Render Buffers & Traces](/farsite/docs/game/guides/buffers-and-traces/).
 - **Automate quality checks:** Explore [Perf, Audio & Visual Audits](/farsite/docs/game/guides/audits-and-assertions/).
 - **Fix Remote Control errors:** Check [Troubleshooting](/farsite/docs/game/guides/troubleshooting/).
-
----
-
-# Game CLI: GameMaker
-
-URL: https://forge18.github.io/farsite/docs/game/engines/gamemaker/
-
-`farsite-game` supports **GameMaker** (LTS and modern runtimes using `GMAssetCompiler` / `Mac_Runner` / Windows & Linux runners) out-of-process via `--engine gamemaker`.
-
-It never modifies `.yy` / `.yyp` files or injects into the runner. Out of the box it launches or attaches to your built runner, parses GameMaker runtime logs (version, renderer, viewport dimensions, and GML runtime errors), synthesizes OS input, captures screenshots/filmstrips, and records per-process audio. When your project also enables the optional C Dev SDK extension on the same PID, `farsite-game` automatically composes it into the same session for semantic entities, UI, and deterministic clock stepping.
-
-## What works out of the box
-
-| Capability | Without SDK (zero game changes) | With same-PID C SDK extension |
-| :--- | :--- | :--- |
-| **Launch / Attach** | `launch <runner-or-app> -- <args>` or `attach pid:<pid>` / `window:<title>` | Same session (auto-composed on matching PID) |
-| **Logs & Diagnostics** | GameMaker version, OpenGL/Metal/D3D renderer, viewport size, GML errors | Merged runner + SDK logs |
-| **Input** | Native OS keyboard, mouse, and gamepad | Native OS + optional SDK input handler |
-| **Visuals & Audio** | OS window capture, `wgpu` filmstrips, `diff-shot`, `probe --pixel`, per-process audio loopback | Same + optional `capture_buffers` |
-| **Entities / UI / Clock** | OS accessibility tree where available; `UNSUPPORTED` points to SDK | Full `map`, `find`, `inspect`, `set`, `ui click`, `clock` |
-
-## Connect to a GameMaker build
-
-<Steps>
-
-1. **Build or run your GameMaker project**
-
-   Compile a debug/test build from the GameMaker IDE or `Igor` / `GMAssetCompiler` so you have either a runnable game binary (`.app` / executable) or a live runner process.
-
-2. **Launch or attach with `--engine gamemaker`**
-
-   ```sh title="Command"
-   # Launch a built macOS / Linux / Windows GameMaker runner:
-   farsite-game --engine gamemaker launch ./build/MyGame.app --session gm
-
-   # Or attach to an already-running GameMaker test window:
-   farsite-game --engine gamemaker attach window:"MyGame" --session gm
-   ```
-   ```text title="Result"
-   scene: main (s1:t1, running, 1280x720) ui=0 entities=0
-   ```
-
-3. **Drive input, inspect diagnostics, and verify visuals/audio**
-
-   ```sh title="Command"
-   farsite-game --session gm diag
-   farsite-game --session gm input --filmstrip key Right --for-ms 300
-   farsite-game --session gm shot --out gm-frame.png
-   farsite-game --session gm audio
-   farsite-game --session gm session close gm
-   ```
-
-</Steps>
-
-## Optional: same-PID C Dev SDK composition
-
-If you want `map`, `find`, `inspect`, `set`, `ui`, or `clock step` inside GameMaker rooms, compile a tiny native debug extension wrapping [`sdks/c/farsite_game_sdk.h`](https://github.com/forge18/farsite/blob/main/sdks/c/farsite_game_sdk.h) (guarded so it is omitted from shipping builds) and start it on `127.0.0.1:9911` (or `FARSITE_GAME_PORT`).
-
-Because `farsite-game` checks the listening PID on localhost, the GameMaker session automatically upgrades in place when the same PID exposes the SDK—keeping runner logs and OS capture/audio alongside full game-internal state.
-
-## Related pages
-
-- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — wire protocol and C SDK setup.
-- [Input & Simulation Clock](/farsite/docs/game/guides/input-and-clock/) — key holds, filmstrips, and gamepads.
-- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — full flag reference.
-
----
-
-# Game CLI: RPG Maker & GDevelop
-
-URL: https://forge18.github.io/farsite/docs/game/engines/web-engines/
-
-`farsite-game` includes native zero-injection adapters for **RPG Maker MV/MZ** (`--engine rpgmaker`) and **GDevelop 5** (`--engine gdevelop`). Both connect over loopback-only Chromium DevTools Protocol (CDP) to either an exported HTML5 build (`index.html` or local `http://127.0.0.1:...` dev server) or a running NW.js / Electron / Chromium dev target with `--remote-debugging-port`.
-
-When attached to a non-CDP native process (`pid:` / `window:`), both adapters automatically fall back to out-of-process OS capture, input, and audio.
-
-## Supported capabilities
-
-| Capability | RPG Maker MV/MZ (`--engine rpgmaker`) | GDevelop 5 (`--engine gdevelop`) |
-| :--- | :--- | :--- |
-| **Scene & Entities** | Current `SceneManager._scene`, `$gameMap`, `$gamePlayer` tile/pixel coords, `$gameMap.events()` | Active `gdjs.RuntimeScene`, `runtimeGame`, all live `GDJS` object instances + positions/angles |
-| **Semantic UI** | Extracts canvas `_windowLayer` / `Window_Command` items (`New Game`, `Continue`, `Options`, etc.) + `ui click` / `ui focus` | DOM overlays + interactive HUD controls |
-| **State Inspection & Mutation** | Read/write `$gameVariables`, `$gameSwitches`, and `$gamePlayer` properties via `inspect` / `set` | Read/write object variables, position, angle, visibility via `inspect` / `set` |
-| **Scene Loading** | `scene load <mapId>` (`$gamePlayer.reserveTransfer`) | `scene load <sceneName>` (`replaceScene`) |
-| **Input** | CDP keyboard/mouse with automatic page focus + `duration_ms` holds (50 ms default) | CDP keyboard/mouse with automatic page focus + `duration_ms` holds |
-| **Clock & Audio** | Pause/resume/step/timescale (`>= 0`, finite), WebAudio/Howler mute & audio snapshot | Pause/resume/step/timescale (`gdjs` time scale), WebAudio mute & audio snapshot |
-| **Visuals & Raycast** | CDP viewport `shot`, `diff-shot`, `filmstrip`, `probe --at` hit-test | CDP viewport `shot`, `diff-shot`, `filmstrip`, `probe --at` hit-test |
-
-## Launch or attach
-
-<Steps>
-
-1. **Start from a local HTML5 export, dev server, or CDP endpoint**
-
-   <Tabs>
-     <TabItem label="RPG Maker MV / MZ">
-       ```sh title="Command"
-       # Launch an RPG Maker MV/MZ project directory or index.html in managed Chromium:
-       farsite-game --engine rpgmaker launch ./my-rpg/index.html --session rpg
-
-       # Or attach to a running NW.js / Chromium debug port:
-       farsite-game --engine rpgmaker attach http://127.0.0.1:9222 --session rpg
-       ```
-     </TabItem>
-     <TabItem label="GDevelop 5">
-       ```sh title="Command"
-       # Launch a GDevelop 5 HTML5 export or local dev server:
-       farsite-game --engine gdevelop launch ./my-gd5-export/index.html --session gd
-       farsite-game --engine gdevelop launch http://127.0.0.1:8080 --session gd
-
-       # Or attach to a running GDevelop preview / Electron debug port:
-       farsite-game --engine gdevelop attach http://127.0.0.1:9222 --session gd
-       ```
-     </TabItem>
-   </Tabs>
-
-2. **Navigate menus semantically and move characters**
-
-   ```sh title="Command"
-   # RPG Maker MZ title menu -> start a new game and walk right:
-   farsite-game --session rpg map
-   farsite-game --session rpg find "New Game" --ui --strict
-   farsite-game --session rpg ui click @s1:t1:e1
-   farsite-game --session rpg input key ArrowRight --for-ms 350
-   farsite-game --session rpg map
-   ```
-
-3. **Inspect variables, adjust timescale, and verify**
-
-   ```sh title="Command"
-   # GDevelop 5 instance inspection and timescale control:
-   farsite-game --session gd find "Player" --world --strict
-   farsite-game --session gd set @s1:t5:e2 x=320
-   farsite-game --session gd clock timescale 0.5
-   farsite-game --session gd audio mute
-   farsite-game --session gd shot --out frame.png
-   farsite-game --session gd session close gd
-   ```
-
-</Steps>
-
-## Security defaults
-
-- **Loopback-only CDP & HTTP:** Remote hosts and embedded URL credentials are rejected by default.
-- **No symlinked HTML files:** Local `.html`/`.htm` launch targets reject symlinks before resolving `file://` URLs.
-- **Isolated ephemeral profiles:** Managed Chromium sessions use unpredictable `0o700` temporary profile directories cleaned up automatically on `detach` or process drop.
-- **Validated clock scales:** Non-finite (`NaN`, `Infinity`) and negative `clock timescale` inputs are rejected before evaluation.
-
-## Related pages
-
-- [Code-Only Frameworks (12)](/farsite/docs/game/engines/frameworks/) — including **Phaser** over the same loopback CDP layer.
-- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag and subcommand reference.
-
----
-
-# Game CLI: Code-Only Frameworks (12)
-
-URL: https://forge18.github.io/farsite/docs/game/engines/frameworks/
-
-GUI-editor engines route through `--engine`. Code-only frameworks route through a three-part selector so every language binding works with identical zero-injection parity:
-
-```text
-farsite-game --framework <framework> --ui <ui> --language <lang> <launch|attach|...>
-```
-
-- `--framework`, `--ui`, and `--language` are required together and cannot be combined with `--engine`.
-- **Default UI hints:** If you omit `--ui`, `farsite-game` prints the default UI module for your chosen framework.
-- **Build first:** `farsite-game` is not a build tool—compile your game first, then pass the built binary/artifact (`.app`, executable, `.dll`, `.jar`, `.py`, `index.html`, or `<runtime> -- <args>`) to `launch`, or connect via `attach pid:<pid>` / `attach window:<title>`.
-
-## Supported frameworks & defaults
-
-| Framework (`--framework`) | Default `--ui` | Primary transport / inspection | Typical `--language` values |
-| :--- | :--- | :--- | :--- |
-| **`sdl3`** | `imgui` | Out-of-process runner + SDL3 log parser + OS capture/input/audio | `c`, `cpp`, `rust`, `csharp`, `go`, `zig`, `odin`, `python` |
-| **`raylib`** | `raygui` | Out-of-process runner + `TraceLog` parser + OS capture/input/audio | `c`, `cpp`, `csharp`, `rust`, `go`, `odin`, `zig`, `python` |
-| **`monogame`** | `myra` | Out-of-process runner + `.NET Diagnostics IPC` + stack/SDL log parser | `csharp` |
-| **`fna`** | `myra` | Out-of-process runner + `.NET Diagnostics IPC` + FNA3D/SDL log parser | `csharp` |
-| **`libgdx`** | `scene2d` | Out-of-process runner + HotSpot JVM `hsperfdata` v2 + log parser | `java` |
-| **`love`** (`love2d`) | `imgui` | Out-of-process runner + LÖVE / Lua traceback parser + OS capture/input/audio | `lua` |
-| **`bevy`** | `bevy-ui` | Native **Bevy Remote Protocol (`bevy_remote`)** (`entities`, `bevy_ui`, `camera`, `set`, `invoke`) + tracing log/OS fallback | `rust` |
-| **`phaser`** | `dom` | Loopback **CDP** (`Phaser.Game` scenes, camera, sprites, DOM UI, clock, audio) + OS fallback | `js`, `ts` |
-| **`sfml`** | `imgui` | Out-of-process runner + SFML log parser + OS capture/input/audio | `cpp`, `csharp`, `rust`, `python` |
-| **`pygame`** | `pygame_gui` | Out-of-process runner + Pygame/SDL log & traceback parser + OS capture/input/audio | `python` |
-| **`cocos2dx`** (`cocos-2dx`) | `cocos-ui` | Out-of-process runner + Cocos2d-x / Axmol log parser + OS capture/input/audio | `cpp`, `lua`, `js` |
-| **`renpy`** (`ren-py`) | `renpy-screens` | Out-of-process runner + Ren'Py log & traceback parser + OS capture/input/audio | `python` |
-
-Valid `--ui` values: `imgui`, `rmlui`, `raygui`, `myra`, `pygame_gui`, `bevy-ui`, `egui`, `scene2d`, `dom`, `cocos-ui`, `renpy-screens`, `custom`.
-
-## Automatic runtime inspection by `--language`
-
-Without injecting anything into your game, `farsite-game-runtime` automatically enables official runtime diagnostics based on `--language`:
-
-- **`--language csharp`:** Connects to CoreCLR's built-in `.NET Diagnostics IPC` (`DOTNET_IPC_V1`) for runtime version, command line, OS/arch, and managed metadata (works on MonoGame, FNA, Raylib-cs, SDL3-CS, SFML.Net).
-- **`--language java`:** Reads HotSpot JVM `hsperfdata` v2 counters (GC, threads, heap/classloader stats, JVM version) for LibGDX and LWJGL apps.
-- **`--language go`:** Reads embedded `.go.buildinfo` metadata from the target executable.
-- **Official debug env defaults:** Sets non-invasive framework logging env vars on `launch` when not already set in the environment.
-
-## Examples
-
-<Steps>
-
-1. **Launch a compiled native framework binary**
-
-   <Tabs>
-     <TabItem label="SDL3 / Raylib (C / Rust)">
-       ```sh title="Command"
-       farsite-game --framework raylib --ui raygui --language c launch ./build/my_game --session rl
-       farsite-game --framework sdl3 --ui imgui --language rust launch ./target/debug/my_sdl3 --session sdl
-       ```
-     </TabItem>
-     <TabItem label="MonoGame / FNA (C#)">
-       ```sh title="Command"
-       farsite-game --framework monogame --ui myra --language csharp launch ./bin/Debug/net9.0/MyGame.dll --session mg
-       farsite-game --framework fna --ui myra --language csharp launch ./bin/Debug/net9.0/MyFna.dll --session fna
-       ```
-     </TabItem>
-     <TabItem label="Bevy (BRP + fallback)">
-       ```sh title="Command"
-       # Enable RemotePlugin in dev builds for full ECS/bevy_ui/invoke inspection,
-       # or launch stock Bevy for tracing + OS capture/input/audio fallback:
-       farsite-game --framework bevy --ui bevy-ui --language rust launch ./target/debug/my_bevy --session bevy
-       # Or attach directly to a running Bevy Remote Protocol endpoint:
-       farsite-game --framework bevy --ui bevy-ui --language rust attach brp://127.0.0.1:15702 --session bevy
-       ```
-     </TabItem>
-     <TabItem label="Phaser / LibGDX / Pygame / LÖVE">
-       ```sh title="Command"
-       farsite-game --framework phaser --ui dom --language ts launch ./dist/index.html --session phaser
-       farsite-game --framework libgdx --ui scene2d --language java launch ./build/libs/desktop.jar --session gdx
-       farsite-game --framework pygame --ui pygame_gui --language python launch ./main.py --session pg
-       farsite-game --framework love --ui imgui --language lua launch love -- ./my-love-game --session love
-       ```
-     </TabItem>
-   </Tabs>
-
-2. **Drive input, inspect runtime diagnostics, and verify**
-
-   ```sh title="Command"
-   farsite-game --session rl diag
-   farsite-game --session rl input --filmstrip key D --for-ms 300
-   farsite-game --session rl shot --out frame.png
-   farsite-game --session rl audio capture --duration-ms 400 --out clip.wav
-   ```
-
-3. **Upgrade seamlessly with a same-PID Language SDK (optional)**
-
-   If you want game-internal entity vectors, semantic UI actions, custom `invoke`, or deterministic `clock step` inside a native framework game, add the matching Language SDK (`farsite-game sdk install --language <lang>`) listening on `127.0.0.1:9911` (or `FARSITE_GAME_PORT`).
-
-   Whenever the launched or attached PID listens on that port, `SdkOverlayAdapter` automatically composes it into the same session while keeping framework logs, runtime inspection, and OS capture/audio active.
-
-</Steps>
-
-## Related pages
-
-- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — all 14 zero-dependency language SDKs.
-- [Zero-Injection Architecture](/farsite/docs/game/concepts/zero-injection/) — how native adapters, runtime inspectors, SDK overlay, and OS fallbacks compose.
-- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.
 
 ---
 

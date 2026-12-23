@@ -1,0 +1,61 @@
+---
+title: Bevy
+description: Connect farsite-game to Bevy games via native Bevy Remote Protocol (bevy_remote) or out-of-process tracing and OS fallback.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` supports **Bevy** via `--framework bevy --ui bevy-ui --language rust` (or `--ui egui` / `--ui custom`).
+
+When your dev build enables Bevy's official `RemotePlugin` (`bevy_remote`), `farsite-game` connects over loopback JSON-RPC (`brp://127.0.0.1:15702`) for native ECS entities, transforms, cameras, `bevy_ui` nodes, property mutation, and `invoke`. On stock builds without `RemotePlugin`, it automatically falls back to tracing log parsing plus OS capture, input, and audio—and automatically composes the Rust Dev SDK if listening on the same PID.
+
+## Supported capabilities
+
+| Capability | With `bevy_remote` (`RemotePlugin`) | Stock build (no `RemotePlugin`) |
+| :--- | :--- | :--- |
+| **Scene & Entities** | Native ECS entities, `Transform`, `Camera` (Bevy 0.15–0.17+) | `UNSUPPORTED` (or auto-composed Rust SDK) |
+| **Semantic UI** | Native `bevy_ui` node extraction (`map`, `zoom ui`, `find --ui`) | OS accessibility tree / auto-composed Rust SDK |
+| **State & RPC** | `inspect`, `set`, and `call` (`invoke`) over BRP | Auto-composed Rust SDK |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same |
+| **Logs & Diagnostics** | Captured `tracing` stdout/stderr logs + BRP health | Captured `tracing` stdout/stderr logs |
+
+## Connect to a Bevy build
+
+<Steps>
+
+1. **Build your Bevy binary**
+
+   ```sh title="Command"
+   cargo build
+   ```
+
+2. **Launch the built binary or attach to a running BRP endpoint**
+
+   ```sh title="Command"
+   # Launch a compiled Bevy binary (auto-probes loopback BRP on 127.0.0.1:15702):
+   farsite-game --framework bevy --ui bevy-ui --language rust launch ./target/debug/my-bevy-game --session bevy
+
+   # Or attach directly to an already-running Bevy Remote Protocol endpoint:
+   farsite-game --framework bevy --ui bevy-ui --language rust attach brp://127.0.0.1:15702 --session bevy
+   ```
+
+3. **Inspect ECS entities, drive input, and verify**
+
+   ```sh title="Command"
+   farsite-game --session bevy map
+   farsite-game --session bevy find "Player" --world --strict
+   farsite-game --session bevy input --filmstrip key D --for-ms 300
+   farsite-game --session bevy shot --out bevy-frame.png
+   farsite-game --session bevy session close bevy
+   ```
+
+</Steps>
+
+## Optional: Rust Dev SDK overlay
+
+If you want deterministic `clock step`, custom `ui click` actions, or deep hooks without enabling BRP, add the Rust SDK (`farsite-game sdk install --language rust`). When listening on `127.0.0.1:9911` on the same PID, `farsite-game` composes it automatically.
+
+## Related pages
+
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — Rust SDK setup and wire protocol.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.

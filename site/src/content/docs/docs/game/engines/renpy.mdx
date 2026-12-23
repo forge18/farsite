@@ -1,0 +1,53 @@
+---
+title: Ren'Py
+description: Launch, drive, and verify Ren'Py visual novels out-of-process with zero injection, log/traceback parsing, and optional Python SDK composition.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` supports **Ren'Py** out-of-process via `--framework renpy --ui renpy-screens --language python` (alias `--framework ren-py`; also supports `--ui custom`).
+
+It launches your Ren'Py project via the Ren'Py SDK launcher or built distribution (or attaches to a running window), parses Ren'Py runtime logs and Python tracebacks, drives native OS input (click, Enter/Space advance, keyboard/gamepad), captures screenshots and `wgpu` filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Python SDK |
+| :--- | :--- | :--- |
+| **Launch / Attach** | `launch <renpy.sh-or-app> -- <project-dir>` or `attach window:<title>` | Same session (auto-composed on matching PID) |
+| **Logs & Errors** | Ren'Py runtime logs, renderer metadata, and script/Python tracebacks | Merged runner + SDK logs |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Screens / Variables / Clock** | OS accessibility fallback; `UNSUPPORTED` points to Python SDK | Full `map`, `find`, `inspect`, `set`, `ui` (`renpy-screens`), `clock` |
+
+## Connect to a Ren'Py project
+
+<Steps>
+
+1. **Launch your Ren'Py project or built app**
+
+   ```sh title="Command"
+   # Via the Ren'Py SDK launcher:
+   farsite-game --framework renpy --ui renpy-screens --language python launch ./renpy-sdk/renpy.sh -- ./my-vn-project --session renpy
+
+   # Or launch a built Ren'Py distribution (.app / executable):
+   farsite-game --framework renpy --ui renpy-screens --language python launch ./dist/MyVN.app --session renpy
+   ```
+
+2. **Advance dialogue, capture frames, and verify**
+
+   ```sh title="Command"
+   farsite-game --session renpy diag
+   farsite-game --session renpy input key Return --for-ms 100
+   farsite-game --session renpy shot --out vn-scene.png
+   farsite-game --session renpy session close renpy
+   ```
+
+</Steps>
+
+## Optional: same-PID Python Dev SDK composition
+
+Include [`sdks/python/farsite_game_sdk.py`](https://github.com/forge18/farsite/blob/main/sdks/python/farsite_game_sdk.py) (`farsite-game sdk install --language python`) behind a dev flag to expose Ren'Py screens, choice buttons, story flags, and variables inside the same session.
+
+## Related pages
+
+- [Pygame](/farsite/docs/game/engines/pygame/) — sibling Python framework guide.
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — Python SDK setup and wire protocol.

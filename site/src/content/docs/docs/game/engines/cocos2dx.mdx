@@ -1,0 +1,55 @@
+---
+title: Cocos2d-x
+description: Launch, drive, and verify Cocos2d-x and Axmol builds out-of-process with zero injection and optional same-PID Language SDK composition.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+`farsite-game` supports **Cocos2d-x** (and Axmol) out-of-process via `--framework cocos2dx --ui cocos-ui --language cpp` (alias `--framework cocos-2dx`; also supports `--language lua` or `--language js`, and `--ui imgui` / `--ui custom`).
+
+It launches your already-built binary/app bundle or attaches by PID/window title with zero injection, parses Cocos2d-x/Axmol runtime logs, drives native OS input, captures screenshots and `wgpu` filmstrips, and records per-process audio.
+
+## Supported capabilities
+
+| Capability | Out-of-process (zero game changes) | With same-PID Language SDK |
+| :--- | :--- | :--- |
+| **Launch / Attach** | `launch <binary-or-app>` or `attach pid:<pid>` / `window:<title>` | Same session (auto-composed on matching PID) |
+| **Logs & Diagnostics** | Cocos2d-x / Axmol stdout/stderr log parsing, renderer & viewport metadata | Merged runner + SDK logs |
+| **Input, Visuals & Audio** | OS keyboard/mouse/gamepad, `shot`, `filmstrip`, `diff-shot`, `probe --pixel`, per-process audio loopback | Same + optional `capture_buffers` |
+| **Entities / UI / Clock** | OS accessibility fallback; `UNSUPPORTED` points to SDK | Full `map`, `find`, `inspect`, `set`, `ui`, `clock` |
+
+## Connect to a Cocos2d-x build
+
+<Steps>
+
+1. **Build your Cocos2d-x / Axmol project first**
+
+   Compile your desktop target (`.app` on macOS, executable on Linux/Windows) using CMake or `axmol build`.
+
+2. **Launch or attach with `--framework cocos2dx`**
+
+   ```sh title="Command"
+   farsite-game --framework cocos2dx --ui cocos-ui --language cpp launch ./build/bin/MyGame.app --session cocos
+   # Or attach to a running window:
+   farsite-game --framework cocos2dx --ui cocos-ui --language cpp attach window:"MyGame" --session cocos
+   ```
+
+3. **Send input, capture frames, and inspect diagnostics**
+
+   ```sh title="Command"
+   farsite-game --session cocos diag
+   farsite-game --session cocos input --filmstrip key Right --for-ms 300
+   farsite-game --session cocos shot --out cocos-frame.png
+   farsite-game --session cocos session close cocos
+   ```
+
+</Steps>
+
+## Optional: same-PID Language SDK composition
+
+Add the C++ (or Lua/TypeScript) SDK via `farsite-game sdk install --language cpp` to expose scene nodes, `cocos-ui` widgets, and deterministic `clock step` inside the same session.
+
+## Related pages
+
+- [Dev SDK Guide](/farsite/docs/game/guides/sdk/) — C++, Lua, and TypeScript SDK setup.
+- [CLI Commands](/farsite/docs/game/reference/cli-commands/) — complete flag reference.
