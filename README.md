@@ -48,37 +48,29 @@ One shared foundation across every surface. Three focused CLI tools, written in 
 
 ## Install
 
-Install `farsite-web` with one command (no Node.js, Python, or MCP server needed):
+Single native Rust binaries — no Node.js, Python, or MCP server required.
 
-**curl (macOS / Linux):**
+### Homebrew (macOS / Linux)
+
+```sh
+brew install forge18/tap/farsite-web
+brew install forge18/tap/farsite-game
+```
+
+### curl (macOS / Linux — `farsite-web`)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/forge18/farsite/main/scripts/install.sh | sh
 ```
 
-**Homebrew:**
-
-```sh
-brew install forge18/tap/farsite-web
-```
-
-**Cargo (macOS / Linux / Windows):**
+### Cargo (macOS / Linux / Windows)
 
 ```sh
 cargo install --git https://github.com/forge18/farsite farsite-web
-```
-
-**Install `farsite-game` (Beta — `v0.2`):**
-
-```sh
-# Homebrew (macOS / Linux):
-brew install forge18/tap/farsite-game
-
-# Or build from source with Cargo:
 cargo install --git https://github.com/forge18/farsite farsite-game-cli
 ```
 
-Prebuilt archives for macOS (`arm64`/`x64`), Linux (`x64`/`arm64`), and Windows (`x64`) are also attached to [`farsite-game-v0.2.0` releases](https://github.com/forge18/farsite/releases). See [Game CLI Installation](https://forge18.github.io/farsite/docs/game/installation/) for host permissions and engine/framework setup.
+Prebuilt binaries for macOS, Linux, and Windows are on [GitHub Releases](https://github.com/forge18/farsite/releases). See [Web Installation](https://forge18.github.io/farsite/docs/web/installation/) or [Game Installation](https://forge18.github.io/farsite/docs/game/installation/) for platform setup.
 
 ## Web Benchmarks
 
