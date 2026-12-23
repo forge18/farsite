@@ -1074,6 +1074,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     out
 }
 
+#[cfg(any(unix, test))]
 fn validated_unix_pid(pid: u32) -> Option<i32> {
     i32::try_from(pid).ok().filter(|&p| p > 0)
 }
